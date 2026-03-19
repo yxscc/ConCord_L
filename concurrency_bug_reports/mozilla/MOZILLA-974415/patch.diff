@@ -1,0 +1,128 @@
+# --- Patch attachment: bug974415-numFixedSlots-race (id=8795238) ---
+# HG changeset patch
+# User Jon Coppeard <jcoppeard@mozilla.com>
+# Parent  3723774fbba6cce01d296d9f724a71def96858c2
+Bug 974415 - Add a separate API to get the number of fixed slots in an object that can be used off-main-thread
+
+diff --git a/js/src/jit/MacroAssembler.cpp b/js/src/jit/MacroAssembler.cpp
+--- a/js/src/jit/MacroAssembler.cpp
++++ b/js/src/jit/MacroAssembler.cpp
+@@ -950,17 +950,17 @@ MacroAssembler::newGCFatInlineString(Reg
+ {
+     allocateNonObject(result, temp, js::gc::AllocKind::FAT_INLINE_STRING, fail);
+ }
+ 
+ void
+ MacroAssembler::copySlotsFromTemplate(Register obj, const NativeObject* templateObj,
+                                       uint32_t start, uint32_t end)
+ {
+-    uint32_t nfixed = Min(templateObj->numFixedSlots(), end);
++    uint32_t nfixed = Min(templateObj->numFixedSlotsForCompilation(), end);
+     for (unsigned i = start; i < nfixed; i++)
+         storeValue(templateObj->getFixedSlot(i), Address(obj, NativeObject::getFixedSlotOffset(i)));
+ }
+ 
+ void
+ MacroAssembler::fillSlotsWithConstantValue(Address base, Register temp,
+                                            uint32_t start, uint32_t end, const Value& v)
+ {
+@@ -1250,17 +1250,17 @@ MacroAssembler::initGCThing(Register obj
+             // then this would need to store emptyObjectElementsShared in that case.
+             MOZ_ASSERT(!ntemplate->isSharedMemory());
+ 
+             storePtr(ImmPtr(emptyObjectElements), Address(obj, NativeObject::offsetOfElements()));
+ 
+             initGCSlots(obj, temp, ntemplate, initContents);
+ 
+             if (ntemplate->hasPrivate() && !ntemplate->is<TypedArrayObject>()) {
+-                uint32_t nfixed = ntemplate->numFixedSlots();
++                uint32_t nfixed = ntemplate->numFixedSlotsForCompilation();
+                 storePtr(ImmPtr(ntemplate->getPrivate()),
+                          Address(obj, NativeObject::getPrivateDataOffset(nfixed)));
+             }
+         }
+     } else if (templateObj->is<InlineTypedObject>()) {
+         size_t nbytes = templateObj->as<InlineTypedObject>().size();
+         const uint8_t* memory = templateObj->as<InlineTypedObject>().inlineTypedMem();
+ 
+diff --git a/js/src/jsobj.cpp b/js/src/jsobj.cpp
+--- a/js/src/jsobj.cpp
++++ b/js/src/jsobj.cpp
+@@ -3738,17 +3738,16 @@ JSObject::allocKindForTenure(const js::N
+ 
+     AllocKind kind = GetGCObjectFixedSlotsKind(as<NativeObject>().numFixedSlots());
+     MOZ_ASSERT(!IsBackgroundFinalized(kind));
+     if (!CanBeFinalizedInBackground(kind, getClass()))
+         return kind;
+     return GetBackgroundAllocKind(kind);
+ }
+ 
+-
+ void
+ JSObject::addSizeOfExcludingThis(mozilla::MallocSizeOf mallocSizeOf, JS::ClassInfo* info)
+ {
+     if (is<NativeObject>() && as<NativeObject>().hasDynamicSlots())
+         info->objectsMallocHeapSlots += mallocSizeOf(as<NativeObject>().slots_);
+ 
+     if (is<NativeObject>() && as<NativeObject>().hasDynamicElements()) {
+         js::ObjectElements* elements = as<NativeObject>().getElementsHeader();
+diff --git a/js/src/vm/NativeObject.cpp b/js/src/vm/NativeObject.cpp
+--- a/js/src/vm/NativeObject.cpp
++++ b/js/src/vm/NativeObject.cpp
+@@ -257,16 +257,35 @@ js::NativeObject::lookup(ExclusiveContex
+ Shape*
+ js::NativeObject::lookupPure(jsid id)
+ {
+     MOZ_ASSERT(isNative());
+     return Shape::searchNoHashify(lastProperty(), id);
+ }
+ 
+ uint32_t
++js::NativeObject::numFixedSlotsForCompilation() const
++{
++    // This is an alternative method for getting the number of fixed slots in an
++    // object. It requires more logic and memory accesses than numFixedSlots()
++    // but is safe to be called from the compilation thread, even if the main
++    // thread is actively mutating the VM.
++    if (this->is<ArrayObject>())
++        return 0;
++
++    // The compiler does not have access to nursery things, so if this object
++    // is in the nursery we can fall back to numFixedSlots().
++    if (IsInsideNursery(this))
++        return numFixedSlots();
++
++    gc::AllocKind kind = asTenured().getAllocKind();
++    return gc::GetGCKindSlots(kind, getClass());
++}
++
++uint32_t
+ js::NativeObject::dynamicSlotsCount(uint32_t nfixed, uint32_t span, const Class* clasp)
+ {
+     if (span <= nfixed)
+         return 0;
+     span -= nfixed;
+ 
+     // Increase the slots to SLOT_CAPACITY_MIN to decrease the likelihood
+     // the dynamic slots need to get increased again. ArrayObjects ignore
+diff --git a/js/src/vm/NativeObject.h b/js/src/vm/NativeObject.h
+--- a/js/src/vm/NativeObject.h
++++ b/js/src/vm/NativeObject.h
+@@ -627,16 +627,17 @@ class NativeObject : public ShapedObject
+ 
+     uint32_t numFixedSlots() const {
+         return reinterpret_cast<const shadow::Object*>(this)->numFixedSlots();
+     }
+     uint32_t numUsedFixedSlots() const {
+         uint32_t nslots = lastProperty()->slotSpan(getClass());
+         return Min(nslots, numFixedSlots());
+     }
++    uint32_t numFixedSlotsForCompilation() const;
+ 
+     uint32_t slotSpan() const {
+         if (inDictionaryMode())
+             return lastProperty()->base()->slotSpan();
+         return lastProperty()->slotSpan();
+     }
+ 
+     /* Whether a slot is at a fixed offset from this object. */

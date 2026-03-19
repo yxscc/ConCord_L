@@ -1,0 +1,71 @@
+# SYZBOT-95e4ef83a3024384 - Syzbot Bug Report
+
+## Title
+kernel BUG in trace_dma_unmap_sg
+
+- **Crash Type**: 
+- **Subsystem**: 
+- **Reproducer**: -1
+- **Bisect**: C
+- **Crash Count**: 
+
+## References
+- Syzbot: https://syzkaller.appspot.com/bug?extid=95e4ef83a3024384ec7a
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=bfc4a245a794841cba5cf287034a0f60d3087402 (dma-mapping: fix DMA API tracing for chained scatterlists)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=11a299a7933e03c83818b431e6a1c53ad387423d (upstream)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/scatterlist.h?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n171 (include/linux/scatterlist.h:171)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/scatterlist.h?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n171 (include/linux/scatterlist.h:171)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/scatterlist.h?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n389 (include/linux/scatterlist.h:389)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/trace/events/dma.h?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n224 (include/trace/events/dma.h:224)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/trace/events/dma.h?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n224 (include/trace/events/dma.h:224)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/dma/mapping.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n308 (kernel/dma/mapping.c:308)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/ata/libata-core.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n4627 (drivers/ata/libata-core.c:4627)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/ata/libata-core.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n4720 (drivers/ata/libata-core.c:4720)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/ata/libata-sata.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n789 (drivers/ata/libata-sata.c:789)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/ata/libahci.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n1881 (drivers/ata/libahci.c:1881)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/ata/libahci.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n1948 (drivers/ata/libahci.c:1948)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/ata/libahci.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n1959 (drivers/ata/libahci.c:1959)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/ata/libahci.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n1990 (drivers/ata/libahci.c:1990)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/ata/libahci.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n2024 (drivers/ata/libahci.c:2024)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/irq/handle.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n158 (kernel/irq/handle.c:158)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/irq/handle.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n193 (kernel/irq/handle.c:193)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/irq/handle.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n210 (kernel/irq/handle.c:210)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/irq/chip.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n831 (kernel/irq/chip.c:831)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/irqdesc.h?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n173 (include/linux/irqdesc.h:173)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/kernel/irq.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n247 (arch/x86/kernel/irq.c:247)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/kernel/irq.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n259 (arch/x86/kernel/irq.c:259)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/kernel/irq.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n285 (arch/x86/kernel/irq.c:285)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/kernel/irq.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n278 (arch/x86/kernel/irq.c:278)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/include/asm/idtentry.h?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n693 (arch/x86/include/asm/idtentry.h:693)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n5826 (kernel/locking/lockdep.c:5826)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/rwsem.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n1526 (kernel/locking/rwsem.c:1526)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/fs.h?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n870 (include/linux/fs.h:870)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/filemap.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n3327 (mm/filemap.c:3327)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/memory.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n4876 (mm/memory.c:4876)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/memory.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n5282 (mm/memory.c:5282)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/memory.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n5416 (mm/memory.c:5416)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/memory.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n3965 (mm/memory.c:3965)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/memory.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n5751 (mm/memory.c:5751)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/memory.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n5894 (mm/memory.c:5894)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/memory.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n6062 (mm/memory.c:6062)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/mm/fault.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n1389 (arch/x86/mm/fault.c:1389)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/mm/fault.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n1481 (arch/x86/mm/fault.c:1481)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/mm/fault.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n1539 (arch/x86/mm/fault.c:1539)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/include/asm/idtentry.h?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n623 (arch/x86/include/asm/idtentry.h:623)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/strncpy_from_user.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n41 (lib/strncpy_from_user.c:41)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/strncpy_from_user.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n139 (lib/strncpy_from_user.c:139)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/namei.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n150 (fs/namei.c:150)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/stat.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n340 (fs/stat.c:340)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/stat.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n505 (fs/stat.c:505)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/stat.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n499 (fs/stat.c:499)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/stat.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n499 (fs/stat.c:499)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n52 (arch/x86/entry/common.c:52)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n83 (arch/x86/entry/common.c:83)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/scatterlist.h?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n171 (include/linux/scatterlist.h:171)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/scatterlist.h?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n389 (include/linux/scatterlist.h:389)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/trace/events/dma.h?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497#n224 (include/trace/events/dma.h:224)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497 (1ec6d097897a)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=e477dba5442c0af7acb9e8bbbbde1108a37ed39c (e477dba5442c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=11a299a7933e03c83818b431e6a1c53ad387423d (11a299a7933e)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497 (1ec6d097897a)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=1ec6d097897a35dfb55c4c31fc8633cf5be46497 (1ec6d097897a)

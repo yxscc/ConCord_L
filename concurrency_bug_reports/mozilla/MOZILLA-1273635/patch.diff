@@ -1,0 +1,274 @@
+# --- Patch attachment: alertable.patch (id=8753933) ---
+# HG changeset patch
+# User Aaron Klotz <aklotz@mozilla.com>
+# Date 1462992589 21600
+#      Wed May 11 12:49:49 2016 -0600
+# Node ID ed15f50f6a54cf935f33326513f1c4c123fc4bbb
+# Parent  3a7f446a00d377a50bd01c0d5fd04fcbeab6a26a
+Bug 1273635: Enable alertable waits in content process main thread;
+
+MozReview-Commit-ID: 66qGx0A2xqA
+
+diff --git a/dom/ipc/ContentChild.cpp b/dom/ipc/ContentChild.cpp
+--- a/dom/ipc/ContentChild.cpp
++++ b/dom/ipc/ContentChild.cpp
+@@ -680,16 +680,19 @@ ContentChild::Init(MessageLoop* aIOLoop,
+ 
+   // If communications with the parent have broken down, take the process
+   // down so it's not hanging around.
+   bool abortOnError = true;
+ #ifdef MOZ_NUWA_PROCESS
+   abortOnError &= !IsNuwaProcess();
+ #endif
+   GetIPCChannel()->SetAbortOnError(abortOnError);
++#if defined(XP_WIN) && defined(ACCESSIBILITY)
++  GetIPCChannel()->SetChannelFlags(MessageChannel::REQUIRE_A11Y_REENTRY);
++#endif
+ 
+ #ifdef MOZ_X11
+   // Send the parent our X socket to act as a proxy reference for our X
+   // resources.
+   int xSocketFd = ConnectionNumber(DefaultXDisplay());
+   SendBackUpXResources(FileDescriptor(xSocketFd));
+ #endif
+ 
+diff --git a/ipc/glue/MessageChannel.h b/ipc/glue/MessageChannel.h
+--- a/ipc/glue/MessageChannel.h
++++ b/ipc/glue/MessageChannel.h
+@@ -119,17 +119,18 @@ class MessageChannel : HasResultCodes
+     // Misc. behavioral traits consumers can request for this channel
+     enum ChannelFlags {
+       REQUIRE_DEFAULT                         = 0,
+       // Windows: if this channel operates on the UI thread, indicates
+       // WindowsMessageLoop code should enable deferred native message
+       // handling to prevent deadlocks. Should only be used for protocols
+       // that manage child processes which might create native UI, like
+       // plugins.
+-      REQUIRE_DEFERRED_MESSAGE_PROTECTION     = 1 << 0
++      REQUIRE_DEFERRED_MESSAGE_PROTECTION     = 1 << 0,
++      REQUIRE_A11Y_REENTRY                    = 1 << 1,
+     };
+     void SetChannelFlags(ChannelFlags aFlags) { mFlags = aFlags; }
+     ChannelFlags GetChannelFlags() { return mFlags; }
+ 
+     // Asynchronously send a message to the other side of the channel
+     bool Send(Message* aMsg);
+ 
+     // Asynchronously deliver a message back to this side of the
+@@ -247,17 +248,20 @@ class MessageChannel : HasResultCodes
+     static SyncStackFrame* sStaticTopFrame;
+ 
+   public:
+     void ProcessNativeEventsInInterruptCall();
+     static void NotifyGeckoEventDispatch();
+ 
+   private:
+     void SpinInternalEventLoop();
+-#endif
++#if defined(ACCESSIBILITY)
++    bool WaitForSyncNotifyWithA11yReentry();
++#endif // defined(ACCESSIBILITY)
++#endif // defined(OS_WIN)
+ 
+   private:
+     void CommonThreadOpenInit(MessageChannel *aTargetChan, Side aSide);
+     void OnOpenAsSlave(MessageChannel *aTargetChan, Side aSide);
+ 
+     void PostErrorNotifyTask();
+     void OnNotifyMaybeChannelError();
+     void ReportConnectionError(const char* aChannelName, Message* aMsg = nullptr) const;
+diff --git a/ipc/glue/WindowsMessageLoop.cpp b/ipc/glue/WindowsMessageLoop.cpp
+--- a/ipc/glue/WindowsMessageLoop.cpp
++++ b/ipc/glue/WindowsMessageLoop.cpp
+@@ -1052,23 +1052,82 @@ SuppressedNeuteringRegion::~SuppressedNe
+   if (mReenable) {
+     MOZ_ASSERT(sSuppressNeutering);
+     sSuppressNeutering = false;
+   }
+ }
+ 
+ bool SuppressedNeuteringRegion::sSuppressNeutering = false;
+ 
++#if defined(ACCESSIBILITY)
++bool
++MessageChannel::WaitForSyncNotifyWithA11yReentry()
++{
++  mMonitor->AssertCurrentThreadOwns();
++  MonitorAutoUnlock unlock(*mMonitor);
++
++  const DWORD waitStart = ::GetTickCount();
++  DWORD elapsed = 0;
++  DWORD timeout = mTimeoutMs == kNoTimeout ? INFINITE :
++                  static_cast<DWORD>(mTimeoutMs);
++  bool timedOut = false;
++
++  while (true) {
++    { // Scope for lock
++      MonitorAutoLock lock(*mMonitor);
++      if (!Connected()) {
++        break;
++      }
++    }
++    if (timeout != static_cast<DWORD>(kNoTimeout)) {
++      elapsed = ::GetTickCount() - waitStart;
++    }
++    if (elapsed >= timeout) {
++      timedOut = true;
++      break;
++    }
++    DWORD waitResult = 0;
++    ::SetLastError(ERROR_SUCCESS);
++    HRESULT hr = ::CoWaitForMultipleHandles(COWAIT_ALERTABLE,
++                                            timeout - elapsed,
++                                            1, &mEvent, &waitResult);
++    if (hr == RPC_S_CALLPENDING) {
++      timedOut = true;
++      break;
++    }
++    if (hr == S_OK) {
++      if (waitResult == 0) {
++        // mEvent is signaled
++        break;
++      }
++      if (waitResult == WAIT_IO_COMPLETION) {
++        // APC fired, keep waiting
++        continue;
++      }
++    }
++    NS_WARN_IF_FALSE(SUCCEEDED(hr), "CoWaitForMultipleHandles failed");
++  }
++
++  return WaitResponse(timedOut);
++}
++#endif
++
+ bool
+ MessageChannel::WaitForSyncNotify(bool aHandleWindowsMessages)
+ {
+   mMonitor->AssertCurrentThreadOwns();
+ 
+   MOZ_ASSERT(gUIThreadId, "InitUIThread was not called!");
+ 
++#if defined(ACCESSIBILITY)
++  if (mFlags & REQUIRE_A11Y_REENTRY) {
++    return WaitForSyncNotifyWithA11yReentry();
++  }
++#endif
++
+   // Use a blocking wait if this channel does not require
+   // Windows message deferral behavior.
+   if (!(mFlags & REQUIRE_DEFERRED_MESSAGE_PROTECTION) || !aHandleWindowsMessages) {
+     PRIntervalTime timeout = (kNoTimeout == mTimeoutMs) ?
+                              PR_INTERVAL_NO_TIMEOUT :
+                              PR_MillisecondsToInterval(mTimeoutMs);
+     PRIntervalTime waitStart = 0;
+ 
+diff --git a/widget/windows/WinUtils.cpp b/widget/windows/WinUtils.cpp
+--- a/widget/windows/WinUtils.cpp
++++ b/widget/windows/WinUtils.cpp
+@@ -698,36 +698,56 @@ WinUtils::GetMessage(LPMSG aMsg, HWND aW
+                                       &ret);
+     NS_ENSURE_TRUE(SUCCEEDED(hr), false);
+     return ret;
+   }
+ #endif // #ifdef NS_ENABLE_TSF
+   return ::GetMessageW(aMsg, aWnd, aFirstMessage, aLastMessage);
+ }
+ 
++#if defined(ACCESSIBILITY)
++static DWORD
++GetWaitFlags()
++{
++  DWORD result = MWMO_INPUTAVAILABLE;
++  if (XRE_IsContentProcess()) {
++    result |= MWMO_ALERTABLE;
++  }
++  return result;
++}
++#endif
++
+ /* static */
+ void
+ WinUtils::WaitForMessage(DWORD aTimeoutMs)
+ {
++#if defined(ACCESSIBILITY)
++  static const DWORD waitFlags = GetWaitFlags();
++#else
++  const DWORD waitFlags = MWMO_INPUTAVAILABLE;
++#endif
++
+   const DWORD waitStart = ::GetTickCount();
+   DWORD elapsed = 0;
+   while (true) {
+     if (aTimeoutMs != INFINITE) {
+       elapsed = ::GetTickCount() - waitStart;
+     }
+     if (elapsed >= aTimeoutMs) {
+       break;
+     }
+     DWORD result = ::MsgWaitForMultipleObjectsEx(0, NULL, aTimeoutMs - elapsed,
+-                                                 MOZ_QS_ALLEVENT,
+-                                                 MWMO_INPUTAVAILABLE);
++                                                 MOZ_QS_ALLEVENT, waitFlags);
+     NS_WARN_IF_FALSE(result != WAIT_FAILED, "Wait failed");
+     if (result == WAIT_TIMEOUT) {
+       break;
+     }
++    if (result == WAIT_IO_COMPLETION) {
++      continue;
++    }
+ 
+     // Sent messages (via SendMessage and friends) are processed differently
+     // than queued messages (via PostMessage); the destination window procedure
+     // of the sent message is called during (Get|Peek)Message. Since PeekMessage
+     // does not tell us whether it processed any sent messages, we need to query
+     // this ahead of time.
+     bool haveSentMessagesPending =
+       (HIWORD(::GetQueueStatus(QS_SENDMESSAGE)) & QS_SENDMESSAGE) != 0;
+
+
+# --- Patch attachment: alertfix.patch (id=8781202) ---
+# HG changeset patch
+# User Aaron Klotz <aklotz@mozilla.com>
+# Date 1471209792 21600
+#      Sun Aug 14 15:23:12 2016 -0600
+# Node ID 1514ad6ccaa05a052359d4ac30665595832dfc94
+# Parent  74e1ac4feb71866ddecfef61f5fc7f3eb4bb7142
+Bug 1273635: Follow-up - ensure that MessageChannel's event is reset when signalled; r?jimm, billm
+
+diff --git a/ipc/glue/WindowsMessageLoop.cpp b/ipc/glue/WindowsMessageLoop.cpp
+--- a/ipc/glue/WindowsMessageLoop.cpp
++++ b/ipc/glue/WindowsMessageLoop.cpp
+@@ -1091,24 +1091,31 @@ MessageChannel::WaitForSyncNotifyWithA11
+                                             1, &mEvent, &waitResult);
+     if (hr == RPC_S_CALLPENDING) {
+       timedOut = true;
+       break;
+     }
+     if (hr == S_OK) {
+       if (waitResult == 0) {
+         // mEvent is signaled
++        BOOL success = ::ResetEvent(mEvent);
++        if (!success) {
++          gfxDevCrash(mozilla::gfx::LogReason::MessageChannelInvalidHandle) <<
++                      "WindowsMessageChannel::WaitForSyncNotifyWithA11yReentry failed to reset event. GetLastError: " <<
++                      GetLastError();
++        }
+         break;
+       }
+       if (waitResult == WAIT_IO_COMPLETION) {
+         // APC fired, keep waiting
+         continue;
+       }
+     }
+-    NS_WARN_IF_FALSE(SUCCEEDED(hr), "CoWaitForMultipleHandles failed");
++    NS_ERROR("CoWaitForMultipleHandles failed");
++    break;
+   }
+ 
+   return WaitResponse(timedOut);
+ }
+ #endif
+ 
+ bool
+ MessageChannel::WaitForSyncNotify(bool aHandleWindowsMessages)

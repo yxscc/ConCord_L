@@ -1,0 +1,508 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=79504249d7e27cad4a3eeb9afc6386e418728ce0 ---
+
+From 79504249d7e27cad4a3eeb9afc6386e418728ce0 Mon Sep 17 00:00:00 2001
+From: Vicki Pfau <vi@endrift.com>
+Date: Tue, 4 Feb 2025 19:55:27 -0800
+Subject: [PATCH] HID: hid-steam: Move hidraw input (un)registering to work
+
+Due to an interplay between locking in the input and hid transport subsystems,
+attempting to register or deregister the relevant input devices during the
+hidraw open/close events can lead to a lock ordering issue. Though this
+shouldn't cause a deadlock, this commit moves the input device manipulation to
+deferred work to sidestep the issue.
+
+Fixes: 385a4886778f6 ("HID: steam: remove input device when a hid client is running.")
+Signed-off-by: Vicki Pfau <vi@endrift.com>
+Signed-off-by: Jiri Kosina <jkosina@suse.com>
+---
+ drivers/hid/hid-steam.c | 38 +++++++++++++++++++++++++++++++-------
+ 1 file changed, 31 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/hid/hid-steam.c b/drivers/hid/hid-steam.c
+index b008fd0834b94c..5a17714fedea0f 100644
+--- a/drivers/hid/hid-steam.c
++++ b/drivers/hid/hid-steam.c
+@@ -313,6 +313,7 @@ struct steam_device {
+ 	u16 rumble_left;
+ 	u16 rumble_right;
+ 	unsigned int sensor_timestamp_us;
++	struct work_struct unregister_work;
+ };
+ 
+ static int steam_recv_report(struct steam_device *steam,
+@@ -1072,6 +1073,31 @@ static void steam_mode_switch_cb(struct work_struct *work)
+ 	}
+ }
+ 
++static void steam_work_unregister_cb(struct work_struct *work)
++{
++	struct steam_device *steam = container_of(work, struct steam_device,
++							unregister_work);
++	unsigned long flags;
++	bool connected;
++	bool opened;
++
++	spin_lock_irqsave(&steam->lock, flags);
++	opened = steam->client_opened;
++	connected = steam->connected;
++	spin_unlock_irqrestore(&steam->lock, flags);
++
++	if (connected) {
++		if (opened) {
++			steam_sensors_unregister(steam);
++			steam_input_unregister(steam);
++		} else {
++			steam_set_lizard_mode(steam, lizard_mode);
++			steam_input_register(steam);
++			steam_sensors_register(steam);
++		}
++	}
++}
++
+ static bool steam_is_valve_interface(struct hid_device *hdev)
+ {
+ 	struct hid_report_enum *rep_enum;
+@@ -1117,8 +1143,7 @@ static int steam_client_ll_open(struct hid_device *hdev)
+ 	steam->client_opened++;
+ 	spin_unlock_irqrestore(&steam->lock, flags);
+ 
+-	steam_sensors_unregister(steam);
+-	steam_input_unregister(steam);
++	schedule_work(&steam->unregister_work);
+ 
+ 	return 0;
+ }
+@@ -1135,11 +1160,7 @@ static void steam_client_ll_close(struct hid_device *hdev)
+ 	connected = steam->connected && !steam->client_opened;
+ 	spin_unlock_irqrestore(&steam->lock, flags);
+ 
+-	if (connected) {
+-		steam_set_lizard_mode(steam, lizard_mode);
+-		steam_input_register(steam);
+-		steam_sensors_register(steam);
+-	}
++	schedule_work(&steam->unregister_work);
+ }
+ 
+ static int steam_client_ll_raw_request(struct hid_device *hdev,
+@@ -1231,6 +1252,7 @@ static int steam_probe(struct hid_device *hdev,
+ 	INIT_LIST_HEAD(&steam->list);
+ 	INIT_WORK(&steam->rumble_work, steam_haptic_rumble_cb);
+ 	steam->sensor_timestamp_us = 0;
++	INIT_WORK(&steam->unregister_work, steam_work_unregister_cb);
+ 
+ 	/*
+ 	 * With the real steam controller interface, do not connect hidraw.
+@@ -1291,6 +1313,7 @@ static int steam_probe(struct hid_device *hdev,
+ 	cancel_work_sync(&steam->work_connect);
+ 	cancel_delayed_work_sync(&steam->mode_switch);
+ 	cancel_work_sync(&steam->rumble_work);
++	cancel_work_sync(&steam->unregister_work);
+ 
+ 	return ret;
+ }
+@@ -1307,6 +1330,7 @@ static void steam_remove(struct hid_device *hdev)
+ 	cancel_delayed_work_sync(&steam->mode_switch);
+ 	cancel_work_sync(&steam->work_connect);
+ 	cancel_work_sync(&steam->rumble_work);
++	cancel_work_sync(&steam->unregister_work);
+ 	hid_destroy_device(steam->client_hdev);
+ 	steam->client_hdev = NULL;
+ 	steam->client_opened = 0;
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=5cf80612d3f72c46ad53ef5042b4c609c393122f ---
+
+From b522f180ee2b264b771fcbd0ab67d84cdd9e580d Mon Sep 17 00:00:00 2001
+From: Fenghua Yu <fenghua.yu@intel.com>
+Date: Fri, 31 Jan 2025 11:07:31 -0800
+Subject: [PATCH 1/3] MAINTAINERS: Change maintainer for RDT
+
+Due to job transition, I am stepping down as RDT maintainer.
+Add Tony as a co-maintainer.
+
+Signed-off-by: Fenghua Yu <fenghua.yu@intel.com>
+Signed-off-by: Dave Hansen <dave.hansen@linux.intel.com>
+Acked-by: Reinette Chatre <reinette.chatre@intel.com>
+Acked-by: Tony Luck <tony.luck@intel.com>
+Link: https://lore.kernel.org/all/20250131190731.3981085-1-fenghua.yu%40intel.com
+---
+ MAINTAINERS | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index feed152470f68d..d1cbaeb58143ac 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -19779,7 +19779,7 @@ F:	net/rds/
+ F:	tools/testing/selftests/net/rds/
+ 
+ RDT - RESOURCE ALLOCATION
+-M:	Fenghua Yu <fenghua.yu@intel.com>
++M:	Tony Luck <tony.luck@intel.com>
+ M:	Reinette Chatre <reinette.chatre@intel.com>
+ L:	linux-kernel@vger.kernel.org
+ S:	Supported
+
+From 517120728484df1ab8b71cba8d2cad19f52f18a1 Mon Sep 17 00:00:00 2001
+From: Eric Biggers <ebiggers@google.com>
+Date: Wed, 19 Feb 2025 22:01:24 -0800
+Subject: [PATCH 2/3] x86/cpufeatures: Make AVX-VNNI depend on AVX
+
+The 'noxsave' boot option disables support for AVX, but support for the
+AVX-VNNI feature was still declared on CPUs that support it.  Fix this.
+
+Signed-off-by: Eric Biggers <ebiggers@google.com>
+Signed-off-by: Ingo Molnar <mingo@kernel.org>
+Cc: Dave Hansen <dave.hansen@linux.intel.com>
+Link: https://lore.kernel.org/r/20250220060124.89622-1-ebiggers@kernel.org
+---
+ arch/x86/kernel/cpu/cpuid-deps.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/arch/x86/kernel/cpu/cpuid-deps.c b/arch/x86/kernel/cpu/cpuid-deps.c
+index 8bd84114c2d961..df838e3bdbe02f 100644
+--- a/arch/x86/kernel/cpu/cpuid-deps.c
++++ b/arch/x86/kernel/cpu/cpuid-deps.c
+@@ -45,6 +45,7 @@ static const struct cpuid_dep cpuid_deps[] = {
+ 	{ X86_FEATURE_AES,			X86_FEATURE_XMM2      },
+ 	{ X86_FEATURE_SHA_NI,			X86_FEATURE_XMM2      },
+ 	{ X86_FEATURE_GFNI,			X86_FEATURE_XMM2      },
++	{ X86_FEATURE_AVX_VNNI,			X86_FEATURE_AVX       },
+ 	{ X86_FEATURE_FMA,			X86_FEATURE_AVX       },
+ 	{ X86_FEATURE_VAES,			X86_FEATURE_AVX       },
+ 	{ X86_FEATURE_VPCLMULQDQ,		X86_FEATURE_AVX       },
+
+From c9876cdb3ac4dcdf3c710ff02094165982e2a557 Mon Sep 17 00:00:00 2001
+From: Brian Ochoa <brianeochoa@gmail.com>
+Date: Wed, 19 Feb 2025 10:09:20 -0500
+Subject: [PATCH 3/3] docs: arch/x86/sva: Fix two grammar errors under
+ Background and FAQ
+
+- Correct "in order" to "in order to"
+- Append missing quantifier
+
+Signed-off-by: Brian Ochoa <brianeochoa@gmail.com>
+Signed-off-by: Ingo Molnar <mingo@kernel.org>
+Link: https://lore.kernel.org/r/20250219150920.445802-1-brianeochoa@gmail.com
+---
+ Documentation/arch/x86/sva.rst | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/Documentation/arch/x86/sva.rst b/Documentation/arch/x86/sva.rst
+index 33cb0500598202..6a759984d47126 100644
+--- a/Documentation/arch/x86/sva.rst
++++ b/Documentation/arch/x86/sva.rst
+@@ -25,7 +25,7 @@ to cache translations for virtual addresses. The IOMMU driver uses the
+ mmu_notifier() support to keep the device TLB cache and the CPU cache in
+ sync. When an ATS lookup fails for a virtual address, the device should
+ use the PRI in order to request the virtual address to be paged into the
+-CPU page tables. The device must use ATS again in order the fetch the
++CPU page tables. The device must use ATS again in order to fetch the
+ translation before use.
+ 
+ Shared Hardware Workqueues
+@@ -216,7 +216,7 @@ submitting work and processing completions.
+ 
+ Single Root I/O Virtualization (SR-IOV) focuses on providing independent
+ hardware interfaces for virtualizing hardware. Hence, it's required to be
+-almost fully functional interface to software supporting the traditional
++an almost fully functional interface to software supporting the traditional
+ BARs, space for interrupts via MSI-X, its own register layout.
+ Virtual Functions (VFs) are assisted by the Physical Function (PF)
+ driver.
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=27102b38b8ca7ffb1622f27bcb41475d121fb67f ---
+
+From 860ca5e50f73c2a1cef7eefc9d39d04e275417f7 Mon Sep 17 00:00:00 2001
+From: Haoxiang Li <haoxiang_li2024@163.com>
+Date: Mon, 17 Feb 2025 15:20:38 +0800
+Subject: [PATCH] smb: client: Add check for next_buffer in
+ receive_encrypted_standard()
+
+Add check for the return value of cifs_buf_get() and cifs_small_buf_get()
+in receive_encrypted_standard() to prevent null pointer dereference.
+
+Fixes: eec04ea11969 ("smb: client: fix OOB in receive_encrypted_standard()")
+Cc: stable@vger.kernel.org
+Signed-off-by: Haoxiang Li <haoxiang_li2024@163.com>
+Signed-off-by: Steve French <stfrench@microsoft.com>
+---
+ fs/smb/client/smb2ops.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/fs/smb/client/smb2ops.c b/fs/smb/client/smb2ops.c
+index 23e0c8be7fb527..4dd11eafb69d9c 100644
+--- a/fs/smb/client/smb2ops.c
++++ b/fs/smb/client/smb2ops.c
+@@ -4965,6 +4965,10 @@ receive_encrypted_standard(struct TCP_Server_Info *server,
+ 			next_buffer = (char *)cifs_buf_get();
+ 		else
+ 			next_buffer = (char *)cifs_small_buf_get();
++		if (!next_buffer) {
++			cifs_server_dbg(VFS, "No memory for (large) SMB response\n");
++			return -1;
++		}
+ 		memcpy(next_buffer, buf + next_cmd, pdu_length - next_cmd);
+ 	}
+ 
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/gregkh/usb.git/commit/?id=c749f058b4371430a8338e1ca72b9ae38fef613b ---
+
+From c749f058b4371430a8338e1ca72b9ae38fef613b Mon Sep 17 00:00:00 2001
+From: Kannappan R <r.kannappan@intel.com>
+Date: Thu, 20 Feb 2025 16:13:39 +0200
+Subject: [PATCH] USB: core: Add eUSB2 descriptor and parsing in USB core
+
+Add support for the 'eUSB2 Isochronous Endpoint Companion Descriptor'
+introduced in the recent USB 2.0 specification 'USB 2.0 Double Isochronous
+IN Bandwidth' ECN.
+
+It allows embedded USB2 (eUSB2) devices to report and use higher bandwidths
+for isochronous IN transfers in order to support higher camera resolutions
+on the lid of laptops and tablets with minimal change to the USB2 protocol.
+
+The motivation for expanding USB 2.0 is further clarified in an additional
+Embedded USB2 version 2.0 (eUSB2v2) supplement to the USB 2.0
+specification. It points out this is optimized for performance, power and
+cost by using the USB 2.0 low-voltage, power efficient PHY and half-duplex
+link for the asymmetric camera bandwidth needs, avoiding the costly and
+complex full-duplex USB 3.x symmetric link and gigabit receivers.
+
+eUSB2 devices that support the higher isochronous IN bandwidth and the new
+descriptor can be identified by their device descriptor bcdUSB value of
+0x0220
+
+Co-developed-by: Amardeep Rai <amardeep.rai@intel.com>
+Signed-off-by: Amardeep Rai <amardeep.rai@intel.com>
+Signed-off-by: Kannappan R <r.kannappan@intel.com>
+Co-developed-by: Mathias Nyman <mathias.nyman@linux.intel.com>
+Signed-off-by: Mathias Nyman <mathias.nyman@linux.intel.com>
+Acked-by: Alan Stern <stern@rowland.harvard.edu>
+Link: https://lore.kernel.org/r/20250220141339.1939448-1-mathias.nyman@linux.intel.com
+Signed-off-by: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+---
+ drivers/usb/core/config.c    | 51 ++++++++++++++++++++++++++++++++----
+ include/linux/usb.h          |  8 +++---
+ include/uapi/linux/usb/ch9.h | 15 +++++++++++
+ 3 files changed, 66 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/usb/core/config.c b/drivers/usb/core/config.c
+index f7bf8d1de3adeb..13bd4ec4ea5f7a 100644
+--- a/drivers/usb/core/config.c
++++ b/drivers/usb/core/config.c
+@@ -64,6 +64,37 @@ static void usb_parse_ssp_isoc_endpoint_companion(struct device *ddev,
+ 	memcpy(&ep->ssp_isoc_ep_comp, desc, USB_DT_SSP_ISOC_EP_COMP_SIZE);
+ }
+ 
++static void usb_parse_eusb2_isoc_endpoint_companion(struct device *ddev,
++		int cfgno, int inum, int asnum, struct usb_host_endpoint *ep,
++		unsigned char *buffer, int size)
++{
++	struct usb_eusb2_isoc_ep_comp_descriptor *desc;
++	struct usb_descriptor_header *h;
++
++	/*
++	 * eUSB2 isochronous endpoint companion descriptor for this endpoint
++	 * shall be declared before the next endpoint or interface descriptor
++	 */
++	while (size >= USB_DT_EUSB2_ISOC_EP_COMP_SIZE) {
++		h = (struct usb_descriptor_header *)buffer;
++
++		if (h->bDescriptorType == USB_DT_EUSB2_ISOC_ENDPOINT_COMP) {
++			desc = (struct usb_eusb2_isoc_ep_comp_descriptor *)buffer;
++			ep->eusb2_isoc_ep_comp = *desc;
++			return;
++		}
++		if (h->bDescriptorType == USB_DT_ENDPOINT ||
++		    h->bDescriptorType == USB_DT_INTERFACE)
++			break;
++
++		buffer += h->bLength;
++		size -= h->bLength;
++	}
++
++	dev_notice(ddev, "No eUSB2 isoc ep %d companion for config %d interface %d altsetting %d\n",
++		   ep->desc.bEndpointAddress, cfgno, inum, asnum);
++}
++
+ static void usb_parse_ss_endpoint_companion(struct device *ddev, int cfgno,
+ 		int inum, int asnum, struct usb_host_endpoint *ep,
+ 		unsigned char *buffer, int size)
+@@ -258,8 +289,10 @@ static int usb_parse_endpoint(struct device *ddev, int cfgno,
+ 	int n, i, j, retval;
+ 	unsigned int maxp;
+ 	const unsigned short *maxpacket_maxes;
++	u16 bcdUSB;
+ 
+ 	d = (struct usb_endpoint_descriptor *) buffer;
++	bcdUSB = le16_to_cpu(udev->descriptor.bcdUSB);
+ 	buffer += d->bLength;
+ 	size -= d->bLength;
+ 
+@@ -409,15 +442,17 @@ static int usb_parse_endpoint(struct device *ddev, int cfgno,
+ 
+ 	/*
+ 	 * Validate the wMaxPacketSize field.
+-	 * Some devices have isochronous endpoints in altsetting 0;
+-	 * the USB-2 spec requires such endpoints to have wMaxPacketSize = 0
+-	 * (see the end of section 5.6.3), so don't warn about them.
++	 * eUSB2 devices (see USB 2.0 Double Isochronous IN ECN 9.6.6 Endpoint)
++	 * and devices with isochronous endpoints in altsetting 0 (see USB 2.0
++	 * end of section 5.6.3) have wMaxPacketSize = 0.
++	 * So don't warn about those.
+ 	 */
+ 	maxp = le16_to_cpu(endpoint->desc.wMaxPacketSize);
+-	if (maxp == 0 && !(usb_endpoint_xfer_isoc(d) && asnum == 0)) {
++
++	if (maxp == 0 && bcdUSB != 0x0220 &&
++	    !(usb_endpoint_xfer_isoc(d) && asnum == 0))
+ 		dev_notice(ddev, "config %d interface %d altsetting %d endpoint 0x%X has invalid wMaxPacketSize 0\n",
+ 		    cfgno, inum, asnum, d->bEndpointAddress);
+-	}
+ 
+ 	/* Find the highest legal maxpacket size for this endpoint */
+ 	i = 0;		/* additional transactions per microframe */
+@@ -465,6 +500,12 @@ static int usb_parse_endpoint(struct device *ddev, int cfgno,
+ 				maxp);
+ 	}
+ 
++	/* Parse a possible eUSB2 periodic endpoint companion descriptor */
++	if (bcdUSB == 0x0220 && d->wMaxPacketSize == 0 &&
++	    (usb_endpoint_xfer_isoc(d) || usb_endpoint_xfer_int(d)))
++		usb_parse_eusb2_isoc_endpoint_companion(ddev, cfgno, inum, asnum,
++							endpoint, buffer, size);
++
+ 	/* Parse a possible SuperSpeed endpoint companion descriptor */
+ 	if (udev->speed >= USB_SPEED_SUPER)
+ 		usb_parse_ss_endpoint_companion(ddev, cfgno,
+diff --git a/include/linux/usb.h b/include/linux/usb.h
+index cfa8005e24f9fe..b46738701f8dc4 100644
+--- a/include/linux/usb.h
++++ b/include/linux/usb.h
+@@ -51,6 +51,7 @@ struct ep_device;
+  * @desc: descriptor for this endpoint, wMaxPacketSize in native byteorder
+  * @ss_ep_comp: SuperSpeed companion descriptor for this endpoint
+  * @ssp_isoc_ep_comp: SuperSpeedPlus isoc companion descriptor for this endpoint
++ * @eusb2_isoc_ep_comp: eUSB2 isoc companion descriptor for this endpoint
+  * @urb_list: urbs queued to this endpoint; maintained by usbcore
+  * @hcpriv: for use by HCD; typically holds hardware dma queue head (QH)
+  *	with one or more transfer descriptors (TDs) per urb
+@@ -64,9 +65,10 @@ struct ep_device;
+  * descriptor within an active interface in a given USB configuration.
+  */
+ struct usb_host_endpoint {
+-	struct usb_endpoint_descriptor		desc;
+-	struct usb_ss_ep_comp_descriptor	ss_ep_comp;
+-	struct usb_ssp_isoc_ep_comp_descriptor	ssp_isoc_ep_comp;
++	struct usb_endpoint_descriptor			desc;
++	struct usb_ss_ep_comp_descriptor		ss_ep_comp;
++	struct usb_ssp_isoc_ep_comp_descriptor		ssp_isoc_ep_comp;
++	struct usb_eusb2_isoc_ep_comp_descriptor	eusb2_isoc_ep_comp;
+ 	struct list_head		urb_list;
+ 	void				*hcpriv;
+ 	struct ep_device		*ep_dev;	/* For sysfs info */
+diff --git a/include/uapi/linux/usb/ch9.h b/include/uapi/linux/usb/ch9.h
+index 91f0f7e214a5a5..475af9358173b0 100644
+--- a/include/uapi/linux/usb/ch9.h
++++ b/include/uapi/linux/usb/ch9.h
+@@ -253,6 +253,9 @@ struct usb_ctrlrequest {
+ #define USB_DT_BOS			0x0f
+ #define USB_DT_DEVICE_CAPABILITY	0x10
+ #define USB_DT_WIRELESS_ENDPOINT_COMP	0x11
++/* From the eUSB2 spec */
++#define USB_DT_EUSB2_ISOC_ENDPOINT_COMP	0x12
++/* From Wireless USB spec */
+ #define USB_DT_WIRE_ADAPTER		0x21
+ /* From USB Device Firmware Upgrade Specification, Revision 1.1 */
+ #define USB_DT_DFU_FUNCTIONAL		0x21
+@@ -675,6 +678,18 @@ static inline int usb_endpoint_interrupt_type(
+ 
+ /*-------------------------------------------------------------------------*/
+ 
++/* USB_DT_EUSB2_ISOC_ENDPOINT_COMP: eUSB2 Isoch Endpoint Companion descriptor */
++struct usb_eusb2_isoc_ep_comp_descriptor {
++	__u8	bLength;
++	__u8	bDescriptorType;
++	__le16	wMaxPacketSize;
++	__le32	dwBytesPerInterval;
++} __attribute__ ((packed));
++
++#define USB_DT_EUSB2_ISOC_EP_COMP_SIZE	8
++
++/*-------------------------------------------------------------------------*/
++
+ /* USB_DT_SSP_ISOC_ENDPOINT_COMP: SuperSpeedPlus Isochronous Endpoint Companion
+  * descriptor
+  */
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=d082ecbc71e9e0bf49883ee4afd435a77a5101b6 ---
+
+From d082ecbc71e9e0bf49883ee4afd435a77a5101b6 Mon Sep 17 00:00:00 2001
+From: Linus Torvalds <torvalds@linux-foundation.org>
+Date: Sun, 23 Feb 2025 12:32:57 -0800
+Subject: [PATCH] Linux 6.14-rc4
+
+---
+ Makefile | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Makefile b/Makefile
+index 96407c1d6be167..30dab4c8b0120b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -2,7 +2,7 @@
+ VERSION = 6
+ PATCHLEVEL = 14
+ SUBLEVEL = 0
+-EXTRAVERSION = -rc3
++EXTRAVERSION = -rc4
+ NAME = Baby Opossum Posse
+ 
+ # *DOCUMENTATION*
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e53fc232a65f7488ab75d03a5b95f06aaada7262 ---
+
+From e53fc232a65f7488ab75d03a5b95f06aaada7262 Mon Sep 17 00:00:00 2001
+From: Vicki Pfau <vi@endrift.com>
+Date: Thu, 27 Feb 2025 15:41:33 -0800
+Subject: [PATCH] HID: hid-steam: Fix use-after-free when detaching device
+
+When a hid-steam device is removed it must clean up the client_hdev used for
+intercepting hidraw access. This can lead to scheduling deferred work to
+reattach the input device. Though the cleanup cancels the deferred work, this
+was done before the client_hdev itself is cleaned up, so it gets rescheduled.
+This patch fixes the ordering to make sure the deferred work is properly
+canceled.
+
+Reported-by: syzbot+0154da2d403396b2bd59@syzkaller.appspotmail.com
+Fixes: 79504249d7e2 ("HID: hid-steam: Move hidraw input (un)registering to work")
+Signed-off-by: Vicki Pfau <vi@endrift.com>
+Signed-off-by: Jiri Kosina <jkosina@suse.com>
+---
+ drivers/hid/hid-steam.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/hid/hid-steam.c b/drivers/hid/hid-steam.c
+index c9e65e9088b312..10460b7bde1a27 100644
+--- a/drivers/hid/hid-steam.c
++++ b/drivers/hid/hid-steam.c
+@@ -1327,11 +1327,11 @@ static void steam_remove(struct hid_device *hdev)
+ 		return;
+ 	}
+ 
++	hid_destroy_device(steam->client_hdev);
+ 	cancel_delayed_work_sync(&steam->mode_switch);
+ 	cancel_work_sync(&steam->work_connect);
+ 	cancel_work_sync(&steam->rumble_work);
+ 	cancel_work_sync(&steam->unregister_work);
+-	hid_destroy_device(steam->client_hdev);
+ 	steam->client_hdev = NULL;
+ 	steam->client_opened = 0;
+ 	if (steam->quirks & STEAM_QUIRK_WIRELESS) {

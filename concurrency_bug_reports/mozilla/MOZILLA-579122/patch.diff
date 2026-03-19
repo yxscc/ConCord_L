@@ -1,0 +1,383 @@
+# --- Patch attachment: bug-579122-v1.patch (id=462155) ---
+diff --git a/modules/libpr0n/src/imgLoader.cpp b/modules/libpr0n/src/imgLoader.cpp
+index c1034b6..0d18927 100644
+--- a/modules/libpr0n/src/imgLoader.cpp
++++ b/modules/libpr0n/src/imgLoader.cpp
+@@ -1165,8 +1165,21 @@ PRBool imgLoader::ValidateRequestWithNewChannel(imgRequest *request,
+                                   aLoadFlags, aExistingRequest, 
+                                   reinterpret_cast<imgIRequest **>(aProxyRequest));
+ 
+-    if (*aProxyRequest)
+-      request->mValidator->AddProxy(static_cast<imgRequestProxy*>(*aProxyRequest));
++    if (*aProxyRequest) {
++      imgRequestProxy* proxy = static_cast<imgRequestProxy*>(*aProxyRequest);
++
++      // When we're doing cache validations, we wait to call NotifyListener()
++      // until we hear back from the caching channel. However, if we add the
++      // proxy to the request now, it's possible that something might happen
++      // to the request in the mean time, sending notifications that will
++      // confuse listeners that have not been brought up to speed with
++      // NotifyListener(). As such we defer notifications now, and re-enable
++      // them when we hear back from the caching channel. See bug 579122.
++      proxy->SetNotificationsDeferred(PR_TRUE);
++
++      // Attach the proxy without notifying
++      request->mValidator->AddProxy(proxy);
++    }
+ 
+     return NS_SUCCEEDED(rv);
+ 
+@@ -1216,8 +1229,20 @@ PRBool imgLoader::ValidateRequestWithNewChannel(imgRequest *request,
+     NS_ADDREF(hvc);
+     request->mValidator = hvc;
+ 
+-    hvc->AddProxy(static_cast<imgRequestProxy*>
+-                             (static_cast<imgIRequest*>(req.get())));
++    imgRequestProxy* proxy = static_cast<imgRequestProxy*>
++                               (static_cast<imgIRequest*>(req.get()));
++
++    // When we're doing cache validations, we wait to call NotifyListener()
++    // until we hear back from the caching channel. However, if we add the
++    // proxy to the request now, it's possible that something might happen
++    // to the request in the mean time, sending notifications that will
++    // confuse listeners that have not been brought up to speed with
++    // NotifyListener(). As such we defer notifications now, and re-enable
++    // them when we hear back from the caching channel. See bug 579122.
++    proxy->SetNotificationsDeferred(PR_TRUE);
++
++    // Add the proxy without notifying
++    hvc->AddProxy(proxy);
+ 
+     rv = newChannel->AsyncOpen(static_cast<nsIStreamListener *>(hvc), nsnull);
+     if (NS_SUCCEEDED(rv))
+@@ -2035,6 +2060,13 @@ NS_IMETHODIMP imgCacheValidator::OnStartRequest(nsIRequest *aRequest, nsISupport
+       for (PRInt32 i = count-1; i>=0; i--) {
+         imgRequestProxy *proxy = static_cast<imgRequestProxy *>(mProxies[i]);
+ 
++        // Proxies waiting on cache validation should be deferring notifications.
++        // Undefer them.
++        NS_ABORT_IF_FALSE(proxy->NotificationsDeferred(),
++                          "Proxies waiting on cache validation should be "
++                          "deferring notifications!");
++        proxy->SetNotificationsDeferred(PR_FALSE);
++
+         // Notify synchronously, because we're already in OnStartRequest, an
+         // asynchronously-called function.
+         proxy->SyncNotifyListener();
+@@ -2098,6 +2130,13 @@ NS_IMETHODIMP imgCacheValidator::OnStartRequest(nsIRequest *aRequest, nsISupport
+     imgRequestProxy *proxy = static_cast<imgRequestProxy *>(mProxies[i]);
+     proxy->ChangeOwner(request);
+ 
++    // Proxies waiting on cache validation should be deferring notifications.
++    // Undefer them.
++    NS_ABORT_IF_FALSE(proxy->NotificationsDeferred(),
++                      "Proxies waiting on cache validation should be "
++                      "deferring notifications!");
++    proxy->SetNotificationsDeferred(PR_FALSE);
++
+     // Notify synchronously, because we're already in OnStartRequest, an
+     // asynchronously-called function.
+     proxy->SyncNotifyListener();
+diff --git a/modules/libpr0n/src/imgRequestProxy.h b/modules/libpr0n/src/imgRequestProxy.h
+index 5a6af08..d052b67 100644
+--- a/modules/libpr0n/src/imgRequestProxy.h
++++ b/modules/libpr0n/src/imgRequestProxy.h
+@@ -107,6 +107,17 @@ public:
+   // asynchronously-called function.
+   void SyncNotifyListener();
+ 
++  // Whether we want notifications from imgStatusTracker to be deferred until
++  // an event it has scheduled has been fired.
++  PRBool NotificationsDeferred() const
++  {
++    return mDeferNotifications;
++  }
++  void SetNotificationsDeferred(PRBool aDeferNotifications)
++  {
++    mDeferNotifications = aDeferNotifications;
++  }
++
+ protected:
+   friend class imgStatusTracker;
+   friend class imgStatusNotifyRunnable;
+@@ -136,17 +147,6 @@ protected:
+   // class) imgStatusTracker is the only class allowed to send us
+   // notifications.
+ 
+-  // Whether we want notifications from imgStatusTracker to be deferred until
+-  // an event it has scheduled has been fired.
+-  PRBool NotificationsDeferred() const
+-  {
+-    return mDeferNotifications;
+-  }
+-  void SetNotificationsDeferred(PRBool aDeferNotifications)
+-  {
+-    mDeferNotifications = aDeferNotifications;
+-  }
+-
+   /* non-virtual imgIDecoderObserver methods */
+   void OnStartDecode   ();
+   void OnStartContainer(imgIContainer *aContainer);
+
+
+# --- Patch attachment: Initial-stab-at-fixing-the-race-condition.patch (id=462196) ---
+From b92bf0045fcc9de4c541d4b1c1a8adabbad8d9bd Mon Sep 17 00:00:00 2001
+From: Bobby Holley <bobbyholley@gmail.com>
+Date: Mon, 2 Aug 2010 15:44:49 -0400
+Subject: [PATCH] Initial stab at fixing the race condition
+
+https://bugzilla.mozilla.org/show_bug.cgi?id=579122
+---
+ modules/libpr0n/src/imgLoader.cpp     |   47 ++++++++++++++++++++++++++++++---
+ modules/libpr0n/src/imgRequestProxy.h |   22 +++++++-------
+ 2 files changed, 54 insertions(+), 15 deletions(-)
+
+diff --git a/modules/libpr0n/src/imgLoader.cpp b/modules/libpr0n/src/imgLoader.cpp
+index c1034b6..0d18927 100644
+--- a/modules/libpr0n/src/imgLoader.cpp
++++ b/modules/libpr0n/src/imgLoader.cpp
+@@ -1165,8 +1165,21 @@ PRBool imgLoader::ValidateRequestWithNewChannel(imgRequest *request,
+                                   aLoadFlags, aExistingRequest, 
+                                   reinterpret_cast<imgIRequest **>(aProxyRequest));
+ 
+-    if (*aProxyRequest)
+-      request->mValidator->AddProxy(static_cast<imgRequestProxy*>(*aProxyRequest));
++    if (*aProxyRequest) {
++      imgRequestProxy* proxy = static_cast<imgRequestProxy*>(*aProxyRequest);
++
++      // When we're doing cache validations, we wait to call NotifyListener()
++      // until we hear back from the caching channel. However, if we add the
++      // proxy to the request now, it's possible that something might happen
++      // to the request in the mean time, sending notifications that will
++      // confuse listeners that have not been brought up to speed with
++      // NotifyListener(). As such we defer notifications now, and re-enable
++      // them when we hear back from the caching channel. See bug 579122.
++      proxy->SetNotificationsDeferred(PR_TRUE);
++
++      // Attach the proxy without notifying
++      request->mValidator->AddProxy(proxy);
++    }
+ 
+     return NS_SUCCEEDED(rv);
+ 
+@@ -1216,8 +1229,20 @@ PRBool imgLoader::ValidateRequestWithNewChannel(imgRequest *request,
+     NS_ADDREF(hvc);
+     request->mValidator = hvc;
+ 
+-    hvc->AddProxy(static_cast<imgRequestProxy*>
+-                             (static_cast<imgIRequest*>(req.get())));
++    imgRequestProxy* proxy = static_cast<imgRequestProxy*>
++                               (static_cast<imgIRequest*>(req.get()));
++
++    // When we're doing cache validations, we wait to call NotifyListener()
++    // until we hear back from the caching channel. However, if we add the
++    // proxy to the request now, it's possible that something might happen
++    // to the request in the mean time, sending notifications that will
++    // confuse listeners that have not been brought up to speed with
++    // NotifyListener(). As such we defer notifications now, and re-enable
++    // them when we hear back from the caching channel. See bug 579122.
++    proxy->SetNotificationsDeferred(PR_TRUE);
++
++    // Add the proxy without notifying
++    hvc->AddProxy(proxy);
+ 
+     rv = newChannel->AsyncOpen(static_cast<nsIStreamListener *>(hvc), nsnull);
+     if (NS_SUCCEEDED(rv))
+@@ -2035,6 +2060,13 @@ NS_IMETHODIMP imgCacheValidator::OnStartRequest(nsIRequest *aRequest, nsISupport
+       for (PRInt32 i = count-1; i>=0; i--) {
+         imgRequestProxy *proxy = static_cast<imgRequestProxy *>(mProxies[i]);
+ 
++        // Proxies waiting on cache validation should be deferring notifications.
++        // Undefer them.
++        NS_ABORT_IF_FALSE(proxy->NotificationsDeferred(),
++                          "Proxies waiting on cache validation should be "
++                          "deferring notifications!");
++        proxy->SetNotificationsDeferred(PR_FALSE);
++
+         // Notify synchronously, because we're already in OnStartRequest, an
+         // asynchronously-called function.
+         proxy->SyncNotifyListener();
+@@ -2098,6 +2130,13 @@ NS_IMETHODIMP imgCacheValidator::OnStartRequest(nsIRequest *aRequest, nsISupport
+     imgRequestProxy *proxy = static_cast<imgRequestProxy *>(mProxies[i]);
+     proxy->ChangeOwner(request);
+ 
++    // Proxies waiting on cache validation should be deferring notifications.
++    // Undefer them.
++    NS_ABORT_IF_FALSE(proxy->NotificationsDeferred(),
++                      "Proxies waiting on cache validation should be "
++                      "deferring notifications!");
++    proxy->SetNotificationsDeferred(PR_FALSE);
++
+     // Notify synchronously, because we're already in OnStartRequest, an
+     // asynchronously-called function.
+     proxy->SyncNotifyListener();
+diff --git a/modules/libpr0n/src/imgRequestProxy.h b/modules/libpr0n/src/imgRequestProxy.h
+index 5a6af08..d052b67 100644
+--- a/modules/libpr0n/src/imgRequestProxy.h
++++ b/modules/libpr0n/src/imgRequestProxy.h
+@@ -107,6 +107,17 @@ public:
+   // asynchronously-called function.
+   void SyncNotifyListener();
+ 
++  // Whether we want notifications from imgStatusTracker to be deferred until
++  // an event it has scheduled has been fired.
++  PRBool NotificationsDeferred() const
++  {
++    return mDeferNotifications;
++  }
++  void SetNotificationsDeferred(PRBool aDeferNotifications)
++  {
++    mDeferNotifications = aDeferNotifications;
++  }
++
+ protected:
+   friend class imgStatusTracker;
+   friend class imgStatusNotifyRunnable;
+@@ -136,17 +147,6 @@ protected:
+   // class) imgStatusTracker is the only class allowed to send us
+   // notifications.
+ 
+-  // Whether we want notifications from imgStatusTracker to be deferred until
+-  // an event it has scheduled has been fired.
+-  PRBool NotificationsDeferred() const
+-  {
+-    return mDeferNotifications;
+-  }
+-  void SetNotificationsDeferred(PRBool aDeferNotifications)
+-  {
+-    mDeferNotifications = aDeferNotifications;
+-  }
+-
+   /* non-virtual imgIDecoderObserver methods */
+   void OnStartDecode   ();
+   void OnStartContainer(imgIContainer *aContainer);
+-- 
+1.7.1.1
+
+# --- Patch attachment: race-condition-fix.patch (id=462554) ---
+From 8e4fdd2a0d26e578dc4a6228de2a9e9603fba2c0 Mon Sep 17 00:00:00 2001
+From: Bobby Holley <bobbyholley@gmail.com>
+Date: Mon, 2 Aug 2010 15:44:49 -0400
+Subject: [PATCH] race condition fix
+
+https://bugzilla.mozilla.org/show_bug.cgi?id=579122
+---
+ modules/libpr0n/src/imgLoader.cpp     |   41 +++++++++++++++++++++++++++++---
+ modules/libpr0n/src/imgRequestProxy.h |   22 +++++++++---------
+ 2 files changed, 48 insertions(+), 15 deletions(-)
+
+diff --git a/modules/libpr0n/src/imgLoader.cpp b/modules/libpr0n/src/imgLoader.cpp
+index c1034b6..fda664b 100644
+--- a/modules/libpr0n/src/imgLoader.cpp
++++ b/modules/libpr0n/src/imgLoader.cpp
+@@ -1165,8 +1165,18 @@ PRBool imgLoader::ValidateRequestWithNewChannel(imgRequest *request,
+                                   aLoadFlags, aExistingRequest, 
+                                   reinterpret_cast<imgIRequest **>(aProxyRequest));
+ 
+-    if (*aProxyRequest)
+-      request->mValidator->AddProxy(static_cast<imgRequestProxy*>(*aProxyRequest));
++    if (*aProxyRequest) {
++      imgRequestProxy* proxy = static_cast<imgRequestProxy*>(*aProxyRequest);
++
++      // We will send notifications from imgCacheValidator::OnStartRequest().
++      // In the mean time, we must defer notifications because we are added to
++      // the imgRequest's proxy list, and we can get extra notifications
++      // resulting from methods such as RequestDecode(). See bug 579122.
++      proxy->SetNotificationsDeferred(PR_TRUE);
++
++      // Attach the proxy without notifying
++      request->mValidator->AddProxy(proxy);
++    }
+ 
+     return NS_SUCCEEDED(rv);
+ 
+@@ -1216,8 +1226,17 @@ PRBool imgLoader::ValidateRequestWithNewChannel(imgRequest *request,
+     NS_ADDREF(hvc);
+     request->mValidator = hvc;
+ 
+-    hvc->AddProxy(static_cast<imgRequestProxy*>
+-                             (static_cast<imgIRequest*>(req.get())));
++    imgRequestProxy* proxy = static_cast<imgRequestProxy*>
++                               (static_cast<imgIRequest*>(req.get()));
++
++    // We will send notifications from imgCacheValidator::OnStartRequest().
++    // In the mean time, we must defer notifications because we are added to
++    // the imgRequest's proxy list, and we can get extra notifications
++    // resulting from methods such as RequestDecode(). See bug 579122.
++    proxy->SetNotificationsDeferred(PR_TRUE);
++
++    // Add the proxy without notifying
++    hvc->AddProxy(proxy);
+ 
+     rv = newChannel->AsyncOpen(static_cast<nsIStreamListener *>(hvc), nsnull);
+     if (NS_SUCCEEDED(rv))
+@@ -2035,6 +2054,13 @@ NS_IMETHODIMP imgCacheValidator::OnStartRequest(nsIRequest *aRequest, nsISupport
+       for (PRInt32 i = count-1; i>=0; i--) {
+         imgRequestProxy *proxy = static_cast<imgRequestProxy *>(mProxies[i]);
+ 
++        // Proxies waiting on cache validation should be deferring notifications.
++        // Undefer them.
++        NS_ABORT_IF_FALSE(proxy->NotificationsDeferred(),
++                          "Proxies waiting on cache validation should be "
++                          "deferring notifications!");
++        proxy->SetNotificationsDeferred(PR_FALSE);
++
+         // Notify synchronously, because we're already in OnStartRequest, an
+         // asynchronously-called function.
+         proxy->SyncNotifyListener();
+@@ -2098,6 +2124,13 @@ NS_IMETHODIMP imgCacheValidator::OnStartRequest(nsIRequest *aRequest, nsISupport
+     imgRequestProxy *proxy = static_cast<imgRequestProxy *>(mProxies[i]);
+     proxy->ChangeOwner(request);
+ 
++    // Proxies waiting on cache validation should be deferring notifications.
++    // Undefer them.
++    NS_ABORT_IF_FALSE(proxy->NotificationsDeferred(),
++                      "Proxies waiting on cache validation should be "
++                      "deferring notifications!");
++    proxy->SetNotificationsDeferred(PR_FALSE);
++
+     // Notify synchronously, because we're already in OnStartRequest, an
+     // asynchronously-called function.
+     proxy->SyncNotifyListener();
+diff --git a/modules/libpr0n/src/imgRequestProxy.h b/modules/libpr0n/src/imgRequestProxy.h
+index 5a6af08..d052b67 100644
+--- a/modules/libpr0n/src/imgRequestProxy.h
++++ b/modules/libpr0n/src/imgRequestProxy.h
+@@ -107,6 +107,17 @@ public:
+   // asynchronously-called function.
+   void SyncNotifyListener();
+ 
++  // Whether we want notifications from imgStatusTracker to be deferred until
++  // an event it has scheduled has been fired.
++  PRBool NotificationsDeferred() const
++  {
++    return mDeferNotifications;
++  }
++  void SetNotificationsDeferred(PRBool aDeferNotifications)
++  {
++    mDeferNotifications = aDeferNotifications;
++  }
++
+ protected:
+   friend class imgStatusTracker;
+   friend class imgStatusNotifyRunnable;
+@@ -136,17 +147,6 @@ protected:
+   // class) imgStatusTracker is the only class allowed to send us
+   // notifications.
+ 
+-  // Whether we want notifications from imgStatusTracker to be deferred until
+-  // an event it has scheduled has been fired.
+-  PRBool NotificationsDeferred() const
+-  {
+-    return mDeferNotifications;
+-  }
+-  void SetNotificationsDeferred(PRBool aDeferNotifications)
+-  {
+-    mDeferNotifications = aDeferNotifications;
+-  }
+-
+   /* non-virtual imgIDecoderObserver methods */
+   void OnStartDecode   ();
+   void OnStartContainer(imgIContainer *aContainer);
+-- 
+1.7.1.1

@@ -1,0 +1,98 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "include/net/netfilter/nf_tables.h",
+          "changed_lines": [
+            "- *\t@rcu_head: rcu head for deferred release",
+            "-\tstruct rcu_head\t\t\trcu_head;",
+            "- *\t@net: netnamespace this table belongs to",
+            "-\tpossible_net_t\t\t\tnet;"
+          ],
+          "hunks": [
+            {
+              "old_start": 1103,
+              "new_start": 1103
+            },
+            {
+              "old_start": 1121,
+              "new_start": 1120
+            },
+            {
+              "old_start": 1265,
+              "new_start": 1263
+            },
+            {
+              "old_start": 1285,
+              "new_start": 1282
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/netfilter/nf_tables_api.c",
+          "changed_lines": [
+            "-\twrite_pnet(&table->net, net);",
+            "+/* can only be used if rule is no longer visible to dumps */",
+            "+\tlockdep_commit_lock_is_held(ctx->net);",
+            "+",
+            "+\tlockdep_commit_lock_is_held(ctx->net);",
+            "+",
+            "-static void nft_release_basechain_rcu(struct rcu_head *head)",
+            "-{",
+            "-\tstruct nft_chain *chain = container_of(head, struct nft_chain, rcu_head);",
+            "-\tstruct nft_ctx ctx = {",
+            "-\t\t.family\t= chain->table->family,",
+            "-\t\t.chain\t= chain,",
+            "-\t\t.net\t= read_pnet(&chain->table->net),",
+            "-\t};",
+            "-",
+            "-\t__nft_release_basechain_now(&ctx);",
+            "-\tput_net(ctx.net);",
+            "-}",
+            "-",
+            "-\tif (maybe_get_net(ctx->net))",
+            "-\t\tcall_rcu(&ctx->chain->rcu_head, nft_release_basechain_rcu);",
+            "-\telse",
+            "+\tif (!maybe_get_net(ctx->net)) {",
+            "+\t\treturn 0;",
+            "+\t}",
+            "+",
+            "+\t/* wait for ruleset dumps to complete.  Owning chain is no longer in",
+            "+\t * lists, so new dumps can't find any of these rules anymore.",
+            "+\t */",
+            "+\tsynchronize_rcu();",
+            "+\t__nft_release_basechain_now(ctx);",
+            "+\tput_net(ctx->net);"
+          ],
+          "hunks": [
+            {
+              "old_start": 1596,
+              "new_start": 1596
+            },
+            {
+              "old_start": 3987,
+              "new_start": 3986
+            },
+            {
+              "old_start": 5757,
+              "new_start": 5759
+            },
+            {
+              "old_start": 11695,
+              "new_start": 11699
+            },
+            {
+              "old_start": 11722,
+              "new_start": 11713
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] netfilter: nf_tables: do not defer rule destruction via\n call_rcu\n\nnf_tables_chain_destroy can sleep, it can't be used from call_rcu\ncallbacks.\n\nMoreover, nf_tables_rule_release() is only safe for error unwinding,\nwhile transaction mutex is held and the to-be-desroyed rule was not\nexposed to either dataplane or dumps, as it deactives+frees without\nthe required synchronize_rcu() in-between.\n\nnft_rule_expr_deactivate() callbacks will change ->use counters\nof other chains/sets, see e.g. nft_lookup .deactivate callback, these\nmust be serialized via transaction mutex.\n\nAlso add a few lockdep asserts to make this more explicit.\n\nCalling synchronize_rcu() isn't ideal, but fixing this without is hard\nand way more intrusive.  As-is, we can get:\n\nWARNING: .. net/netfilter/nf_tables_api.c:5515 nft_set_destroy+0x..\nWorkqueue: events nf_tables_trans_destroy_work\nRIP: 0010:nft_set_destroy+0x3fe/0x5c0\nCall Trace:\n <TASK>\n nf_tables_trans_destroy_work+0x6b7/0xad0\n process_one_work+0x64a/0xce0\n worker_thread+0x613/0x10d0\n\nIn case the synchronize_rcu becomes an issue, we can explore alternatives.\n\nOne way would be to allocate nft_trans_rule objects + one nft_trans_chain\nobject, deactivate the rules + the chain and then defer the freeing to the\nnft destroy workqueue.  We'd still need to keep the synchronize_rcu path as\na fallback to handle -ENOMEM corner cases though.\n\nReported-by: syzbot+b26935466701e56cfdc2@syzkaller.appspotmail.com\nCloses: https://lore.kernel.org/all/67478d92.050a0220.253251.0062.GAE@google.com/T/\nFixes: c03d278fdf35 (\"netfilter: nf_tables: wait for rcu grace period on net_device removal\")\nSigned-off-by: Florian Westphal <fw@strlen.de>\nSigned-off-by: Pablo Neira Ayuso <pablo@netfilter.org>\n---\n include/net/netfilter/nf_tables.h |  4 ----\n net/netfilter/nf_tables_api.c     | 32 +++++++++++++++----------------\n 2 files changed, 15 insertions(+), 21 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=b04df3da1b5c6f6dc7cdccc37941740c078c4043"
+    }
+  ]
+}

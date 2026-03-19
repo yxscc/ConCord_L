@@ -1,0 +1,326 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=c92a9a461dff6140c539c61e457aa97df29517d6 ---
+
+From b94b7373317164402ff7728d10f7023127a02b60 Mon Sep 17 00:00:00 2001
+From: Jia Zhang <qianyue.zj@alibaba-inc.com>
+Date: Mon, 1 Jan 2018 10:04:47 +0800
+Subject: [PATCH 1/2] x86/microcode/intel: Extend BDW late-loading with a
+ revision check
+
+Instead of blacklisting all model 79 CPUs when attempting a late
+microcode loading, limit that only to CPUs with microcode revisions <
+0x0b000021 because only on those late loading may cause a system hang.
+
+For such processors either:
+
+a) a BIOS update which might contain a newer microcode revision
+
+or
+
+b) the early microcode loading method
+
+should be considered.
+
+Processors with revisions 0x0b000021 or higher will not experience such
+hangs.
+
+For more details, see erratum BDF90 in document #334165 (Intel Xeon
+Processor E7-8800/4800 v4 Product Family Specification Update) from
+September 2017.
+
+[ bp: Heavily massage commit message and pr_* statements. ]
+
+Fixes: 723f2828a98c ("x86/microcode/intel: Disable late loading on model 79")
+Signed-off-by: Jia Zhang <qianyue.zj@alibaba-inc.com>
+Signed-off-by: Borislav Petkov <bp@suse.de>
+Signed-off-by: Thomas Gleixner <tglx@linutronix.de>
+Acked-by: Tony Luck <tony.luck@intel.com>
+Cc: x86-ml <x86@kernel.org>
+Cc: <stable@vger.kernel.org> # v4.14
+Link: http://lkml.kernel.org/r/1514772287-92959-1-git-send-email-qianyue.zj@alibaba-inc.com
+---
+ arch/x86/kernel/cpu/microcode/intel.c | 13 +++++++++++--
+ 1 file changed, 11 insertions(+), 2 deletions(-)
+
+diff --git a/arch/x86/kernel/cpu/microcode/intel.c b/arch/x86/kernel/cpu/microcode/intel.c
+index 8ccdca6d3f9e9b..d9e460fc7a3b30 100644
+--- a/arch/x86/kernel/cpu/microcode/intel.c
++++ b/arch/x86/kernel/cpu/microcode/intel.c
+@@ -910,8 +910,17 @@ static bool is_blacklisted(unsigned int cpu)
+ {
+ 	struct cpuinfo_x86 *c = &cpu_data(cpu);
+ 
+-	if (c->x86 == 6 && c->x86_model == INTEL_FAM6_BROADWELL_X) {
+-		pr_err_once("late loading on model 79 is disabled.\n");
++	/*
++	 * Late loading on model 79 with microcode revision less than 0x0b000021
++	 * may result in a system hang. This behavior is documented in item
++	 * BDF90, #334165 (Intel Xeon Processor E7-8800/4800 v4 Product Family).
++	 */
++	if (c->x86 == 6 &&
++	    c->x86_model == INTEL_FAM6_BROADWELL_X &&
++	    c->x86_mask == 0x01 &&
++	    c->microcode < 0x0b000021) {
++		pr_err_once("Erratum BDF90: late loading with revision < 0x0b000021 (0x%x) disabled.\n", c->microcode);
++		pr_err_once("Please consider either early loading through initrd/built-in or a potential BIOS update.\n");
+ 		return true;
+ 	}
+ 
+
+From 9d0513d82f1a8fe17b41f113ac5922fa57dbaf5c Mon Sep 17 00:00:00 2001
+From: Andy Shevchenko <andriy.shevchenko@linux.intel.com>
+Date: Thu, 28 Dec 2017 14:25:23 +0200
+Subject: [PATCH 2/2] x86/platform/intel-mid: Revert "Make 'bt_sfi_data' const"
+
+So one of the constification patches unearthed a type casting fragility
+of the underlying code:
+
+  276c87054751 ("x86/platform/intel-mid: Make 'bt_sfi_data' const")
+
+converted the struct to be const while it is also used as a temporary
+container for important data that is used to fill 'parent' and 'name'
+fields in struct platform_device_info.
+
+The compiler doesn't notice this due to an explicit type cast that loses
+the const - which fragility will be fixed separately.
+
+This type cast turned a seemingly trivial const propagation patch into a
+hard to debug data corruptor and crasher bug.
+
+Signed-off-by: Andy Shevchenko <andriy.shevchenko@linux.intel.com>
+Cc: Bhumika Goyal <bhumirks@gmail.com>
+Cc: Darren Hart <dvhart@infradead.org>
+Cc: Linus Torvalds <torvalds@linux-foundation.org>
+Cc: Peter Zijlstra <peterz@infradead.org>
+Cc: Thomas Gleixner <tglx@linutronix.de>
+Cc: julia.lawall@lip6.fr
+Cc: platform-driver-x86@vger.kernel.org
+Link: http://lkml.kernel.org/r/20171228122523.21802-1-andriy.shevchenko@linux.intel.com
+Signed-off-by: Ingo Molnar <mingo@kernel.org>
+---
+ arch/x86/platform/intel-mid/device_libs/platform_bt.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/x86/platform/intel-mid/device_libs/platform_bt.c b/arch/x86/platform/intel-mid/device_libs/platform_bt.c
+index dc036e511f48d3..5a0483e7bf662c 100644
+--- a/arch/x86/platform/intel-mid/device_libs/platform_bt.c
++++ b/arch/x86/platform/intel-mid/device_libs/platform_bt.c
+@@ -60,7 +60,7 @@ static int __init tng_bt_sfi_setup(struct bt_sfi_data *ddata)
+ 	return 0;
+ }
+ 
+-static const struct bt_sfi_data tng_bt_sfi_data __initdata = {
++static struct bt_sfi_data tng_bt_sfi_data __initdata = {
+ 	.setup	= tng_bt_sfi_setup,
+ };
+ 
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=323ebb61e32b478e2432c5a3cbf9e2ca678a9609 ---
+
+From 323ebb61e32b478e2432c5a3cbf9e2ca678a9609 Mon Sep 17 00:00:00 2001
+From: Edward Cree <ecree@solarflare.com>
+Date: Tue, 6 Aug 2019 14:53:55 +0100
+Subject: [PATCH] net: use listified RX for handling GRO_NORMAL skbs
+
+When GRO decides not to coalesce a packet, in napi_frags_finish(), instead
+ of passing it to the stack immediately, place it on a list in the napi
+ struct.  Then, at flush time (napi_complete_done(), napi_poll(), or
+ napi_busy_loop()), call netif_receive_skb_list_internal() on the list.
+We'd like to do that in napi_gro_flush(), but it's not called if
+ !napi->gro_bitmask, so we have to do it in the callers instead.  (There are
+ a handful of drivers that call napi_gro_flush() themselves, but it's not
+ clear why, or whether this will affect them.)
+Because a full 64 packets is an inefficiently large batch, also consume the
+ list whenever it exceeds gro_normal_batch, a new net/core sysctl that
+ defaults to 8.
+
+Signed-off-by: Edward Cree <ecree@solarflare.com>
+Signed-off-by: David S. Miller <davem@davemloft.net>
+---
+ include/linux/netdevice.h  |  3 +++
+ net/core/dev.c             | 44 +++++++++++++++++++++++++++++++++++---
+ net/core/sysctl_net_core.c |  8 +++++++
+ 3 files changed, 52 insertions(+), 3 deletions(-)
+
+diff --git a/include/linux/netdevice.h b/include/linux/netdevice.h
+index 88292953aa6fdf..55ac223553f8cc 100644
+--- a/include/linux/netdevice.h
++++ b/include/linux/netdevice.h
+@@ -332,6 +332,8 @@ struct napi_struct {
+ 	struct net_device	*dev;
+ 	struct gro_list		gro_hash[GRO_HASH_BUCKETS];
+ 	struct sk_buff		*skb;
++	struct list_head	rx_list; /* Pending GRO_NORMAL skbs */
++	int			rx_count; /* length of rx_list */
+ 	struct hrtimer		timer;
+ 	struct list_head	dev_list;
+ 	struct hlist_node	napi_hash_node;
+@@ -4239,6 +4241,7 @@ extern int		dev_weight_rx_bias;
+ extern int		dev_weight_tx_bias;
+ extern int		dev_rx_weight;
+ extern int		dev_tx_weight;
++extern int		gro_normal_batch;
+ 
+ bool netdev_has_upper_dev(struct net_device *dev, struct net_device *upper_dev);
+ struct net_device *netdev_upper_get_next_dev_rcu(struct net_device *dev,
+diff --git a/net/core/dev.c b/net/core/dev.c
+index af071b0ce88e6c..49589ed2018df1 100644
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -3963,6 +3963,8 @@ int dev_weight_rx_bias __read_mostly = 1;  /* bias for backlog weight */
+ int dev_weight_tx_bias __read_mostly = 1;  /* bias for output_queue quota */
+ int dev_rx_weight __read_mostly = 64;
+ int dev_tx_weight __read_mostly = 64;
++/* Maximum number of GRO_NORMAL skbs to batch up for list-RX */
++int gro_normal_batch __read_mostly = 8;
+ 
+ /* Called with irq disabled */
+ static inline void ____napi_schedule(struct softnet_data *sd,
+@@ -5747,6 +5749,26 @@ struct sk_buff *napi_get_frags(struct napi_struct *napi)
+ }
+ EXPORT_SYMBOL(napi_get_frags);
+ 
++/* Pass the currently batched GRO_NORMAL SKBs up to the stack. */
++static void gro_normal_list(struct napi_struct *napi)
++{
++	if (!napi->rx_count)
++		return;
++	netif_receive_skb_list_internal(&napi->rx_list);
++	INIT_LIST_HEAD(&napi->rx_list);
++	napi->rx_count = 0;
++}
++
++/* Queue one GRO_NORMAL SKB up for list processing.  If batch size exceeded,
++ * pass the whole batch up to the stack.
++ */
++static void gro_normal_one(struct napi_struct *napi, struct sk_buff *skb)
++{
++	list_add_tail(&skb->list, &napi->rx_list);
++	if (++napi->rx_count >= gro_normal_batch)
++		gro_normal_list(napi);
++}
++
+ static gro_result_t napi_frags_finish(struct napi_struct *napi,
+ 				      struct sk_buff *skb,
+ 				      gro_result_t ret)
+@@ -5756,8 +5778,8 @@ static gro_result_t napi_frags_finish(struct napi_struct *napi,
+ 	case GRO_HELD:
+ 		__skb_push(skb, ETH_HLEN);
+ 		skb->protocol = eth_type_trans(skb, skb->dev);
+-		if (ret == GRO_NORMAL && netif_receive_skb_internal(skb))
+-			ret = GRO_DROP;
++		if (ret == GRO_NORMAL)
++			gro_normal_one(napi, skb);
+ 		break;
+ 
+ 	case GRO_DROP:
+@@ -6034,6 +6056,8 @@ bool napi_complete_done(struct napi_struct *n, int work_done)
+ 				 NAPIF_STATE_IN_BUSY_POLL)))
+ 		return false;
+ 
++	gro_normal_list(n);
++
+ 	if (n->gro_bitmask) {
+ 		unsigned long timeout = 0;
+ 
+@@ -6119,10 +6143,19 @@ static void busy_poll_stop(struct napi_struct *napi, void *have_poll_lock)
+ 	 * Ideally, a new ndo_busy_poll_stop() could avoid another round.
+ 	 */
+ 	rc = napi->poll(napi, BUSY_POLL_BUDGET);
++	/* We can't gro_normal_list() here, because napi->poll() might have
++	 * rearmed the napi (napi_complete_done()) in which case it could
++	 * already be running on another CPU.
++	 */
+ 	trace_napi_poll(napi, rc, BUSY_POLL_BUDGET);
+ 	netpoll_poll_unlock(have_poll_lock);
+-	if (rc == BUSY_POLL_BUDGET)
++	if (rc == BUSY_POLL_BUDGET) {
++		/* As the whole budget was spent, we still own the napi so can
++		 * safely handle the rx_list.
++		 */
++		gro_normal_list(napi);
+ 		__napi_schedule(napi);
++	}
+ 	local_bh_enable();
+ }
+ 
+@@ -6167,6 +6200,7 @@ void napi_busy_loop(unsigned int napi_id,
+ 		}
+ 		work = napi_poll(napi, BUSY_POLL_BUDGET);
+ 		trace_napi_poll(napi, work, BUSY_POLL_BUDGET);
++		gro_normal_list(napi);
+ count:
+ 		if (work > 0)
+ 			__NET_ADD_STATS(dev_net(napi->dev),
+@@ -6272,6 +6306,8 @@ void netif_napi_add(struct net_device *dev, struct napi_struct *napi,
+ 	napi->timer.function = napi_watchdog;
+ 	init_gro_hash(napi);
+ 	napi->skb = NULL;
++	INIT_LIST_HEAD(&napi->rx_list);
++	napi->rx_count = 0;
+ 	napi->poll = poll;
+ 	if (weight > NAPI_POLL_WEIGHT)
+ 		netdev_err_once(dev, "%s() called with weight %d\n", __func__,
+@@ -6368,6 +6404,8 @@ static int napi_poll(struct napi_struct *n, struct list_head *repoll)
+ 		goto out_unlock;
+ 	}
+ 
++	gro_normal_list(n);
++
+ 	if (n->gro_bitmask) {
+ 		/* flush too old packets
+ 		 * If HZ < 1000, flush all packets.
+diff --git a/net/core/sysctl_net_core.c b/net/core/sysctl_net_core.c
+index 8da5b3a54dac40..eb29e5adc84dae 100644
+--- a/net/core/sysctl_net_core.c
++++ b/net/core/sysctl_net_core.c
+@@ -567,6 +567,14 @@ static struct ctl_table net_core_table[] = {
+ 		.mode		= 0644,
+ 		.proc_handler	= proc_do_static_key,
+ 	},
++	{
++		.procname	= "gro_normal_batch",
++		.data		= &gro_normal_batch,
++		.maxlen		= sizeof(unsigned int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec_minmax,
++		.extra1		= SYSCTL_ONE,
++	},
+ 	{ }
+ };
+ 
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=c84bed440e4e11a973e8c0254d0dfaccfca41fb0 ---
+
+From c84bed440e4e11a973e8c0254d0dfaccfca41fb0 Mon Sep 17 00:00:00 2001
+From: Xin Long <lucien.xin@gmail.com>
+Date: Sun, 1 Oct 2017 22:00:56 +0800
+Subject: [PATCH] ip_gre: erspan device should keep dst
+
+The patch 'ip_gre: ipgre_tap device should keep dst' fixed
+the issue ipgre_tap dev mtu couldn't be updated in tx path.
+
+The same fix is needed for erspan as well.
+
+Fixes: 84e54fe0a5ea ("gre: introduce native tunnel support for ERSPAN")
+Signed-off-by: Xin Long <lucien.xin@gmail.com>
+Signed-off-by: David S. Miller <davem@davemloft.net>
+---
+ net/ipv4/ip_gre.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/net/ipv4/ip_gre.c b/net/ipv4/ip_gre.c
+index fad0bb1e3e9afd..467e44d7587dcf 100644
+--- a/net/ipv4/ip_gre.c
++++ b/net/ipv4/ip_gre.c
+@@ -1254,6 +1254,7 @@ static int erspan_tunnel_init(struct net_device *dev)
+ 	dev->features		|= GRE_FEATURES;
+ 	dev->hw_features	|= GRE_FEATURES;
+ 	dev->priv_flags		|= IFF_LIVE_ADDR_CHANGE;
++	netif_keep_dst(dev);
+ 
+ 	return ip_tunnel_init(dev);
+ }

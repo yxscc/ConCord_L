@@ -1,0 +1,71 @@
+# SYZBOT-0cf1f1aa154f56ff - Syzbot Bug Report
+
+## Title
+KASAN: use-after-free Read in binder_release_work
+
+- **Crash Type**: KASAN
+- **Subsystem**: 
+- **Reproducer**: 19
+- **Bisect**: C
+- **Crash Count**: 
+
+## References
+- Syzbot: https://syzkaller.appspot.com/bug?extid=0cf1f1aa154f56ff2e8d
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=7aa135fcf26377f92dc0680a57566b4c7f3e281b (ANDROID: binder: prevent transactions into own process.)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/list_debug.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n54 (lib/list_debug.c:54)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/dump_stack.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n17 (lib/dump_stack.c:17)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/dump_stack.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n53 (lib/dump_stack.c:53)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/report.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n256 (mm/kasan/report.c:256)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/report.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n354 (mm/kasan/report.c:354)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/report.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n412 (mm/kasan/report.c:412)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/report.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n433 (mm/kasan/report.c:433)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/list_debug.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n54 (lib/list_debug.c:54)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/list.h?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n117 (include/linux/list.h:117)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/list.h?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n159 (include/linux/list.h:159)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/android/binder.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n893 (drivers/android/binder.c:893)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/android/binder.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n913 (drivers/android/binder.c:913)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/android/binder.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n4191 (drivers/android/binder.c:4191)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/android/binder.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n4396 (drivers/android/binder.c:4396)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/android/binder.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n4939 (drivers/android/binder.c:4939)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/android/binder.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n5022 (drivers/android/binder.c:5022)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/workqueue.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n2113 (kernel/workqueue.c:2113)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/workqueue.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n2247 (kernel/workqueue.c:2247)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/kthread.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n238 (kernel/kthread.c:238)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/entry_64.S?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n411 (arch/x86/entry/entry_64.S:411)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/kasan.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n447 (mm/kasan/kasan.c:447)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/kasan.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n459 (mm/kasan/kasan.c:459)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/kasan.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n552 (mm/kasan/kasan.c:552)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slab.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n3608 (mm/slab.c:3608)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/slab.h?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n512 (include/linux/slab.h:512)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/slab.h?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n701 (include/linux/slab.h:701)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/android/binder.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n2900 (drivers/android/binder.c:2900)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/android/binder.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n3513 (drivers/android/binder.c:3513)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/android/binder.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n4451 (drivers/android/binder.c:4451)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/android/binder.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n4591 (drivers/android/binder.c:4591)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n46 (fs/ioctl.c:46)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n686 (fs/ioctl.c:686)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n701 (fs/ioctl.c:701)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n708 (fs/ioctl.c:708)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n706 (fs/ioctl.c:706)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n287 (arch/x86/entry/common.c:287)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/kasan.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n447 (mm/kasan/kasan.c:447)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/kasan.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n459 (mm/kasan/kasan.c:459)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/kasan.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n520 (mm/kasan/kasan.c:520)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/kasan.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n527 (mm/kasan/kasan.c:527)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slab.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n3486 (mm/slab.c:3486)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slab.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n3801 (mm/slab.c:3801)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/android/binder.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n1966 (drivers/android/binder.c:1966)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/android/binder.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n2005 (drivers/android/binder.c:2005)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/android/binder.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n4395 (drivers/android/binder.c:4395)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/android/binder.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n4939 (drivers/android/binder.c:4939)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/android/binder.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n5022 (drivers/android/binder.c:5022)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/workqueue.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n2113 (kernel/workqueue.c:2113)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/workqueue.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n2247 (kernel/workqueue.c:2247)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/kthread.c?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n238 (kernel/kthread.c:238)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/entry_64.S?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329#n411 (arch/x86/entry/entry_64.S:411)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329 (f2d285669aae)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=b284d4d5a6785f8cd07eda2646a95782373cd01e (b284d4d5a678)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329 (f2d285669aae)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329 (f2d285669aae)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=24cac7009cb1b211f1c793ecb6a462c03dc35818 (24cac7009cb1)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=f2d285669aae656dfeafa0bf25e86bbbc5d22329 (f2d285669aae)

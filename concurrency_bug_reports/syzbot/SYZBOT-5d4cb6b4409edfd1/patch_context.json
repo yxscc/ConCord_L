@@ -1,0 +1,136 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "drivers/dma-buf/dma-buf.c",
+          "changed_lines": [
+            "-\t * Any fences that a dma-buf poll can wait on should be signaled",
+            "-\t * before releasing dma-buf. This is the responsibility of each",
+            "-\t * driver that uses the reservation objects.",
+            "-\t *",
+            "-\t * If you hit this BUG() it means someone dropped their ref to the",
+            "-\t * dma-buf while still having pending operation to the buffer.",
+            "+\t * If you hit this BUG() it could mean:",
+            "+\t * * There's a file reference imbalance in dma_buf_poll / dma_buf_poll_cb or somewhere else",
+            "+\t * * dmabuf->cb_in/out.active are non-0 despite no pending fence callback",
+            "+\tstruct dma_buf *dmabuf = container_of(dcb->poll, struct dma_buf, poll);",
+            "+\t/* Paired with get_file in dma_buf_poll */",
+            "+\tfput(dmabuf->file);",
+            "+\t\t\t/* Paired with fput in dma_buf_poll_cb */",
+            "+\t\t\tget_file(dmabuf->file);",
+            "+",
+            "+\t\t\t/* Paired with fput in dma_buf_poll_cb */",
+            "+\t\t\tget_file(dmabuf->file);",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 67,
+              "new_start": 67
+            },
+            {
+              "old_start": 200,
+              "new_start": 197
+            },
+            {
+              "old_start": 207,
+              "new_start": 205
+            },
+            {
+              "old_start": 259,
+              "new_start": 259
+            },
+            {
+              "old_start": 279,
+              "new_start": 282
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] dma-buf/poll: Get a file reference for outstanding fence\n callbacks\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n\nThis makes sure we don't hit the\n\n\tBUG_ON(dmabuf->cb_in.active || dmabuf->cb_out.active);\n\nin dma_buf_release, which could be triggered by user space closing the\ndma-buf file description while there are outstanding fence callbacks\nfrom dma_buf_poll.\n\nCc: stable@vger.kernel.org\nSigned-off-by: Michel Dänzer <mdaenzer@redhat.com>\nReviewed-by: Christian König <christian.koenig@amd.com>\nLink: https://patchwork.freedesktop.org/patch/msgid/20210723075857.4065-1-michel@daenzer.net\nSigned-off-by: Christian König <christian.koenig@amd.com>\n---\n drivers/dma-buf/dma-buf.c | 18 ++++++++++++------\n 1 file changed, 12 insertions(+), 6 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=ff2d23843f7fb4f13055be5a4a9a20ddd04e6e9c"
+    },
+    {
+      "files": [
+        {
+          "path": "Makefile",
+          "changed_lines": [
+            "-EXTRAVERSION = -rc7",
+            "+EXTRAVERSION ="
+          ],
+          "hunks": [
+            {
+              "old_start": 2,
+              "new_start": 2
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] Linux 6.9\n\n---\n Makefile | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=a38297e3fb012ddfa7ce0321a7e5a8daeb1872b6"
+    },
+    {
+      "files": [
+        {
+          "path": "fs/eventpoll.c",
+          "changed_lines": [
+            "+/*",
+            "+ * The ffd.file pointer may be in the process of being torn down due to",
+            "+ * being closed, but we may not have finished eventpoll_release() yet.",
+            "+ *",
+            "+ * Normally, even with the atomic_long_inc_not_zero, the file may have",
+            "+ * been free'd and then gotten re-allocated to something else (since",
+            "+ * files are not RCU-delayed, they are SLAB_TYPESAFE_BY_RCU).",
+            "+ *",
+            "+ * But for epoll, users hold the ep->mtx mutex, and as such any file in",
+            "+ * the process of being free'd will block in eventpoll_release_file()",
+            "+ * and thus the underlying file allocation will not be free'd, and the",
+            "+ * file re-use cannot happen.",
+            "+ *",
+            "+ * For the same reason we can avoid a rcu_read_lock() around the",
+            "+ * operation - 'ffd.file' cannot go away even if the refcount has",
+            "+ * reached zero (but we must still not call out to ->poll() functions",
+            "+ * etc).",
+            "+ */",
+            "+static struct file *epi_fget(const struct epitem *epi)",
+            "+{",
+            "+\tstruct file *file;",
+            "+",
+            "+\tfile = epi->ffd.file;",
+            "+\tif (!atomic_long_inc_not_zero(&file->f_count))",
+            "+\t\tfile = NULL;",
+            "+\treturn file;",
+            "+}",
+            "+",
+            "-\tstruct file *file = epi->ffd.file;",
+            "+\tstruct file *file = epi_fget(epi);",
+            "+\t/*",
+            "+\t * We could return EPOLLERR | EPOLLHUP or something, but let's",
+            "+\t * treat this more as \"file doesn't exist, poll didn't happen\".",
+            "+\t */",
+            "+\tif (!file)",
+            "+\t\treturn 0;",
+            "+",
+            "+\tfput(file);"
+          ],
+          "hunks": [
+            {
+              "old_start": 979,
+              "new_start": 979
+            },
+            {
+              "old_start": 987,
+              "new_start": 1015
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] epoll: be better about file lifetimes\n\nepoll can call out to vfs_poll() with a file pointer that may race with\nthe last 'fput()'. That would make f_count go down to zero, and while\nthe ep->mtx locking means that the resulting file pointer tear-down will\nbe blocked until the poll returns, it means that f_count is already\ndead, and any use of it won't actually get a reference to the file any\nmore: it's dead regardless.\n\nMake sure we have a valid ref on the file pointer before we call down to\nvfs_poll() from the epoll routines.\n\nLink: https://lore.kernel.org/lkml/0000000000002d631f0615918f1e@google.com/\nReported-by: syzbot+045b454ab35fd82a35fb@syzkaller.appspotmail.com\nReviewed-by: Jens Axboe <axboe@kernel.dk>\nSigned-off-by: Linus Torvalds <torvalds@linux-foundation.org>\n---\n fs/eventpoll.c | 38 +++++++++++++++++++++++++++++++++++++-\n 1 file changed, 37 insertions(+), 1 deletion(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=4efaa5acf0a1d2b5947f98abb3acf8bfd966422b"
+    }
+  ]
+}

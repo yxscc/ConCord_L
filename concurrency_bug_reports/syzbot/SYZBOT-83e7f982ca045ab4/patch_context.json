@@ -1,0 +1,1549 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "arch/x86/entry/vsyscall/vsyscall_64.c",
+          "changed_lines": [
+            "-\t/*",
+            "-\t * XXX: if access_ok, get_user, and put_user handled",
+            "-\t * sig_on_uaccess_err, this could go away.",
+            "-\t */",
+            "-",
+            "-\tstruct task_struct *tsk;",
+            "-\tint prev_sig_on_uaccess_err;",
+            "-\ttsk = current;",
+            "-",
+            "-\t * With a real vsyscall, page faults cause SIGSEGV.  We want to",
+            "-\t * preserve that behavior to make writing exploits harder.",
+            "+\t * With a real vsyscall, page faults cause SIGSEGV.",
+            "-\tprev_sig_on_uaccess_err = current->thread.sig_on_uaccess_err;",
+            "-\tcurrent->thread.sig_on_uaccess_err = 1;",
+            "-",
+            "-\tcurrent->thread.sig_on_uaccess_err = prev_sig_on_uaccess_err;",
+            "-",
+            "-",
+            "-\t\t/*",
+            "-\t\t * If we failed to generate a signal for any reason,",
+            "-\t\t * generate one here.  (This should be impossible.)",
+            "-\t\t */",
+            "-\t\tif (WARN_ON_ONCE(!sigismember(&tsk->pending.signal, SIGBUS) &&",
+            "-\t\t\t\t !sigismember(&tsk->pending.signal, SIGSEGV)))",
+            "-\t\t\tgoto sigsegv;",
+            "-",
+            "-\t\treturn true;  /* Don't emulate the ret. */",
+            "+\t\tgoto sigsegv;"
+          ],
+          "hunks": [
+            {
+              "old_start": 98,
+              "new_start": 98
+            },
+            {
+              "old_start": 120,
+              "new_start": 115
+            },
+            {
+              "old_start": 172,
+              "new_start": 165
+            },
+            {
+              "old_start": 234,
+              "new_start": 225
+            },
+            {
+              "old_start": 262,
+              "new_start": 249
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/x86/include/asm/processor.h",
+          "changed_lines": [
+            "-\tunsigned int\t\tsig_on_uaccess_err:1;"
+          ],
+          "hunks": [
+            {
+              "old_start": 472,
+              "new_start": 472
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/x86/mm/fault.c",
+          "changed_lines": [
+            "-\tif (fixup_exception(regs, X86_TRAP_PF, error_code, address)) {",
+            "-\t\t/*",
+            "-\t\t * Any interrupt that takes a fault gets the fixup. This makes",
+            "-\t\t * the below recursive fault logic only apply to a faults from",
+            "-\t\t * task context.",
+            "-\t\t */",
+            "-\t\tif (in_interrupt())",
+            "-\t\t\treturn;",
+            "-",
+            "-\t\t/*",
+            "-\t\t * Per the above we're !in_interrupt(), aka. task context.",
+            "-\t\t *",
+            "-\t\t * In this case we need to make sure we're not recursively",
+            "-\t\t * faulting through the emulate_vsyscall() logic.",
+            "-\t\t */",
+            "-\t\tif (current->thread.sig_on_uaccess_err && signal) {",
+            "-\t\t\tsanitize_error_code(address, &error_code);",
+            "-",
+            "-\t\t\tset_signal_archinfo(address, error_code);",
+            "-",
+            "-\t\t\tif (si_code == SEGV_PKUERR) {",
+            "-\t\t\t\tforce_sig_pkuerr((void __user *)address, pkey);",
+            "-\t\t\t} else {",
+            "-\t\t\t\t/* XXX: hwpoison faults will set the wrong code. */",
+            "-\t\t\t\tforce_sig_fault(signal, si_code, (void __user *)address);",
+            "-\t\t\t}",
+            "-\t\t}",
+            "-",
+            "-\t\t/*",
+            "-\t\t * Barring that, we can do the fixup and be happy.",
+            "-\t\t */",
+            "+\tif (fixup_exception(regs, X86_TRAP_PF, error_code, address))",
+            "-\t}"
+          ],
+          "hunks": [
+            {
+              "old_start": 723,
+              "new_start": 723
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] x86/mm: Remove broken vsyscall emulation code from the page\n fault code\n\nThe syzbot-reported stack trace from hell in this discussion thread\nactually has three nested page faults:\n\n  https://lore.kernel.org/r/000000000000d5f4fc0616e816d4@google.com\n\n... and I think that's actually the important thing here:\n\n - the first page fault is from user space, and triggers the vsyscall\n   emulation.\n\n - the second page fault is from __do_sys_gettimeofday(), and that should\n   just have caused the exception that then sets the return value to\n   -EFAULT\n\n - the third nested page fault is due to _raw_spin_unlock_irqrestore() ->\n   preempt_schedule() -> trace_sched_switch(), which then causes a BPF\n   trace program to run, which does that bpf_probe_read_compat(), which\n   causes that page fault under pagefault_disable().\n\nIt's quite the nasty backtrace, and there's a lot going on.\n\nThe problem is literally the vsyscall emulation, which sets\n\n        current->thread.sig_on_uaccess_err = 1;\n\nand that causes the fixup_exception() code to send the signal *despite* the\nexception being caught.\n\nAnd I think that is in fact completely bogus.  It's completely bogus\nexactly because it sends that signal even when it *shouldn't* be sent -\nlike for the BPF user mode trace gathering.\n\nIn other words, I think the whole \"sig_on_uaccess_err\" thing is entirely\nbroken, because it makes any nested page-faults do all the wrong things.\n\nNow, arguably, I don't think anybody should enable vsyscall emulation any\nmore, but this test case clearly does.\n\nI think we should just make the \"send SIGSEGV\" be something that the\nvsyscall emulation does on its own, not this broken per-thread state for\nsomething that isn't actually per thread.\n\nThe x86 page fault code actually tried to deal with the \"incorrect nesting\"\nby having that:\n\n                if (in_interrupt())\n                        return;\n\nwhich ignores the sig_on_uaccess_err case when it happens in interrupts,\nbut as shown by this example, the",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=02b670c1f88e78f42a6c5aee155c7b26960ca054"
+    },
+    {
+      "files": [
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3568-bpi-r2-pro.dts",
+          "changed_lines": [
+            "-\tswitch@0 {",
+            "+\tswitch@1f {",
+            "-\t\treg = <0>;",
+            "+\t\treg = <0x1f>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 525,
+              "new_start": 525
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3399-puma.dtsi",
+          "changed_lines": [
+            "+\tpinctrl-names = \"default\";",
+            "+\tpinctrl-0 = <&q7_thermal_pin>;",
+            "+",
+            "+\tgpios {",
+            "+\t\tq7_thermal_pin: q7-thermal-pin {",
+            "+\t\t\trockchip,pins =",
+            "+\t\t\t\t<0 RK_PA3 RK_FUNC_GPIO &pcfg_pull_up>;",
+            "+\t\t};",
+            "+\t};",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 426,
+              "new_start": 426
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3399-puma.dtsi",
+          "changed_lines": [
+            "-&pmu_io_domains {",
+            "-\tstatus = \"okay\";",
+            "-\tpmu1830-supply = <&vcc_1v8>;",
+            "-};",
+            "-",
+            "-&pwm2 {",
+            "-\tstatus = \"okay\";",
+            "-};",
+            "-",
+            "+&pmu_io_domains {",
+            "+\tstatus = \"okay\";",
+            "+\tpmu1830-supply = <&vcc_1v8>;",
+            "+};",
+            "+",
+            "+&pwm2 {",
+            "+\tstatus = \"okay\";",
+            "+};",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 416,
+              "new_start": 416
+            },
+            {
+              "old_start": 473,
+              "new_start": 464
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3399-puma.dtsi",
+          "changed_lines": [
+            "-\t\t\t  <1 RK_PC2 RK_FUNC_GPIO &pcfg_pull_none>;",
+            "+\t\t\t  <1 RK_PC2 RK_FUNC_GPIO &pcfg_pull_up>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 459,
+              "new_start": 459
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3399-puma.dtsi",
+          "changed_lines": [
+            "+&pcie_clkreqn_cpm {",
+            "+\trockchip,pins =",
+            "+\t\t<2 RK_PD2 RK_FUNC_GPIO &pcfg_pull_up>;",
+            "+};",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 416,
+              "new_start": 416
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3399-puma-haikou.dts",
+          "changed_lines": [
+            "+\tvpcie3v3-supply = <&vcc3v3_baseboard>;",
+            "+\tvpcie12v-supply = <&dc_12v>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 194,
+              "new_start": 194
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3399-puma.dtsi",
+          "changed_lines": [
+            "+\tvcca_0v9: vcca-0v9-regulator {",
+            "+\t\tcompatible = \"regulator-fixed\";",
+            "+\t\tregulator-name = \"vcca_0v9\";",
+            "+\t\tregulator-always-on;",
+            "+\t\tregulator-boot-on;",
+            "+\t\tregulator-min-microvolt = <900000>;",
+            "+\t\tregulator-max-microvolt = <900000>;",
+            "+\t\tvin-supply = <&vcc_1v8>;",
+            "+\t};",
+            "+",
+            "+\tvcca_1v8: vcca-1v8-regulator {",
+            "+\t\tcompatible = \"regulator-fixed\";",
+            "+\t\tregulator-name = \"vcca_1v8\";",
+            "+\t\tregulator-always-on;",
+            "+\t\tregulator-boot-on;",
+            "+\t\tregulator-min-microvolt = <1800000>;",
+            "+\t\tregulator-max-microvolt = <1800000>;",
+            "+\t\tvin-supply = <&vcc3v3_sys>;",
+            "+\t};",
+            "+",
+            "+&pcie0 {",
+            "+\t/* PCIe PHY supplies */",
+            "+\tvpcie0v9-supply = <&vcca_0v9>;",
+            "+\tvpcie1v8-supply = <&vcca_1v8>;",
+            "+};",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 79,
+              "new_start": 79
+            },
+            {
+              "old_start": 416,
+              "new_start": 436
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3588-coolpi-cm5.dtsi",
+          "changed_lines": [
+            "-\tes8316: audio-codec@11 {",
+            "+\tes8316: audio-codec@10 {",
+            "-\t\treg = <0x11>;",
+            "+\t\treg = <0x10>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 216,
+              "new_start": 216
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3399-pinebook-pro.dts",
+          "changed_lines": [
+            "-\tbus-scan-delay-ms = <1000>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 779,
+              "new_start": 779
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3399-gru-scarlet.dtsi",
+          "changed_lines": [
+            "-\t\t\t\tmipi1_in_panel: endpoint@1 {",
+            "+\t\t\t\tmipi1_in_panel: endpoint {"
+          ],
+          "hunks": [
+            {
+              "old_start": 663,
+              "new_start": 663
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt8183.dtsi",
+          "changed_lines": [
+            "+\t\t\tpower-domains = <&spm MT8183_POWER_DOMAIN_MFG_ASYNC>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 1637,
+              "new_start": 1637
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt8192.dtsi",
+          "changed_lines": [
+            "+\t\t\tmediatek,gce-client-reg = <&gce SUBSYS_1400XXXX 0x1000 0x1000>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 1464,
+              "new_start": 1464
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt8195.dtsi",
+          "changed_lines": [
+            "+\t\t\tmediatek,gce-client-reg = <&gce1 SUBSYS_1400XXXX 0 0x1000>;",
+            "+\t\t\tmediatek,gce-client-reg = <&gce1 SUBSYS_14f0XXXX 0 0x1000>;",
+            "+\t\t\tmediatek,gce-client-reg = <&gce0 SUBSYS_1c01XXXX 0xa000 0x1000>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 2028,
+              "new_start": 2028
+            },
+            {
+              "old_start": 2251,
+              "new_start": 2252
+            },
+            {
+              "old_start": 3080,
+              "new_start": 3082
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt8195.dtsi",
+          "changed_lines": [
+            "+\t\t\tmediatek,gce-client-reg = <&gce0 SUBSYS_1c01XXXX 0x6000 0x1000>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 3264,
+              "new_start": 3264
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt8195.dtsi",
+          "changed_lines": [
+            "+\t\t\tmediatek,gce-client-reg = <&gce0 SUBSYS_1c10XXXX 0x1000 0x1000>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 3335,
+              "new_start": 3335
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt8195-cherry.dtsi",
+          "changed_lines": [
+            "+&cpu0 {",
+            "+\tcpu-supply = <&mt6359_vcore_buck_reg>;",
+            "+};",
+            "+",
+            "+&cpu1 {",
+            "+\tcpu-supply = <&mt6359_vcore_buck_reg>;",
+            "+};",
+            "+",
+            "+&cpu2 {",
+            "+\tcpu-supply = <&mt6359_vcore_buck_reg>;",
+            "+};",
+            "+",
+            "+&cpu3 {",
+            "+\tcpu-supply = <&mt6359_vcore_buck_reg>;",
+            "+};",
+            "+",
+            "+&cpu4 {",
+            "+\tcpu-supply = <&mt6315_6_vbuck1>;",
+            "+};",
+            "+",
+            "+&cpu5 {",
+            "+\tcpu-supply = <&mt6315_6_vbuck1>;",
+            "+};",
+            "+",
+            "+&cpu6 {",
+            "+\tcpu-supply = <&mt6315_6_vbuck1>;",
+            "+};",
+            "+",
+            "+&cpu7 {",
+            "+\tcpu-supply = <&mt6315_6_vbuck1>;",
+            "+};",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 264,
+              "new_start": 264
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt8192-asurada.dtsi",
+          "changed_lines": [
+            "-\t\t\t\tregulator-min-microvolt = <300000>;",
+            "+\t\t\t\tregulator-min-microvolt = <400000>;",
+            "-\t\t\t\tregulator-min-microvolt = <300000>;",
+            "+\t\t\t\tregulator-min-microvolt = <400000>;",
+            "-\t\t\t\tregulator-min-microvolt = <606250>;",
+            "+\t\t\t\tregulator-min-microvolt = <400000>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 1421,
+              "new_start": 1421
+            },
+            {
+              "old_start": 1431,
+              "new_start": 1431
+            },
+            {
+              "old_start": 1448,
+              "new_start": 1448
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt8195-cherry.dtsi",
+          "changed_lines": [
+            "-\t\t\t\tregulator-min-microvolt = <300000>;",
+            "+\t\t\t\tregulator-min-microvolt = <400000>;",
+            "-\t\t\t\tregulator-min-microvolt = <625000>;",
+            "+\t\t\t\tregulator-min-microvolt = <400000>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 1246,
+              "new_start": 1246
+            },
+            {
+              "old_start": 1264,
+              "new_start": 1264
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt8183-kukui.dtsi",
+          "changed_lines": [
+            "-\tregulator-min-microvolt = <625000>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 433,
+              "new_start": 433
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt8186-corsola.dtsi",
+          "changed_lines": [
+            "-\t\t\t\tregulator-min-microvolt = <600000>;",
+            "+\t\t\t\tregulator-min-microvolt = <500000>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 1296,
+              "new_start": 1296
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt7622.dtsi",
+          "changed_lines": [
+            "-\tapmixedsys: apmixedsys@10209000 {",
+            "-\t\tcompatible = \"mediatek,mt7622-apmixedsys\",",
+            "-\t\t\t     \"syscon\";",
+            "+\tapmixedsys: clock-controller@10209000 {",
+            "+\t\tcompatible = \"mediatek,mt7622-apmixedsys\";",
+            "-\ttopckgen: topckgen@10210000 {",
+            "-\t\tcompatible = \"mediatek,mt7622-topckgen\",",
+            "-\t\t\t     \"syscon\";",
+            "+\ttopckgen: clock-controller@10210000 {",
+            "+\t\tcompatible = \"mediatek,mt7622-topckgen\";",
+            "-\tssusbsys: ssusbsys@1a000000 {",
+            "-\t\tcompatible = \"mediatek,mt7622-ssusbsys\",",
+            "-\t\t\t     \"syscon\";",
+            "+\tssusbsys: clock-controller@1a000000 {",
+            "+\t\tcompatible = \"mediatek,mt7622-ssusbsys\";",
+            "-\tpciesys: pciesys@1a100800 {",
+            "-\t\tcompatible = \"mediatek,mt7622-pciesys\",",
+            "-\t\t\t     \"syscon\";",
+            "+\tpciesys: clock-controller@1a100800 {",
+            "+\t\tcompatible = \"mediatek,mt7622-pciesys\";",
+            "-\thifsys: syscon@1af00000 {",
+            "-\t\tcompatible = \"mediatek,mt7622-hifsys\", \"syscon\";",
+            "+\thifsys: clock-controller@1af00000 {",
+            "+\t\tcompatible = \"mediatek,mt7622-hifsys\";",
+            "+\t\t#clock-cells = <1>;",
+            "-\tethsys: syscon@1b000000 {",
+            "+\tethsys: clock-controller@1b000000 {"
+          ],
+          "hunks": [
+            {
+              "old_start": 283,
+              "new_start": 283
+            },
+            {
+              "old_start": 734,
+              "new_start": 732
+            },
+            {
+              "old_start": 793,
+              "new_start": 790
+            },
+            {
+              "old_start": 921,
+              "new_start": 917
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt7622.dtsi",
+          "changed_lines": [
+            "-\tcir: cir@10009000 {",
+            "+\tcir: ir-receiver@10009000 {"
+          ],
+          "hunks": [
+            {
+              "old_start": 252,
+              "new_start": 252
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt7622.dtsi",
+          "changed_lines": [
+            "-\t\tcompatible = \"mediatek,mt7622-eth\",",
+            "-\t\t\t     \"mediatek,mt2701-eth\",",
+            "-\t\t\t     \"syscon\";",
+            "+\t\tcompatible = \"mediatek,mt7622-eth\";"
+          ],
+          "hunks": [
+            {
+              "old_start": 963,
+              "new_start": 963
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt7622.dtsi",
+          "changed_lines": [
+            "-\t\treset-names = \"therm\";"
+          ],
+          "hunks": [
+            {
+              "old_start": 513,
+              "new_start": 513
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt7986a.dtsi",
+          "changed_lines": [
+            "-\t\t\t #address-cells = <1>;",
+            "-\t\t\t #size-cells = <1>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 492,
+              "new_start": 492
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt7986a.dtsi",
+          "changed_lines": [
+            "-\t\t\t#reset-cells = <1>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 554,
+              "new_start": 554
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt7986a.dtsi",
+          "changed_lines": [
+            "-\t\t\t\t <&infracfg CLK_INFRA_ADC_26M_CK>,",
+            "-\t\t\t\t <&infracfg CLK_INFRA_ADC_FRC_CK>;",
+            "-\t\t\tclock-names = \"therm\", \"auxadc\", \"adc_32k\";",
+            "+\t\t\t\t <&infracfg CLK_INFRA_ADC_26M_CK>;",
+            "+\t\t\tclock-names = \"therm\", \"auxadc\";"
+          ],
+          "hunks": [
+            {
+              "old_start": 332,
+              "new_start": 332
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt7986a-bananapi-bpi-r3.dts",
+          "changed_lines": [
+            "-\t\tcpu-active-high {",
+            "+\t\tmap-cpu-active-high {",
+            "-\t\tcpu-active-med {",
+            "+\t\tmap-cpu-active-med {",
+            "-\t\tcpu-active-low {",
+            "+\t\tmap-cpu-active-low {"
+          ],
+          "hunks": [
+            {
+              "old_start": 146,
+              "new_start": 146
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt2712-evb.dts",
+          "changed_lines": [
+            "-\teth_default: eth_default {",
+            "+\teth_default: eth-default-pins {",
+            "-\teth_sleep: eth_sleep {",
+            "+\teth_sleep: eth-sleep-pins {",
+            "-\tusb0_id_pins_float: usb0_iddig {",
+            "+\tusb0_id_pins_float: usb0-iddig-pins {",
+            "-\tusb1_id_pins_float: usb1_iddig {",
+            "+\tusb1_id_pins_float: usb1-iddig-pins {"
+          ],
+          "hunks": [
+            {
+              "old_start": 129,
+              "new_start": 129
+            },
+            {
+              "old_start": 156,
+              "new_start": 156
+            },
+            {
+              "old_start": 182,
+              "new_start": 182
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/mediatek/mt2712e.dtsi",
+          "changed_lines": [
+            "-\tinfracfg: syscon@10001000 {",
+            "+\tinfracfg: clock-controller@10001000 {",
+            "+\t\t#reset-cells = <1>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 249,
+              "new_start": 249
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/firmware/qcom/qcom_qseecom_uefisecapp.c",
+          "changed_lines": [
+            "+ *",
+            "+ * Note: It looks like uefisecapp is quite picky about how the memory passed to",
+            "+ * it is structured and aligned. In particular the request/response setup used",
+            "+ * for QSEE_CMD_UEFI_GET_VARIABLE. While qcom_qseecom_app_send(), in theory,",
+            "+ * accepts separate buffers/addresses for the request and response parts, in",
+            "+ * practice, however, it seems to expect them to be both part of a larger",
+            "+ * contiguous block. We initially allocated separate buffers for the request",
+            "+ * and response but this caused the QSEE_CMD_UEFI_GET_VARIABLE command to",
+            "+ * either not write any response to the response buffer or outright crash the",
+            "+ * device. Therefore, we now allocate a single contiguous block of DMA memory",
+            "+ * for both and properly align the data using the macros below. In particular,",
+            "+ * request and response structs are aligned at 8 byte (via __reqdata_offs()),",
+            "+ * following the driver that this has been reverse-engineered from.",
+            "+#define __array_offs_aligned(type, count, align, offset)\t\t\t\\",
+            "+\t__field_impl(sizeof(type) * (count), align, offset)",
+            "+",
+            "+#define __reqdata_offs(size, offset)\t\t\t\t\t\t\\",
+            "+\t__array_offs_aligned(u8, size, 8, offset)",
+            "+",
+            "+\tdma_addr_t cmd_buf_dma;",
+            "+\tsize_t cmd_buf_size;",
+            "+\tvoid *cmd_buf;",
+            "+\tsize_t req_offs;",
+            "+\tsize_t rsp_offs;",
+            "-\treq_data = kzalloc(req_size, GFP_KERNEL);",
+            "-\tif (!req_data) {",
+            "+\tcmd_buf_size = qcuefi_buf_align_fields(",
+            "+\t\t__reqdata_offs(req_size, &req_offs)",
+            "+\t\t__reqdata_offs(rsp_size, &rsp_offs)",
+            "+\t);",
+            "+",
+            "+\tcmd_buf = qseecom_dma_alloc(qcuefi->client, cmd_buf_size, &cmd_buf_dma, GFP_KERNEL);",
+            "+\tif (!cmd_buf) {",
+            "-\trsp_data = kzalloc(rsp_size, GFP_KERNEL);",
+            "-\tif (!rsp_data) {",
+            "-\t\tefi_status = EFI_OUT_OF_RESOURCES;",
+            "-\t\tgoto out_free_req;",
+            "-\t}",
+            "+\treq_data = cmd_buf + req_offs;",
+            "+\trsp_data = cmd_buf + rsp_offs;",
+            "-\tstatus = qcom_qseecom_app_send(qcuefi->client, req_data, req_size, rsp_data, rsp_size);",
+            "+\tstatus = qcom_qseecom_app_send(qcuefi->client,",
+            "+\t\t\t\t       cmd_buf_dma + req_offs, req_size,",
+            "+\t\t\t\t       cmd_buf_dma + rsp_offs, rsp_size);",
+            "-\tkfree(rsp_data);",
+            "-out_free_req:",
+            "-\tkfree(req_data);",
+            "+\tqseecom_dma_free(qcuefi->client, cmd_buf_size, cmd_buf, cmd_buf_dma);",
+            "+\tdma_addr_t cmd_buf_dma;",
+            "+\tsize_t cmd_buf_size;",
+            "+\tvoid *cmd_buf;",
+            "+\tsize_t req_offs;",
+            "+\tsize_t rsp_offs;",
+            "-\treq_data = kzalloc(req_size, GFP_KERNEL);",
+            "-\tif (!req_data) {",
+            "+\tcmd_buf_size = qcuefi_buf_align_fields(",
+            "+\t\t__reqdata_offs(req_size, &req_offs)",
+            "+\t\t__reqdata_offs(sizeof(*rsp_data), &rsp_offs)",
+            "+\t);",
+            "+",
+            "+\tcmd_buf = qseecom_dma_alloc(qcuefi->client, cmd_buf_size, &cmd_buf_dma, GFP_KERNEL);",
+            "+\tif (!cmd_buf) {",
+            "-\trsp_data = kzalloc(sizeof(*rsp_data), GFP_KERNEL);",
+            "-\tif (!rsp_data) {",
+            "-\t\tefi_status = EFI_OUT_OF_RESOURCES;",
+            "-\t\tgoto out_free_req;",
+            "-\t}",
+            "+\treq_data = cmd_buf + req_offs;",
+            "+\trsp_data = cmd_buf + rsp_offs;",
+            "-\tstatus = qcom_qseecom_app_send(qcuefi->client, req_data, req_size, rsp_data,",
+            "-\t\t\t\t       sizeof(*rsp_data));",
+            "+\tstatus = qcom_qseecom_app_send(qcuefi->client,",
+            "+\t\t\t\t       cmd_buf_dma + req_offs, req_size,",
+            "+\t\t\t\t       cmd_buf_dma + rsp_offs, sizeof(*rsp_data));",
+            "-\tkfree(rsp_data);",
+            "-out_free_req:",
+            "-\tkfree(req_data);",
+            "+\tqseecom_dma_free(qcuefi->client, cmd_buf_size, cmd_buf, cmd_buf_dma);",
+            "+\tdma_addr_t cmd_buf_dma;",
+            "+\tsize_t cmd_buf_size;",
+            "+\tvoid *cmd_buf;",
+            "+\tsize_t req_offs;",
+            "+\tsize_t rsp_offs;",
+            "-\treq_data = kzalloc(req_size, GFP_KERNEL);",
+            "-\tif (!req_data) {",
+            "+\tcmd_buf_size = qcuefi_buf_align_fields(",
+            "+\t\t__reqdata_offs(req_size, &req_offs)",
+            "+\t\t__reqdata_offs(rsp_size, &rsp_offs)",
+            "+\t);",
+            "+",
+            "+\tcmd_buf = qseecom_dma_alloc(qcuefi->client, cmd_buf_size, &cmd_buf_dma, GFP_KERNEL);",
+            "+\tif (!cmd_buf) {",
+            "-\trsp_data = kzalloc(rsp_size, GFP_KERNEL);",
+            "-\tif (!rsp_data) {",
+            "-\t\tefi_status = EFI_OUT_OF_RESOURCES;",
+            "-\t\tgoto out_free_req;",
+            "-\t}",
+            "+\treq_data = cmd_buf + req_offs;",
+            "+\trsp_data = cmd_buf + rsp_offs;",
+            "-\tstatus = qcom_qseecom_app_send(qcuefi->client, req_data, req_size, rsp_data, rsp_size);"
+          ],
+          "hunks": [
+            {
+              "old_start": 221,
+              "new_start": 221
+            },
+            {
+              "old_start": 244,
+              "new_start": 257
+            },
+            {
+              "old_start": 277,
+              "new_start": 296
+            },
+            {
+              "old_start": 304,
+              "new_start": 328
+            },
+            {
+              "old_start": 332,
+              "new_start": 358
+            },
+            {
+              "old_start": 407,
+              "new_start": 435
+            },
+            {
+              "old_start": 422,
+              "new_start": 448
+            },
+            {
+              "old_start": 450,
+              "new_start": 481
+            },
+            {
+              "old_start": 483,
+              "new_start": 516
+            },
+            {
+              "old_start": 507,
+              "new_start": 541
+            },
+            {
+              "old_start": 521,
+              "new_start": 553
+            },
+            {
+              "old_start": 545,
+              "new_start": 582
+            },
+            {
+              "old_start": 572,
+              "new_start": 611
+            },
+            {
+              "old_start": 645,
+              "new_start": 686
+            },
+            {
+              "old_start": 659,
+              "new_start": 698
+            },
+            {
+              "old_start": 711,
+              "new_start": 758
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/firmware/qcom/qcom_scm.c",
+          "changed_lines": [
+            "- * @req:      Request buffer sent to the app (must be DMA-mappable).",
+            "+ * @req:      DMA address of the request buffer sent to the app.",
+            "- * @rsp:      Response buffer, written to by the app (must be DMA-mappable).",
+            "+ * @rsp:      DMA address of the response buffer, written to by the app.",
+            "-int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size, void *rsp,",
+            "-\t\t\t      size_t rsp_size)",
+            "+int qcom_scm_qseecom_app_send(u32 app_id, dma_addr_t req, size_t req_size,",
+            "+\t\t\t      dma_addr_t rsp, size_t rsp_size)",
+            "-\tdma_addr_t req_phys;",
+            "-\tdma_addr_t rsp_phys;",
+            "-\t/* Map request buffer */",
+            "-\treq_phys = dma_map_single(__scm->dev, req, req_size, DMA_TO_DEVICE);",
+            "-\tstatus = dma_mapping_error(__scm->dev, req_phys);",
+            "-\tif (status) {",
+            "-\t\tdev_err(__scm->dev, \"qseecom: failed to map request buffer\\n\");",
+            "-\t\treturn status;",
+            "-\t}",
+            "-",
+            "-\t/* Map response buffer */",
+            "-\trsp_phys = dma_map_single(__scm->dev, rsp, rsp_size, DMA_FROM_DEVICE);",
+            "-\tstatus = dma_mapping_error(__scm->dev, rsp_phys);",
+            "-\tif (status) {",
+            "-\t\tdma_unmap_single(__scm->dev, req_phys, req_size, DMA_TO_DEVICE);",
+            "-\t\tdev_err(__scm->dev, \"qseecom: failed to map response buffer\\n\");",
+            "-\t\treturn status;",
+            "-\t}",
+            "-",
+            "-\t/* Set up SCM call data */",
+            "-\tdesc.args[1] = req_phys;",
+            "+\tdesc.args[1] = req;",
+            "-\tdesc.args[3] = rsp_phys;",
+            "+\tdesc.args[3] = rsp;",
+            "-\t/* Perform call */",
+            "-\t/* Unmap buffers */",
+            "-\tdma_unmap_single(__scm->dev, rsp_phys, rsp_size, DMA_FROM_DEVICE);",
+            "-\tdma_unmap_single(__scm->dev, req_phys, req_size, DMA_TO_DEVICE);",
+            "-"
+          ],
+          "hunks": [
+            {
+              "old_start": 1576,
+              "new_start": 1576
+            },
+            {
+              "old_start": 1589,
+              "new_start": 1589
+            },
+            {
+              "old_start": 1623,
+              "new_start": 1603
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "include/linux/firmware/qcom/qcom_qseecom.h",
+          "changed_lines": [
+            "+#include <linux/dma-mapping.h>",
+            "+/**",
+            "+ * qseecom_scm_dev() - Get the SCM device associated with the QSEECOM client.",
+            "+ * @client: The QSEECOM client device.",
+            "+ *",
+            "+ * Returns the SCM device under which the provided QSEECOM client device",
+            "+ * operates. This function is intended to be used for DMA allocations.",
+            "+ */",
+            "+static inline struct device *qseecom_scm_dev(struct qseecom_client *client)",
+            "+{",
+            "+\treturn client->aux_dev.dev.parent->parent;",
+            "+}",
+            "+",
+            "+/**",
+            "+ * qseecom_dma_alloc() - Allocate DMA memory for a QSEECOM client.",
+            "+ * @client:     The QSEECOM client to allocate the memory for.",
+            "+ * @size:       The number of bytes to allocate.",
+            "+ * @dma_handle: Pointer to where the DMA address should be stored.",
+            "+ * @gfp:        Allocation flags.",
+            "+ *",
+            "+ * Wrapper function for dma_alloc_coherent(), allocating DMA memory usable for",
+            "+ * TZ/QSEECOM communication. Refer to dma_alloc_coherent() for details.",
+            "+ */",
+            "+static inline void *qseecom_dma_alloc(struct qseecom_client *client, size_t size,",
+            "+\t\t\t\t      dma_addr_t *dma_handle, gfp_t gfp)",
+            "+{",
+            "+\treturn dma_alloc_coherent(qseecom_scm_dev(client), size, dma_handle, gfp);",
+            "+}",
+            "+",
+            "+/**",
+            "+ * dma_free_coherent() - Free QSEECOM DMA memory.",
+            "+ * @client:     The QSEECOM client for which the memory has been allocated.",
+            "+ * @size:       The number of bytes allocated.",
+            "+ * @cpu_addr:   Virtual memory address to free.",
+            "+ * @dma_handle: DMA memory address to free.",
+            "+ *",
+            "+ * Wrapper function for dma_free_coherent(), freeing memory previously",
+            "+ * allocated with qseecom_dma_alloc(). Refer to dma_free_coherent() for",
+            "+ * details.",
+            "+ */",
+            "+static inline void qseecom_dma_free(struct qseecom_client *client, size_t size,",
+            "+\t\t\t\t    void *cpu_addr, dma_addr_t dma_handle)",
+            "+{",
+            "+\treturn dma_free_coherent(qseecom_scm_dev(client), size, cpu_addr, dma_handle);",
+            "+}",
+            "+",
+            "- * @req:      Request buffer sent to the app (must be DMA-mappable).",
+            "+ * @req:      DMA address of the request buffer sent to the app.",
+            "- * @rsp:      Response buffer, written to by the app (must be DMA-mappable).",
+            "+ * @rsp:      DMA address of the response buffer, written to by the app.",
+            "-static inline int qcom_qseecom_app_send(struct qseecom_client *client, void *req, size_t req_size,",
+            "-\t\t\t\t\tvoid *rsp, size_t rsp_size)",
+            "+static inline int qcom_qseecom_app_send(struct qseecom_client *client,",
+            "+\t\t\t\t\tdma_addr_t req, size_t req_size,",
+            "+\t\t\t\t\tdma_addr_t rsp, size_t rsp_size)"
+          ],
+          "hunks": [
+            {
+              "old_start": 10,
+              "new_start": 10
+            },
+            {
+              "old_start": 24,
+              "new_start": 25
+            },
+            {
+              "old_start": 43,
+              "new_start": 89
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "include/linux/firmware/qcom/qcom_scm.h",
+          "changed_lines": [
+            "-int qcom_scm_qseecom_app_send(u32 app_id, void *req, size_t req_size, void *rsp,",
+            "-\t\t\t      size_t rsp_size);",
+            "+int qcom_scm_qseecom_app_send(u32 app_id, dma_addr_t req, size_t req_size,",
+            "+\t\t\t      dma_addr_t rsp, size_t rsp_size);",
+            "-static inline int qcom_scm_qseecom_app_send(u32 app_id, void *req,",
+            "-\t\t\t\t\t    size_t req_size, void *rsp,",
+            "-\t\t\t\t\t    size_t rsp_size)",
+            "+static inline int qcom_scm_qseecom_app_send(u32 app_id,",
+            "+\t\t\t\t\t    dma_addr_t req, size_t req_size,",
+            "+\t\t\t\t\t    dma_addr_t rsp, size_t rsp_size)"
+          ],
+          "hunks": [
+            {
+              "old_start": 118,
+              "new_start": 118
+            },
+            {
+              "old_start": 128,
+              "new_start": 128
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3588-quartzpro64.dts",
+          "changed_lines": [
+            "+\t\tsystem-power-controller;"
+          ],
+          "hunks": [
+            {
+              "old_start": 456,
+              "new_start": 456
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3588-orangepi-5-plus.dts",
+          "changed_lines": [
+            "+\t\tsystem-power-controller;",
+            "-\t\t\tpins = \"gpio_pwrctrl2\";",
+            "+\t\t\tpins = \"gpio_pwrctrl1\";"
+          ],
+          "hunks": [
+            {
+              "old_start": 485,
+              "new_start": 485
+            },
+            {
+              "old_start": 506,
+              "new_start": 507
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3399-gru-scarlet.dtsi",
+          "changed_lines": [
+            "-\tpcie-reset-suspend = <1>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 689,
+              "new_start": 689
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3566-lubancat-1.dts",
+          "changed_lines": [
+            "-\tdisable-gpios = <&gpio0 RK_PA6 GPIO_ACTIVE_HIGH>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 447,
+              "new_start": 447
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3568-lubancat-2.dts",
+          "changed_lines": [
+            "-\tdisable-gpios = <&gpio3 RK_PC2 GPIO_ACTIVE_HIGH>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 523,
+              "new_start": 523
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "Documentation/devicetree/bindings/soc/rockchip/grf.yaml",
+          "changed_lines": [
+            "+          type: object"
+          ],
+          "hunks": [
+            {
+              "old_start": 171,
+              "new_start": 171
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3568-bpi-r2-pro.dts",
+          "changed_lines": [
+            "+\t\t\t\tregulator-always-on;",
+            "+\t\t\t\tregulator-boot-on;"
+          ],
+          "hunks": [
+            {
+              "old_start": 416,
+              "new_start": 416
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/qcom/sc7280.dtsi",
+          "changed_lines": [
+            "-\t\t\tinterrupts-extended = <&pdc 6 IRQ_TYPE_LEVEL_HIGH>,",
+            "+\t\t\tinterrupts-extended = <&pdc 6 IRQ_TYPE_EDGE_RISING>,",
+            "-\t\t\tinterrupts-extended = <&intc GIC_SPI 578 IRQ_TYPE_LEVEL_HIGH>,",
+            "+\t\t\tinterrupts-extended = <&intc GIC_SPI 578 IRQ_TYPE_EDGE_RISING>,"
+          ],
+          "hunks": [
+            {
+              "old_start": 3707,
+              "new_start": 3707
+            },
+            {
+              "old_start": 3944,
+              "new_start": 3944
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/qcom/sc8280xp.dtsi",
+          "changed_lines": [
+            "-\t\t\tinterrupts-extended = <&intc GIC_SPI 162 IRQ_TYPE_LEVEL_HIGH>,",
+            "+\t\t\tinterrupts-extended = <&intc GIC_SPI 162 IRQ_TYPE_EDGE_RISING>,",
+            "-\t\t\tinterrupts-extended = <&intc GIC_SPI 578 IRQ_TYPE_LEVEL_HIGH>,",
+            "+\t\t\tinterrupts-extended = <&intc GIC_SPI 578 IRQ_TYPE_EDGE_RISING>,",
+            "-\t\t\tinterrupts-extended = <&intc GIC_SPI 887 IRQ_TYPE_LEVEL_HIGH>,",
+            "+\t\t\tinterrupts-extended = <&intc GIC_SPI 887 IRQ_TYPE_EDGE_RISING>,"
+          ],
+          "hunks": [
+            {
+              "old_start": 2641,
+              "new_start": 2641
+            },
+            {
+              "old_start": 4977,
+              "new_start": 4977
+            },
+            {
+              "old_start": 5108,
+              "new_start": 5108
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/qcom/sm6350.dtsi",
+          "changed_lines": [
+            "-\t\t\tinterrupts-extended = <&pdc 6 IRQ_TYPE_LEVEL_HIGH>,",
+            "+\t\t\tinterrupts-extended = <&pdc 6 IRQ_TYPE_EDGE_RISING>,",
+            "-\t\t\tinterrupts-extended = <&intc GIC_SPI 578 IRQ_TYPE_LEVEL_HIGH>,",
+            "+\t\t\tinterrupts-extended = <&intc GIC_SPI 578 IRQ_TYPE_EDGE_RISING>,"
+          ],
+          "hunks": [
+            {
+              "old_start": 1252,
+              "new_start": 1252
+            },
+            {
+              "old_start": 1511,
+              "new_start": 1511
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/qcom/sm6375.dtsi",
+          "changed_lines": [
+            "-\t\t\tinterrupts-extended = <&intc GIC_SPI 282 IRQ_TYPE_LEVEL_HIGH>,",
+            "+\t\t\tinterrupts-extended = <&intc GIC_SPI 282 IRQ_TYPE_EDGE_RISING>,"
+          ],
+          "hunks": [
+            {
+              "old_start": 1561,
+              "new_start": 1561
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/qcom/sm8250.dtsi",
+          "changed_lines": [
+            "-\t\t\tinterrupts-extended = <&pdc 9 IRQ_TYPE_LEVEL_HIGH>,",
+            "+\t\t\tinterrupts-extended = <&pdc 9 IRQ_TYPE_EDGE_RISING>,",
+            "-\t\t\tinterrupts-extended = <&intc GIC_SPI 578 IRQ_TYPE_LEVEL_HIGH>,",
+            "+\t\t\tinterrupts-extended = <&intc GIC_SPI 578 IRQ_TYPE_EDGE_RISING>,",
+            "-\t\t\tinterrupts-extended = <&pdc 6 IRQ_TYPE_LEVEL_HIGH>,",
+            "+\t\t\tinterrupts-extended = <&pdc 6 IRQ_TYPE_EDGE_RISING>,"
+          ],
+          "hunks": [
+            {
+              "old_start": 3062,
+              "new_start": 3062
+            },
+            {
+              "old_start": 3766,
+              "new_start": 3766
+            },
+            {
+              "old_start": 5928,
+              "new_start": 5928
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/qcom/x1e80100.dtsi",
+          "changed_lines": [
+            "-\t\t\t\tcompatible = \"arm,idle-state\";",
+            "+\t\t\t\tcompatible = \"domain-idle-state\";",
+            "-\t\t\t\tcompatible = \"arm,idle-state\";",
+            "+\t\t\t\tcompatible = \"domain-idle-state\";"
+          ],
+          "hunks": [
+            {
+              "old_start": 284,
+              "new_start": 284
+            },
+            {
+              "old_start": 293,
+              "new_start": 293
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/qcom/sc8280xp.dtsi",
+          "changed_lines": [
+            "+\t\t\trequired-opps = <&rpmhpd_opp_nom>;",
+            "+\t\t\trequired-opps = <&rpmhpd_opp_nom>;",
+            "+\t\t\trequired-opps = <&rpmhpd_opp_nom>;",
+            "+\t\t\trequired-opps = <&rpmhpd_opp_nom>;",
+            "+\t\t\trequired-opps = <&rpmhpd_opp_nom>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 1774,
+              "new_start": 1774
+            },
+            {
+              "old_start": 1872,
+              "new_start": 1873
+            },
+            {
+              "old_start": 1970,
+              "new_start": 1972
+            },
+            {
+              "old_start": 2071,
+              "new_start": 2074
+            },
+            {
+              "old_start": 2169,
+              "new_start": 2173
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/qcom/sm8450.dtsi",
+          "changed_lines": [
+            "-\t\t\t/*",
+            "-\t\t\t * MSIs for BDF (1:0.0) only works with Device ID 0x5980.",
+            "-\t\t\t * Hence, the IDs are swapped.",
+            "-\t\t\t */",
+            "-\t\t\tmsi-map = <0x0 &gic_its 0x5981 0x1>,",
+            "-\t\t\t\t  <0x100 &gic_its 0x5980 0x1>;",
+            "+\t\t\tmsi-map = <0x0 &gic_its 0x5980 0x1>,",
+            "+\t\t\t\t  <0x100 &gic_its 0x5981 0x1>;",
+            "-\t\t\t/*",
+            "-\t\t\t * MSIs for BDF (1:0.0) only works with Device ID 0x5a00.",
+            "-\t\t\t * Hence, the IDs are swapped.",
+            "-\t\t\t */",
+            "-\t\t\tmsi-map = <0x0 &gic_its 0x5a01 0x1>,",
+            "-\t\t\t\t  <0x100 &gic_its 0x5a00 0x1>;",
+            "+\t\t\tmsi-map = <0x0 &gic_its 0x5a00 0x1>,",
+            "+\t\t\t\t  <0x100 &gic_its 0x5a01 0x1>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 1777,
+              "new_start": 1777
+            },
+            {
+              "old_start": 1900,
+              "new_start": 1896
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/qcom/sm8550.dtsi",
+          "changed_lines": [
+            "-\t\t\t/* Entries are reversed due to the unusual ITS DeviceID encoding */",
+            "-\t\t\tmsi-map = <0x0 &gic_its 0x1401 0x1>,",
+            "-\t\t\t\t  <0x100 &gic_its 0x1400 0x1>;",
+            "+\t\t\tmsi-map = <0x0 &gic_its 0x1400 0x1>,",
+            "+\t\t\t\t  <0x100 &gic_its 0x1401 0x1>;",
+            "-\t\t\t/* Entries are reversed due to the unusual ITS DeviceID encoding */",
+            "-\t\t\tmsi-map = <0x0 &gic_its 0x1481 0x1>,",
+            "-\t\t\t\t  <0x100 &gic_its 0x1480 0x1>;",
+            "+\t\t\tmsi-map = <0x0 &gic_its 0x1480 0x1>,",
+            "+\t\t\t\t  <0x100 &gic_its 0x1481 0x1>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 1755,
+              "new_start": 1755
+            },
+            {
+              "old_start": 1867,
+              "new_start": 1866
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/qcom/sm8650.dtsi",
+          "changed_lines": [
+            "-\t\t\t/* Entries are reversed due to the unusual ITS DeviceID encoding */",
+            "-\t\t\tmsi-map = <0x0 &gic_its 0x1401 0x1>,",
+            "-\t\t\t\t  <0x100 &gic_its 0x1400 0x1>;",
+            "+\t\t\tmsi-map = <0x0 &gic_its 0x1400 0x1>,",
+            "+\t\t\t\t  <0x100 &gic_its 0x1401 0x1>;",
+            "-\t\t\t/* Entries are reversed due to the unusual ITS DeviceID encoding */",
+            "-\t\t\tmsi-map = <0x0 &gic_its 0x1481 0x1>,",
+            "-\t\t\t\t  <0x100 &gic_its 0x1480 0x1>;",
+            "+\t\t\tmsi-map = <0x0 &gic_its 0x1480 0x1>,",
+            "+\t\t\t\t  <0x100 &gic_its 0x1481 0x1>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 2274,
+              "new_start": 2274
+            },
+            {
+              "old_start": 2402,
+              "new_start": 2401
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/qcom/sc8180x.dtsi",
+          "changed_lines": [
+            "-\t\t\t\t\t      <&pdc 7 IRQ_TYPE_LEVEL_HIGH>,",
+            "+\t\t\t\t\t      <&pdc 40 IRQ_TYPE_LEVEL_HIGH>,"
+          ],
+          "hunks": [
+            {
+              "old_start": 2701,
+              "new_start": 2701
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/rockchip/rk3399-kobol-helios64.dts",
+          "changed_lines": [
+            "-\t\t\t\t\tcompatible = \"usbbda,8156.config1.0\";",
+            "+\t\t\t\t\tcompatible = \"usbifbda,8156.config1.0\";"
+          ],
+          "hunks": [
+            {
+              "old_start": 611,
+              "new_start": 611
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm/boot/dts/microchip/at91-sama7g5ek.dts",
+          "changed_lines": [
+            "-\t\t\t\t\t\tregulator-suspend-voltage = <1150000>;",
+            "+\t\t\t\t\t\tregulator-suspend-microvolt = <1150000>;",
+            "-\t\t\t\t\t\tregulator-suspend-voltage = <1050000>;",
+            "+\t\t\t\t\t\tregulator-suspend-microvolt = <1050000>;",
+            "-\t\t\t\t\t\tregulator-suspend-voltage = <1800000>;",
+            "+\t\t\t\t\t\tregulator-suspend-microvolt = <1800000>;",
+            "-\t\t\t\t\t\tregulator-suspend-voltage = <1800000>;",
+            "+\t\t\t\t\t\tregulator-suspend-microvolt = <1800000>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 293,
+              "new_start": 293
+            },
+            {
+              "old_start": 314,
+              "new_start": 314
+            },
+            {
+              "old_start": 331,
+              "new_start": 331
+            },
+            {
+              "old_start": 346,
+              "new_start": 346
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm/boot/dts/microchip/at91-sama7g54_curiosity.dts",
+          "changed_lines": [
+            "-\t\t\t\t\t\tregulator-suspend-voltage = <1150000>;",
+            "+\t\t\t\t\t\tregulator-suspend-microvolt = <1150000>;",
+            "-\t\t\t\t\t\tregulator-suspend-voltage = <1050000>;",
+            "+\t\t\t\t\t\tregulator-suspend-microvolt = <1050000>;",
+            "-\t\t\t\t\t\tregulator-suspend-voltage = <1800000>;",
+            "+\t\t\t\t\t\tregulator-suspend-microvolt = <1800000>;",
+            "-\t\t\t\t\t\tregulator-suspend-voltage = <3300000>;",
+            "+\t\t\t\t\t\tregulator-suspend-microvolt = <3300000>;"
+          ],
+          "hunks": [
+            {
+              "old_start": 242,
+              "new_start": 242
+            },
+            {
+              "old_start": 263,
+              "new_start": 263
+            },
+            {
+              "old_start": 280,
+              "new_start": 280
+            },
+            {
+              "old_start": 296,
+              "new_start": 296
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm64/boot/dts/freescale/imx8mp.dtsi",
+          "changed_lines": [
+            "-\t\t\t\tassigned-clocks = <&clk IMX8MP_CLK_MEDIA_CAM1_PIX>,",
+            "+\t\t\t\tassigned-clocks = <&clk IMX8MP_CLK_MEDIA_CAM2_PIX>,"
+          ],
+          "hunks": [
+            {
+              "old_start": 1672,
+              "new_start": 1672
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/soc/mediatek/mtk-svs.c",
+          "changed_lines": [
+            "+\tchar tz_name_buf[20];",
+            "-\t\t\tsvsb->tzd = thermal_zone_get_zone_by_name(bdata->tzone_name);",
+            "+\t\t\tsnprintf(tz_name_buf, ARRAY_SIZE(tz_name_buf),",
+            "+\t\t\t\t \"%s-thermal\", bdata->tzone_name);",
+            "+\t\t\tsvsb->tzd = thermal_zone_get_zone_by_name(tz_name_buf);",
+            "-\t\t\t\t\tbdata->tzone_name);",
+            "+\t\t\t\t\ttz_name_buf);"
+          ],
+          "hunks": [
+            {
+              "old_start": 1768,
+              "new_start": 1768
+            },
+            {
+              "old_start": 1819,
+              "new_start": 1820
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/soc/mediatek/Kconfig",
+          "changed_lines": [
+            "+\tselect SOC_BUS"
+          ],
+          "hunks": [
+            {
+              "old_start": 72,
+              "new_start": 72
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/arm/boot/dts/nxp/imx/imx6ull-tarragon-common.dtsi",
+          "changed_lines": [
+            "+\tover-current-active-low;"
+          ],
+          "hunks": [
+            {
+              "old_start": 805,
+              "new_start": 805
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH 01/50] arm64: dts: rockchip: set PHY address of MT7531 switch\n to 0x1f\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n\nThe MT7531 switch listens on PHY address 0x1f on an MDIO bus. I've got two\nfindings that support this. There's no bootstrapping option to change the\nPHY address of the switch. The Linux driver hardcodes 0x1f as the PHY\naddress of the switch. So the reg property on the device tree is currently\nignored by the Linux driver.\n\nTherefore, describe the correct PHY address on Banana Pi BPI-R2 Pro that\nhas this switch.\n\nSigned-off-by: Arınç ÜNAL <arinc.unal@arinc9.com>\nFixes: c1804463e5c6 (\"arm64: dts: rockchip: Add mt7531 dsa node to BPI-R2-Pro board\")\nLink: https://lore.kernel.org/r/20240314-for-rockchip-mt7531-phy-address-v1-1-743b5873358f@arinc9.com\nSigned-off-by: Heiko Stuebner <heiko@sntech.de>\n---\n arch/arm64/boot/dts/rockchip/rk3568-bpi-r2-pro.dts | 4 ++--\n 1 file changed, 2 insertions(+), 2 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=5eb4573ea63d0c83bf58fb7c243fc2c2b6966c02"
+    }
+  ]
+}

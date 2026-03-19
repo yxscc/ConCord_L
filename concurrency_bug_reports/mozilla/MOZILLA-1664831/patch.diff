@@ -1,0 +1,554 @@
+# --- Patch attachment: diff (id=9188486) ---
+# HG changeset patch
+# User Matt Woodrow <mwoodrow@mozilla.com>
+# Date 1605667334 -46800
+#      Wed Nov 18 15:42:14 2020 +1300
+# Node ID 909c2881221e88072d8c6eca07b94993e1b52b43
+# Parent  9a494ea141cdddd0a158031843d9694dfb6db170
+esr-patch
+
+diff --git a/dom/media/ipc/GpuDecoderModule.cpp b/dom/media/ipc/GpuDecoderModule.cpp
+--- a/dom/media/ipc/GpuDecoderModule.cpp
++++ b/dom/media/ipc/GpuDecoderModule.cpp
+@@ -54,17 +54,17 @@ already_AddRefed<MediaDataDecoder> GpuDe
+   MediaResult result(NS_OK);
+   RemoteDecoderManagerChild::GetManagerThread()->Dispatch(
+       NS_NewRunnableFunction(
+           "dom::GpuDecoderModule::CreateVideoDecoder",
+           [&, child]() {
+             AutoCompleteTask complete(&task);
+             result = child->InitIPDL(
+                 aParams.VideoConfig(), aParams.mRate.mValue, aParams.mOptions,
+-                aParams.mKnowsCompositor->GetTextureFactoryIdentifier());
++                Some(aParams.mKnowsCompositor->GetTextureFactoryIdentifier()));
+           }),
+       NS_DISPATCH_NORMAL);
+   task.Wait();
+ 
+   if (NS_FAILED(result)) {
+     if (aParams.mError) {
+       *aParams.mError = result;
+     }
+diff --git a/dom/media/ipc/RemoteDecoderModule.cpp b/dom/media/ipc/RemoteDecoderModule.cpp
+--- a/dom/media/ipc/RemoteDecoderModule.cpp
++++ b/dom/media/ipc/RemoteDecoderModule.cpp
+@@ -172,18 +172,18 @@ already_AddRefed<MediaDataDecoder> Remot
+   // RemoteDecoderChild's destructor.  Passing the RefPtr by reference
+   // allows us to release the RemoteVideoDecoderChild on the manager
+   // thread during this single dispatch.
+   RefPtr<Runnable> task =
+       NS_NewRunnableFunction("RemoteDecoderModule::CreateVideoDecoder", [&]() {
+         result = child->InitIPDL(
+             aParams.VideoConfig(), aParams.mRate.mValue, aParams.mOptions,
+             aParams.mKnowsCompositor
+-                ? &aParams.mKnowsCompositor->GetTextureFactoryIdentifier()
+-                : nullptr);
++                ? Some(aParams.mKnowsCompositor->GetTextureFactoryIdentifier())
++                : Nothing());
+         if (NS_FAILED(result)) {
+           // Release RemoteVideoDecoderChild here, while we're on
+           // manager thread.  Don't just let the RefPtr go out of scope.
+           child = nullptr;
+         }
+       });
+   SyncRunnable::DispatchToThread(mManagerThread, task);
+ 
+diff --git a/dom/media/ipc/RemoteVideoDecoder.cpp b/dom/media/ipc/RemoteVideoDecoder.cpp
+--- a/dom/media/ipc/RemoteVideoDecoder.cpp
++++ b/dom/media/ipc/RemoteVideoDecoder.cpp
+@@ -173,17 +173,17 @@ MediaResult RemoteVideoDecoderChild::Pro
+     mDecodedData.AppendElement(std::move(video));
+   }
+   return NS_OK;
+ }
+ 
+ MediaResult RemoteVideoDecoderChild::InitIPDL(
+     const VideoInfo& aVideoInfo, float aFramerate,
+     const CreateDecoderParams::OptionSet& aOptions,
+-    const layers::TextureFactoryIdentifier* aIdentifier) {
++    Maybe<layers::TextureFactoryIdentifier> aIdentifier) {
+   RefPtr<RemoteDecoderManagerChild> manager =
+       RemoteDecoderManagerChild::GetRDDProcessSingleton();
+ 
+   // The manager isn't available because RemoteDecoderManagerChild has been
+   // initialized with null end points and we don't want to decode video on RDD
+   // process anymore. Return false here so that we can fallback to other PDMs.
+   if (!manager) {
+     return MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR,
+@@ -194,31 +194,30 @@ MediaResult RemoteVideoDecoderChild::Ini
+     return MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR,
+                        RESULT_DETAIL("RemoteDecoderManager unable to send."));
+   }
+ 
+   mIPDLSelfRef = this;
+   bool success = false;
+   nsCString errorDescription;
+   VideoDecoderInfoIPDL decoderInfo(aVideoInfo, aFramerate);
+-  Unused << manager->SendPRemoteDecoderConstructor(this, decoderInfo, aOptions,
+-                                                   ToMaybe(aIdentifier),
+-                                                   &success, &errorDescription);
++  Unused << manager->SendPRemoteDecoderConstructor(
++      this, decoderInfo, aOptions, aIdentifier, &success, &errorDescription);
+ 
+   return success ? MediaResult(NS_OK)
+                  : MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR, errorDescription);
+ }
+ 
+ GpuRemoteVideoDecoderChild::GpuRemoteVideoDecoderChild()
+     : RemoteVideoDecoderChild(true) {}
+ 
+ MediaResult GpuRemoteVideoDecoderChild::InitIPDL(
+     const VideoInfo& aVideoInfo, float aFramerate,
+     const CreateDecoderParams::OptionSet& aOptions,
+-    const layers::TextureFactoryIdentifier& aIdentifier) {
++    Maybe<layers::TextureFactoryIdentifier> aIdentifier) {
+   RefPtr<RemoteDecoderManagerChild> manager =
+       RemoteDecoderManagerChild::GetGPUProcessSingleton();
+ 
+   // The manager isn't available because RemoteDecoderManagerChild has been
+   // initialized with null end points and we don't want to decode video on GPU
+   // process anymore. Return false here so that we can fallback to other PDMs.
+   if (!manager) {
+     return MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR,
+@@ -234,19 +233,18 @@ MediaResult GpuRemoteVideoDecoderChild::
+   if (!manager->CanSend()) {
+     return NS_OK;
+   }
+ 
+   mIPDLSelfRef = this;
+   bool success = false;
+   nsCString errorDescription;
+   VideoDecoderInfoIPDL decoderInfo(aVideoInfo, aFramerate);
+-  Unused << manager->SendPRemoteDecoderConstructor(this, decoderInfo, aOptions,
+-                                                   Some(aIdentifier), &success,
+-                                                   &errorDescription);
++  Unused << manager->SendPRemoteDecoderConstructor(
++      this, decoderInfo, aOptions, aIdentifier, &success, &errorDescription);
+ 
+   return success ? MediaResult(NS_OK)
+                  : MediaResult(NS_ERROR_DOM_MEDIA_FATAL_ERR, errorDescription);
+ }
+ 
+ RemoteVideoDecoderParent::RemoteVideoDecoderParent(
+     RemoteDecoderManagerParent* aParent, const VideoInfo& aVideoInfo,
+     float aFramerate, const CreateDecoderParams::OptionSet& aOptions,
+diff --git a/dom/media/ipc/RemoteVideoDecoder.h b/dom/media/ipc/RemoteVideoDecoder.h
+--- a/dom/media/ipc/RemoteVideoDecoder.h
++++ b/dom/media/ipc/RemoteVideoDecoder.h
+@@ -21,17 +21,17 @@ using mozilla::ipc::IPCResult;
+ 
+ class RemoteVideoDecoderChild : public RemoteDecoderChild {
+  public:
+   explicit RemoteVideoDecoderChild(bool aRecreatedOnCrash = false);
+ 
+   MOZ_IS_CLASS_INIT
+   MediaResult InitIPDL(const VideoInfo& aVideoInfo, float aFramerate,
+                        const CreateDecoderParams::OptionSet& aOptions,
+-                       const layers::TextureFactoryIdentifier* aIdentifier);
++                       Maybe<layers::TextureFactoryIdentifier> aIdentifier);
+ 
+   MediaResult ProcessOutput(const DecodedOutputIPDL& aDecodedData) override;
+ 
+  private:
+   RefPtr<mozilla::layers::Image> DeserializeImage(
+       const SurfaceDescriptorBuffer& sdBuffer, const IntSize& aPicSize);
+ 
+   RefPtr<mozilla::layers::BufferRecycleBin> mBufferRecycleBin;
+@@ -39,17 +39,17 @@ class RemoteVideoDecoderChild : public R
+ 
+ class GpuRemoteVideoDecoderChild final : public RemoteVideoDecoderChild {
+  public:
+   GpuRemoteVideoDecoderChild();
+ 
+   MOZ_IS_CLASS_INIT
+   MediaResult InitIPDL(const VideoInfo& aVideoInfo, float aFramerate,
+                        const CreateDecoderParams::OptionSet& aOptions,
+-                       const layers::TextureFactoryIdentifier& aIdentifier);
++                       Maybe<layers::TextureFactoryIdentifier> aIdentifier);
+ };
+ 
+ class RemoteVideoDecoderParent final : public RemoteDecoderParent {
+  public:
+   RemoteVideoDecoderParent(
+       RemoteDecoderManagerParent* aParent, const VideoInfo& aVideoInfo,
+       float aFramerate, const CreateDecoderParams::OptionSet& aOptions,
+       const Maybe<layers::TextureFactoryIdentifier>& aIdentifier,
+diff --git a/gfx/layers/RotatedBuffer.cpp b/gfx/layers/RotatedBuffer.cpp
+--- a/gfx/layers/RotatedBuffer.cpp
++++ b/gfx/layers/RotatedBuffer.cpp
+@@ -434,17 +434,17 @@ void RemoteRotatedBuffer::Unlock() {
+   if (mClient->IsLocked()) {
+     mClient->Unlock();
+   }
+   if (mClientOnWhite && mClientOnWhite->IsLocked()) {
+     mClientOnWhite->Unlock();
+   }
+ }
+ 
+-void RemoteRotatedBuffer::SyncWithObject(SyncObjectClient* aSyncObject) {
++void RemoteRotatedBuffer::SyncWithObject(RefPtr<SyncObjectClient> aSyncObject) {
+   mClient->SyncWithObject(aSyncObject);
+   if (mClientOnWhite) {
+     mClientOnWhite->SyncWithObject(aSyncObject);
+   }
+ }
+ 
+ void RemoteRotatedBuffer::Clear() {
+   MOZ_ASSERT(!mTarget && !mTargetOnWhite);
+diff --git a/gfx/layers/RotatedBuffer.h b/gfx/layers/RotatedBuffer.h
+--- a/gfx/layers/RotatedBuffer.h
++++ b/gfx/layers/RotatedBuffer.h
+@@ -311,17 +311,17 @@ class RemoteRotatedBuffer : public Rotat
+ 
+   virtual gfx::DrawTarget* GetBufferTarget() const override;
+ 
+   virtual TextureClient* GetClient() const override { return mClient; }
+   virtual TextureClient* GetClientOnWhite() const override {
+     return mClientOnWhite;
+   }
+ 
+-  void SyncWithObject(SyncObjectClient* aSyncObject);
++  void SyncWithObject(RefPtr<SyncObjectClient> aSyncObject);
+   void Clear();
+ 
+  private:
+   RemoteRotatedBuffer(TextureClient* aClient, TextureClient* aClientOnWhite,
+                       gfx::DrawTarget* aTarget, gfx::DrawTarget* aTargetOnWhite,
+                       gfx::DrawTarget* aTargetDual,
+                       const gfx::IntRect& aBufferRect,
+                       const gfx::IntPoint& aBufferRotation)
+diff --git a/gfx/layers/client/TextureClient.h b/gfx/layers/client/TextureClient.h
+--- a/gfx/layers/client/TextureClient.h
++++ b/gfx/layers/client/TextureClient.h
+@@ -20,17 +20,18 @@
+ #include "mozilla/gfx/Point.h"  // for IntSize
+ #include "mozilla/gfx/Types.h"  // for SurfaceFormat
+ #include "mozilla/ipc/Shmem.h"  // for Shmem
+ #include "mozilla/layers/AtomicRefCountedWithFinalize.h"
+ #include "mozilla/layers/CompositorTypes.h"  // for TextureFlags, etc
+ #include "mozilla/layers/ISurfaceAllocator.h"
+ #include "mozilla/layers/LayersTypes.h"
+ #include "mozilla/layers/LayersSurfaces.h"  // for SurfaceDescriptor
+-#include "mozilla/mozalloc.h"               // for operator delete
++#include "mozilla/layers/SyncObject.h"
++#include "mozilla/mozalloc.h"  // for operator delete
+ #include "mozilla/gfx/CriticalSection.h"
+ #include "mozilla/webrender/WebRenderTypes.h"
+ #include "nsCOMPtr.h"         // for already_AddRefed
+ #include "nsISupportsImpl.h"  // for TextureImage::AddRef, etc
+ #include "GfxTexturesReporter.h"
+ #include "pratom.h"
+ #include "nsThreadUtils.h"
+ 
+@@ -63,17 +64,16 @@ struct RawTextureBuffer;
+ class RawYCbCrTextureBuffer;
+ class TextureClient;
+ class ITextureClientRecycleAllocator;
+ #ifdef GFX_DEBUG_TRACK_CLIENTS_IN_POOL
+ class TextureClientPool;
+ #endif
+ class TextureForwarder;
+ class KeepAlive;
+-class SyncObjectClient;
+ 
+ /**
+  * TextureClient is the abstraction that allows us to share data between the
+  * content and the compositor side.
+  */
+ 
+ enum TextureAllocationFlags {
+   ALLOC_DEFAULT = 0,
+@@ -292,17 +292,17 @@ class TextureData {
+   }
+ 
+   virtual bool UpdateFromSurface(gfx::SourceSurface* aSurface) {
+     return false;
+   };
+ 
+   virtual bool ReadBack(TextureReadbackSink* aReadbackSink) { return false; }
+ 
+-  virtual void SyncWithObject(SyncObjectClient* aSyncObject){};
++  virtual void SyncWithObject(RefPtr<SyncObjectClient> aSyncObject){};
+ 
+   virtual TextureFlags GetTextureFlags() const {
+     return TextureFlags::NO_FLAGS;
+   }
+ 
+ #ifdef XP_WIN
+   virtual D3D11TextureData* AsD3D11TextureData() { return nullptr; }
+   virtual DXGIYCbCrTextureData* AsDXGIYCbCrTextureData() { return nullptr; }
+@@ -588,17 +588,17 @@ class TextureClient : public AtomicRefCo
+    * This sets the readback sink that this texture is to use. This will
+    * receive the data for this texture as soon as it becomes available after
+    * texture unlock.
+    */
+   virtual void SetReadbackSink(TextureReadbackSink* aReadbackSink) {
+     mReadbackSink = aReadbackSink;
+   }
+ 
+-  void SyncWithObject(SyncObjectClient* aSyncObject) {
++  void SyncWithObject(RefPtr<SyncObjectClient> aSyncObject) {
+     mData->SyncWithObject(aSyncObject);
+   }
+ 
+   LayersIPCChannel* GetAllocator() { return mAllocator; }
+ 
+   ITextureClientRecycleAllocator* GetRecycleAllocator() {
+     return mRecycleAllocator;
+   }
+diff --git a/gfx/layers/d3d11/TextureD3D11.cpp b/gfx/layers/d3d11/TextureD3D11.cpp
+--- a/gfx/layers/d3d11/TextureD3D11.cpp
++++ b/gfx/layers/d3d11/TextureD3D11.cpp
+@@ -352,25 +352,25 @@ void D3D11TextureData::Unlock() { Unlock
+ void D3D11TextureData::FillInfo(TextureData::Info& aInfo) const {
+   aInfo.size = mSize;
+   aInfo.format = mFormat;
+   aInfo.supportsMoz2D = true;
+   aInfo.hasIntermediateBuffer = false;
+   aInfo.hasSynchronization = mHasSynchronization;
+ }
+ 
+-void D3D11TextureData::SyncWithObject(SyncObjectClient* aSyncObject) {
++void D3D11TextureData::SyncWithObject(RefPtr<SyncObjectClient> aSyncObject) {
+   if (!aSyncObject || mHasSynchronization) {
+     // When we have per texture synchronization we sync using the keyed mutex.
+     return;
+   }
+ 
+   MOZ_ASSERT(aSyncObject->GetSyncType() == SyncObjectClient::SyncType::D3D11);
+   SyncObjectD3D11Client* sync =
+-      static_cast<SyncObjectD3D11Client*>(aSyncObject);
++      static_cast<SyncObjectD3D11Client*>(aSyncObject.get());
+   sync->RegisterTexture(mTexture);
+ }
+ 
+ bool D3D11TextureData::SerializeSpecific(
+     SurfaceDescriptorD3D10* const aOutDesc) {
+   RefPtr<IDXGIResource> resource;
+   GetDXGIResource((IDXGIResource**)getter_AddRefs(resource));
+   if (!resource) {
+diff --git a/gfx/layers/d3d11/TextureD3D11.h b/gfx/layers/d3d11/TextureD3D11.h
+--- a/gfx/layers/d3d11/TextureD3D11.h
++++ b/gfx/layers/d3d11/TextureD3D11.h
+@@ -63,17 +63,17 @@ class D3D11TextureData final : public Te
+   void Unlock() override;
+ 
+   already_AddRefed<gfx::DrawTarget> BorrowDrawTarget() override;
+ 
+   TextureData* CreateSimilar(LayersIPCChannel* aAllocator,
+                              LayersBackend aLayersBackend, TextureFlags aFlags,
+                              TextureAllocationFlags aAllocFlags) const override;
+ 
+-  void SyncWithObject(SyncObjectClient* aSyncObject) override;
++  void SyncWithObject(RefPtr<SyncObjectClient> aSyncObject) override;
+ 
+   ID3D11Texture2D* GetD3D11Texture() const { return mTexture; }
+ 
+   void Deallocate(LayersIPCChannel* aAllocator) override;
+ 
+   D3D11TextureData* AsD3D11TextureData() override { return this; }
+ 
+   TextureAllocationFlags GetTextureAllocationFlags() const {
+diff --git a/gfx/layers/ipc/KnowsCompositor.h b/gfx/layers/ipc/KnowsCompositor.h
+--- a/gfx/layers/ipc/KnowsCompositor.h
++++ b/gfx/layers/ipc/KnowsCompositor.h
+@@ -5,21 +5,22 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #ifndef MOZILLA_LAYERS_KNOWSCOMPOSITOR
+ #define MOZILLA_LAYERS_KNOWSCOMPOSITOR
+ 
+ #include "mozilla/layers/LayersTypes.h"  // for LayersBackend
+ #include "mozilla/layers/CompositorTypes.h"
+ #include "nsExpirationTracker.h"
++#include "mozilla/DataMutex.h"
++#include "mozilla/layers/SyncObject.h"
+ 
+ namespace mozilla {
+ namespace layers {
+ 
+-class SyncObjectClient;
+ class TextureForwarder;
+ class LayersIPCActor;
+ class ImageBridgeChild;
+ 
+ /**
+  * See ActiveResourceTracker below.
+  */
+ class ActiveResource {
+@@ -55,75 +56,91 @@ class KnowsCompositor {
+  public:
+   NS_INLINE_DECL_PURE_VIRTUAL_REFCOUNTING
+ 
+   KnowsCompositor();
+   virtual ~KnowsCompositor();
+ 
+   void IdentifyTextureHost(const TextureFactoryIdentifier& aIdentifier);
+ 
+-  SyncObjectClient* GetSyncObject() { return mSyncObject; }
++  RefPtr<SyncObjectClient> GetSyncObject() {
++    auto lock = mData.Lock();
++    return lock.ref().mSyncObject;
++  }
+ 
+   /// And by "thread-safe" here we merely mean "okay to hold strong references
+   /// to from multiple threads". Not all methods actually are thread-safe.
+   virtual bool IsThreadSafe() const { return true; }
+ 
+   virtual RefPtr<KnowsCompositor> GetForMedia() {
+     return RefPtr<KnowsCompositor>(this);
+   }
+ 
+   int32_t GetMaxTextureSize() const {
+-    return mTextureFactoryIdentifier.mMaxTextureSize;
++    auto lock = mData.Lock();
++    return lock.ref().mTextureFactoryIdentifier.mMaxTextureSize;
+   }
+ 
+   /**
+    * Returns the type of backend that is used off the main thread.
+    * We only don't allow changing the backend type at runtime so this value can
+    * be queried once and will not change until Gecko is restarted.
+    */
+   LayersBackend GetCompositorBackendType() const {
+-    return mTextureFactoryIdentifier.mParentBackend;
++    auto lock = mData.Lock();
++    return lock.ref().mTextureFactoryIdentifier.mParentBackend;
+   }
+ 
+   bool SupportsTextureBlitting() const {
+-    return mTextureFactoryIdentifier.mSupportsTextureBlitting;
++    auto lock = mData.Lock();
++    return lock.ref().mTextureFactoryIdentifier.mSupportsTextureBlitting;
+   }
+ 
+   bool SupportsPartialUploads() const {
+-    return mTextureFactoryIdentifier.mSupportsPartialUploads;
++    auto lock = mData.Lock();
++    return lock.ref().mTextureFactoryIdentifier.mSupportsPartialUploads;
+   }
+ 
+   bool SupportsComponentAlpha() const {
+-    return mTextureFactoryIdentifier.mSupportsComponentAlpha;
++    auto lock = mData.Lock();
++    return lock.ref().mTextureFactoryIdentifier.mSupportsComponentAlpha;
+   }
+ 
+   bool SupportsTextureDirectMapping() const {
+-    return mTextureFactoryIdentifier.mSupportsTextureDirectMapping;
++    auto lock = mData.Lock();
++    return lock.ref().mTextureFactoryIdentifier.mSupportsTextureDirectMapping;
+   }
+ 
+   bool SupportsD3D11() const {
+-    return GetCompositorBackendType() == layers::LayersBackend::LAYERS_D3D11 ||
+-           (GetCompositorBackendType() == layers::LayersBackend::LAYERS_WR &&
+-            GetCompositorUseANGLE());
++    auto lock = mData.Lock();
++    return lock.ref().mTextureFactoryIdentifier.mParentBackend ==
++               layers::LayersBackend::LAYERS_D3D11 ||
++           (lock.ref().mTextureFactoryIdentifier.mParentBackend ==
++                layers::LayersBackend::LAYERS_WR &&
++            lock.ref().mTextureFactoryIdentifier.mCompositorUseANGLE);
+   }
+ 
+   bool GetCompositorUseANGLE() const {
+-    return mTextureFactoryIdentifier.mCompositorUseANGLE;
++    auto lock = mData.Lock();
++    return lock.ref().mTextureFactoryIdentifier.mCompositorUseANGLE;
+   }
+ 
+   bool GetCompositorUseDComp() const {
+-    return mTextureFactoryIdentifier.mCompositorUseDComp;
++    auto lock = mData.Lock();
++    return lock.ref().mTextureFactoryIdentifier.mCompositorUseDComp;
+   }
+ 
+   bool GetUseCompositorWnd() const {
+-    return mTextureFactoryIdentifier.mUseCompositorWnd;
++    auto lock = mData.Lock();
++    return lock.ref().mTextureFactoryIdentifier.mUseCompositorWnd;
+   }
+ 
+-  const TextureFactoryIdentifier& GetTextureFactoryIdentifier() const {
+-    return mTextureFactoryIdentifier;
++  TextureFactoryIdentifier GetTextureFactoryIdentifier() const {
++    auto lock = mData.Lock();
++    return lock.ref().mTextureFactoryIdentifier;
+   }
+ 
+   bool DeviceCanReset() const {
+     return GetCompositorBackendType() != LayersBackend::LAYERS_BASIC;
+   }
+ 
+   int32_t GetSerial() const { return mSerial; }
+ 
+@@ -143,18 +160,21 @@ class KnowsCompositor {
+   virtual TextureForwarder* GetTextureForwarder() = 0;
+   virtual LayersIPCActor* GetLayersIPCActor() = 0;
+   virtual ActiveResourceTracker* GetActiveResourceTracker() {
+     MOZ_ASSERT_UNREACHABLE("Unimplemented");
+     return nullptr;
+   }
+ 
+  protected:
+-  TextureFactoryIdentifier mTextureFactoryIdentifier;
+-  RefPtr<SyncObjectClient> mSyncObject;
++  struct SharedData {
++    TextureFactoryIdentifier mTextureFactoryIdentifier;
++    RefPtr<SyncObjectClient> mSyncObject;
++  };
++  mutable DataMutex<SharedData> mData;
+ 
+   const int32_t mSerial;
+   static mozilla::Atomic<int32_t> sSerialCounter;
+ };
+ 
+ /// Some implementations of KnowsCompositor can be used off their IPDL thread
+ /// like the ImageBridgeChild, and others just can't. Instead of passing them
+ /// we create a proxy KnowsCompositor that has information about compositor
+diff --git a/gfx/layers/ipc/ShadowLayers.cpp b/gfx/layers/ipc/ShadowLayers.cpp
+--- a/gfx/layers/ipc/ShadowLayers.cpp
++++ b/gfx/layers/ipc/ShadowLayers.cpp
+@@ -139,33 +139,35 @@ class Transaction {
+ struct AutoTxnEnd final {
+   explicit AutoTxnEnd(Transaction* aTxn) : mTxn(aTxn) {}
+   ~AutoTxnEnd() { mTxn->End(); }
+   Transaction* mTxn;
+ };
+ 
+ void KnowsCompositor::IdentifyTextureHost(
+     const TextureFactoryIdentifier& aIdentifier) {
+-  mTextureFactoryIdentifier = aIdentifier;
+-
+-  mSyncObject =
++  auto lock = mData.Lock();
++  lock.ref().mTextureFactoryIdentifier = aIdentifier;
++  lock.ref().mSyncObject =
+       SyncObjectClient::CreateSyncObjectClient(aIdentifier.mSyncHandle);
+ }
+ 
+-KnowsCompositor::KnowsCompositor() : mSerial(++sSerialCounter) {}
++KnowsCompositor::KnowsCompositor()
++    : mData("KnowsCompositorMutex"), mSerial(++sSerialCounter) {}
+ 
+ KnowsCompositor::~KnowsCompositor() = default;
+ 
+ KnowsCompositorMediaProxy::KnowsCompositorMediaProxy(
+     const TextureFactoryIdentifier& aIdentifier) {
+-  mTextureFactoryIdentifier = aIdentifier;
++  auto lock = mData.Lock();
++  lock.ref().mTextureFactoryIdentifier = aIdentifier;
+   // overwrite mSerial's value set by the parent class because we use the same
+   // serial as the KnowsCompositor we are proxying.
+   mThreadSafeAllocator = ImageBridgeChild::GetSingleton();
+-  mSyncObject = mThreadSafeAllocator->GetSyncObject();
++  lock.ref().mSyncObject = mThreadSafeAllocator->GetSyncObject();
+ }
+ 
+ KnowsCompositorMediaProxy::~KnowsCompositorMediaProxy() = default;
+ 
+ TextureForwarder* KnowsCompositorMediaProxy::GetTextureForwarder() {
+   return mThreadSafeAllocator->GetTextureForwarder();
+ }
+ 

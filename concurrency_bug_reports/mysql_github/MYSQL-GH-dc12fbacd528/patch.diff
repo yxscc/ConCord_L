@@ -1,0 +1,470 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/dc12fbacd528b4434ce686d797e429e8114047a9 ---
+
+From dc12fbacd528b4434ce686d797e429e8114047a9 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jakub=20=C5=81opusza=C5=84ski?=
+ <jakub.lopuszanski@oracle.com>
+Date: Wed, 4 Dec 2024 20:27:05 +0100
+Subject: [PATCH] Bug#37359213 AIO::release(Slot *slot) competes with
+ AIO::reserve_slot slowing down parallel writes
+
+The AIO (Asynchronous IO) object for writes maintains a fixed size
+m_slots array. A page cleaner wishing to write a dirty page
+back to tablespace has to reserve a slot and describe the async
+operation in it. Once the operation is done, an io write completer
+thread releases the slot. As slots are a limited resource and the
+number of page cleaners can grow up to 64, while the number of io
+completers (by default) is just 4, a situation may arise in which
+io completers have to compete for AIO::m_mutex with much more
+numerous page cleaners just to be able to release the slot they
+are waiting for, a problem made worse by having to wake all of them
+even though just one slot become available.
+
+This patch solves this issue by introducing ut::counting_semaphore,
+which is just like std::counting_semaphore with a difference that:
+- acquire(foo) will call foo() whenever it sees the counter==0, which
+  can be used to trigger os_aio_simulated_wake_handler_threads
+- the counter is forced to be 32-bit to ensure efficient underlying
+  implementation (in particular direct use of Futex on linux, which
+  unlike Windows' WaitOnAddress supports only 32-bit memory
+  locations)
+
+It also contains a fallback implementation for platforms which do not
+have std::atomic<T>::wait(T) (which also happen to not have
+std::counting_semaphore neither).
+
+The way it helps is that:
+1. the fast-path is implemented using atomic operations such as
+fetch_add and compare_exchange_weak which does not need mutual
+exclusion in the fast-path case where we have enough slots and
+wait isn't necessary.
+2. In case wait is necessary it is implemented via std::atomic::wait()
+and notify_one() which map directly to a Futex (or WaitOnAddress)
+which perhaps internally takes some mutex, but still this might be
+better than what InnoDB does now (first latch m_mutex on AIO, then
+latch os_event's mutex, then call pthread_* method to sleep/wake up)
+3. it wakes up just one thread, as opposed to waking up all of them.
+In testing this turned out to be crucial difference.
+
+Change-Id: Idfa875d89078338fba3793017e02993cc5e0e7f9
+---
+ .../innobase/include/ut0counting_semaphore.h  | 263 ++++++++++++++++++
+ storage/innobase/os/os0file.cc                |  64 ++---
+ 2 files changed, 286 insertions(+), 41 deletions(-)
+ create mode 100644 storage/innobase/include/ut0counting_semaphore.h
+
+diff --git a/storage/innobase/include/ut0counting_semaphore.h b/storage/innobase/include/ut0counting_semaphore.h
+new file mode 100644
+index 000000000000..877a3e6853e3
+--- /dev/null
++++ b/storage/innobase/include/ut0counting_semaphore.h
+@@ -0,0 +1,263 @@
++/*****************************************************************************
++
++Copyright (c) 2024, Oracle and/or its affiliates.
++
++This program is free software; you can redistribute it and/or modify it under
++the terms of the GNU General Public License, version 2.0, as published by the
++Free Software Foundation.
++
++This program is also distributed with certain software (including but not
++limited to OpenSSL) that is licensed under separate terms, as designated in a
++particular file or component or in included license documentation. The authors
++of MySQL hereby grant you an additional permission to link the program and
++your derivative works with the separately licensed software that they have
++included with MySQL.
++
++This program is distributed in the hope that it will be useful, but WITHOUT
++ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
++FOR A PARTICULAR PURPOSE. See the GNU General Public License, version 2.0,
++for more details.
++
++You should have received a copy of the GNU General Public License along with
++this program; if not, write to the Free Software Foundation, Inc.,
++51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
++
++*****************************************************************************/
++
++#pragma once
++#include "ut0class_life_cycle.h"
++
++#include <atomic>
++#include <condition_variable>
++#include <cstdint>
++#include <mutex>
++#include <type_traits>
++
++namespace ut {
++
++namespace detail {
++/* TODO: Simplify this once all platforms support std::atomic<T>::notify_one().
++In particular gcc 10.2 which we use on ARM platforms with EL 7, still has
++no support for it, thus we provide a workaround which uses std::mutex and
++std::condition_variable. */
++
++/** A SFINAE helper type which has value=true if and only if std::atomic<T>
++supports wait(T). This is the generic fallback which sets it to false. */
++template <typename, typename = void>
++struct has_atomic_wait : std::false_type {};
++
++/** A SFINAE specialization which kicks in when std::atomic::wait(T) is
++implemented. */
++template <typename T>
++struct has_atomic_wait<T, std::void_t<decltype(std::atomic<T>().wait(T{}))>>
++    : std::true_type {};
++
++/** A SFINAE helper from which ut::counting_semaphore inherits whole behaviour.
++The has_atomic_wait_support argument is not meant to be specified explicitly.
++Instead it will be deduced to be true or false based on the platform.
++Then exactly one of the two variants will be instantiated.
++Also, in practice T will always be uint32_t, but it has to be a type variable,
++so that `has_atomic_wait_support` can *depend* on it. */
++template <typename T, bool has_atomic_wait_support = has_atomic_wait<T>::value>
++class counting_semaphore_base;
++
++/** Just like std::counting_semaphore except that:
++
++  - acquire(foo) will call foo() whenever it sees the counter==0, which can be
++  used to trigger some kind of wakeup mechanism for whoever is hogging the
++  resources.
++*/
++template <typename T>
++class counting_semaphore_base<T, true> : Non_copyable {
++ public:
++  /** Initializes the counter to initial_value */
++  counting_semaphore_base(T initial_value)
++      : m_counter{initial_value}, m_waiters{0} {}
++  /** Waits until the counter is positive, and decrements it by one. */
++  template <typename F>
++  void acquire(F &&execute_when_zero) {
++    for (auto seen = m_counter.load();;) {
++      if (seen == 0) {
++        std::forward<F>(execute_when_zero)();
++        m_waiters.fetch_add(1);
++        /* If this thread goes to sleep here, and is in the kernel at moment T,
++        then there will be a moment L after T, at which m_waiters.load() will
++        be executed from release(). This is sufficient to prove that as long
++        as someone is sleeping in the kernel, someone else will try to wake
++        them, as m_waiters.load() is non zero as long as someone sleeps, and
++        thus m_counter.notify_one() will be called.
++
++        The proof that such moment L must exist is by contradiction.
++
++        If there is no such moment, then there must be well defined "last
++        moment at which m_counter.fetch_add(1) was called", let's call it M.
++        Clearly M is before T. The same thread which executed this last
++        fetch_add, then faced one of 3 cases:
++
++        A) It saw m_waiters.load() == 0, and did nothing.
++
++        B) It saw m_waiters.load() > 0, called m_counter.notify_one(), but
++        nobody was asleep at that moment, so woke up nobody.
++
++        C) It saw m_waiters.load() > 0, called m_counter.notify_one() and woken
++        up somebody.
++
++        In Case (A), note that since the moment when the sleeping thread
++        incremented the m_waiters, it remained above zero at least until the
++        moment T at which it still was asleep. This means this
++        m_waiters.fetch_add(1) had to happen after M. The sleeping thread went
++        to sleep because m_counter.wait(0) saw m_counter==0, and that
++        happened-after M. That means that at least one thread successfully
++        performed CAS, and thus acquire()d after moment M. But the contract
++        requires that after each acquire() someone calls release(). So there
++        must be another call to m_counter.fetch_add(1) after M. The
++        contradiction ends the proof.
++
++        In Case (B), note that at moment T the thread is asleep, so the call to
++        m_counter.notify_one() must've executed the check for sleepers inside
++        notify_one() at a moment which is before the sleeping thread has been
++        executing the check for m_counter==0 and going to sleep. So, m_counter
++        was equal to 0 at some point after M. But that means someone
++        successfully executed CAS after M, and just like in case (A) someone
++        will call release() after M, contradicting the definition of M.
++
++        In Case (C), this woken up thread is one of runnable threads which have
++        a chance to take a look at value of m_counter which was incremented at
++        moment M. Either this thread, or some other thread, will therefore
++        succeed to CAS it. */
++        m_counter.wait(0);
++        m_waiters.fetch_sub(1);
++        seen = m_counter.load();
++      } else if (m_counter.compare_exchange_weak(seen, seen - 1)) {
++        return;
++      }
++    }
++  }
++  /** Increments the counter by one */
++  void release() {
++    m_counter.fetch_add(1);
++    if (0 < m_waiters.load()) {
++      m_counter.notify_one();
++    }
++  }
++
++ private:
++  std::atomic<T> m_counter;
++  std::atomic<size_t> m_waiters;
++};
++
++/** A specialization to be used on old platforms such as gcc 10.2, which lack
++support for atomic wait. The implementation uses mutex and conditional_variable
++to achieve same observable behaviour in less optimal way. Still, it tries to use
++notify_one() instead of notify_all() and only when m_waiters is non-zero. */
++template <typename T>
++class counting_semaphore_base<T, false> : Non_copyable {
++ public:
++  counting_semaphore_base(T initial_value)
++      : m_counter{initial_value}, m_waiters{0} {}
++  template <typename F>
++  void acquire(F &&execute_when_zero) {
++    std::unique_lock guard{m_mutex};
++    ++m_waiters;
++    /* If this thread goes to sleep here, and is in the kernel at moment T,
++    then there will be a moment L after T, when release() will be executed.
++    This is sufficient to prove that as long as someone is sleeping in the
++    kernel, someone else will try to wake them, as m_waiters is non zero,
++    as long as someone sleeps, and thus m_is_non_zero.notify_one() will be
++    called from release().
++
++    The proof that such moment L must exist is by contradiction.
++
++    If there is no such moment, then there must be well defined "last
++    moment at which release() was called", let's call it M.
++    Clearly M is before T. The same thread which executed it faced one
++    of 3 cases:
++
++    A) It saw m_waiters == 0, and did nothing.
++
++    B) It saw m_waiters > 0, called m_is_non_zero.notify_one(), but
++    nobody was asleep at that moment, so woke up nobody.
++
++    C) It saw m_waiters > 0, called m_is_non_zero.notify_one() and woken
++    up somebody.
++
++    In Case (A), note that since the moment when the sleeping thread
++    did ++m_waiters, it remained above zero at least until the
++    moment T at which it still was asleep. But this ++m_waiters happens
++    under m_mutex, so had to happen after or before release() at M. It must
++    have happened after, given that M saw m_waiters==0. The thread which
++    went to sleep saw m_counter == 0, in same critical section, so it
++    means some time after release() in M which did ++m_counter, someone
++    decremented it again in acquire(). That means someone successfully
++    performed acquire(), after moment M. The contract requires that after
++    each acquire() one calls release(). So, there must be another call to
++    release() after M. The contradiction ends the proof.
++
++    In Case (B), note that at moment T the thread is asleep, so the call to
++    m_is_non_zero.notify_one() must've executed the check for sleepers inside
++    notify_one() at a moment which is before the sleeping thread has been
++    executing the check for m_counter==0 and going to sleep. So, m_counter
++    was equal to 0 at some point after M. But that means someone successfully
++    executed acquire() after M, and just like in case (A), will call
++    release() after M, contradicting the definition of M.
++
++    In Case (C), this woken up thread is one of runnable threads which have a
++    chance to take a look at value of m_counter which was incremented at moment
++    M. Either this thread, or some other thread, will therefore succeed to call
++    acquire(), and then release(), again contradicting the definition of M. */
++    m_is_non_zero.wait(guard, [&]() {
++      if (0 < m_counter) {
++        return true;
++      }
++      std::forward<F>(execute_when_zero)();
++      return false;
++    });
++    --m_waiters;
++    --m_counter;
++  }
++  void release() {
++    std::lock_guard guard{m_mutex};
++    ++m_counter;
++    if (0 < m_waiters) {
++      m_is_non_zero.notify_one();
++    }
++  }
++
++ private:
++  std::mutex m_mutex;
++  std::condition_variable m_is_non_zero;
++  T m_counter;
++  size_t m_waiters;
++};
++
++}  // namespace detail
++
++/** Just like std::counting_semaphore except that:
++
++  - acquire(foo) will call foo() whenever it sees the counter==0, which can be
++  used to trigger some kind of wakeup mechanism for whoever is hogging the
++  resources.
++
++  - compiles on platforms which do not have std::counting_semaphore like
++  gcc 10.2
++
++  - implementation is tailored to specific platform, using
++  std::atomic<uint32_t>::wait()/notify_one() where possible, and falling back
++  to std::mutex + std::conditional_variable on older platforms.
++
++  - The counter is forced to be 32-bit to ensure efficient underlying
++  implementation. The std::counting_sempahore<T> relies on
++  std::atomic<T>::wait()/notify() mechanism, which in turn is implemented by
++  using operating system primitives. On Windows, WaitOnAddress can handle
++  64-bit memory locations just fine. But on Linux gcc uses a Futex mechanism
++  which supports 32-bit memory locations only. The libstdc++ tries to be more
++  abstract and handle even 64-bit integers by hashing their addresses to a
++  shared pool of 32-bit integers, and uses Futex on them. But because of
++  https://gcc.gnu.org/bugzilla/show_bug.cgi?id=115955 it causes contention.
++  So, our ut::counting_semaphore does not let you specify the type of the
++  counter forcing it to be std::atomic<uint32_t> which guarantees fast
++  execution on Linux, too.
++*/
++using counting_semaphore = detail::counting_semaphore_base<uint32_t>;
++
++}  // namespace ut
+diff --git a/storage/innobase/os/os0file.cc b/storage/innobase/os/os0file.cc
+index bcc5c98afc1f..828e3a13f549 100644
+--- a/storage/innobase/os/os0file.cc
++++ b/storage/innobase/os/os0file.cc
+@@ -53,6 +53,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+ #include "sql_const.h"
+ #include "srv0srv.h"
+ #include "srv0start.h"
++#include "ut0counting_semaphore.h"
+ #ifndef UNIV_HOTBACKUP
+ #include "os0event.h"
+ #include "os0thread.h"
+@@ -725,17 +726,22 @@ class AIO {
+   A thread can wait separately for any one of the segments. */
+   ulint m_n_segments;
+ 
+-  /** The event which is set to the signaled state when
+-  there is space in the aio outside the ibuf segment */
+-  os_event_t m_not_full;
+-
+-  /** The event which is set to the signaled state when
+-  there are no pending i/os in this array */
++  /** The event which is set to the signaled state if and only if there are
++  no pending i/os in this array. In other words, when m_n_reserved == 0. */
+   os_event_t m_is_empty;
+ 
+-  /** Number of reserved slots in the AIO array outside
+-  the ibuf segment */
+-  ulint m_n_reserved;
++  /** Number of slots in the m_slots array, which are not yet promised to any
++  thread. A thread which wants to reserve a slot should first call
++  m_unused_slots.acquire(). And once the slot is no longer in use, it should
++  call m_unused_slots.release(). As this is initialized to m_slots.size(),
++  successful call to m_unused_slots.acquire() guarantees finding at least one
++  slot which can be reserved by the thread. In other words, this counter is
++  a lower bound on the number of i, s.t. m_slots[i].is_reserved==false. */
++  ut::counting_semaphore m_unused_slots;
++
++  /** Number of slots in the m_slots array, which have is_reserved==true.
++  This value is updated and checked only under m_mutex. */
++  size_t m_n_reserved;
+ 
+   /** The index of last slot used to reserve. This is used to balance the
+    incoming requests more evenly throughout the segments.
+@@ -1267,11 +1273,10 @@ ulint AIO::pending_io_count() const {
+       ut_a(slot.len > 0);
+     }
+   }
+-
+-  ut_a(m_n_reserved == count);
++  ut_a_eq(count, m_n_reserved);
+ #endif /* UNIV_DEBUG */
+ 
+-  ulint reserved = m_n_reserved;
++  const auto reserved = m_n_reserved;
+ 
+   release();
+ 
+@@ -1521,12 +1526,9 @@ void AIO::release(Slot *slot) {
+ 
+   slot->is_reserved = false;
+ 
++  m_unused_slots.release();
+   --m_n_reserved;
+ 
+-  if (m_n_reserved == m_slots.size() - 1) {
+-    os_event_set(m_not_full);
+-  }
+-
+   if (m_n_reserved == 0) {
+     os_event_set(m_is_empty);
+   }
+@@ -5892,6 +5894,7 @@ dberr_t os_aio_handler(ulint segment, fil_node_t **m1, void **m2,
+ AIO::AIO(latch_id_t id, ulint n, ulint segments)
+     : m_slots(n),
+       m_n_segments(segments),
++      m_unused_slots(n),
+       m_n_reserved(),
+       m_last_slot_used(0)
+ #ifdef LINUX_NATIVE_AIO
+@@ -5908,7 +5911,6 @@ AIO::AIO(latch_id_t id, ulint n, ulint segments)
+ 
+   mutex_create(id, &m_mutex);
+ 
+-  m_not_full = os_event_create();
+   m_is_empty = os_event_create();
+ 
+ #ifdef LINUX_NATIVE_AIO
+@@ -6053,7 +6055,6 @@ AIO::~AIO() {
+ 
+   mutex_destroy(&m_mutex);
+ 
+-  os_event_destroy(m_not_full);
+   os_event_destroy(m_is_empty);
+ 
+ #if defined(LINUX_NATIVE_AIO)
+@@ -6356,25 +6357,10 @@ Slot *AIO::reserve_slot(IORequest &type, fil_node_t *m1, void *m2,
+ 
+   const auto slots_per_seg = slots_per_segment();
+ 
+-  for (;;) {
+-    acquire();
+-
+-    if (m_n_reserved != m_slots.size()) {
+-      break;
+-    }
+-
+-    release();
+-
+-    if (!srv_use_native_aio) {
+-      /* If the handler threads are suspended,
+-      wake them so that we get more slots */
+-
+-      os_aio_simulated_wake_handler_threads();
+-    }
+-
+-    os_event_wait(m_not_full);
+-  }
++  m_unused_slots.acquire(os_aio_simulated_wake_handler_threads);
+ 
++  acquire();
++  ut_a_lt(m_n_reserved, m_slots.size());
+   /* We will check first, next(first), next(next(first))... which should be a
+   permutation of values 0,..,m_slots.size()-1.*/
+   auto find_slot = [this](size_t first, auto next) {
+@@ -6430,10 +6416,6 @@ Slot *AIO::reserve_slot(IORequest &type, fil_node_t *m1, void *m2,
+     os_event_reset(m_is_empty);
+   }
+ 
+-  if (m_n_reserved == m_slots.size()) {
+-    os_event_reset(m_not_full);
+-  }
+-
+   slot->is_reserved = true;
+   slot->reservation_time = std::chrono::steady_clock::now();
+   slot->m1 = m1;
+@@ -7486,7 +7468,7 @@ void AIO::print(FILE *file) {
+     }
+   }
+ 
+-  ut_a(m_n_reserved == count);
++  ut_a_eq(m_n_reserved, count);
+ 
+   print_segment_info(file, n_res_seg);
+ 

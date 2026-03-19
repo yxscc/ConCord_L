@@ -1,0 +1,123 @@
+// =============================================================================
+// Q11: Disconnect/Resume Race
+// =============================================================================
+// 覆盖漏洞:
+//   - CVE-2023-53551: gserial_disconnect 与 gserial_resume 并发导致 NPD
+//
+// 问题模式:
+//   - disconnect 路径清空指针/释放资源
+//   - resume/wakeup 路径访问同一指针
+//   - 两者并发时可能访问 NULL 指针或已释放资源
+//
+// 时序示例:
+//   CPU 1 (disconnect)            | CPU 2 (wakeup interrupt)
+//   gserial_disconnect()          |
+//     gser->ioport = NULL         |
+//                                 | gserial_resume()
+//                                 |   port = gser->ioport  // NULL!
+//                                 |   tty = port->...      // NPD!
+//
+// 修复:
+//   - 在 resume 中增加 NULL 检查
+//   - 使用 spinlock 防止检查后被并发置空
+//
+// 泛化性:
+//   - 适用于所有 disconnect/remove + resume/wakeup 并发场景
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Pattern 1: Disconnect 与 Resume 并发
+// -----------------------------------------------------------------------------
+// 检测: disconnect 清空指针时 resume 可能访问
+
+pattern DisconnectResumeRace {
+    use_topology: LinuxKernel;
+
+    // Disconnect 清空指针
+    event ClearPointer matches write($gser->ioport)
+                       or matches write($dev->port);
+    
+    // Resume 访问同一指针
+    event AccessPointer matches read($gser->ioport)
+                        or matches access($dev->port);
+
+    // 检查: 清空与访问可能并发 → NPD 风险
+    check {
+        is_concurrent(ClearPointer, AccessPointer)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 2: 唤醒中断访问已断开的设备
+// -----------------------------------------------------------------------------
+// 检测: wakeup handler 访问可能已断开的设备状态
+
+pattern WakeupDisconnectedDevice {
+    use_topology: LinuxKernel;
+
+    // Wakeup/Resume 入口
+    event ResumeEntry matches entry($dev->resume)
+                      or matches call("gserial_resume", _);
+    
+    // 设备状态访问
+    event AccessState matches access($dev->ioport)
+                      or matches access($dev->tty);
+    
+    // 断开设备
+    event Disconnect matches call("*_disconnect", _);
+
+    // 检查: resume 访问与 disconnect 可能并发
+    check {
+        happens_before(ResumeEntry, AccessState)
+        is_concurrent(AccessState, Disconnect)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3: TOCTOU - 检查后被并发修改
+// -----------------------------------------------------------------------------
+// 检测: NULL 检查后，指针被并发置空
+//
+// Guard: 如果检查和使用都在锁保护下，则认为是安全的
+
+pattern NullCheckRace {
+    use_topology: LinuxKernel;
+
+    // NULL 检查
+    event NullCheck matches read($ptr);  // if (ptr)
+    
+    // 使用指针
+    event UsePointer matches access($ptr->member);
+    
+    // 并发置空
+    event SetNull matches write($ptr);  // ptr = NULL
+
+    // 锁保护
+    event Lock matches call("spin_lock", $lock)
+               or matches call("mutex_lock", $lock);
+
+    // 检查: 检查与使用之间可能被置空
+    check {
+        happens_before(NullCheck, UsePointer)
+        is_concurrent(NullCheck, SetNull)
+    }
+
+    // Guard: 如果在锁保护下，则认为是安全的
+    guard LockProtection protects UsePointer when Lock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 4: 安全模式 - NULL 检查加锁保护 (已整合到 Pattern 3)
+// -----------------------------------------------------------------------------
+// 注意: 此 pattern 的逻辑已整合到 NullCheckRace 的 guard 中
+//
+// pattern SafeNullCheckWithLock { ... }
+
+// -----------------------------------------------------------------------------
+// Pattern 5: 安全模式 - 使用 smp_load_acquire/store_release (无法整合)
+// -----------------------------------------------------------------------------
+// 注意: 此 pattern 检测 acquire/release 语义的正确使用
+// 需要指针分析来确定是否是同一变量，暂时无法整合
+// 已通过 bug_report.py 的 Safe* 过滤机制处理
+//
+// pattern SafeAcquireReleasePointer { ... }

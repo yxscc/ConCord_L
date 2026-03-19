@@ -1,0 +1,634 @@
+# --- Patch attachment: diff-bug1382831-v1.patch (id=8892907) ---
+# HG changeset patch
+# User Michal Novotny <michal.novotny@gmail.com>
+# Parent  b1a2f780f9665c339fb4cf791ddc000a7099146f
+try: -b do -p linux,linux64,linux64-asan,macosx64,win32,win64 -u all -t none
+
+diff --git a/netwerk/protocol/http/nsHttpChannel.cpp b/netwerk/protocol/http/nsHttpChannel.cpp
+--- a/netwerk/protocol/http/nsHttpChannel.cpp
++++ b/netwerk/protocol/http/nsHttpChannel.cpp
+@@ -339,20 +339,23 @@ nsHttpChannel::nsHttpChannel()
+     , mUsedNetwork(0)
+     , mAuthConnectionRestartable(0)
+     , mReqContentLengthDetermined(0)
+     , mReqContentLength(0U)
+     , mPushedStream(nullptr)
+     , mLocalBlocklist(false)
+     , mWarningReporter(nullptr)
+     , mIsReadingFromCache(false)
++    , mFirstResponseSource(RESPONSE_PENDING)
+     , mOnCacheAvailableCalled(false)
+     , mRaceCacheWithNetwork(false)
+     , mRaceDelay(0)
+     , mCacheAsyncOpenCalled(false)
++    , mIgnoreCacheEntry(false)
++    , mRCWNLock("nsHttpChannel.mRCWNLock")
+     , mDidReval(false)
+ {
+     LOG(("Creating nsHttpChannel [this=%p]\n", this));
+     mChannelCreationTime = PR_Now();
+     mChannelCreationTimestamp = TimeStamp::Now();
+ }
+ 
+ nsHttpChannel::~nsHttpChannel()
+@@ -1037,16 +1040,46 @@ nsresult
+ nsHttpChannel::SetupTransaction()
+ {
+     LOG(("nsHttpChannel::SetupTransaction [this=%p]\n", this));
+ 
+     NS_ENSURE_TRUE(!mTransaction, NS_ERROR_ALREADY_INITIALIZED);
+ 
+     nsresult rv;
+ 
++    mozilla::MutexAutoLock lock(mRCWNLock);
++
++    // If we're racing cache with network, conditional or byte range header
++    // could be added in OnCacheEntryCheck. We cannot send conditional request
++    // without having the entry, so we need to remove the headers here and
++    // ignore the cache entry in OnCacheEntryAvailable.
++    if (mRaceCacheWithNetwork && !mOnCacheAvailableCalled) {
++        if (mDidReval) {
++            LOG(("  Removing conditional request headers"));
++            UntieValidationRequest();
++            mDidReval = false;
++            mIgnoreCacheEntry = true;
++        }
++
++        if (mCachedContentIsPartial) {
++            LOG(("  Removing byte range request headers"));
++            UntieByteRangeRequest();
++            mCachedContentIsPartial = false;
++            mIgnoreCacheEntry = true;
++        }
++
++        if (mIgnoreCacheEntry) {
++            if (!mAvailableCachedAltDataType.IsEmpty()) {
++                mAvailableCachedAltDataType.Truncate();
++                mAltDataLength = 0;
++            }
++            mCacheInputStream.CloseAndRelease();
++        }
++    }
++
+     mUsedNetwork = 1;
+ 
+     if (!mAllowSpdy) {
+         mCaps |= NS_HTTP_DISALLOW_SPDY;
+     }
+     if (mBeConservative) {
+         mCaps |= NS_HTTP_BE_CONSERVATIVE;
+     }
+@@ -3977,16 +4010,18 @@ NS_IMETHODIMP
+ nsHttpChannel::OnCacheEntryCheck(nsICacheEntry* entry, nsIApplicationCache* appCache,
+                                  uint32_t* aResult)
+ {
+     nsresult rv = NS_OK;
+ 
+     LOG(("nsHttpChannel::OnCacheEntryCheck enter [channel=%p entry=%p]",
+         this, entry));
+ 
++    mozilla::MutexAutoLock lock(mRCWNLock);
++
+     if (mRaceCacheWithNetwork && mFirstResponseSource == RESPONSE_FROM_NETWORK) {
+         LOG(("Not using cached response because we've already got one from the network\n"));
+         *aResult = ENTRY_NOT_WANTED;
+ 
+         // Net-win indicates that mOnStartRequestTimestamp is from net.
+         int64_t savedTime = (TimeStamp::Now() - mOnStartRequestTimestamp).ToMilliseconds();
+         Telemetry::Accumulate(Telemetry::NETWORK_RACE_CACHE_WITH_NETWORK_SAVED_TIME, savedTime);
+         return NS_OK;
+@@ -4364,16 +4399,27 @@ nsHttpChannel::OnCacheEntryAvailableInte
+     nsresult rv;
+ 
+     if (mCanceled) {
+         LOG(("channel was canceled [this=%p status=%" PRIx32 "]\n",
+              this, static_cast<uint32_t>(static_cast<nsresult>(mStatus))));
+         return mStatus;
+     }
+ 
++    if (mIgnoreCacheEntry) {
++        if (!entry) {
++            // nothing to ignore, drop the flag to avoid reporting
++            // LABELS_NETWORK_RACE_CACHE_VALIDATION::NotSent
++            mIgnoreCacheEntry = false;
++        } else {
++            entry = nullptr;
++            status = NS_ERROR_NOT_AVAILABLE;
++        }
++    }
++
+     if (aAppCache) {
+         if (mApplicationCache == aAppCache && !mCacheEntry) {
+             rv = OnOfflineCacheEntryAvailable(entry, aNew, aAppCache, status);
+         }
+         else if (mApplicationCacheForWrite == aAppCache && aNew && !mOfflineCacheEntry) {
+             rv = OnOfflineCacheEntryForWritingAvailable(entry, aAppCache, status);
+         }
+         else {
+@@ -4398,18 +4444,18 @@ nsHttpChannel::OnCacheEntryAvailableInte
+         return rv;
+     }
+ 
+     // We may be waiting for more callbacks...
+     if (AwaitingCacheCallbacks()) {
+         return NS_OK;
+     }
+ 
+-    if (mRaceCacheWithNetwork && mCacheEntry && !mCachedContentIsValid &&
+-        (mDidReval || mCachedContentIsPartial)) {
++    if (mRaceCacheWithNetwork && ((mCacheEntry && !mCachedContentIsValid &&
++        (mDidReval || mCachedContentIsPartial)) || mIgnoreCacheEntry)) {
+         // We won't send the conditional request because the unconditional
+         // request was already sent (see bug 1377223).
+         AccumulateCategorical(Telemetry::LABELS_NETWORK_RACE_CACHE_VALIDATION::NotSent);
+     }
+ 
+     if (mRaceCacheWithNetwork && mCachedContentIsValid) {
+         Unused << ReadFromCache(true);
+     }
+@@ -4432,16 +4478,22 @@ nsHttpChannel::OnNormalCacheEntryAvailab
+         // From the same reason remove any conditional headers added
+         // in OnCacheEntryCheck.
+         if (mDidReval) {
+             LOG(("  Removing conditional request headers"));
+             UntieValidationRequest();
+             mDidReval = false;
+         }
+ 
++        if (mCachedContentIsPartial) {
++            LOG(("  Removing byte range request headers"));
++            UntieByteRangeRequest();
++            mCachedContentIsPartial = false;
++        }
++
+         if (mLoadFlags & LOAD_ONLY_FROM_CACHE) {
+             // if this channel is only allowed to pull from the cache, then
+             // we must fail if we were unable to open a cache entry for read.
+             return NS_ERROR_DOCUMENT_NOT_CACHED;
+         }
+     }
+ 
+     if (NS_SUCCEEDED(aEntryStatus)) {
+@@ -6962,17 +7014,17 @@ nsHttpChannel::OnStartRequest(nsIRequest
+         mStatus = status;
+     }
+ 
+     LOG(("nsHttpChannel::OnStartRequest [this=%p request=%p status=%" PRIx32 "]\n",
+          this, request, static_cast<uint32_t>(static_cast<nsresult>(mStatus))));
+ 
+     if (mRaceCacheWithNetwork) {
+         LOG(("  racingNetAndCache - mFirstResponseSource:%d fromCache:%d fromNet:%d\n",
+-             mFirstResponseSource, request == mCachePump, request == mTransactionPump));
++             static_cast<int32_t>(mFirstResponseSource), request == mCachePump, request == mTransactionPump));
+         if (mFirstResponseSource == RESPONSE_PENDING) {
+             // When the cache wins mFirstResponseSource is set to RESPONSE_FROM_CACHE
+             // earlier in ReadFromCache, so this must be a response from the network.
+             MOZ_ASSERT(request == mTransactionPump);
+             LOG(("  First response from network\n"));
+             mFirstResponseSource = RESPONSE_FROM_NETWORK;
+             mAvailableCachedAltDataType.Truncate();
+         } else if (WRONG_RACING_RESPONSE_SOURCE(request)) {
+@@ -7121,17 +7173,18 @@ nsHttpChannel::ContinueOnStartRequest3(n
+ NS_IMETHODIMP
+ nsHttpChannel::OnStopRequest(nsIRequest *request, nsISupports *ctxt, nsresult status)
+ {
+     AUTO_PROFILER_LABEL("nsHttpChannel::OnStopRequest", NETWORK);
+ 
+     LOG(("nsHttpChannel::OnStopRequest [this=%p request=%p status=%" PRIx32 "]\n",
+          this, request, static_cast<uint32_t>(status)));
+ 
+-    LOG(("OnStopRequest %p requestFromCache: %d mFirstResponseSource: %d\n", this, request == mCachePump, mFirstResponseSource));
++    LOG(("OnStopRequest %p requestFromCache: %d mFirstResponseSource: %d\n",
++        this, request == mCachePump, static_cast<int32_t>(mFirstResponseSource)));
+ 
+     MOZ_ASSERT(NS_IsMainThread(),
+                "OnStopRequest should only be called from the main thread");
+ 
+     if (WRONG_RACING_RESPONSE_SOURCE(request)) {
+         return NS_OK;
+     }
+ 
+@@ -7514,17 +7567,17 @@ nsHttpChannel::OnDataAvailable(nsIReques
+     nsresult rv;
+     AUTO_PROFILER_LABEL("nsHttpChannel::OnDataAvailable", NETWORK);
+ 
+     LOG(("nsHttpChannel::OnDataAvailable [this=%p request=%p offset=%" PRIu64
+          " count=%" PRIu32 "]\n",
+         this, request, offset, count));
+ 
+     LOG(("  requestFromCache: %d mFirstResponseSource: %d\n",
+-        request == mCachePump, mFirstResponseSource));
++        request == mCachePump, static_cast<int32_t>(mFirstResponseSource)));
+ 
+     // don't send out OnDataAvailable notifications if we've been canceled.
+     if (mCanceled)
+         return mStatus;
+ 
+     if (mAuthRetryPending || WRONG_RACING_RESPONSE_SOURCE(request) ||
+         (request == mTransactionPump && mTransactionReplaced)) {
+         uint32_t n;
+diff --git a/netwerk/protocol/http/nsHttpChannel.h b/netwerk/protocol/http/nsHttpChannel.h
+--- a/netwerk/protocol/http/nsHttpChannel.h
++++ b/netwerk/protocol/http/nsHttpChannel.h
+@@ -26,16 +26,17 @@
+ #include "ADivertableParentChannel.h"
+ #include "AutoClose.h"
+ #include "nsIStreamListener.h"
+ #include "nsISupportsPrimitives.h"
+ #include "nsICorsPreflightCallback.h"
+ #include "AlternateServices.h"
+ #include "nsIHstsPrimingCallback.h"
+ #include "nsIRaceCacheWithNetwork.h"
++#include "mozilla/Mutex.h"
+ 
+ class nsDNSPrefetch;
+ class nsICancelable;
+ class nsIHttpChannelAuthProvider;
+ class nsInputStreamPump;
+ class nsISSLStatus;
+ 
+ namespace mozilla { namespace net {
+@@ -681,41 +682,44 @@ private:
+ 
+     // These next members are only used in unit tests to delay the call to
+     // cache->AsyncOpenURI in order to race the cache with the network.
+     nsCOMPtr<nsITimer> mCacheOpenTimer;
+     std::function<void(nsHttpChannel*)> mCacheOpenFunc;
+     uint32_t mCacheOpenDelay = 0;
+ 
+     // We need to remember which is the source of the response we are using.
+-    enum {
+-        RESPONSE_PENDING,           // response is pending
+-        RESPONSE_FROM_CACHE,        // response coming from cache. no network.
+-        RESPONSE_FROM_NETWORK,      // response coming from the network
+-    } mFirstResponseSource = RESPONSE_PENDING;
++    enum ResponseSource {
++        RESPONSE_PENDING      = 0,  // response is pending
++        RESPONSE_FROM_CACHE   = 1,  // response coming from cache. no network.
++        RESPONSE_FROM_NETWORK = 2   // response coming from the network
++    };
++    Atomic<ResponseSource> mFirstResponseSource;
+ 
+     // Determines if it's possible and advisable to race the network request
+     // with the cache fetch, and proceeds to do so.
+     nsresult MaybeRaceCacheWithNetwork();
+ 
+     nsresult TriggerNetwork(int32_t aTimeout);
+     void CancelNetworkRequest(nsresult aStatus);
+     // Timer used to delay the network request, or to trigger the network
+     // request if retrieving the cache entry takes too long.
+     nsCOMPtr<nsITimer> mNetworkTriggerTimer;
+     // Is true if the network request has been triggered.
+     bool mNetworkTriggered = false;
+     bool mWaitingForProxy = false;
+     // Is true if the onCacheEntryAvailable callback has been called.
+-    Atomic<bool> mOnCacheAvailableCalled;
++    bool mOnCacheAvailableCalled;
+     // Will be true if the onCacheEntryAvailable callback is not called by the
+     // time we send the network request
+     Atomic<bool> mRaceCacheWithNetwork;
+     uint32_t mRaceDelay;
+     bool mCacheAsyncOpenCalled;
++    bool mIgnoreCacheEntry;
++    mozilla::Mutex mRCWNLock;
+ 
+ protected:
+     virtual void DoNotifyListenerCleanup() override;
+ 
+     // Override ReleaseListeners() because mChannelClassifier only exists
+     // in nsHttpChannel and it will be released in ReleaseListeners().
+     virtual void ReleaseListeners() override;
+ 
+
+
+# --- Patch attachment: diff-bug1382831-v2.patch (id=8893343) ---
+# HG changeset patch
+# User Michal Novotny <michal.novotny@gmail.com>
+# Parent  81ecb91e31466c32c5bbea806bb5f0f7fafcdff6
+Bug 1382831 - Race condition in nsHttpChannel::OnCacheEntryCheck when racing cache with network, r=valentin, r=honzab
+
+When racing cache with network, conditional or byte range header could be added in OnCacheEntryCheck. We need to remove these headers when sending the network request, otherwise we would send a conditional request while not having the entry.
+
+diff --git a/netwerk/protocol/http/nsHttpChannel.cpp b/netwerk/protocol/http/nsHttpChannel.cpp
+--- a/netwerk/protocol/http/nsHttpChannel.cpp
++++ b/netwerk/protocol/http/nsHttpChannel.cpp
+@@ -339,20 +339,23 @@ nsHttpChannel::nsHttpChannel()
+     , mUsedNetwork(0)
+     , mAuthConnectionRestartable(0)
+     , mReqContentLengthDetermined(0)
+     , mReqContentLength(0U)
+     , mPushedStream(nullptr)
+     , mLocalBlocklist(false)
+     , mWarningReporter(nullptr)
+     , mIsReadingFromCache(false)
++    , mFirstResponseSource(RESPONSE_PENDING)
+     , mOnCacheAvailableCalled(false)
+     , mRaceCacheWithNetwork(false)
+     , mRaceDelay(0)
+     , mCacheAsyncOpenCalled(false)
++    , mIgnoreCacheEntry(false)
++    , mRCWNLock("nsHttpChannel.mRCWNLock")
+     , mDidReval(false)
+ {
+     LOG(("Creating nsHttpChannel [this=%p]\n", this));
+     mChannelCreationTime = PR_Now();
+     mChannelCreationTimestamp = TimeStamp::Now();
+ }
+ 
+ nsHttpChannel::~nsHttpChannel()
+@@ -533,18 +536,19 @@ nsHttpChannel::Connect()
+             if (!mFallbackChannel && !mFallbackKey.IsEmpty()) {
+                 return AsyncCall(&nsHttpChannel::HandleAsyncFallback);
+             }
+             return NS_ERROR_DOCUMENT_NOT_CACHED;
+         }
+         // otherwise, let's just proceed without using the cache.
+     }
+ 
+-    if (mRaceCacheWithNetwork && mCacheEntry && !mCachedContentIsValid &&
+-        (mDidReval || mCachedContentIsPartial)) {
++    if (mRaceCacheWithNetwork &&
++        ((mCacheEntry && !mCachedContentIsValid && (mDidReval || mCachedContentIsPartial)) ||
++        mIgnoreCacheEntry)) {
+         // We won't send the conditional request because the unconditional
+         // request was already sent (see bug 1377223).
+         AccumulateCategorical(Telemetry::LABELS_NETWORK_RACE_CACHE_VALIDATION::NotSent);
+     }
+ 
+     // When racing, if OnCacheEntryAvailable is called before AsyncOpenURI
+     // returns, then we may not have started reading from the cache.
+     // If the content is valid, we should attempt to do so, as technically the
+@@ -1047,16 +1051,46 @@ nsresult
+ nsHttpChannel::SetupTransaction()
+ {
+     LOG(("nsHttpChannel::SetupTransaction [this=%p]\n", this));
+ 
+     NS_ENSURE_TRUE(!mTransaction, NS_ERROR_ALREADY_INITIALIZED);
+ 
+     nsresult rv;
+ 
++    mozilla::MutexAutoLock lock(mRCWNLock);
++
++    // If we're racing cache with network, conditional or byte range header
++    // could be added in OnCacheEntryCheck. We cannot send conditional request
++    // without having the entry, so we need to remove the headers here and
++    // ignore the cache entry in OnCacheEntryAvailable.
++    if (mRaceCacheWithNetwork && !mOnCacheAvailableCalled) {
++        if (mDidReval) {
++            LOG(("  Removing conditional request headers"));
++            UntieValidationRequest();
++            mDidReval = false;
++            mIgnoreCacheEntry = true;
++        }
++
++        if (mCachedContentIsPartial) {
++            LOG(("  Removing byte range request headers"));
++            UntieByteRangeRequest();
++            mCachedContentIsPartial = false;
++            mIgnoreCacheEntry = true;
++        }
++
++        if (mIgnoreCacheEntry) {
++            if (!mAvailableCachedAltDataType.IsEmpty()) {
++                mAvailableCachedAltDataType.Truncate();
++                mAltDataLength = 0;
++            }
++            mCacheInputStream.CloseAndRelease();
++        }
++    }
++
+     mUsedNetwork = 1;
+ 
+     if (!mAllowSpdy) {
+         mCaps |= NS_HTTP_DISALLOW_SPDY;
+     }
+     if (mBeConservative) {
+         mCaps |= NS_HTTP_BE_CONSERVATIVE;
+     }
+@@ -3987,16 +4021,18 @@ NS_IMETHODIMP
+ nsHttpChannel::OnCacheEntryCheck(nsICacheEntry* entry, nsIApplicationCache* appCache,
+                                  uint32_t* aResult)
+ {
+     nsresult rv = NS_OK;
+ 
+     LOG(("nsHttpChannel::OnCacheEntryCheck enter [channel=%p entry=%p]",
+         this, entry));
+ 
++    mozilla::MutexAutoLock lock(mRCWNLock);
++
+     if (mRaceCacheWithNetwork && mFirstResponseSource == RESPONSE_FROM_NETWORK) {
+         LOG(("Not using cached response because we've already got one from the network\n"));
+         *aResult = ENTRY_NOT_WANTED;
+ 
+         // Net-win indicates that mOnStartRequestTimestamp is from net.
+         int64_t savedTime = (TimeStamp::Now() - mOnStartRequestTimestamp).ToMilliseconds();
+         Telemetry::Accumulate(Telemetry::NETWORK_RACE_CACHE_WITH_NETWORK_SAVED_TIME, savedTime);
+         return NS_OK;
+@@ -4374,16 +4410,27 @@ nsHttpChannel::OnCacheEntryAvailableInte
+     nsresult rv;
+ 
+     if (mCanceled) {
+         LOG(("channel was canceled [this=%p status=%" PRIx32 "]\n",
+              this, static_cast<uint32_t>(static_cast<nsresult>(mStatus))));
+         return mStatus;
+     }
+ 
++    if (mIgnoreCacheEntry) {
++        if (!entry || aNew) {
++            // We use this flag later to decide whether to report
++            // LABELS_NETWORK_RACE_CACHE_VALIDATION::NotSent. We didn't have
++            // an usable entry, so drop the flag.
++            mIgnoreCacheEntry = false;
++        }
++        entry = nullptr;
++        status = NS_ERROR_NOT_AVAILABLE;
++    }
++
+     if (aAppCache) {
+         if (mApplicationCache == aAppCache && !mCacheEntry) {
+             rv = OnOfflineCacheEntryAvailable(entry, aNew, aAppCache, status);
+         }
+         else if (mApplicationCacheForWrite == aAppCache && aNew && !mOfflineCacheEntry) {
+             rv = OnOfflineCacheEntryForWritingAvailable(entry, aAppCache, status);
+         }
+         else {
+@@ -4408,18 +4455,19 @@ nsHttpChannel::OnCacheEntryAvailableInte
+         return rv;
+     }
+ 
+     // We may be waiting for more callbacks...
+     if (AwaitingCacheCallbacks()) {
+         return NS_OK;
+     }
+ 
+-    if (mRaceCacheWithNetwork && mCacheEntry && !mCachedContentIsValid &&
+-        (mDidReval || mCachedContentIsPartial)) {
++    if (mRaceCacheWithNetwork &&
++        ((mCacheEntry && !mCachedContentIsValid && (mDidReval || mCachedContentIsPartial)) ||
++        mIgnoreCacheEntry)) {
+         // We won't send the conditional request because the unconditional
+         // request was already sent (see bug 1377223).
+         AccumulateCategorical(Telemetry::LABELS_NETWORK_RACE_CACHE_VALIDATION::NotSent);
+     }
+ 
+     if (mRaceCacheWithNetwork && mCachedContentIsValid) {
+         Unused << ReadFromCache(true);
+     }
+@@ -4442,16 +4490,22 @@ nsHttpChannel::OnNormalCacheEntryAvailab
+         // From the same reason remove any conditional headers added
+         // in OnCacheEntryCheck.
+         if (mDidReval) {
+             LOG(("  Removing conditional request headers"));
+             UntieValidationRequest();
+             mDidReval = false;
+         }
+ 
++        if (mCachedContentIsPartial) {
++            LOG(("  Removing byte range request headers"));
++            UntieByteRangeRequest();
++            mCachedContentIsPartial = false;
++        }
++
+         if (mLoadFlags & LOAD_ONLY_FROM_CACHE) {
+             // if this channel is only allowed to pull from the cache, then
+             // we must fail if we were unable to open a cache entry for read.
+             return NS_ERROR_DOCUMENT_NOT_CACHED;
+         }
+     }
+ 
+     if (NS_SUCCEEDED(aEntryStatus)) {
+@@ -6973,17 +7027,17 @@ nsHttpChannel::OnStartRequest(nsIRequest
+         mStatus = status;
+     }
+ 
+     LOG(("nsHttpChannel::OnStartRequest [this=%p request=%p status=%" PRIx32 "]\n",
+          this, request, static_cast<uint32_t>(static_cast<nsresult>(mStatus))));
+ 
+     if (mRaceCacheWithNetwork) {
+         LOG(("  racingNetAndCache - mFirstResponseSource:%d fromCache:%d fromNet:%d\n",
+-             mFirstResponseSource, request == mCachePump, request == mTransactionPump));
++             static_cast<int32_t>(mFirstResponseSource), request == mCachePump, request == mTransactionPump));
+         if (mFirstResponseSource == RESPONSE_PENDING) {
+             // When the cache wins mFirstResponseSource is set to RESPONSE_FROM_CACHE
+             // earlier in ReadFromCache, so this must be a response from the network.
+             MOZ_ASSERT(request == mTransactionPump);
+             LOG(("  First response from network\n"));
+             mFirstResponseSource = RESPONSE_FROM_NETWORK;
+             mAvailableCachedAltDataType.Truncate();
+         } else if (WRONG_RACING_RESPONSE_SOURCE(request)) {
+@@ -7132,17 +7186,18 @@ nsHttpChannel::ContinueOnStartRequest3(n
+ NS_IMETHODIMP
+ nsHttpChannel::OnStopRequest(nsIRequest *request, nsISupports *ctxt, nsresult status)
+ {
+     AUTO_PROFILER_LABEL("nsHttpChannel::OnStopRequest", NETWORK);
+ 
+     LOG(("nsHttpChannel::OnStopRequest [this=%p request=%p status=%" PRIx32 "]\n",
+          this, request, static_cast<uint32_t>(status)));
+ 
+-    LOG(("OnStopRequest %p requestFromCache: %d mFirstResponseSource: %d\n", this, request == mCachePump, mFirstResponseSource));
++    LOG(("OnStopRequest %p requestFromCache: %d mFirstResponseSource: %d\n",
++        this, request == mCachePump, static_cast<int32_t>(mFirstResponseSource)));
+ 
+     MOZ_ASSERT(NS_IsMainThread(),
+                "OnStopRequest should only be called from the main thread");
+ 
+     if (WRONG_RACING_RESPONSE_SOURCE(request)) {
+         return NS_OK;
+     }
+ 
+@@ -7525,17 +7580,17 @@ nsHttpChannel::OnDataAvailable(nsIReques
+     nsresult rv;
+     AUTO_PROFILER_LABEL("nsHttpChannel::OnDataAvailable", NETWORK);
+ 
+     LOG(("nsHttpChannel::OnDataAvailable [this=%p request=%p offset=%" PRIu64
+          " count=%" PRIu32 "]\n",
+         this, request, offset, count));
+ 
+     LOG(("  requestFromCache: %d mFirstResponseSource: %d\n",
+-        request == mCachePump, mFirstResponseSource));
++        request == mCachePump, static_cast<int32_t>(mFirstResponseSource)));
+ 
+     // don't send out OnDataAvailable notifications if we've been canceled.
+     if (mCanceled)
+         return mStatus;
+ 
+     if (mAuthRetryPending || WRONG_RACING_RESPONSE_SOURCE(request) ||
+         (request == mTransactionPump && mTransactionReplaced)) {
+         uint32_t n;
+diff --git a/netwerk/protocol/http/nsHttpChannel.h b/netwerk/protocol/http/nsHttpChannel.h
+--- a/netwerk/protocol/http/nsHttpChannel.h
++++ b/netwerk/protocol/http/nsHttpChannel.h
+@@ -26,16 +26,17 @@
+ #include "ADivertableParentChannel.h"
+ #include "AutoClose.h"
+ #include "nsIStreamListener.h"
+ #include "nsISupportsPrimitives.h"
+ #include "nsICorsPreflightCallback.h"
+ #include "AlternateServices.h"
+ #include "nsIHstsPrimingCallback.h"
+ #include "nsIRaceCacheWithNetwork.h"
++#include "mozilla/Mutex.h"
+ 
+ class nsDNSPrefetch;
+ class nsICancelable;
+ class nsIHttpChannelAuthProvider;
+ class nsInputStreamPump;
+ class nsISSLStatus;
+ 
+ namespace mozilla { namespace net {
+@@ -682,41 +683,49 @@ private:
+ 
+     // These next members are only used in unit tests to delay the call to
+     // cache->AsyncOpenURI in order to race the cache with the network.
+     nsCOMPtr<nsITimer> mCacheOpenTimer;
+     std::function<void(nsHttpChannel*)> mCacheOpenFunc;
+     uint32_t mCacheOpenDelay = 0;
+ 
+     // We need to remember which is the source of the response we are using.
+-    enum {
+-        RESPONSE_PENDING,           // response is pending
+-        RESPONSE_FROM_CACHE,        // response coming from cache. no network.
+-        RESPONSE_FROM_NETWORK,      // response coming from the network
+-    } mFirstResponseSource = RESPONSE_PENDING;
++    enum ResponseSource {
++        RESPONSE_PENDING      = 0,  // response is pending
++        RESPONSE_FROM_CACHE   = 1,  // response coming from cache. no network.
++        RESPONSE_FROM_NETWORK = 2   // response coming from the network
++    };
++    Atomic<ResponseSource, Relaxed> mFirstResponseSource;
+ 
+     // Determines if it's possible and advisable to race the network request
+     // with the cache fetch, and proceeds to do so.
+     nsresult MaybeRaceCacheWithNetwork();
+ 
+     nsresult TriggerNetwork(int32_t aTimeout);
+     void CancelNetworkRequest(nsresult aStatus);
+     // Timer used to delay the network request, or to trigger the network
+     // request if retrieving the cache entry takes too long.
+     nsCOMPtr<nsITimer> mNetworkTriggerTimer;
+     // Is true if the network request has been triggered.
+     bool mNetworkTriggered = false;
+     bool mWaitingForProxy = false;
+     // Is true if the onCacheEntryAvailable callback has been called.
+-    Atomic<bool> mOnCacheAvailableCalled;
++    bool mOnCacheAvailableCalled;
+     // Will be true if the onCacheEntryAvailable callback is not called by the
+     // time we send the network request
+     Atomic<bool> mRaceCacheWithNetwork;
+     uint32_t mRaceDelay;
+     bool mCacheAsyncOpenCalled;
++    // If true then OnCacheEntryAvailable should ignore the entry, because
++    // SetupTransaction removed conditional headers and decisions made in
++    // OnCacheEntryCheck are no longer valid.
++    bool mIgnoreCacheEntry;
++    // Lock preventing OnCacheEntryCheck and SetupTransaction being called at
++    // the same time.
++    mozilla::Mutex mRCWNLock;
+ 
+ protected:
+     virtual void DoNotifyListenerCleanup() override;
+ 
+     // Override ReleaseListeners() because mChannelClassifier only exists
+     // in nsHttpChannel and it will be released in ReleaseListeners().
+     virtual void ReleaseListeners() override;
+ 

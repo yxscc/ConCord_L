@@ -1,0 +1,30 @@
+# Patch Context: SYZBOT-fc7503c25f77e149
+
+## Section 1
+- **Source**: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=cf94da6f502d8caecabd56b194541c873c8a7a3c
+
+### Commit Message
+```
+[PATCH] Bluetooth: Fix invalid-free in bcsp_close()
+
+Syzbot reported an invalid-free that I introduced fixing a memleak.
+
+bcsp_recv() also frees bcsp->rx_skb but never nullifies its value.
+Nullify bcsp->rx_skb every time it is freed.
+
+Signed-off-by: Tomas Bortoli <tomasbortoli@gmail.com>
+Reported-by: syzbot+a0d209a4676664613e76@syzkaller.appspotmail.com
+Signed-off-by: Marcel Holtmann <marcel@holtmann.org>
+---
+ drivers/bluetooth/hci_bcsp.c | 3 +++
+ 1 file changed, 3 insertions(+)
+```
+
+### File: `drivers/bluetooth/hci_bcsp.c`
+
+**Changed lines:**
+```diff
++				bcsp->rx_skb = NULL;
++				bcsp->rx_skb = NULL;
++				bcsp->rx_skb = NULL;
+```

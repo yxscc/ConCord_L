@@ -1,0 +1,45 @@
+bug_id: SYZBOT-4ebb06d5f6e35972
+concurrent_entities:
+- 'CPU0: XDP socket operation acquiring xs->mutex then dev_instance_lock'
+- 'CPU1: netns teardown holding dev_instance_lock then acquiring wiphy.mtx via dev_close_many'
+- 'CPU2: WiFi operation acquiring wiphy.mtx then net->xdp.lock then xs->mutex'
+fix_detail: Separated processing of ops-locked and non-ops-locked devices into two
+  separate dev_close_many() calls, first closing ops-locked devices (with their instance
+  locks held), then unlocking them, and then closing non-ops-locked devices separately,
+  ensuring wiphy.mtx is never acquired while an instance lock is held.
+fix_strategy: Refactor
+fix_year: '2025'
+interleaving_scenario: 'CPU0: lock(xs->mutex)
+
+  CPU1: lock(dev_instance_lock) [for ops-locked device during unregister_netdevice_many]
+
+  CPU2: lock(wiphy.mtx) [WiFi operation]
+
+  CPU2: attempts lock(net->xdp.lock) -> lock(xs->mutex) -- blocked by CPU0
+
+  CPU1: dev_close_many() issues CLOSE for WiFi device -> attempts lock(wiphy.mtx)
+  -- blocked by CPU2
+
+  CPU0: attempts lock(dev_instance_lock) -- blocked by CPU1
+
+  # Result: circular dependency / potential deadlock (AB-BA across 4 locks and 3 CPUs)'
+label_confidence: high
+primitive_category: Explicit_Lock
+publish_year: '2025'
+severity:
+  cvss_base_score: Unknown
+  cvss_severity: Unknown
+shared_resource: dev_instance_lock and wiphy.mtx lock ordering
+source: syzbot
+sync_error: Lock_Order_Violation
+sync_error_detail: dev_close_many() processed ops-locked and non-ops-locked devices
+  together, causing dev_instance_lock to be held while issuing CLOSE for WiFi devices
+  that acquire wiphy.mtx, violating the expected ordering where wiphy.mtx should be
+  acquired before instance locks.
+sync_primitives_involved:
+- netdev_lock
+- netdev_unlock
+- netdev_need_ops_lock
+system: Linux
+violation_form: Deadlock
+vulnerability_type: Deadlock

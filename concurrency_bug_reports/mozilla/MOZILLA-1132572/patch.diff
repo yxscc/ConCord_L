@@ -1,0 +1,1637 @@
+# --- Patch attachment: bug1132572-data-race-timing.patch (id=8565405) ---
+# HG changeset patch
+# User Valentin Gosu <valentin.gosu@gmail.com>
+# Date 1424181770 -7200
+#      Tue Feb 17 16:02:50 2015 +0200
+# Node ID ec0b3a7c9a87c4bb0b6781771ba77bd27d0a448a
+# Parent  c007f63fbc4e375ef0bdf6f295ea93372ab02731
+[mq]: bug1132572-data-race-timing.patch
+
+diff --git a/netwerk/protocol/http/nsHttpChannel.cpp b/netwerk/protocol/http/nsHttpChannel.cpp
+--- a/netwerk/protocol/http/nsHttpChannel.cpp
++++ b/netwerk/protocol/http/nsHttpChannel.cpp
+@@ -5103,78 +5103,92 @@ nsHttpChannel::GetProxyInfo(nsIProxyInfo
+ }
+ 
+ //-----------------------------------------------------------------------------
+ // nsHttpChannel::nsITimedChannel
+ //-----------------------------------------------------------------------------
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetDomainLookupStart(TimeStamp* _retval) {
+-    if (mDNSPrefetch && mDNSPrefetch->TimingsValid())
++    if (mDNSPrefetch && mDNSPrefetch->TimingsValid()) {
+         *_retval = mDNSPrefetch->StartTimestamp();
+-    else if (mTransaction)
++    } else if (mTransaction) {
++        MutexAutoLock lock(mTransaction->GetMutexRef());
+         *_retval = mTransaction->Timings().domainLookupStart;
+-    else
++    } else {
+         *_retval = mTransactionTimings.domainLookupStart;
++    }
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetDomainLookupEnd(TimeStamp* _retval) {
+-    if (mDNSPrefetch && mDNSPrefetch->TimingsValid())
++    if (mDNSPrefetch && mDNSPrefetch->TimingsValid()) {
+         *_retval = mDNSPrefetch->EndTimestamp();
+-    else if (mTransaction)
++    } else if (mTransaction) {
++        MutexAutoLock lock(mTransaction->GetMutexRef());
+         *_retval = mTransaction->Timings().domainLookupEnd;
+-    else
++    } else {
+         *_retval = mTransactionTimings.domainLookupEnd;
++    }
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetConnectStart(TimeStamp* _retval) {
+-    if (mTransaction)
++    if (mTransaction) {
++        MutexAutoLock lock(mTransaction->GetMutexRef());
+         *_retval = mTransaction->Timings().connectStart;
+-    else
++    } else {
+         *_retval = mTransactionTimings.connectStart;
++    }
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetConnectEnd(TimeStamp* _retval) {
+-    if (mTransaction)
++    if (mTransaction) {
++        MutexAutoLock lock(mTransaction->GetMutexRef());
+         *_retval = mTransaction->Timings().connectEnd;
+-    else
++    } else {
+         *_retval = mTransactionTimings.connectEnd;
++    }
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetRequestStart(TimeStamp* _retval) {
+-    if (mTransaction)
++    if (mTransaction) {
++        MutexAutoLock lock(mTransaction->GetMutexRef());
+         *_retval = mTransaction->Timings().requestStart;
+-    else
++    } else {
+         *_retval = mTransactionTimings.requestStart;
++    }
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetResponseStart(TimeStamp* _retval) {
+-    if (mTransaction)
++    if (mTransaction) {
++        MutexAutoLock lock(mTransaction->GetMutexRef());
+         *_retval = mTransaction->Timings().responseStart;
+-    else
++    } else {
+         *_retval = mTransactionTimings.responseStart;
++    }
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetResponseEnd(TimeStamp* _retval) {
+-    if (mTransaction)
++    if (mTransaction) {
++        MutexAutoLock lock(mTransaction->GetMutexRef());
+         *_retval = mTransaction->Timings().responseEnd;
+-    else
++    } else {
+         *_retval = mTransactionTimings.responseEnd;
++    }
+     return NS_OK;
+ }
+ 
+ //-----------------------------------------------------------------------------
+ // nsHttpChannel::nsIHttpAuthenticableChannel
+ //-----------------------------------------------------------------------------
+ 
+ NS_IMETHODIMP
+diff --git a/netwerk/protocol/http/nsHttpTransaction.cpp b/netwerk/protocol/http/nsHttpTransaction.cpp
+--- a/netwerk/protocol/http/nsHttpTransaction.cpp
++++ b/netwerk/protocol/http/nsHttpTransaction.cpp
+@@ -508,16 +508,17 @@ nsHttpTransaction::SetSecurityCallbacks(
+ void
+ nsHttpTransaction::OnTransportStatus(nsITransport* transport,
+                                      nsresult status, int64_t progress)
+ {
+     LOG(("nsHttpTransaction::OnSocketStatus [this=%p status=%x progress=%lld]\n",
+         this, status, progress));
+ 
+     if (TimingEnabled()) {
++        mozilla::MutexAutoLock lock(mLock);
+         if (status == NS_NET_STATUS_RESOLVING_HOST) {
+             mTimings.domainLookupStart = TimeStamp::Now();
+         } else if (status == NS_NET_STATUS_RESOLVED_HOST) {
+             mTimings.domainLookupEnd = TimeStamp::Now();
+         } else if (status == NS_NET_STATUS_CONNECTING_TO) {
+             mTimings.connectStart = TimeStamp::Now();
+         } else if (status == NS_NET_STATUS_CONNECTED_TO) {
+             mTimings.connectEnd = TimeStamp::Now();
+@@ -630,19 +631,22 @@ nsHttpTransaction::ReadRequestSegment(ns
+                                       uint32_t offset,
+                                       uint32_t count,
+                                       uint32_t *countRead)
+ {
+     nsHttpTransaction *trans = (nsHttpTransaction *) closure;
+     nsresult rv = trans->mReader->OnReadSegment(buf, count, countRead);
+     if (NS_FAILED(rv)) return rv;
+ 
+-    if (trans->TimingEnabled() && trans->mTimings.requestStart.IsNull()) {
+-        // First data we're sending -> this is requestStart
+-        trans->mTimings.requestStart = TimeStamp::Now();
++    if (trans->TimingEnabled()) {
++        mozilla::MutexAutoLock lock(trans->mLock);
++        if (trans->mTimings.requestStart.IsNull()) {
++            // First data we're sending -> this is requestStart
++            trans->mTimings.requestStart = TimeStamp::Now();
++        }
+     }
+ 
+     if (!trans->mSentData) {
+         MOZ_EVENT_TRACER_MARK(static_cast<nsAHttpTransaction*>(trans),
+                               "net::http::first-write");
+     }
+ 
+     trans->CountSentBytes(*countRead);
+@@ -700,18 +704,21 @@ nsHttpTransaction::WritePipeSegment(nsIO
+                                     uint32_t count,
+                                     uint32_t *countWritten)
+ {
+     nsHttpTransaction *trans = (nsHttpTransaction *) closure;
+ 
+     if (trans->mTransactionDone)
+         return NS_BASE_STREAM_CLOSED; // stop iterating
+ 
+-    if (trans->TimingEnabled() && trans->mTimings.responseStart.IsNull()) {
+-        trans->mTimings.responseStart = TimeStamp::Now();
++    if (trans->TimingEnabled()) {
++        MutexAutoLock lock(trans->mLock);
++        if (trans->mTimings.responseStart.IsNull()) {
++            trans->mTimings.responseStart = TimeStamp::Now();
++        }
+     }
+ 
+     nsresult rv;
+     //
+     // OK, now let the caller fill this segment with data.
+     //
+     rv = trans->mWriter->OnWriteSegment(buf, count, countWritten);
+     if (NS_FAILED(rv)) return rv; // caller didn't want to write anything
+@@ -967,19 +974,22 @@ nsHttpTransaction::Close(nsresult reason
+         // honor the sticky connection flag...
+         if (mCaps & NS_HTTP_STICKY_CONNECTION)
+             relConn = false;
+     }
+ 
+     // mTimings.responseEnd is normally recorded based on the end of a
+     // HTTP delimiter such as chunked-encodings or content-length. However,
+     // EOF or an error still require an end time be recorded.
+-    if (TimingEnabled() &&
+-        mTimings.responseEnd.IsNull() && !mTimings.responseStart.IsNull())
+-        mTimings.responseEnd = TimeStamp::Now();
++    if (TimingEnabled()) {
++        MutexAutoLock lock(mLock);
++        if (mTimings.responseEnd.IsNull() && !mTimings.responseStart.IsNull()) {
++            mTimings.responseEnd = TimeStamp::Now();
++        }
++    }
+ 
+     if (relConn && mConnection) {
+         MutexAutoLock lock(mLock);
+         mConnection = nullptr;
+     }
+ 
+     // save network statistics in the end of transaction
+     SaveNetworkStats(true);
+@@ -1650,18 +1660,20 @@ nsHttpTransaction::HandleContent(char *b
+     // check for end-of-file
+     if ((mContentRead == mContentLength) ||
+         (mChunkedDecoder && mChunkedDecoder->ReachedEOF())) {
+         // the transaction is done with a complete response.
+         mTransactionDone = true;
+         mResponseIsComplete = true;
+         ReleaseBlockingTransaction();
+ 
+-        if (TimingEnabled())
++        if (TimingEnabled()) {
++            MutexAutoLock lock(mLock);
+             mTimings.responseEnd = TimeStamp::Now();
++        }
+ 
+         // report the entire response has arrived
+         if (mActivityDistributor)
+             mActivityDistributor->ObserveActivity(
+                 mChannel,
+                 NS_HTTP_ACTIVITY_TYPE_HTTP_TRANSACTION,
+                 NS_HTTP_ACTIVITY_SUBTYPE_RESPONSE_COMPLETE,
+                 PR_Now(),
+diff --git a/netwerk/protocol/http/nsHttpTransaction.h b/netwerk/protocol/http/nsHttpTransaction.h
+--- a/netwerk/protocol/http/nsHttpTransaction.h
++++ b/netwerk/protocol/http/nsHttpTransaction.h
+@@ -143,16 +143,18 @@ public:
+     Http2PushedStream *TakePushedStream()
+     {
+         Http2PushedStream *r = mPushedStream;
+         mPushedStream = nullptr;
+         return r;
+     }
+     void SetPushedStream(Http2PushedStream *push) { mPushedStream = push; }
+ 
++    // nsHttpChannel needs a lock to access the timing info from the main thread
++    Mutex& GetMutexRef() { return mLock; }
+ private:
+     friend class DeleteHttpTransaction;
+     virtual ~nsHttpTransaction();
+ 
+     nsresult Restart();
+     nsresult RestartInProgress();
+     char    *LocateHttpStart(char *buf, uint32_t len,
+                              bool aAllowPartialMatch);
+
+
+# --- Patch attachment: bug1132572-data-race-timing.patch (id=8567363) ---
+# HG changeset patch
+# User Valentin Gosu <valentin.gosu@gmail.com>
+# Date 1424473816 -7200
+#      Sat Feb 21 01:10:16 2015 +0200
+# Node ID 5862a6fdf69a9c5e1a5b17cf73fe3cf1fdd8335b
+# Parent  bfc6a7b82da3035e0fbc5dfca98f820e22246c70
+Bug 1132572 - Fix data race for nsHttpTransaction's timing info r=mcmanus
+
+diff --git a/netwerk/protocol/http/nsHttpTransaction.cpp b/netwerk/protocol/http/nsHttpTransaction.cpp
+--- a/netwerk/protocol/http/nsHttpTransaction.cpp
++++ b/netwerk/protocol/http/nsHttpTransaction.cpp
+@@ -509,23 +509,23 @@ void
+ nsHttpTransaction::OnTransportStatus(nsITransport* transport,
+                                      nsresult status, int64_t progress)
+ {
+     LOG(("nsHttpTransaction::OnSocketStatus [this=%p status=%x progress=%lld]\n",
+         this, status, progress));
+ 
+     if (TimingEnabled()) {
+         if (status == NS_NET_STATUS_RESOLVING_HOST) {
+-            mTimings.domainLookupStart = TimeStamp::Now();
++            SetDomainLookupStart(TimeStamp::Now());
+         } else if (status == NS_NET_STATUS_RESOLVED_HOST) {
+-            mTimings.domainLookupEnd = TimeStamp::Now();
++            SetDomainLookupEnd(TimeStamp::Now());
+         } else if (status == NS_NET_STATUS_CONNECTING_TO) {
+-            mTimings.connectStart = TimeStamp::Now();
++            SetConnectStart(TimeStamp::Now());
+         } else if (status == NS_NET_STATUS_CONNECTED_TO) {
+-            mTimings.connectEnd = TimeStamp::Now();
++            SetConnectEnd(TimeStamp::Now());
+         }
+     }
+ 
+     if (!mTransportSink)
+         return;
+ 
+     MOZ_ASSERT(PR_GetCurrentThread() == gSocketThread);
+ 
+@@ -630,19 +630,21 @@ nsHttpTransaction::ReadRequestSegment(ns
+                                       uint32_t offset,
+                                       uint32_t count,
+                                       uint32_t *countRead)
+ {
+     nsHttpTransaction *trans = (nsHttpTransaction *) closure;
+     nsresult rv = trans->mReader->OnReadSegment(buf, count, countRead);
+     if (NS_FAILED(rv)) return rv;
+ 
+-    if (trans->TimingEnabled() && trans->mTimings.requestStart.IsNull()) {
+-        // First data we're sending -> this is requestStart
+-        trans->mTimings.requestStart = TimeStamp::Now();
++    if (trans->TimingEnabled()) {
++        if (trans->Timings().requestStart.IsNull()) {
++            // First data we're sending -> this is requestStart
++            trans->SetRequestStart(TimeStamp::Now());
++        }
+     }
+ 
+     if (!trans->mSentData) {
+         MOZ_EVENT_TRACER_MARK(static_cast<nsAHttpTransaction*>(trans),
+                               "net::http::first-write");
+     }
+ 
+     trans->CountSentBytes(*countRead);
+@@ -700,18 +702,20 @@ nsHttpTransaction::WritePipeSegment(nsIO
+                                     uint32_t count,
+                                     uint32_t *countWritten)
+ {
+     nsHttpTransaction *trans = (nsHttpTransaction *) closure;
+ 
+     if (trans->mTransactionDone)
+         return NS_BASE_STREAM_CLOSED; // stop iterating
+ 
+-    if (trans->TimingEnabled() && trans->mTimings.responseStart.IsNull()) {
+-        trans->mTimings.responseStart = TimeStamp::Now();
++    if (trans->TimingEnabled()) {
++        if (trans->Timings().responseStart.IsNull()) {
++            trans->SetResponseStart(TimeStamp::Now());
++        }
+     }
+ 
+     nsresult rv;
+     //
+     // OK, now let the caller fill this segment with data.
+     //
+     rv = trans->mWriter->OnWriteSegment(buf, count, countWritten);
+     if (NS_FAILED(rv)) return rv; // caller didn't want to write anything
+@@ -967,19 +971,22 @@ nsHttpTransaction::Close(nsresult reason
+         // honor the sticky connection flag...
+         if (mCaps & NS_HTTP_STICKY_CONNECTION)
+             relConn = false;
+     }
+ 
+     // mTimings.responseEnd is normally recorded based on the end of a
+     // HTTP delimiter such as chunked-encodings or content-length. However,
+     // EOF or an error still require an end time be recorded.
+-    if (TimingEnabled() &&
+-        mTimings.responseEnd.IsNull() && !mTimings.responseStart.IsNull())
+-        mTimings.responseEnd = TimeStamp::Now();
++    if (TimingEnabled()) {
++        TimingStruct timings = Timings();
++        if (timings.responseEnd.IsNull() && !timings.responseStart.IsNull()) {
++            SetResponseEnd(TimeStamp::Now());
++        }
++    }
+ 
+     if (relConn && mConnection) {
+         MutexAutoLock lock(mLock);
+         mConnection = nullptr;
+     }
+ 
+     // save network statistics in the end of transaction
+     SaveNetworkStats(true);
+@@ -1650,18 +1657,19 @@ nsHttpTransaction::HandleContent(char *b
+     // check for end-of-file
+     if ((mContentRead == mContentLength) ||
+         (mChunkedDecoder && mChunkedDecoder->ReachedEOF())) {
+         // the transaction is done with a complete response.
+         mTransactionDone = true;
+         mResponseIsComplete = true;
+         ReleaseBlockingTransaction();
+ 
+-        if (TimingEnabled())
+-            mTimings.responseEnd = TimeStamp::Now();
++        if (TimingEnabled()) {
++            SetResponseEnd(TimeStamp::Now());
++        }
+ 
+         // report the entire response has arrived
+         if (mActivityDistributor)
+             mActivityDistributor->ObserveActivity(
+                 mChannel,
+                 NS_HTTP_ACTIVITY_TYPE_HTTP_TRANSACTION,
+                 NS_HTTP_ACTIVITY_SUBTYPE_RESPONSE_COMPLETE,
+                 PR_Now(),
+@@ -1829,16 +1837,72 @@ nsHttpTransaction::DisableSpdy()
+     mCaps |= NS_HTTP_DISALLOW_SPDY;
+     if (mConnInfo) {
+         // This is our clone of the connection info, not the persistent one that
+         // is owned by the connection manager, so we're safe to change this here
+         mConnInfo->SetNoSpdy(true);
+     }
+ }
+ 
++const TimingStruct
++nsHttpTransaction::Timings() {
++    mozilla::MutexAutoLock lock(mLock);
++    TimingStruct timings = mTimings;
++    return timings;
++}
++
++void
++nsHttpTransaction::SetDomainLookupStart(mozilla::TimeStamp timeStamp)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    mTimings.domainLookupStart = timeStamp;
++}
++
++void
++nsHttpTransaction::SetDomainLookupEnd(mozilla::TimeStamp timeStamp)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    mTimings.domainLookupEnd = timeStamp;
++}
++
++void
++nsHttpTransaction::SetConnectStart(mozilla::TimeStamp timeStamp)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    mTimings.connectStart = timeStamp;
++}
++
++void
++nsHttpTransaction::SetConnectEnd(mozilla::TimeStamp timeStamp)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    mTimings.connectEnd = timeStamp;
++}
++
++void
++nsHttpTransaction::SetRequestStart(mozilla::TimeStamp timeStamp)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    mTimings.requestStart = timeStamp;
++}
++
++void
++nsHttpTransaction::SetResponseStart(mozilla::TimeStamp timeStamp)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    mTimings.responseStart = timeStamp;
++}
++
++void
++nsHttpTransaction::SetResponseEnd(mozilla::TimeStamp timeStamp)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    mTimings.responseEnd = timeStamp;
++}
++
+ //-----------------------------------------------------------------------------
+ // nsHttpTransaction deletion event
+ //-----------------------------------------------------------------------------
+ 
+ class DeleteHttpTransaction : public nsRunnable {
+ public:
+     explicit DeleteHttpTransaction(nsHttpTransaction *trans)
+         : mTrans(trans)
+diff --git a/netwerk/protocol/http/nsHttpTransaction.h b/netwerk/protocol/http/nsHttpTransaction.h
+--- a/netwerk/protocol/http/nsHttpTransaction.h
++++ b/netwerk/protocol/http/nsHttpTransaction.h
+@@ -116,17 +116,16 @@ public:
+     bool DontRouteViaWildCard() { return mDontRouteViaWildCard; }
+     void EnableKeepAlive() { mCaps |= NS_HTTP_ALLOW_KEEPALIVE; }
+     void MakeSticky() { mCaps |= NS_HTTP_STICKY_CONNECTION; }
+ 
+     // SetPriority() may only be used by the connection manager.
+     void    SetPriority(int32_t priority) { mPriority = priority; }
+     int32_t    Priority()                 { return mPriority; }
+ 
+-    const TimingStruct& Timings() const { return mTimings; }
+     enum Classifier Classification() { return mClassification; }
+ 
+     void PrintDiagnostics(nsCString &log);
+ 
+     // Sets mPendingTime to the current time stamp or to a null time stamp (if now is false)
+     void SetPendingTime(bool now = true) { mPendingTime = now ? TimeStamp::Now() : TimeStamp(); }
+     const TimeStamp GetPendingTime() { return mPendingTime; }
+     bool UsesPipelining() const { return mCaps & NS_HTTP_ALLOW_PIPELINING; }
+@@ -143,16 +142,26 @@ public:
+     Http2PushedStream *TakePushedStream()
+     {
+         Http2PushedStream *r = mPushedStream;
+         mPushedStream = nullptr;
+         return r;
+     }
+     void SetPushedStream(Http2PushedStream *push) { mPushedStream = push; }
+ 
++    // Locked methods to get and set timing info
++    const TimingStruct Timings();
++    void SetDomainLookupStart(mozilla::TimeStamp timeStamp);
++    void SetDomainLookupEnd(mozilla::TimeStamp timeStamp);
++    void SetConnectStart(mozilla::TimeStamp timeStamp);
++    void SetConnectEnd(mozilla::TimeStamp timeStamp);
++    void SetRequestStart(mozilla::TimeStamp timeStamp);
++    void SetResponseStart(mozilla::TimeStamp timeStamp);
++    void SetResponseEnd(mozilla::TimeStamp timeStamp);
++
+ private:
+     friend class DeleteHttpTransaction;
+     virtual ~nsHttpTransaction();
+ 
+     nsresult Restart();
+     nsresult RestartInProgress();
+     char    *LocateHttpStart(char *buf, uint32_t len,
+                              bool aAllowPartialMatch);
+
+
+# --- Patch attachment: bug1132572-data-race-timing.patch (id=8568335) ---
+# HG changeset patch
+# User Valentin Gosu <valentin.gosu@gmail.com>
+# Date 1424745454 -7200
+#      Tue Feb 24 04:37:34 2015 +0200
+# Node ID ef15a43a06edf07416170f73df8a791fd195e197
+# Parent  5de3af90c494a7344dd017f6aeb7ca4bf775e47e
+Bug 1132572 - Fix data race for nsHttpTransaction's timing info r=mcmanus
+
+diff --git a/netwerk/protocol/http/nsHttpTransaction.cpp b/netwerk/protocol/http/nsHttpTransaction.cpp
+--- a/netwerk/protocol/http/nsHttpTransaction.cpp
++++ b/netwerk/protocol/http/nsHttpTransaction.cpp
+@@ -506,23 +506,23 @@ void
+ nsHttpTransaction::OnTransportStatus(nsITransport* transport,
+                                      nsresult status, int64_t progress)
+ {
+     LOG(("nsHttpTransaction::OnSocketStatus [this=%p status=%x progress=%lld]\n",
+         this, status, progress));
+ 
+     if (TimingEnabled()) {
+         if (status == NS_NET_STATUS_RESOLVING_HOST) {
+-            mTimings.domainLookupStart = TimeStamp::Now();
++            SetDomainLookupStart(TimeStamp::Now());
+         } else if (status == NS_NET_STATUS_RESOLVED_HOST) {
+-            mTimings.domainLookupEnd = TimeStamp::Now();
++            SetDomainLookupEnd(TimeStamp::Now());
+         } else if (status == NS_NET_STATUS_CONNECTING_TO) {
+-            mTimings.connectStart = TimeStamp::Now();
++            SetConnectStart(TimeStamp::Now());
+         } else if (status == NS_NET_STATUS_CONNECTED_TO) {
+-            mTimings.connectEnd = TimeStamp::Now();
++            SetConnectEnd(TimeStamp::Now());
+         }
+     }
+ 
+     if (!mTransportSink)
+         return;
+ 
+     MOZ_ASSERT(PR_GetCurrentThread() == gSocketThread);
+ 
+@@ -627,19 +627,19 @@ nsHttpTransaction::ReadRequestSegment(ns
+                                       uint32_t offset,
+                                       uint32_t count,
+                                       uint32_t *countRead)
+ {
+     nsHttpTransaction *trans = (nsHttpTransaction *) closure;
+     nsresult rv = trans->mReader->OnReadSegment(buf, count, countRead);
+     if (NS_FAILED(rv)) return rv;
+ 
+-    if (trans->TimingEnabled() && trans->mTimings.requestStart.IsNull()) {
+-        // First data we're sending -> this is requestStart
+-        trans->mTimings.requestStart = TimeStamp::Now();
++    if (trans->TimingEnabled()) {
++        // Set the timestamp to Now(), only if it null
++        trans->SetRequestStart(TimeStamp::Now(), true);
+     }
+ 
+     if (!trans->mSentData) {
+         MOZ_EVENT_TRACER_MARK(static_cast<nsAHttpTransaction*>(trans),
+                               "net::http::first-write");
+     }
+ 
+     trans->CountSentBytes(*countRead);
+@@ -697,18 +697,19 @@ nsHttpTransaction::WritePipeSegment(nsIO
+                                     uint32_t count,
+                                     uint32_t *countWritten)
+ {
+     nsHttpTransaction *trans = (nsHttpTransaction *) closure;
+ 
+     if (trans->mTransactionDone)
+         return NS_BASE_STREAM_CLOSED; // stop iterating
+ 
+-    if (trans->TimingEnabled() && trans->mTimings.responseStart.IsNull()) {
+-        trans->mTimings.responseStart = TimeStamp::Now();
++    if (trans->TimingEnabled()) {
++        // Set the timestamp to Now(), only if it null
++        trans->SetResponseStart(TimeStamp::Now(), true);
+     }
+ 
+     nsresult rv;
+     //
+     // OK, now let the caller fill this segment with data.
+     //
+     rv = trans->mWriter->OnWriteSegment(buf, count, countWritten);
+     if (NS_FAILED(rv)) return rv; // caller didn't want to write anything
+@@ -959,19 +960,22 @@ nsHttpTransaction::Close(nsresult reason
+         // honor the sticky connection flag...
+         if (mCaps & NS_HTTP_STICKY_CONNECTION)
+             relConn = false;
+     }
+ 
+     // mTimings.responseEnd is normally recorded based on the end of a
+     // HTTP delimiter such as chunked-encodings or content-length. However,
+     // EOF or an error still require an end time be recorded.
+-    if (TimingEnabled() &&
+-        mTimings.responseEnd.IsNull() && !mTimings.responseStart.IsNull())
+-        mTimings.responseEnd = TimeStamp::Now();
++    if (TimingEnabled()) {
++        const TimingStruct&& timings = Timings();
++        if (timings.responseEnd.IsNull() && !timings.responseStart.IsNull()) {
++            SetResponseEnd(TimeStamp::Now());
++        }
++    }
+ 
+     if (relConn && mConnection) {
+         MutexAutoLock lock(mLock);
+         mConnection = nullptr;
+     }
+ 
+     // save network statistics in the end of transaction
+     SaveNetworkStats(true);
+@@ -1642,18 +1646,19 @@ nsHttpTransaction::HandleContent(char *b
+     // check for end-of-file
+     if ((mContentRead == mContentLength) ||
+         (mChunkedDecoder && mChunkedDecoder->ReachedEOF())) {
+         // the transaction is done with a complete response.
+         mTransactionDone = true;
+         mResponseIsComplete = true;
+         ReleaseBlockingTransaction();
+ 
+-        if (TimingEnabled())
+-            mTimings.responseEnd = TimeStamp::Now();
++        if (TimingEnabled()) {
++            SetResponseEnd(TimeStamp::Now());
++        }
+ 
+         // report the entire response has arrived
+         if (mActivityDistributor)
+             mActivityDistributor->ObserveActivity(
+                 mChannel,
+                 NS_HTTP_ACTIVITY_TYPE_HTTP_TRANSACTION,
+                 NS_HTTP_ACTIVITY_SUBTYPE_RESPONSE_COMPLETE,
+                 PR_Now(),
+@@ -1825,16 +1830,94 @@ nsHttpTransaction::DisableSpdy()
+     mCaps |= NS_HTTP_DISALLOW_SPDY;
+     if (mConnInfo) {
+         // This is our clone of the connection info, not the persistent one that
+         // is owned by the connection manager, so we're safe to change this here
+         mConnInfo->SetNoSpdy(true);
+     }
+ }
+ 
++const TimingStruct
++nsHttpTransaction::Timings()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    TimingStruct timings = mTimings;
++    return timings;
++}
++
++void
++nsHttpTransaction::SetDomainLookupStart(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.domainLookupStart.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.domainLookupStart = timeStamp;
++}
++
++void
++nsHttpTransaction::SetDomainLookupEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.domainLookupEnd.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.domainLookupEnd = timeStamp;
++}
++
++void
++nsHttpTransaction::SetConnectStart(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.connectStart.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.connectStart = timeStamp;
++}
++
++void
++nsHttpTransaction::SetConnectEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.connectEnd.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.connectEnd = timeStamp;
++}
++
++void
++nsHttpTransaction::SetRequestStart(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.requestStart.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.requestStart = timeStamp;
++}
++
++void
++nsHttpTransaction::SetResponseStart(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.responseStart.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.responseStart = timeStamp;
++}
++
++void
++nsHttpTransaction::SetResponseEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.responseEnd.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.responseEnd = timeStamp;
++}
++
+ //-----------------------------------------------------------------------------
+ // nsHttpTransaction deletion event
+ //-----------------------------------------------------------------------------
+ 
+ class DeleteHttpTransaction : public nsRunnable {
+ public:
+     explicit DeleteHttpTransaction(nsHttpTransaction *trans)
+         : mTrans(trans)
+diff --git a/netwerk/protocol/http/nsHttpTransaction.h b/netwerk/protocol/http/nsHttpTransaction.h
+--- a/netwerk/protocol/http/nsHttpTransaction.h
++++ b/netwerk/protocol/http/nsHttpTransaction.h
+@@ -109,17 +109,16 @@ public:
+ 
+     void EnableKeepAlive() { mCaps |= NS_HTTP_ALLOW_KEEPALIVE; }
+     void MakeSticky() { mCaps |= NS_HTTP_STICKY_CONNECTION; }
+ 
+     // SetPriority() may only be used by the connection manager.
+     void    SetPriority(int32_t priority) { mPriority = priority; }
+     int32_t    Priority()                 { return mPriority; }
+ 
+-    const TimingStruct& Timings() const { return mTimings; }
+     enum Classifier Classification() { return mClassification; }
+ 
+     void PrintDiagnostics(nsCString &log);
+ 
+     // Sets mPendingTime to the current time stamp or to a null time stamp (if now is false)
+     void SetPendingTime(bool now = true) { mPendingTime = now ? TimeStamp::Now() : TimeStamp(); }
+     const TimeStamp GetPendingTime() { return mPendingTime; }
+     bool UsesPipelining() const { return mCaps & NS_HTTP_ALLOW_PIPELINING; }
+@@ -136,16 +135,26 @@ public:
+     Http2PushedStream *TakePushedStream()
+     {
+         Http2PushedStream *r = mPushedStream;
+         mPushedStream = nullptr;
+         return r;
+     }
+     void SetPushedStream(Http2PushedStream *push) { mPushedStream = push; }
+ 
++    // Locked methods to get and set timing info
++    const TimingStruct Timings();
++    void SetDomainLookupStart(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetDomainLookupEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetConnectStart(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetConnectEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetRequestStart(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetResponseStart(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetResponseEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++
+ private:
+     friend class DeleteHttpTransaction;
+     virtual ~nsHttpTransaction();
+ 
+     nsresult Restart();
+     nsresult RestartInProgress();
+     char    *LocateHttpStart(char *buf, uint32_t len,
+                              bool aAllowPartialMatch);
+
+
+# --- Patch attachment: bug1132572-data-race-timing.patch (id=8568886) ---
+# HG changeset patch
+# User Valentin Gosu <valentin.gosu@gmail.com>
+# Date 1424825332 -7200
+#      Wed Feb 25 02:48:52 2015 +0200
+# Node ID 5a938db78a8d6e8012a270784aeb79421a69e3ce
+# Parent  5de3af90c494a7344dd017f6aeb7ca4bf775e47e
+Bug 1132572 - Fix data race for nsHttpTransaction's timing info r=mcmanus
+
+diff --git a/netwerk/protocol/http/nsHttpChannel.cpp b/netwerk/protocol/http/nsHttpChannel.cpp
+--- a/netwerk/protocol/http/nsHttpChannel.cpp
++++ b/netwerk/protocol/http/nsHttpChannel.cpp
+@@ -5148,73 +5148,73 @@ nsHttpChannel::GetProxyInfo(nsIProxyInfo
+ // nsHttpChannel::nsITimedChannel
+ //-----------------------------------------------------------------------------
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetDomainLookupStart(TimeStamp* _retval) {
+     if (mDNSPrefetch && mDNSPrefetch->TimingsValid())
+         *_retval = mDNSPrefetch->StartTimestamp();
+     else if (mTransaction)
+-        *_retval = mTransaction->Timings().domainLookupStart;
++        *_retval = mTransaction->GetDomainLookupStart();
+     else
+         *_retval = mTransactionTimings.domainLookupStart;
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetDomainLookupEnd(TimeStamp* _retval) {
+     if (mDNSPrefetch && mDNSPrefetch->TimingsValid())
+         *_retval = mDNSPrefetch->EndTimestamp();
+     else if (mTransaction)
+-        *_retval = mTransaction->Timings().domainLookupEnd;
++        *_retval = mTransaction->GetDomainLookupEnd();
+     else
+         *_retval = mTransactionTimings.domainLookupEnd;
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetConnectStart(TimeStamp* _retval) {
+     if (mTransaction)
+-        *_retval = mTransaction->Timings().connectStart;
++        *_retval = mTransaction->GetConnectStart();
+     else
+         *_retval = mTransactionTimings.connectStart;
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetConnectEnd(TimeStamp* _retval) {
+     if (mTransaction)
+-        *_retval = mTransaction->Timings().connectEnd;
++        *_retval = mTransaction->GetConnectEnd();
+     else
+         *_retval = mTransactionTimings.connectEnd;
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetRequestStart(TimeStamp* _retval) {
+     if (mTransaction)
+-        *_retval = mTransaction->Timings().requestStart;
++        *_retval = mTransaction->GetRequestStart();
+     else
+         *_retval = mTransactionTimings.requestStart;
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetResponseStart(TimeStamp* _retval) {
+     if (mTransaction)
+-        *_retval = mTransaction->Timings().responseStart;
++        *_retval = mTransaction->GetResponseStart();
+     else
+         *_retval = mTransactionTimings.responseStart;
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetResponseEnd(TimeStamp* _retval) {
+     if (mTransaction)
+-        *_retval = mTransaction->Timings().responseEnd;
++        *_retval = mTransaction->GetResponseEnd();
+     else
+         *_retval = mTransactionTimings.responseEnd;
+     return NS_OK;
+ }
+ 
+ //-----------------------------------------------------------------------------
+ // nsHttpChannel::nsIHttpAuthenticableChannel
+ //-----------------------------------------------------------------------------
+diff --git a/netwerk/protocol/http/nsHttpTransaction.cpp b/netwerk/protocol/http/nsHttpTransaction.cpp
+--- a/netwerk/protocol/http/nsHttpTransaction.cpp
++++ b/netwerk/protocol/http/nsHttpTransaction.cpp
+@@ -506,23 +506,23 @@ void
+ nsHttpTransaction::OnTransportStatus(nsITransport* transport,
+                                      nsresult status, int64_t progress)
+ {
+     LOG(("nsHttpTransaction::OnSocketStatus [this=%p status=%x progress=%lld]\n",
+         this, status, progress));
+ 
+     if (TimingEnabled()) {
+         if (status == NS_NET_STATUS_RESOLVING_HOST) {
+-            mTimings.domainLookupStart = TimeStamp::Now();
++            SetDomainLookupStart(TimeStamp::Now());
+         } else if (status == NS_NET_STATUS_RESOLVED_HOST) {
+-            mTimings.domainLookupEnd = TimeStamp::Now();
++            SetDomainLookupEnd(TimeStamp::Now());
+         } else if (status == NS_NET_STATUS_CONNECTING_TO) {
+-            mTimings.connectStart = TimeStamp::Now();
++            SetConnectStart(TimeStamp::Now());
+         } else if (status == NS_NET_STATUS_CONNECTED_TO) {
+-            mTimings.connectEnd = TimeStamp::Now();
++            SetConnectEnd(TimeStamp::Now());
+         }
+     }
+ 
+     if (!mTransportSink)
+         return;
+ 
+     MOZ_ASSERT(PR_GetCurrentThread() == gSocketThread);
+ 
+@@ -627,19 +627,19 @@ nsHttpTransaction::ReadRequestSegment(ns
+                                       uint32_t offset,
+                                       uint32_t count,
+                                       uint32_t *countRead)
+ {
+     nsHttpTransaction *trans = (nsHttpTransaction *) closure;
+     nsresult rv = trans->mReader->OnReadSegment(buf, count, countRead);
+     if (NS_FAILED(rv)) return rv;
+ 
+-    if (trans->TimingEnabled() && trans->mTimings.requestStart.IsNull()) {
+-        // First data we're sending -> this is requestStart
+-        trans->mTimings.requestStart = TimeStamp::Now();
++    if (trans->TimingEnabled()) {
++        // Set the timestamp to Now(), only if it null
++        trans->SetRequestStart(TimeStamp::Now(), true);
+     }
+ 
+     if (!trans->mSentData) {
+         MOZ_EVENT_TRACER_MARK(static_cast<nsAHttpTransaction*>(trans),
+                               "net::http::first-write");
+     }
+ 
+     trans->CountSentBytes(*countRead);
+@@ -697,18 +697,19 @@ nsHttpTransaction::WritePipeSegment(nsIO
+                                     uint32_t count,
+                                     uint32_t *countWritten)
+ {
+     nsHttpTransaction *trans = (nsHttpTransaction *) closure;
+ 
+     if (trans->mTransactionDone)
+         return NS_BASE_STREAM_CLOSED; // stop iterating
+ 
+-    if (trans->TimingEnabled() && trans->mTimings.responseStart.IsNull()) {
+-        trans->mTimings.responseStart = TimeStamp::Now();
++    if (trans->TimingEnabled()) {
++        // Set the timestamp to Now(), only if it null
++        trans->SetResponseStart(TimeStamp::Now(), true);
+     }
+ 
+     nsresult rv;
+     //
+     // OK, now let the caller fill this segment with data.
+     //
+     rv = trans->mWriter->OnWriteSegment(buf, count, countWritten);
+     if (NS_FAILED(rv)) return rv; // caller didn't want to write anything
+@@ -959,19 +960,22 @@ nsHttpTransaction::Close(nsresult reason
+         // honor the sticky connection flag...
+         if (mCaps & NS_HTTP_STICKY_CONNECTION)
+             relConn = false;
+     }
+ 
+     // mTimings.responseEnd is normally recorded based on the end of a
+     // HTTP delimiter such as chunked-encodings or content-length. However,
+     // EOF or an error still require an end time be recorded.
+-    if (TimingEnabled() &&
+-        mTimings.responseEnd.IsNull() && !mTimings.responseStart.IsNull())
+-        mTimings.responseEnd = TimeStamp::Now();
++    if (TimingEnabled()) {
++        const TimingStruct timings = Timings();
++        if (timings.responseEnd.IsNull() && !timings.responseStart.IsNull()) {
++            SetResponseEnd(TimeStamp::Now());
++        }
++    }
+ 
+     if (relConn && mConnection) {
+         MutexAutoLock lock(mLock);
+         mConnection = nullptr;
+     }
+ 
+     // save network statistics in the end of transaction
+     SaveNetworkStats(true);
+@@ -1642,18 +1646,19 @@ nsHttpTransaction::HandleContent(char *b
+     // check for end-of-file
+     if ((mContentRead == mContentLength) ||
+         (mChunkedDecoder && mChunkedDecoder->ReachedEOF())) {
+         // the transaction is done with a complete response.
+         mTransactionDone = true;
+         mResponseIsComplete = true;
+         ReleaseBlockingTransaction();
+ 
+-        if (TimingEnabled())
+-            mTimings.responseEnd = TimeStamp::Now();
++        if (TimingEnabled()) {
++            SetResponseEnd(TimeStamp::Now());
++        }
+ 
+         // report the entire response has arrived
+         if (mActivityDistributor)
+             mActivityDistributor->ObserveActivity(
+                 mChannel,
+                 NS_HTTP_ACTIVITY_TYPE_HTTP_TRANSACTION,
+                 NS_HTTP_ACTIVITY_SUBTYPE_RESPONSE_COMPLETE,
+                 PR_Now(),
+@@ -1825,16 +1830,143 @@ nsHttpTransaction::DisableSpdy()
+     mCaps |= NS_HTTP_DISALLOW_SPDY;
+     if (mConnInfo) {
+         // This is our clone of the connection info, not the persistent one that
+         // is owned by the connection manager, so we're safe to change this here
+         mConnInfo->SetNoSpdy(true);
+     }
+ }
+ 
++const TimingStruct
++nsHttpTransaction::Timings()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    TimingStruct timings = mTimings;
++    return timings;
++}
++
++void
++nsHttpTransaction::SetDomainLookupStart(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.domainLookupStart.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.domainLookupStart = timeStamp;
++}
++
++void
++nsHttpTransaction::SetDomainLookupEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.domainLookupEnd.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.domainLookupEnd = timeStamp;
++}
++
++void
++nsHttpTransaction::SetConnectStart(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.connectStart.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.connectStart = timeStamp;
++}
++
++void
++nsHttpTransaction::SetConnectEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.connectEnd.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.connectEnd = timeStamp;
++}
++
++void
++nsHttpTransaction::SetRequestStart(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.requestStart.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.requestStart = timeStamp;
++}
++
++void
++nsHttpTransaction::SetResponseStart(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.responseStart.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.responseStart = timeStamp;
++}
++
++void
++nsHttpTransaction::SetResponseEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.responseEnd.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.responseEnd = timeStamp;
++}
++
++mozilla::TimeStamp
++nsHttpTransaction::GetDomainLookupStart()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    return mTimings.domainLookupStart;
++}
++
++mozilla::TimeStamp
++nsHttpTransaction::GetDomainLookupEnd()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    return mTimings.domainLookupEnd;
++}
++
++mozilla::TimeStamp
++nsHttpTransaction::GetConnectStart()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    return mTimings.connectStart;
++}
++
++mozilla::TimeStamp
++nsHttpTransaction::GetConnectEnd()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    return mTimings.connectEnd;
++}
++
++mozilla::TimeStamp
++nsHttpTransaction::GetRequestStart()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    return mTimings.requestStart;
++}
++
++mozilla::TimeStamp
++nsHttpTransaction::GetResponseStart()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    return mTimings.responseStart;
++}
++
++mozilla::TimeStamp
++nsHttpTransaction::GetResponseEnd()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    return mTimings.responseEnd;
++}
++
+ //-----------------------------------------------------------------------------
+ // nsHttpTransaction deletion event
+ //-----------------------------------------------------------------------------
+ 
+ class DeleteHttpTransaction : public nsRunnable {
+ public:
+     explicit DeleteHttpTransaction(nsHttpTransaction *trans)
+         : mTrans(trans)
+diff --git a/netwerk/protocol/http/nsHttpTransaction.h b/netwerk/protocol/http/nsHttpTransaction.h
+--- a/netwerk/protocol/http/nsHttpTransaction.h
++++ b/netwerk/protocol/http/nsHttpTransaction.h
+@@ -109,17 +109,16 @@ public:
+ 
+     void EnableKeepAlive() { mCaps |= NS_HTTP_ALLOW_KEEPALIVE; }
+     void MakeSticky() { mCaps |= NS_HTTP_STICKY_CONNECTION; }
+ 
+     // SetPriority() may only be used by the connection manager.
+     void    SetPriority(int32_t priority) { mPriority = priority; }
+     int32_t    Priority()                 { return mPriority; }
+ 
+-    const TimingStruct& Timings() const { return mTimings; }
+     enum Classifier Classification() { return mClassification; }
+ 
+     void PrintDiagnostics(nsCString &log);
+ 
+     // Sets mPendingTime to the current time stamp or to a null time stamp (if now is false)
+     void SetPendingTime(bool now = true) { mPendingTime = now ? TimeStamp::Now() : TimeStamp(); }
+     const TimeStamp GetPendingTime() { return mPendingTime; }
+     bool UsesPipelining() const { return mCaps & NS_HTTP_ALLOW_PIPELINING; }
+@@ -136,16 +135,34 @@ public:
+     Http2PushedStream *TakePushedStream()
+     {
+         Http2PushedStream *r = mPushedStream;
+         mPushedStream = nullptr;
+         return r;
+     }
+     void SetPushedStream(Http2PushedStream *push) { mPushedStream = push; }
+ 
++    // Locked methods to get and set timing info
++    const TimingStruct Timings();
++    void SetDomainLookupStart(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetDomainLookupEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetConnectStart(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetConnectEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetRequestStart(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetResponseStart(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetResponseEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++
++    mozilla::TimeStamp GetDomainLookupStart();
++    mozilla::TimeStamp GetDomainLookupEnd();
++    mozilla::TimeStamp GetConnectStart();
++    mozilla::TimeStamp GetConnectEnd();
++    mozilla::TimeStamp GetRequestStart();
++    mozilla::TimeStamp GetResponseStart();
++    mozilla::TimeStamp GetResponseEnd();
++
+ private:
+     friend class DeleteHttpTransaction;
+     virtual ~nsHttpTransaction();
+ 
+     nsresult Restart();
+     nsresult RestartInProgress();
+     char    *LocateHttpStart(char *buf, uint32_t len,
+                              bool aAllowPartialMatch);
+
+
+# --- Patch attachment: bug1132572-data-race-timing.patch-for-beta (id=8576678) ---
+# HG changeset patch
+# User Valentin Gosu <valentin.gosu@gmail.com>
+# Date 1424825332 -7200
+#      Wed Feb 25 02:48:52 2015 +0200
+# Node ID b5358612b67c1f24d4b31f92cc12fc516dd55e1a
+# Parent  05df69e4ada65202bd3c05dd6a6bc33ba9b020b5
+Bug 1132572 - [Beta] Fix data race for nsHttpTransaction's timing info r=mcmanus
+
+diff --git a/netwerk/protocol/http/nsHttpChannel.cpp b/netwerk/protocol/http/nsHttpChannel.cpp
+--- a/netwerk/protocol/http/nsHttpChannel.cpp
++++ b/netwerk/protocol/http/nsHttpChannel.cpp
+@@ -5078,73 +5078,73 @@ nsHttpChannel::GetProxyInfo(nsIProxyInfo
+ // nsHttpChannel::nsITimedChannel
+ //-----------------------------------------------------------------------------
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetDomainLookupStart(TimeStamp* _retval) {
+     if (mDNSPrefetch && mDNSPrefetch->TimingsValid())
+         *_retval = mDNSPrefetch->StartTimestamp();
+     else if (mTransaction)
+-        *_retval = mTransaction->Timings().domainLookupStart;
++        *_retval = mTransaction->GetDomainLookupStart();
+     else
+         *_retval = mTransactionTimings.domainLookupStart;
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetDomainLookupEnd(TimeStamp* _retval) {
+     if (mDNSPrefetch && mDNSPrefetch->TimingsValid())
+         *_retval = mDNSPrefetch->EndTimestamp();
+     else if (mTransaction)
+-        *_retval = mTransaction->Timings().domainLookupEnd;
++        *_retval = mTransaction->GetDomainLookupEnd();
+     else
+         *_retval = mTransactionTimings.domainLookupEnd;
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetConnectStart(TimeStamp* _retval) {
+     if (mTransaction)
+-        *_retval = mTransaction->Timings().connectStart;
++        *_retval = mTransaction->GetConnectStart();
+     else
+         *_retval = mTransactionTimings.connectStart;
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetConnectEnd(TimeStamp* _retval) {
+     if (mTransaction)
+-        *_retval = mTransaction->Timings().connectEnd;
++        *_retval = mTransaction->GetConnectEnd();
+     else
+         *_retval = mTransactionTimings.connectEnd;
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetRequestStart(TimeStamp* _retval) {
+     if (mTransaction)
+-        *_retval = mTransaction->Timings().requestStart;
++        *_retval = mTransaction->GetRequestStart();
+     else
+         *_retval = mTransactionTimings.requestStart;
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetResponseStart(TimeStamp* _retval) {
+     if (mTransaction)
+-        *_retval = mTransaction->Timings().responseStart;
++        *_retval = mTransaction->GetResponseStart();
+     else
+         *_retval = mTransactionTimings.responseStart;
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsHttpChannel::GetResponseEnd(TimeStamp* _retval) {
+     if (mTransaction)
+-        *_retval = mTransaction->Timings().responseEnd;
++        *_retval = mTransaction->GetResponseEnd();
+     else
+         *_retval = mTransactionTimings.responseEnd;
+     return NS_OK;
+ }
+ 
+ //-----------------------------------------------------------------------------
+ // nsHttpChannel::nsIHttpAuthenticableChannel
+ //-----------------------------------------------------------------------------
+diff --git a/netwerk/protocol/http/nsHttpTransaction.cpp b/netwerk/protocol/http/nsHttpTransaction.cpp
+--- a/netwerk/protocol/http/nsHttpTransaction.cpp
++++ b/netwerk/protocol/http/nsHttpTransaction.cpp
+@@ -500,23 +500,23 @@ void
+ nsHttpTransaction::OnTransportStatus(nsITransport* transport,
+                                      nsresult status, uint64_t progress)
+ {
+     LOG(("nsHttpTransaction::OnSocketStatus [this=%p status=%x progress=%llu]\n",
+         this, status, progress));
+ 
+     if (TimingEnabled()) {
+         if (status == NS_NET_STATUS_RESOLVING_HOST) {
+-            mTimings.domainLookupStart = TimeStamp::Now();
++            SetDomainLookupStart(TimeStamp::Now());
+         } else if (status == NS_NET_STATUS_RESOLVED_HOST) {
+-            mTimings.domainLookupEnd = TimeStamp::Now();
++            SetDomainLookupEnd(TimeStamp::Now());
+         } else if (status == NS_NET_STATUS_CONNECTING_TO) {
+-            mTimings.connectStart = TimeStamp::Now();
++            SetConnectStart(TimeStamp::Now());
+         } else if (status == NS_NET_STATUS_CONNECTED_TO) {
+-            mTimings.connectEnd = TimeStamp::Now();
++            SetConnectEnd(TimeStamp::Now());
+         }
+     }
+ 
+     if (!mTransportSink)
+         return;
+ 
+     MOZ_ASSERT(PR_GetCurrentThread() == gSocketThread);
+ 
+@@ -621,19 +621,19 @@ nsHttpTransaction::ReadRequestSegment(ns
+                                       uint32_t offset,
+                                       uint32_t count,
+                                       uint32_t *countRead)
+ {
+     nsHttpTransaction *trans = (nsHttpTransaction *) closure;
+     nsresult rv = trans->mReader->OnReadSegment(buf, count, countRead);
+     if (NS_FAILED(rv)) return rv;
+ 
+-    if (trans->TimingEnabled() && trans->mTimings.requestStart.IsNull()) {
+-        // First data we're sending -> this is requestStart
+-        trans->mTimings.requestStart = TimeStamp::Now();
++    if (trans->TimingEnabled()) {
++        // Set the timestamp to Now(), only if it null
++        trans->SetRequestStart(TimeStamp::Now(), true);
+     }
+ 
+     if (!trans->mSentData) {
+         MOZ_EVENT_TRACER_MARK(static_cast<nsAHttpTransaction*>(trans),
+                               "net::http::first-write");
+     }
+ 
+     trans->CountSentBytes(*countRead);
+@@ -691,18 +691,19 @@ nsHttpTransaction::WritePipeSegment(nsIO
+                                     uint32_t count,
+                                     uint32_t *countWritten)
+ {
+     nsHttpTransaction *trans = (nsHttpTransaction *) closure;
+ 
+     if (trans->mTransactionDone)
+         return NS_BASE_STREAM_CLOSED; // stop iterating
+ 
+-    if (trans->TimingEnabled() && trans->mTimings.responseStart.IsNull()) {
+-        trans->mTimings.responseStart = TimeStamp::Now();
++    if (trans->TimingEnabled()) {
++        // Set the timestamp to Now(), only if it null
++        trans->SetResponseStart(TimeStamp::Now(), true);
+     }
+ 
+     nsresult rv;
+     //
+     // OK, now let the caller fill this segment with data.
+     //
+     rv = trans->mWriter->OnWriteSegment(buf, count, countWritten);
+     if (NS_FAILED(rv)) return rv; // caller didn't want to write anything
+@@ -953,19 +954,22 @@ nsHttpTransaction::Close(nsresult reason
+         // honor the sticky connection flag...
+         if (mCaps & NS_HTTP_STICKY_CONNECTION)
+             relConn = false;
+     }
+ 
+     // mTimings.responseEnd is normally recorded based on the end of a
+     // HTTP delimiter such as chunked-encodings or content-length. However,
+     // EOF or an error still require an end time be recorded.
+-    if (TimingEnabled() &&
+-        mTimings.responseEnd.IsNull() && !mTimings.responseStart.IsNull())
+-        mTimings.responseEnd = TimeStamp::Now();
++    if (TimingEnabled()) {
++        const TimingStruct timings = Timings();
++        if (timings.responseEnd.IsNull() && !timings.responseStart.IsNull()) {
++            SetResponseEnd(TimeStamp::Now());
++        }
++    }
+ 
+     if (relConn && mConnection) {
+         MutexAutoLock lock(mLock);
+         mConnection = nullptr;
+     }
+ 
+     // save network statistics in the end of transaction
+     SaveNetworkStats(true);
+@@ -1640,18 +1644,19 @@ nsHttpTransaction::HandleContent(char *b
+     // check for end-of-file
+     if ((mContentRead == mContentLength) ||
+         (mChunkedDecoder && mChunkedDecoder->ReachedEOF())) {
+         // the transaction is done with a complete response.
+         mTransactionDone = true;
+         mResponseIsComplete = true;
+         ReleaseBlockingTransaction();
+ 
+-        if (TimingEnabled())
+-            mTimings.responseEnd = TimeStamp::Now();
++        if (TimingEnabled()) {
++            SetResponseEnd(TimeStamp::Now());
++        }
+ 
+         // report the entire response has arrived
+         if (mActivityDistributor)
+             mActivityDistributor->ObserveActivity(
+                 mChannel,
+                 NS_HTTP_ACTIVITY_TYPE_HTTP_TRANSACTION,
+                 NS_HTTP_ACTIVITY_SUBTYPE_RESPONSE_COMPLETE,
+                 PR_Now(),
+@@ -1823,16 +1828,143 @@ nsHttpTransaction::DisableSpdy()
+     mCaps |= NS_HTTP_DISALLOW_SPDY;
+     if (mConnInfo) {
+         // This is our clone of the connection info, not the persistent one that
+         // is owned by the connection manager, so we're safe to change this here
+         mConnInfo->SetNoSpdy(true);
+     }
+ }
+ 
++const TimingStruct
++nsHttpTransaction::Timings()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    TimingStruct timings = mTimings;
++    return timings;
++}
++
++void
++nsHttpTransaction::SetDomainLookupStart(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.domainLookupStart.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.domainLookupStart = timeStamp;
++}
++
++void
++nsHttpTransaction::SetDomainLookupEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.domainLookupEnd.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.domainLookupEnd = timeStamp;
++}
++
++void
++nsHttpTransaction::SetConnectStart(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.connectStart.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.connectStart = timeStamp;
++}
++
++void
++nsHttpTransaction::SetConnectEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.connectEnd.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.connectEnd = timeStamp;
++}
++
++void
++nsHttpTransaction::SetRequestStart(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.requestStart.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.requestStart = timeStamp;
++}
++
++void
++nsHttpTransaction::SetResponseStart(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.responseStart.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.responseStart = timeStamp;
++}
++
++void
++nsHttpTransaction::SetResponseEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull)
++{
++    mozilla::MutexAutoLock lock(mLock);
++    if (onlyIfNull && !mTimings.responseEnd.IsNull()) {
++        return; // We only set the timestamp if it was previously null
++    }
++    mTimings.responseEnd = timeStamp;
++}
++
++mozilla::TimeStamp
++nsHttpTransaction::GetDomainLookupStart()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    return mTimings.domainLookupStart;
++}
++
++mozilla::TimeStamp
++nsHttpTransaction::GetDomainLookupEnd()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    return mTimings.domainLookupEnd;
++}
++
++mozilla::TimeStamp
++nsHttpTransaction::GetConnectStart()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    return mTimings.connectStart;
++}
++
++mozilla::TimeStamp
++nsHttpTransaction::GetConnectEnd()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    return mTimings.connectEnd;
++}
++
++mozilla::TimeStamp
++nsHttpTransaction::GetRequestStart()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    return mTimings.requestStart;
++}
++
++mozilla::TimeStamp
++nsHttpTransaction::GetResponseStart()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    return mTimings.responseStart;
++}
++
++mozilla::TimeStamp
++nsHttpTransaction::GetResponseEnd()
++{
++    mozilla::MutexAutoLock lock(mLock);
++    return mTimings.responseEnd;
++}
++
+ //-----------------------------------------------------------------------------
+ // nsHttpTransaction deletion event
+ //-----------------------------------------------------------------------------
+ 
+ class DeleteHttpTransaction : public nsRunnable {
+ public:
+     explicit DeleteHttpTransaction(nsHttpTransaction *trans)
+         : mTrans(trans)
+diff --git a/netwerk/protocol/http/nsHttpTransaction.h b/netwerk/protocol/http/nsHttpTransaction.h
+--- a/netwerk/protocol/http/nsHttpTransaction.h
++++ b/netwerk/protocol/http/nsHttpTransaction.h
+@@ -109,17 +109,16 @@ public:
+ 
+     void EnableKeepAlive() { mCaps |= NS_HTTP_ALLOW_KEEPALIVE; }
+     void MakeSticky() { mCaps |= NS_HTTP_STICKY_CONNECTION; }
+ 
+     // SetPriority() may only be used by the connection manager.
+     void    SetPriority(int32_t priority) { mPriority = priority; }
+     int32_t    Priority()                 { return mPriority; }
+ 
+-    const TimingStruct& Timings() const { return mTimings; }
+     enum Classifier Classification() { return mClassification; }
+ 
+     void PrintDiagnostics(nsCString &log);
+ 
+     // Sets mPendingTime to the current time stamp or to a null time stamp (if now is false)
+     void SetPendingTime(bool now = true) { mPendingTime = now ? TimeStamp::Now() : TimeStamp(); }
+     const TimeStamp GetPendingTime() { return mPendingTime; }
+     bool UsesPipelining() const { return mCaps & NS_HTTP_ALLOW_PIPELINING; }
+@@ -136,16 +135,34 @@ public:
+     Http2PushedStream *TakePushedStream()
+     {
+         Http2PushedStream *r = mPushedStream;
+         mPushedStream = nullptr;
+         return r;
+     }
+     void SetPushedStream(Http2PushedStream *push) { mPushedStream = push; }
+ 
++    // Locked methods to get and set timing info
++    const TimingStruct Timings();
++    void SetDomainLookupStart(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetDomainLookupEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetConnectStart(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetConnectEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetRequestStart(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetResponseStart(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++    void SetResponseEnd(mozilla::TimeStamp timeStamp, bool onlyIfNull = false);
++
++    mozilla::TimeStamp GetDomainLookupStart();
++    mozilla::TimeStamp GetDomainLookupEnd();
++    mozilla::TimeStamp GetConnectStart();
++    mozilla::TimeStamp GetConnectEnd();
++    mozilla::TimeStamp GetRequestStart();
++    mozilla::TimeStamp GetResponseStart();
++    mozilla::TimeStamp GetResponseEnd();
++
+ private:
+     friend class DeleteHttpTransaction;
+     virtual ~nsHttpTransaction();
+ 
+     nsresult Restart();
+     nsresult RestartInProgress();
+     char    *LocateHttpStart(char *buf, uint32_t len,
+                              bool aAllowPartialMatch);

@@ -1,0 +1,124 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "include/net/bluetooth/hci_core.h",
+          "changed_lines": [
+            "-int hci_conn_del(struct hci_conn *conn);",
+            "+void hci_conn_del(struct hci_conn *conn);"
+          ],
+          "hunks": [
+            {
+              "old_start": 1327,
+              "new_start": 1327
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/bluetooth/hci_conn.c",
+          "changed_lines": [
+            "+\t\t\t/* If hdev is down it means",
+            "+\t\t\t * hci_dev_close_sync/hci_conn_hash_flush is in progress",
+            "+\t\t\t * and links don't need to be cleanup as all connections",
+            "+\t\t\t * would be cleanup.",
+            "+\t\t\t */",
+            "+\t\t\tif (!test_bit(HCI_UP, &hdev->flags))",
+            "+\t\t\t\tcontinue;",
+            "+",
+            "-int hci_conn_del(struct hci_conn *conn)",
+            "+void hci_conn_del(struct hci_conn *conn)",
+            "-",
+            "-\treturn 0;",
+            "-\tstruct hci_conn_hash *h = &hdev->conn_hash;",
+            "-\tstruct hci_conn *c, *n;",
+            "+\tstruct list_head *head = &hdev->conn_hash.list;",
+            "+\tstruct hci_conn *conn;",
+            "-\tlist_for_each_entry_safe(c, n, &h->list, list) {",
+            "-\t\tc->state = BT_CLOSED;",
+            "-",
+            "-\t\thci_disconn_cfm(c, HCI_ERROR_LOCAL_HOST_TERM);",
+            "+\t/* We should not traverse the list here, because hci_conn_del",
+            "+\t * can remove extra links, which may cause the list traversal",
+            "+\t * to hit items that have already been released.",
+            "+\t */",
+            "+\twhile ((conn = list_first_entry_or_null(head,",
+            "+\t\t\t\t\t\tstruct hci_conn,",
+            "+\t\t\t\t\t\tlist)) != NULL) {",
+            "+\t\tconn->state = BT_CLOSED;",
+            "+\t\thci_disconn_cfm(conn, HCI_ERROR_LOCAL_HOST_TERM);",
+            "-\t\thci_conn_unlink(c);",
+            "-\t\thci_conn_del(c);",
+            "+\t\thci_conn_unlink(conn);",
+            "+\t\thci_conn_del(conn);"
+          ],
+          "hunks": [
+            {
+              "old_start": 1088,
+              "new_start": 1088
+            },
+            {
+              "old_start": 1112,
+              "new_start": 1120
+            },
+            {
+              "old_start": 1163,
+              "new_start": 1171
+            },
+            {
+              "old_start": 2465,
+              "new_start": 2471
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] Bluetooth: Fix UAF in hci_conn_hash_flush again\n\nCommit 06149746e720 (\"Bluetooth: hci_conn: Add support for linking\nmultiple hcon\") reintroduced a previously fixed bug [1] (\"KASAN:\nslab-use-after-free Read in hci_conn_hash_flush\"). This bug was\noriginally fixed by commit 5dc7d23e167e (\"Bluetooth: hci_conn: Fix\npossible UAF\").\n\nThe hci_conn_unlink function was added to avoid invalidating the link\ntraversal caused by successive hci_conn_del operations releasing extra\nconnections. However, currently hci_conn_unlink itself also releases\nextra connections, resulted in the reintroduced bug.\n\nThis patch follows a more robust solution for cleaning up all\nconnections, by repeatedly removing the first connection until there are\nnone left. This approach does not rely on the inner workings of\nhci_conn_del and ensures proper cleanup of all connections.\n\nMeanwhile, we need to make sure that hci_conn_del never fails. Indeed it\ndoesn't, as it now always returns zero. To make this a bit clearer, this\npatch also changes its return type to void.\n\nReported-by: syzbot+8bb72f86fc823817bc5d@syzkaller.appspotmail.com\nCloses: https://lore.kernel.org/linux-bluetooth/000000000000aa920505f60d25ad@google.com/\nFixes: 06149746e720 (\"Bluetooth: hci_conn: Add support for linking multiple hcon\")\nSigned-off-by: Ruihan Li <lrh2000@pku.edu.cn>\nCo-developed-by: Luiz Augusto von Dentz <luiz.von.dentz@intel.com>\nSigned-off-by: Luiz Augusto von Dentz <luiz.von.dentz@intel.com>\n---\n include/net/bluetooth/hci_core.h |  2 +-\n net/bluetooth/hci_conn.c         | 33 +++++++++++++++++++++-----------\n 2 files changed, 23 insertions(+), 12 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=a2ac591cb4d83e1f2d4b4adb3c14b2c79764650a"
+    },
+    {
+      "files": [
+        {
+          "path": "net/bluetooth/hci_conn.c",
+          "changed_lines": [
+            "-\t\tlist_for_each_entry_safe(link, t, &conn->link_list, list)",
+            "-\t\t\thci_conn_unlink(link->conn);",
+            "+\t\tlist_for_each_entry_safe(link, t, &conn->link_list, list) {",
+            "+\t\t\tstruct hci_conn *child = link->conn;",
+            "+",
+            "+\t\t\thci_conn_unlink(child);",
+            "+",
+            "+\t\t\t/* Due to race, SCO connection might be not established",
+            "+\t\t\t * yet at this point. Delete it now, otherwise it is",
+            "+\t\t\t * possible for it to be stuck and can't be deleted.",
+            "+\t\t\t */",
+            "+\t\t\tif (child->handle == HCI_CONN_HANDLE_UNSET)",
+            "+\t\t\t\thci_conn_del(child);",
+            "+\t\t}",
+            "-",
+            "-\t/* Due to race, SCO connection might be not established",
+            "-\t * yet at this point. Delete it now, otherwise it is",
+            "-\t * possible for it to be stuck and can't be deleted.",
+            "-\t */",
+            "-\tif (conn->handle == HCI_CONN_HANDLE_UNSET)",
+            "-\t\thci_conn_del(conn);"
+          ],
+          "hunks": [
+            {
+              "old_start": 1083,
+              "new_start": 1083
+            },
+            {
+              "old_start": 1100,
+              "new_start": 1110
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] Bluetooth: Fix potential double free caused by\n hci_conn_unlink\n\nThe hci_conn_unlink function is being called by hci_conn_del, which\nmeans it should not call hci_conn_del with the input parameter conn\nagain. If it does, conn may have already been released when\nhci_conn_unlink returns, leading to potential UAF and double-free\nissues.\n\nThis patch resolves the problem by modifying hci_conn_unlink to release\nonly conn's child links when necessary, but never release conn itself.\n\nReported-by: syzbot+690b90b14f14f43f4688@syzkaller.appspotmail.com\nCloses: https://lore.kernel.org/linux-bluetooth/000000000000484a8205faafe216@google.com/\nFixes: 06149746e720 (\"Bluetooth: hci_conn: Add support for linking multiple hcon\")\nSigned-off-by: Ruihan Li <lrh2000@pku.edu.cn>\nSigned-off-by: Luiz Augusto von Dentz <luiz.von.dentz@intel.com>\nReported-by: syzbot+690b90b14f14f43f4688@syzkaller.appspotmail.com\nReported-by: Luiz Augusto von Dentz <luiz.dentz@gmail.com>\nReported-by: syzbot+8bb72f86fc823817bc5d@syzkaller.appspotmail.com\n---\n net/bluetooth/hci_conn.c | 21 ++++++++++++---------\n 1 file changed, 12 insertions(+), 9 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=ca1fd42e7dbfcb34890ffbf1f2f4b356776dab6f"
+    }
+  ]
+}

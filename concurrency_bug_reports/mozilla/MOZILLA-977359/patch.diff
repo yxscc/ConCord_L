@@ -1,0 +1,676 @@
+# --- Patch attachment: fix_nuwa_deadlock.patch (id=8405316) ---
+# HG changeset patch
+# User Cervantes Yu <cyu@mozilla.com>
+# Date 1397212632 -28800
+# Node ID e2c1ba6ff6f1a38f2fede5c3c073715c05094074
+# Parent d8c1b10c3a3dc57e9fa9ff47db13950a59befc64
+Bug 977359 Part 1: Fix ImageBridgeChild deadlock in the Nuwa process by freezing the thread after the actor is opened. r=khuey
+
+diff --git a/gfx/layers/ipc/ImageBridgeChild.cpp b/gfx/layers/ipc/ImageBridgeChild.cpp
+--- a/gfx/layers/ipc/ImageBridgeChild.cpp
++++ b/gfx/layers/ipc/ImageBridgeChild.cpp
+@@ -287,30 +287,39 @@ bool ImageBridgeChild::IsCreated()
+ }
+ 
+ void ImageBridgeChild::StartUp()
+ {
+   NS_ASSERTION(NS_IsMainThread(), "Should be on the main Thread!");
+   ImageBridgeChild::StartUpOnThread(new Thread("ImageBridgeChild"));
+ }
+ 
++#ifdef MOZ_NUWA_PROCESS
++#include "ipc/Nuwa.h"
++#endif
++
+ static void
+ ConnectImageBridgeInChildProcess(Transport* aTransport,
+                                  ProcessHandle aOtherProcess)
+ {
+   // Bind the IPC channel to the image bridge thread.
+   sImageBridgeChildSingleton->Open(aTransport, aOtherProcess,
+                                    XRE_GetIOMessageLoop(),
+                                    ipc::ChildSide);
++#ifdef MOZ_NUWA_PROCESS
++  if (IsNuwaProcess()) {
++    sImageBridgeChildThread
++      ->message_loop()->PostTask(FROM_HERE,
++                                 NewRunnableFunction(NuwaMarkCurrentThread,
++                                                     (void (*)(void *))nullptr,
++                                                     (void *)nullptr));
++  }
++#endif
+ }
+ 
+-#ifdef MOZ_NUWA_PROCESS
+-#include "ipc/Nuwa.h"
+-#endif
+-
+ static void ReleaseImageClientNow(ImageClient* aClient)
+ {
+   MOZ_ASSERT(InImageBridgeChildThread());
+   aClient->Release();
+ }
+ 
+ // static
+ void ImageBridgeChild::DispatchReleaseImageClient(ImageClient* aClient)
+@@ -507,26 +516,16 @@ ImageBridgeChild::StartUpInChildProcess(
+     return nullptr;
+   }
+ 
+   sImageBridgeChildThread = new Thread("ImageBridgeChild");
+   if (!sImageBridgeChildThread->Start()) {
+     return nullptr;
+   }
+ 
+-#ifdef MOZ_NUWA_PROCESS
+-  if (IsNuwaProcess()) {
+-    sImageBridgeChildThread
+-      ->message_loop()->PostTask(FROM_HERE,
+-                                 NewRunnableFunction(NuwaMarkCurrentThread,
+-                                                     (void (*)(void *))nullptr,
+-                                                     (void *)nullptr));
+-  }
+-#endif
+-
+   sImageBridgeChildSingleton = new ImageBridgeChild();
+   sImageBridgeChildSingleton->GetMessageLoop()->PostTask(
+     FROM_HERE,
+     NewRunnableFunction(ConnectImageBridgeInChildProcess,
+                         aTransport, processHandle));
+ 
+   return sImageBridgeChildSingleton;
+ }
+
+
+# --- Patch attachment: test_nuwa_deadlock.patch (id=8405317) ---
+# HG changeset patch
+# Parent 97c50b5142ad3adfd57270cef41282895da60963
+# User Cervantes Yu <cyu@mozilla.com>
+Bug 977359 Part 2: Test case for the deadlock in the Nuwa process. r=khuey
+
+diff --git a/dom/ipc/tests/mochitest.ini b/dom/ipc/tests/mochitest.ini
+--- a/dom/ipc/tests/mochitest.ini
++++ b/dom/ipc/tests/mochitest.ini
+@@ -1,2 +1,4 @@
+ [test_NuwaProcessCreation.html]
+ run-if = toolkit == 'gonk'
++[test_NuwaProcessDeadlock.html]
++run-if = toolkit == 'gonk'
+diff --git a/dom/ipc/tests/test_NuwaProcessDeadlock.html b/dom/ipc/tests/test_NuwaProcessDeadlock.html
+new file mode 100644
+--- /dev/null
++++ b/dom/ipc/tests/test_NuwaProcessDeadlock.html
+@@ -0,0 +1,100 @@
++<!DOCTYPE HTML>
++<html>
++<!--
++Test if Nuwa process created successfully.
++-->
++<head>
++  <script type="application/javascript" src="/tests/SimpleTest/SimpleTest.js"></script>
++  <link rel="stylesheet" type="text/css" href="/tests/SimpleTest/test.css"/>
++</head>
++<body>
++
++<script type="application/javascript;version=1.7">
++"use strict";
++
++SimpleTest.waitForExplicitFinish();
++
++function TestLoader() {}
++
++TestLoader.prototype = {
++  _waitingTask: 0,
++  onTestReady: null,
++  unlockTestReady: function() {
++    this._waitingTask--;
++    this._maybeLoadTest();
++  },
++  lockTestReady: function() {
++    this._waitingTask++;
++  },
++  _maybeLoadTest: function() {
++    if (this._waitingTask == 0) {
++      this.onTestReady();
++    }
++  }
++}
++
++var testLoader = new TestLoader();
++testLoader.lockTestReady();
++window.addEventListener('load', function() {
++  testLoader.unlockTestReady();
++});
++
++function setPref(pref, value) {
++  testLoader.lockTestReady();
++  if (value !== undefined && value !== null) {
++    SpecialPowers.pushPrefEnv({'set': [[pref, value]]}, function() { testLoader.unlockTestReady(); });
++  } else {
++    SpecialPowers.pushPrefEnv({'clear': [[pref]]}, function() { testLoader.unlockTestReady(); });
++  }
++}
++
++setPref('dom.ipc.processPriorityManager.testMode', true);
++setPref('dom.ipc.processPriorityManager.enabled', true);
++setPref('dom.ipc.processPriorityManager.backgroundLRUPoolLevels', 2);
++setPref('dom.ipc.processPrelaunch.testMode', true);  // For testing deadlock.
++
++function runTest()
++{
++  // Shutdown preallocated process.
++  SpecialPowers.setBoolPref('dom.ipc.processPrelaunch.enabled', false);
++  let cpmm = SpecialPowers.Cc["@mozilla.org/childprocessmessagemanager;1"]
++                          .getService(SpecialPowers.Ci.nsISyncMessageSender);
++  let seenNuwaReady = false;
++  let msgHandler = {
++    receiveMessage: function receiveMessage(msg) {
++      msg = SpecialPowers.wrap(msg);
++      if (msg.name == 'TEST-ONLY:nuwa-ready') {
++        ok(true, "Got nuwa-ready");
++        is(seenNuwaReady, false, "Already received nuwa ready");
++        seenNuwaReady = true;
++      } else if (msg.name == 'TEST-ONLY:nuwa-add-new-process') {
++        ok(true, "Got nuwa-add-new-process");
++        is(seenNuwaReady, true, "Receive nuwa-add-new-process before nuwa-ready");
++        testEnd();
++      }
++    }
++  };
++  let timeout = setTimeout(function() {
++    ok(false, "Nuwa process is not launched");
++    testEnd();
++  }, 60000);
++
++  function testEnd() {
++    cpmm.removeMessageListener("TEST-ONLY:nuwa-ready", msgHandler);
++    cpmm.removeMessageListener("TEST-ONLY:nuwa-add-new-process", msgHandler);
++    clearTimeout(timeout);
++    SimpleTest.finish();
++  }
++
++  cpmm.addMessageListener("TEST-ONLY:nuwa-ready", msgHandler);
++  cpmm.addMessageListener("TEST-ONLY:nuwa-add-new-process", msgHandler);
++
++
++  // Setting this pref to true should cause us to prelaunch a process.
++  SpecialPowers.setBoolPref('dom.ipc.processPrelaunch.enabled', true);
++}
++
++testLoader.onTestReady = runTest;
++</script>
++</body>
++</html>
+diff --git a/ipc/glue/MessageLink.cpp b/ipc/glue/MessageLink.cpp
+--- a/ipc/glue/MessageLink.cpp
++++ b/ipc/glue/MessageLink.cpp
+@@ -119,16 +119,23 @@ ProcessLink::Open(mozilla::ipc::Transpor
+             // Transport::Connect() has already been called.  Take
+             // over the channel from the previous listener and process
+             // any queued messages.
+             mIOLoop->PostTask(
+                 FROM_HERE,
+                 NewRunnableMethod(this, &ProcessLink::OnTakeConnectedChannel));
+         }
+ 
++#if defined(DEBUG) && defined(MOZ_NUWA_PROCESS)
++        if (Preferences::GetBool("dom.ipc.processPrelaunch.testMode") &&
++            mChan->mSide == ChildSide) {
++            sleep(5);
++        }
++#endif
++
+         // Should not wait here if something goes wrong with the channel.
+         while (!mChan->Connected() && mChan->mChannelState != ChannelError) {
+             mChan->mMonitor->Wait();
+         }
+     }
+ }
+ 
+ void
+
+
+# --- Patch attachment: test_nuwa_deadlock.patch (id=8405985) ---
+# HG changeset patch
+# Parent ca9218e68003092d1102214dd8b035c8227a5725
+# User Cervantes Yu <cyu@mozilla.com>
+Bug 977359 Part 2: Test case for the deadlock in the Nuwa process. r=khuey
+
+diff --git a/dom/ipc/tests/mochitest.ini b/dom/ipc/tests/mochitest.ini
+--- a/dom/ipc/tests/mochitest.ini
++++ b/dom/ipc/tests/mochitest.ini
+@@ -1,2 +1,4 @@
+ [test_NuwaProcessCreation.html]
+ run-if = toolkit == 'gonk'
++[test_NuwaProcessDeadlock.html]
++run-if = toolkit == 'gonk'
+diff --git a/dom/ipc/tests/test_NuwaProcessDeadlock.html b/dom/ipc/tests/test_NuwaProcessDeadlock.html
+new file mode 100644
+--- /dev/null
++++ b/dom/ipc/tests/test_NuwaProcessDeadlock.html
+@@ -0,0 +1,100 @@
++<!DOCTYPE HTML>
++<html>
++<!--
++Test if Nuwa process created successfully.
++-->
++<head>
++  <script type="application/javascript" src="/tests/SimpleTest/SimpleTest.js"></script>
++  <link rel="stylesheet" type="text/css" href="/tests/SimpleTest/test.css"/>
++</head>
++<body>
++
++<script type="application/javascript;version=1.7">
++"use strict";
++
++SimpleTest.waitForExplicitFinish();
++
++function TestLoader() {}
++
++TestLoader.prototype = {
++  _waitingTask: 0,
++  onTestReady: null,
++  unlockTestReady: function() {
++    this._waitingTask--;
++    this._maybeLoadTest();
++  },
++  lockTestReady: function() {
++    this._waitingTask++;
++  },
++  _maybeLoadTest: function() {
++    if (this._waitingTask == 0) {
++      this.onTestReady();
++    }
++  }
++}
++
++var testLoader = new TestLoader();
++testLoader.lockTestReady();
++window.addEventListener('load', function() {
++  testLoader.unlockTestReady();
++});
++
++function setPref(pref, value) {
++  testLoader.lockTestReady();
++  if (value !== undefined && value !== null) {
++    SpecialPowers.pushPrefEnv({'set': [[pref, value]]}, function() { testLoader.unlockTestReady(); });
++  } else {
++    SpecialPowers.pushPrefEnv({'clear': [[pref]]}, function() { testLoader.unlockTestReady(); });
++  }
++}
++
++setPref('dom.ipc.processPriorityManager.testMode', true);
++setPref('dom.ipc.processPriorityManager.enabled', true);
++setPref('dom.ipc.processPriorityManager.backgroundLRUPoolLevels', 2);
++setPref('dom.ipc.processPrelaunch.testMode', true);  // For testing deadlock.
++
++function runTest()
++{
++  // Shutdown preallocated process.
++  SpecialPowers.setBoolPref('dom.ipc.processPrelaunch.enabled', false);
++  let cpmm = SpecialPowers.Cc["@mozilla.org/childprocessmessagemanager;1"]
++                          .getService(SpecialPowers.Ci.nsISyncMessageSender);
++  let seenNuwaReady = false;
++  let msgHandler = {
++    receiveMessage: function receiveMessage(msg) {
++      msg = SpecialPowers.wrap(msg);
++      if (msg.name == 'TEST-ONLY:nuwa-ready') {
++        ok(true, "Got nuwa-ready");
++        is(seenNuwaReady, false, "Already received nuwa ready");
++        seenNuwaReady = true;
++      } else if (msg.name == 'TEST-ONLY:nuwa-add-new-process') {
++        ok(true, "Got nuwa-add-new-process");
++        is(seenNuwaReady, true, "Receive nuwa-add-new-process before nuwa-ready");
++        testEnd();
++      }
++    }
++  };
++  let timeout = setTimeout(function() {
++    ok(false, "Nuwa process is not launched");
++    testEnd();
++  }, 60000);
++
++  function testEnd() {
++    cpmm.removeMessageListener("TEST-ONLY:nuwa-ready", msgHandler);
++    cpmm.removeMessageListener("TEST-ONLY:nuwa-add-new-process", msgHandler);
++    clearTimeout(timeout);
++    SimpleTest.finish();
++  }
++
++  cpmm.addMessageListener("TEST-ONLY:nuwa-ready", msgHandler);
++  cpmm.addMessageListener("TEST-ONLY:nuwa-add-new-process", msgHandler);
++
++
++  // Setting this pref to true should cause us to prelaunch a process.
++  SpecialPowers.setBoolPref('dom.ipc.processPrelaunch.enabled', true);
++}
++
++testLoader.onTestReady = runTest;
++</script>
++</body>
++</html>
+diff --git a/ipc/glue/MessageLink.cpp b/ipc/glue/MessageLink.cpp
+--- a/ipc/glue/MessageLink.cpp
++++ b/ipc/glue/MessageLink.cpp
+@@ -9,16 +9,20 @@
+ #include "mozilla/ipc/MessageChannel.h"
+ #include "mozilla/ipc/BrowserProcessSubThread.h"
+ #include "mozilla/ipc/ProtocolUtils.h"
+ 
+ #include "nsDebug.h"
+ #include "nsISupportsImpl.h"
+ #include "nsXULAppAPI.h"
+ 
++#ifdef DEBUG
++#include "mozilla/Preferences.h"
++#endif
++
+ using namespace mozilla;
+ using namespace std;
+ 
+ template<>
+ struct RunnableMethodTraits<mozilla::ipc::ProcessLink>
+ {
+     static void RetainCallee(mozilla::ipc::ProcessLink* obj) { }
+     static void ReleaseCallee(mozilla::ipc::ProcessLink* obj) { }
+@@ -119,16 +123,23 @@ ProcessLink::Open(mozilla::ipc::Transpor
+             // Transport::Connect() has already been called.  Take
+             // over the channel from the previous listener and process
+             // any queued messages.
+             mIOLoop->PostTask(
+                 FROM_HERE,
+                 NewRunnableMethod(this, &ProcessLink::OnTakeConnectedChannel));
+         }
+ 
++#if defined(DEBUG) && defined(MOZ_NUWA_PROCESS)
++        if (Preferences::GetBool("dom.ipc.processPrelaunch.testMode") &&
++            mChan->mSide == ChildSide) {
++            sleep(5);
++        }
++#endif
++
+         // Should not wait here if something goes wrong with the channel.
+         while (!mChan->Connected() && mChan->mChannelState != ChannelError) {
+             mChan->mMonitor->Wait();
+         }
+     }
+ }
+ 
+ void
+
+
+# --- Patch attachment: test_nuwa_deadlock.patch (id=8406832) ---
+# HG changeset patch
+# User Cervantes Yu <cyu@mozilla.com>
+# Date 1397568390 -28800
+# Node ID c63833208cb5bb644c3afcdcadb72787b2cbc910
+# Parent  3d34a3b6443a32b3279c7672f2c27d1c59bd135e
+Bug 977359 Part 2: Test case for the deadlock in the Nuwa process. r=gal
+
+diff --git a/dom/ipc/tests/mochitest.ini b/dom/ipc/tests/mochitest.ini
+--- a/dom/ipc/tests/mochitest.ini
++++ b/dom/ipc/tests/mochitest.ini
+@@ -1,2 +1,4 @@
+ [test_NuwaProcessCreation.html]
+ run-if = toolkit == 'gonk'
++[test_NuwaProcessDeadlock.html]
++run-if = toolkit == 'gonk'
+diff --git a/dom/ipc/tests/test_NuwaProcessDeadlock.html b/dom/ipc/tests/test_NuwaProcessDeadlock.html
+new file mode 100644
+--- /dev/null
++++ b/dom/ipc/tests/test_NuwaProcessDeadlock.html
+@@ -0,0 +1,101 @@
++<!DOCTYPE HTML>
++<html>
++<!--
++Test if Nuwa process created successfully.
++-->
++<head>
++  <script type="application/javascript" src="/tests/SimpleTest/SimpleTest.js"></script>
++  <link rel="stylesheet" type="text/css" href="/tests/SimpleTest/test.css"/>
++</head>
++<body>
++
++<script type="application/javascript;version=1.7">
++"use strict";
++
++SimpleTest.waitForExplicitFinish();
++
++function TestLoader() {}
++
++TestLoader.prototype = {
++  _waitingTask: 0,
++  onTestReady: null,
++  unlockTestReady: function() {
++    this._waitingTask--;
++    this._maybeLoadTest();
++  },
++  lockTestReady: function() {
++    this._waitingTask++;
++  },
++  _maybeLoadTest: function() {
++    if (this._waitingTask == 0) {
++      this.onTestReady();
++    }
++  }
++}
++
++var testLoader = new TestLoader();
++testLoader.lockTestReady();
++window.addEventListener('load', function() {
++  testLoader.unlockTestReady();
++});
++
++function setPref(pref, value) {
++  testLoader.lockTestReady();
++  if (value !== undefined && value !== null) {
++    SpecialPowers.pushPrefEnv({'set': [[pref, value]]}, function() { testLoader.unlockTestReady(); });
++  } else {
++    SpecialPowers.pushPrefEnv({'clear': [[pref]]}, function() { testLoader.unlockTestReady(); });
++  }
++}
++
++setPref('dom.ipc.processPriorityManager.testMode', true);
++setPref('dom.ipc.processPriorityManager.enabled', true);
++setPref('dom.ipc.processPriorityManager.backgroundLRUPoolLevels', 2);
++setPref('dom.ipc.processPrelaunch.testMode', true);  // For testing deadlock.
++
++function runTest()
++{
++  // Shutdown preallocated process.
++  SpecialPowers.setBoolPref('dom.ipc.processPrelaunch.enabled', false);
++  let cpmm = SpecialPowers.Cc["@mozilla.org/childprocessmessagemanager;1"]
++                          .getService(SpecialPowers.Ci.nsISyncMessageSender);
++  let seenNuwaReady = false;
++  let msgHandler = {
++    receiveMessage: function receiveMessage(msg) {
++      msg = SpecialPowers.wrap(msg);
++      if (msg.name == 'TEST-ONLY:nuwa-ready') {
++        ok(true, "Got nuwa-ready");
++        is(seenNuwaReady, false, "Already received nuwa ready");
++        seenNuwaReady = true;
++      } else if (msg.name == 'TEST-ONLY:nuwa-add-new-process') {
++        ok(true, "Got nuwa-add-new-process");
++        is(seenNuwaReady, true, "Receive nuwa-add-new-process before nuwa-ready");
++        testEnd();
++      }
++    }
++  };
++  let timeout = setTimeout(function() {
++    ok(false, "Nuwa process is not launched");
++    testEnd();
++  }, 90000);
++
++  function testEnd() {
++    cpmm.removeMessageListener("TEST-ONLY:nuwa-ready", msgHandler);
++    cpmm.removeMessageListener("TEST-ONLY:nuwa-add-new-process", msgHandler);
++    clearTimeout(timeout);
++    setPref('dom.ipc.processPrelaunch.testMode', false);
++    SimpleTest.finish();
++  }
++
++  cpmm.addMessageListener("TEST-ONLY:nuwa-ready", msgHandler);
++  cpmm.addMessageListener("TEST-ONLY:nuwa-add-new-process", msgHandler);
++
++
++  // Setting this pref to true should cause us to prelaunch a process.
++  SpecialPowers.setBoolPref('dom.ipc.processPrelaunch.enabled', true);
++}
++
++testLoader.onTestReady = runTest;
++</script>
++</body>
++</html>
+diff --git a/ipc/glue/MessageLink.cpp b/ipc/glue/MessageLink.cpp
+--- a/ipc/glue/MessageLink.cpp
++++ b/ipc/glue/MessageLink.cpp
+@@ -5,16 +5,21 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "mozilla/ipc/MessageLink.h"
+ #include "mozilla/ipc/MessageChannel.h"
+ #include "mozilla/ipc/BrowserProcessSubThread.h"
+ #include "mozilla/ipc/ProtocolUtils.h"
+ 
++#ifdef MOZ_NUWA_PROCESS
++#include "ipc/Nuwa.h"
++#include "mozilla/Preferences.h"
++#endif
++
+ #include "nsDebug.h"
+ #include "nsISupportsImpl.h"
+ #include "nsXULAppAPI.h"
+ 
+ using namespace mozilla;
+ using namespace std;
+ 
+ template<>
+@@ -119,16 +124,27 @@ ProcessLink::Open(mozilla::ipc::Transpor
+             // Transport::Connect() has already been called.  Take
+             // over the channel from the previous listener and process
+             // any queued messages.
+             mIOLoop->PostTask(
+                 FROM_HERE,
+                 NewRunnableMethod(this, &ProcessLink::OnTakeConnectedChannel));
+         }
+ 
++#ifdef MOZ_NUWA_PROCESS
++        if (IsNuwaProcess() &&
++            Preferences::GetBool("dom.ipc.processPrelaunch.testMode")) {
++            // The pref value is turned on in a deadlock test against the Nuwa
++            // process. The sleep here makes it easy to trigger the deadlock
++            // that an IPC channel is still opening but the worker loop is
++            // already frozen.
++            sleep(5);
++        }
++#endif
++
+         // Should not wait here if something goes wrong with the channel.
+         while (!mChan->Connected() && mChan->mChannelState != ChannelError) {
+             mChan->mMonitor->Wait();
+         }
+     }
+ }
+ 
+ void
+
+
+# --- Patch attachment: remove_nuwa_fork_check.patch (id=8406836) ---
+# HG changeset patch
+# User Cervantes Yu <cyu@mozilla.com>
+# Date 1397568476 -28800
+# Node ID a2e6d5dcbefdf400bb42d52f99d83353aee65c78
+# Parent  c63833208cb5bb644c3afcdcadb72787b2cbc910
+Bug 977359 Part 3: Remove runtime checks for Nuwa deadlock in debug build. r=khuey
+
+diff --git a/dom/ipc/PreallocatedProcessManager.cpp b/dom/ipc/PreallocatedProcessManager.cpp
+--- a/dom/ipc/PreallocatedProcessManager.cpp
++++ b/dom/ipc/PreallocatedProcessManager.cpp
+@@ -55,26 +55,24 @@ public:
+   void PublishSpareProcess(ContentParent* aContent);
+   void MaybeForgetSpare(ContentParent* aContent);
+   void OnNuwaReady();
+   bool PreallocatedProcessReady();
+   already_AddRefed<ContentParent> GetSpareProcess();
+   void RunAfterPreallocatedProcessReady(nsIRunnable* aRunnable);
+ 
+ private:
+-  void OnNuwaForkTimeout();
+   void NuwaFork();
+ 
+   // initialization off the critical path of app startup.
+   CancelableTask* mPreallocateAppProcessTask;
+ 
+   // The array containing the preallocated processes. 4 as the inline storage size
+   // should be enough so we don't need to grow the nsAutoTArray.
+   nsAutoTArray<nsRefPtr<ContentParent>, 4> mSpareProcesses;
+-  nsTArray<CancelableTask*> mNuwaForkWaitTasks;
+ 
+   nsTArray<nsCOMPtr<nsIRunnable> > mDelayedContentParentRequests;
+ 
+   // Nuwa process is ready for creating new process.
+   bool mIsNuwaReady;
+ #endif
+ 
+ private:
+@@ -307,21 +305,16 @@ PreallocatedProcessManagerImpl::PublishS
+     AutoJSContext cx;
+     nsCOMPtr<nsIMessageBroadcaster> ppmm =
+       do_GetService("@mozilla.org/parentprocessmessagemanager;1");
+     nsresult rv = ppmm->BroadcastAsyncMessage(
+       NS_LITERAL_STRING("TEST-ONLY:nuwa-add-new-process"),
+       JS::NullHandleValue, JS::NullHandleValue, cx, 1);
+   }
+ 
+-  if (!mNuwaForkWaitTasks.IsEmpty()) {
+-    mNuwaForkWaitTasks.ElementAt(0)->Cancel();
+-    mNuwaForkWaitTasks.RemoveElementAt(0);
+-  }
+-
+   mSpareProcesses.AppendElement(aContent);
+ 
+   if (!mDelayedContentParentRequests.IsEmpty()) {
+     nsCOMPtr<nsIRunnable> runnable = mDelayedContentParentRequests[0];
+     mDelayedContentParentRequests.RemoveElementAt(0);
+     NS_DispatchToMainThread(runnable);
+   }
+ }
+@@ -370,37 +363,18 @@ PreallocatedProcessManagerImpl::OnNuwaRe
+ bool
+ PreallocatedProcessManagerImpl::PreallocatedProcessReady()
+ {
+   return !mSpareProcesses.IsEmpty();
+ }
+ 
+ 
+ void
+-PreallocatedProcessManagerImpl::OnNuwaForkTimeout()
+-{
+-  if (!mNuwaForkWaitTasks.IsEmpty()) {
+-    mNuwaForkWaitTasks.RemoveElementAt(0);
+-  }
+-
+-  // We haven't RecvAddNewProcess() after NuwaFork(). Maybe the main
+-  // thread of the Nuwa process is in deadlock.
+-  MOZ_ASSERT(false, "Can't fork from the nuwa process.");
+-}
+-
+-void
+ PreallocatedProcessManagerImpl::NuwaFork()
+ {
+-  CancelableTask* nuwaForkTimeoutTask = NewRunnableMethod(
+-    this, &PreallocatedProcessManagerImpl::OnNuwaForkTimeout);
+-  mNuwaForkWaitTasks.AppendElement(nuwaForkTimeoutTask);
+-
+-  MessageLoop::current()->PostDelayedTask(FROM_HERE,
+-                                          nuwaForkTimeoutTask,
+-                                          NUWA_FORK_WAIT_DURATION_MS);
+   mPreallocatedAppProcess->SendNuwaFork();
+ }
+ #endif
+ 
+ void
+ PreallocatedProcessManagerImpl::Disable()
+ {
+   if (!mEnabled) {

@@ -1,0 +1,206 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=081bdc9fe05bb23248f5effb6f811da3da4b8252 ---
+
+From 081bdc9fe05bb23248f5effb6f811da3da4b8252 Mon Sep 17 00:00:00 2001
+From: Bart Van Assche <bvanassche@acm.org>
+Date: Tue, 15 Feb 2022 13:05:11 -0800
+Subject: [PATCH] RDMA/ib_srp: Fix a deadlock
+
+Remove the flush_workqueue(system_long_wq) call since flushing
+system_long_wq is deadlock-prone and since that call is redundant with a
+preceding cancel_work_sync()
+
+Link: https://lore.kernel.org/r/20220215210511.28303-3-bvanassche@acm.org
+Fixes: ef6c49d87c34 ("IB/srp: Eliminate state SRP_TARGET_DEAD")
+Reported-by: syzbot+831661966588c802aae9@syzkaller.appspotmail.com
+Signed-off-by: Bart Van Assche <bvanassche@acm.org>
+Reviewed-by: Leon Romanovsky <leonro@nvidia.com>
+Signed-off-by: Jason Gunthorpe <jgg@nvidia.com>
+---
+ drivers/infiniband/ulp/srp/ib_srp.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/infiniband/ulp/srp/ib_srp.c b/drivers/infiniband/ulp/srp/ib_srp.c
+index e174e853f8a40c..285b766e4e7049 100644
+--- a/drivers/infiniband/ulp/srp/ib_srp.c
++++ b/drivers/infiniband/ulp/srp/ib_srp.c
+@@ -4047,9 +4047,11 @@ static void srp_remove_one(struct ib_device *device, void *client_data)
+ 		spin_unlock(&host->target_lock);
+ 
+ 		/*
+-		 * Wait for tl_err and target port removal tasks.
++		 * srp_queue_remove_work() queues a call to
++		 * srp_remove_target(). The latter function cancels
++		 * target->tl_err_work so waiting for the remove works to
++		 * finish is sufficient.
+ 		 */
+-		flush_workqueue(system_long_wq);
+ 		flush_workqueue(srp_remove_wq);
+ 
+ 		kfree(host);
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=bf23747ee05320903177809648002601cd140cdd ---
+
+From bf23747ee05320903177809648002601cd140cdd Mon Sep 17 00:00:00 2001
+From: Tetsuo Handa <penguin-kernel@I-love.SAKURA.ne.jp>
+Date: Fri, 11 Feb 2022 16:15:54 +0900
+Subject: [PATCH] loop: revert "make autoclear operation asynchronous"
+
+The kernel test robot is reporting that xfstest which does
+
+  umount ext2 on xfs
+  umount xfs
+
+sequence started failing, for commit 322c4293ecc58110 ("loop: make
+autoclear operation asynchronous") removed a guarantee that fput() of
+backing file is processed before lo_release() from close() returns to
+user mode.
+
+And syzbot is reporting that deferring destroy_workqueue() from
+__loop_clr_fd() to a WQ context did not help [1]. Revert that commit.
+
+Link: https://syzkaller.appspot.com/bug?extid=831661966588c802aae9 [1]
+Reported-by: kernel test robot <oliver.sang@intel.com>
+Acked-by: Jan Kara <jack@suse.cz>
+Reviewed-by: Christoph Hellwig <hch@lst.de>
+Reported-by: syzbot <syzbot+831661966588c802aae9@syzkaller.appspotmail.com>
+Signed-off-by: Tetsuo Handa <penguin-kernel@I-love.SAKURA.ne.jp>
+Link: https://lore.kernel.org/r/20220211071554.3424-1-penguin-kernel@I-love.SAKURA.ne.jp
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+---
+ drivers/block/loop.c | 65 ++++++++++++++++++++------------------------
+ drivers/block/loop.h |  1 -
+ 2 files changed, 29 insertions(+), 37 deletions(-)
+
+diff --git a/drivers/block/loop.c b/drivers/block/loop.c
+index 01cbbfc4e9e24c..150012ffb387f5 100644
+--- a/drivers/block/loop.c
++++ b/drivers/block/loop.c
+@@ -1082,7 +1082,7 @@ static int loop_configure(struct loop_device *lo, fmode_t mode,
+ 	return error;
+ }
+ 
+-static void __loop_clr_fd(struct loop_device *lo)
++static void __loop_clr_fd(struct loop_device *lo, bool release)
+ {
+ 	struct file *filp;
+ 	gfp_t gfp = lo->old_gfp_mask;
+@@ -1144,6 +1144,8 @@ static void __loop_clr_fd(struct loop_device *lo)
+ 	/* let user-space know about this change */
+ 	kobject_uevent(&disk_to_dev(lo->lo_disk)->kobj, KOBJ_CHANGE);
+ 	mapping_set_gfp_mask(filp->f_mapping, gfp);
++	/* This is safe: open() is still holding a reference. */
++	module_put(THIS_MODULE);
+ 	blk_mq_unfreeze_queue(lo->lo_queue);
+ 
+ 	disk_force_media_change(lo->lo_disk, DISK_EVENT_MEDIA_CHANGE);
+@@ -1151,52 +1153,44 @@ static void __loop_clr_fd(struct loop_device *lo)
+ 	if (lo->lo_flags & LO_FLAGS_PARTSCAN) {
+ 		int err;
+ 
+-		mutex_lock(&lo->lo_disk->open_mutex);
++		/*
++		 * open_mutex has been held already in release path, so don't
++		 * acquire it if this function is called in such case.
++		 *
++		 * If the reread partition isn't from release path, lo_refcnt
++		 * must be at least one and it can only become zero when the
++		 * current holder is released.
++		 */
++		if (!release)
++			mutex_lock(&lo->lo_disk->open_mutex);
+ 		err = bdev_disk_changed(lo->lo_disk, false);
+-		mutex_unlock(&lo->lo_disk->open_mutex);
++		if (!release)
++			mutex_unlock(&lo->lo_disk->open_mutex);
+ 		if (err)
+ 			pr_warn("%s: partition scan of loop%d failed (rc=%d)\n",
+ 				__func__, lo->lo_number, err);
+ 		/* Device is gone, no point in returning error */
+ 	}
+ 
++	/*
++	 * lo->lo_state is set to Lo_unbound here after above partscan has
++	 * finished. There cannot be anybody else entering __loop_clr_fd() as
++	 * Lo_rundown state protects us from all the other places trying to
++	 * change the 'lo' device.
++	 */
+ 	lo->lo_flags = 0;
+ 	if (!part_shift)
+ 		lo->lo_disk->flags |= GENHD_FL_NO_PART;
+-
+-	fput(filp);
+-}
+-
+-static void loop_rundown_completed(struct loop_device *lo)
+-{
+ 	mutex_lock(&lo->lo_mutex);
+ 	lo->lo_state = Lo_unbound;
+ 	mutex_unlock(&lo->lo_mutex);
+-	module_put(THIS_MODULE);
+-}
+-
+-static void loop_rundown_workfn(struct work_struct *work)
+-{
+-	struct loop_device *lo = container_of(work, struct loop_device,
+-					      rundown_work);
+-	struct block_device *bdev = lo->lo_device;
+-	struct gendisk *disk = lo->lo_disk;
+-
+-	__loop_clr_fd(lo);
+-	kobject_put(&bdev->bd_device.kobj);
+-	module_put(disk->fops->owner);
+-	loop_rundown_completed(lo);
+-}
+ 
+-static void loop_schedule_rundown(struct loop_device *lo)
+-{
+-	struct block_device *bdev = lo->lo_device;
+-	struct gendisk *disk = lo->lo_disk;
+-
+-	__module_get(disk->fops->owner);
+-	kobject_get(&bdev->bd_device.kobj);
+-	INIT_WORK(&lo->rundown_work, loop_rundown_workfn);
+-	queue_work(system_long_wq, &lo->rundown_work);
++	/*
++	 * Need not hold lo_mutex to fput backing file. Calling fput holding
++	 * lo_mutex triggers a circular lock dependency possibility warning as
++	 * fput can take open_mutex which is usually taken before lo_mutex.
++	 */
++	fput(filp);
+ }
+ 
+ static int loop_clr_fd(struct loop_device *lo)
+@@ -1228,8 +1222,7 @@ static int loop_clr_fd(struct loop_device *lo)
+ 	lo->lo_state = Lo_rundown;
+ 	mutex_unlock(&lo->lo_mutex);
+ 
+-	__loop_clr_fd(lo);
+-	loop_rundown_completed(lo);
++	__loop_clr_fd(lo, false);
+ 	return 0;
+ }
+ 
+@@ -1754,7 +1747,7 @@ static void lo_release(struct gendisk *disk, fmode_t mode)
+ 		 * In autoclear mode, stop the loop thread
+ 		 * and remove configuration after last close.
+ 		 */
+-		loop_schedule_rundown(lo);
++		__loop_clr_fd(lo, true);
+ 		return;
+ 	} else if (lo->lo_state == Lo_bound) {
+ 		/*
+diff --git a/drivers/block/loop.h b/drivers/block/loop.h
+index 918a7a2dc02593..082d4b6bfc6a6c 100644
+--- a/drivers/block/loop.h
++++ b/drivers/block/loop.h
+@@ -56,7 +56,6 @@ struct loop_device {
+ 	struct gendisk		*lo_disk;
+ 	struct mutex		lo_mutex;
+ 	bool			idr_visible;
+-	struct work_struct      rundown_work;
+ };
+ 
+ struct loop_cmd {

@@ -1,0 +1,53 @@
+bug_id: SYZBOT-ca8bf833622a1662
+concurrent_entities:
+- 'Thread A: io_rsrc_ref_quiesce (quiescing/flushing delayed work)'
+- 'Thread B: RCU callback io_rsrc_node_ref_zero (scheduling delayed work)'
+- 'Thread C: concurrent thread reviving data->refs while uring_lock is dropped'
+fix_detail: Eliminated the 1-second delay for mod_delayed_work when quiescing is active
+  (delay=0 if data->quiesce is set) so flush catches the work immediately, and added
+  a check for data->refs being revived by another thread while uring_lock was dropped
+  to avoid premature quiesce completion.
+fix_strategy: Refactor
+fix_year: '2022'
+interleaving_scenario: 'Thread A: io_rsrc_ref_quiesce calls io_rsrc_node_switch_start,
+  initiates percpu_ref_kill
+
+  Thread A: calls flush_delayed_work(&ctx->rsrc_put_work) — but work not yet scheduled
+
+  Thread B: RCU callback io_rsrc_node_ref_zero fires, schedules rsrc_put_work with
+  1-second delay
+
+  Thread A: flush returns immediately (missed the work), sleeps unnecessarily for
+  1 second
+
+  ---
+
+  Alternatively:
+
+  Thread A: io_rsrc_ref_quiesce drops uring_lock, waits on completion
+
+  Thread C: revives data->refs while uring_lock is not held
+
+  Thread A: wakes up, sees completion done, breaks out of loop prematurely despite
+  refs > 0'
+label_confidence: med
+primitive_category: Ad_Hoc
+publish_year: '2022'
+severity:
+  cvss_base_score: Unknown
+  cvss_severity: Unknown
+shared_resource: struct io_rsrc_data (data->quiesce, data->refs) and ctx->rsrc_put_work
+  delayed work
+source: syzbot
+sync_error: Missing_Wait_Drain
+sync_error_detail: The RCU callback io_rsrc_node_ref_zero scheduled delayed work with
+  a 1-second delay, causing flush_delayed_work in io_rsrc_ref_quiesce to miss the
+  pending work. Additionally, data->refs could be revived by another thread while
+  uring_lock was dropped, leading to premature quiesce completion.
+sync_primitives_involved:
+- mod_delayed_work
+- atomic_read
+- mutex_unlock
+system: Linux
+violation_form: OrderViolation
+vulnerability_type: Incorrect-Synchronization

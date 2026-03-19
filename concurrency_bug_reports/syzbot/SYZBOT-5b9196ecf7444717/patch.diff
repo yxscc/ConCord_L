@@ -1,0 +1,1500 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/commit/?id=59372af69d4d71e6487614f1b35712cf241eadb4 ---
+
+From 77a214317a6adcbfaf0781a2d950247106c6bc1f Mon Sep 17 00:00:00 2001
+From: Simon Wunderlich <sw@simonwunderlich.de>
+Date: Wed, 16 Oct 2024 09:16:07 +0200
+Subject: [PATCH 01/10] batman-adv: Start new development cycle
+
+This version will contain all the (major or even only minor) changes for
+Linux 6.14.
+
+The version number isn't a semantic version number with major and minor
+information. It is just encoding the year of the expected publishing as
+Linux -rc1 and the number of published versions this year (starting at 0).
+
+Signed-off-by: Simon Wunderlich <sw@simonwunderlich.de>
+---
+ net/batman-adv/main.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/net/batman-adv/main.h b/net/batman-adv/main.h
+index 97ea71a052f8ca..1fbe3a4dd96500 100644
+--- a/net/batman-adv/main.h
++++ b/net/batman-adv/main.h
+@@ -13,7 +13,7 @@
+ #define BATADV_DRIVER_DEVICE "batman-adv"
+ 
+ #ifndef BATADV_SOURCE_VERSION
+-#define BATADV_SOURCE_VERSION "2024.3"
++#define BATADV_SOURCE_VERSION "2025.0"
+ #endif
+ 
+ /* B.A.T.M.A.N. parameters */
+
+From a7d5100ed0099a9f21b796017908cc7ece5332e4 Mon Sep 17 00:00:00 2001
+From: Sven Eckelmann <sven@narfation.org>
+Date: Wed, 16 Oct 2024 09:23:06 +0200
+Subject: [PATCH 02/10] batman-adv: Reorder includes for
+ distributed-arp-table.c
+
+The commit 5f60d5f6bbc1 ("move asm/unaligned.h to linux/unaligned.h")
+changed the include without adjusting the order (to match the rest of the
+file).
+
+Signed-off-by: Sven Eckelmann <sven@narfation.org>
+Signed-off-by: Simon Wunderlich <sw@simonwunderlich.de>
+---
+ net/batman-adv/distributed-arp-table.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/net/batman-adv/distributed-arp-table.c b/net/batman-adv/distributed-arp-table.c
+index 801eff8a40e554..48b72c2be09803 100644
+--- a/net/batman-adv/distributed-arp-table.c
++++ b/net/batman-adv/distributed-arp-table.c
+@@ -7,7 +7,6 @@
+ #include "distributed-arp-table.h"
+ #include "main.h"
+ 
+-#include <linux/unaligned.h>
+ #include <linux/atomic.h>
+ #include <linux/bitops.h>
+ #include <linux/byteorder/generic.h>
+@@ -32,6 +31,7 @@
+ #include <linux/stddef.h>
+ #include <linux/string.h>
+ #include <linux/udp.h>
++#include <linux/unaligned.h>
+ #include <linux/workqueue.h>
+ #include <net/arp.h>
+ #include <net/genetlink.h>
+
+From 8587e0e3f562b09bbfe0df1b0c506066095043e4 Mon Sep 17 00:00:00 2001
+From: Remi Pommarel <repk@triplefau.lt>
+Date: Fri, 22 Nov 2024 16:52:51 +0100
+Subject: [PATCH 03/10] batman-adv: Remove atomic usage for tt.local_changes
+
+The tt.local_changes atomic is either written with tt.changes_list_lock
+or close to it (see batadv_tt_local_event()). Thus the performance gain
+using an atomic was limited (or because of atomic_read() impact even
+negative). Using atomic also comes with the need to be wary of potential
+negative tt.local_changes value.
+
+Simplify the tt.local_changes usage by removing the atomic property and
+modifying it only with tt.changes_list_lock held.
+
+Signed-off-by: Remi Pommarel <repk@triplefau.lt>
+Signed-off-by: Sven Eckelmann <sven@narfation.org>
+Signed-off-by: Simon Wunderlich <sw@simonwunderlich.de>
+---
+ net/batman-adv/soft-interface.c    |  2 +-
+ net/batman-adv/translation-table.c | 24 +++++++++++-------------
+ net/batman-adv/types.h             |  4 ++--
+ 3 files changed, 14 insertions(+), 16 deletions(-)
+
+diff --git a/net/batman-adv/soft-interface.c b/net/batman-adv/soft-interface.c
+index 2758aba47a2f25..5666c268cead28 100644
+--- a/net/batman-adv/soft-interface.c
++++ b/net/batman-adv/soft-interface.c
+@@ -783,13 +783,13 @@ static int batadv_softif_init_late(struct net_device *dev)
+ 	atomic_set(&bat_priv->mesh_state, BATADV_MESH_INACTIVE);
+ 	atomic_set(&bat_priv->bcast_seqno, 1);
+ 	atomic_set(&bat_priv->tt.vn, 0);
+-	atomic_set(&bat_priv->tt.local_changes, 0);
+ 	atomic_set(&bat_priv->tt.ogm_append_cnt, 0);
+ #ifdef CONFIG_BATMAN_ADV_BLA
+ 	atomic_set(&bat_priv->bla.num_requests, 0);
+ #endif
+ 	atomic_set(&bat_priv->tp_num, 0);
+ 
++	WRITE_ONCE(bat_priv->tt.local_changes, 0);
+ 	bat_priv->tt.last_changeset = NULL;
+ 	bat_priv->tt.last_changeset_len = 0;
+ 	bat_priv->isolation_mark = 0;
+diff --git a/net/batman-adv/translation-table.c b/net/batman-adv/translation-table.c
+index b44c382226a11b..6e0345b91ece21 100644
+--- a/net/batman-adv/translation-table.c
++++ b/net/batman-adv/translation-table.c
+@@ -423,8 +423,8 @@ static void batadv_tt_local_event(struct batadv_priv *bat_priv,
+ 	struct batadv_tt_change_node *tt_change_node, *entry, *safe;
+ 	struct batadv_tt_common_entry *common = &tt_local_entry->common;
+ 	u8 flags = common->flags | event_flags;
+-	bool event_removed = false;
+ 	bool del_op_requested, del_op_entry;
++	size_t changes;
+ 
+ 	tt_change_node = kmem_cache_alloc(batadv_tt_change_cache, GFP_ATOMIC);
+ 	if (!tt_change_node)
+@@ -440,6 +440,7 @@ static void batadv_tt_local_event(struct batadv_priv *bat_priv,
+ 
+ 	/* check for ADD+DEL or DEL+ADD events */
+ 	spin_lock_bh(&bat_priv->tt.changes_list_lock);
++	changes = READ_ONCE(bat_priv->tt.local_changes);
+ 	list_for_each_entry_safe(entry, safe, &bat_priv->tt.changes_list,
+ 				 list) {
+ 		if (!batadv_compare_eth(entry->change.addr, common->addr))
+@@ -468,21 +469,18 @@ static void batadv_tt_local_event(struct batadv_priv *bat_priv,
+ del:
+ 		list_del(&entry->list);
+ 		kmem_cache_free(batadv_tt_change_cache, entry);
++		changes--;
+ 		kmem_cache_free(batadv_tt_change_cache, tt_change_node);
+-		event_removed = true;
+-		goto unlock;
++		goto update_changes;
+ 	}
+ 
+ 	/* track the change in the OGMinterval list */
+ 	list_add_tail(&tt_change_node->list, &bat_priv->tt.changes_list);
++	changes++;
+ 
+-unlock:
++update_changes:
++	WRITE_ONCE(bat_priv->tt.local_changes, changes);
+ 	spin_unlock_bh(&bat_priv->tt.changes_list_lock);
+-
+-	if (event_removed)
+-		atomic_dec(&bat_priv->tt.local_changes);
+-	else
+-		atomic_inc(&bat_priv->tt.local_changes);
+ }
+ 
+ /**
+@@ -950,7 +948,7 @@ static void batadv_tt_tvlv_container_update(struct batadv_priv *bat_priv)
+ 	int tt_diff_entries_count = 0;
+ 	u16 tvlv_len;
+ 
+-	tt_diff_entries_num = atomic_read(&bat_priv->tt.local_changes);
++	tt_diff_entries_num = READ_ONCE(bat_priv->tt.local_changes);
+ 	tt_diff_len = batadv_tt_len(tt_diff_entries_num);
+ 
+ 	/* if we have too many changes for one packet don't send any
+@@ -970,7 +968,7 @@ static void batadv_tt_tvlv_container_update(struct batadv_priv *bat_priv)
+ 		goto container_register;
+ 
+ 	spin_lock_bh(&bat_priv->tt.changes_list_lock);
+-	atomic_set(&bat_priv->tt.local_changes, 0);
++	WRITE_ONCE(bat_priv->tt.local_changes, 0);
+ 
+ 	list_for_each_entry_safe(entry, safe, &bat_priv->tt.changes_list,
+ 				 list) {
+@@ -1380,7 +1378,7 @@ static void batadv_tt_changes_list_free(struct batadv_priv *bat_priv)
+ 		kmem_cache_free(batadv_tt_change_cache, entry);
+ 	}
+ 
+-	atomic_set(&bat_priv->tt.local_changes, 0);
++	WRITE_ONCE(bat_priv->tt.local_changes, 0);
+ 	spin_unlock_bh(&bat_priv->tt.changes_list_lock);
+ }
+ 
+@@ -3634,7 +3632,7 @@ static void batadv_tt_local_commit_changes_nolock(struct batadv_priv *bat_priv)
+ {
+ 	lockdep_assert_held(&bat_priv->tt.commit_lock);
+ 
+-	if (atomic_read(&bat_priv->tt.local_changes) < 1) {
++	if (READ_ONCE(bat_priv->tt.local_changes) == 0) {
+ 		if (!batadv_atomic_dec_not_zero(&bat_priv->tt.ogm_append_cnt))
+ 			batadv_tt_tvlv_container_update(bat_priv);
+ 		return;
+diff --git a/net/batman-adv/types.h b/net/batman-adv/types.h
+index 04f6398b3a40e8..f491bff8c51b8b 100644
+--- a/net/batman-adv/types.h
++++ b/net/batman-adv/types.h
+@@ -1022,7 +1022,7 @@ struct batadv_priv_tt {
+ 	atomic_t ogm_append_cnt;
+ 
+ 	/** @local_changes: changes registered in an originator interval */
+-	atomic_t local_changes;
++	size_t local_changes;
+ 
+ 	/**
+ 	 * @changes_list: tracks tt local changes within an originator interval
+@@ -1044,7 +1044,7 @@ struct batadv_priv_tt {
+ 	 */
+ 	struct list_head roam_list;
+ 
+-	/** @changes_list_lock: lock protecting changes_list */
++	/** @changes_list_lock: lock protecting changes_list & local_changes */
+ 	spinlock_t changes_list_lock;
+ 
+ 	/** @req_list_lock: lock protecting req_list */
+
+From fca81aa3e653d68ac696f3ee994384cecacf3845 Mon Sep 17 00:00:00 2001
+From: Remi Pommarel <repk@triplefau.lt>
+Date: Fri, 22 Nov 2024 16:52:52 +0100
+Subject: [PATCH 04/10] batman-adv: Don't keep redundant TT change events
+
+When adding a local TT twice within the same OGM interval (e.g. happens
+when flag get updated), the flags of the first TT change entry is updated
+with the second one and both change events is added to the change list.
+This leads to having the same ADD change entry twice. Similarly, a
+DEL+DEL scenario is also creating twice the same event.
+
+Deduplicate ADD+ADD or DEL+DEL scenarios to reduce the TT change events
+that need to be sent in both OGM and TT response.
+
+Signed-off-by: Remi Pommarel <repk@triplefau.lt>
+Co-developed-by: Sven Eckelmann <sven@narfation.org>
+Signed-off-by: Sven Eckelmann <sven@narfation.org>
+Signed-off-by: Simon Wunderlich <sw@simonwunderlich.de>
+---
+ net/batman-adv/translation-table.c | 40 ++++++++++++++----------------
+ 1 file changed, 18 insertions(+), 22 deletions(-)
+
+diff --git a/net/batman-adv/translation-table.c b/net/batman-adv/translation-table.c
+index 6e0345b91ece21..76d5517bb5073f 100644
+--- a/net/batman-adv/translation-table.c
++++ b/net/batman-adv/translation-table.c
+@@ -438,7 +438,7 @@ static void batadv_tt_local_event(struct batadv_priv *bat_priv,
+ 
+ 	del_op_requested = flags & BATADV_TT_CLIENT_DEL;
+ 
+-	/* check for ADD+DEL or DEL+ADD events */
++	/* check for ADD+DEL, DEL+ADD, ADD+ADD or DEL+DEL events */
+ 	spin_lock_bh(&bat_priv->tt.changes_list_lock);
+ 	changes = READ_ONCE(bat_priv->tt.local_changes);
+ 	list_for_each_entry_safe(entry, safe, &bat_priv->tt.changes_list,
+@@ -446,30 +446,26 @@ static void batadv_tt_local_event(struct batadv_priv *bat_priv,
+ 		if (!batadv_compare_eth(entry->change.addr, common->addr))
+ 			continue;
+ 
+-		/* DEL+ADD in the same orig interval have no effect and can be
+-		 * removed to avoid silly behaviour on the receiver side. The
+-		 * other way around (ADD+DEL) can happen in case of roaming of
+-		 * a client still in the NEW state. Roaming of NEW clients is
+-		 * now possible due to automatically recognition of "temporary"
+-		 * clients
+-		 */
+ 		del_op_entry = entry->change.flags & BATADV_TT_CLIENT_DEL;
+-		if (!del_op_requested && del_op_entry)
+-			goto del;
+-		if (del_op_requested && !del_op_entry)
+-			goto del;
+-
+-		/* this is a second add in the same originator interval. It
+-		 * means that flags have been changed: update them!
+-		 */
+-		if (!del_op_requested && !del_op_entry)
++		if (del_op_requested != del_op_entry) {
++			/* DEL+ADD in the same orig interval have no effect and
++			 * can be removed to avoid silly behaviour on the
++			 * receiver side. The  other way around (ADD+DEL) can
++			 * happen in case of roaming of  a client still in the
++			 * NEW state. Roaming of NEW clients is now possible due
++			 * to automatically recognition of "temporary" clients
++			 */
++			list_del(&entry->list);
++			kmem_cache_free(batadv_tt_change_cache, entry);
++			changes--;
++		} else {
++			/* this is a second add or del in the same originator
++			 * interval. It could mean that flags have been changed
++			 * (e.g. double add): update them
++			 */
+ 			entry->change.flags = flags;
++		}
+ 
+-		continue;
+-del:
+-		list_del(&entry->list);
+-		kmem_cache_free(batadv_tt_change_cache, entry);
+-		changes--;
+ 		kmem_cache_free(batadv_tt_change_cache, tt_change_node);
+ 		goto update_changes;
+ 	}
+
+From bf2a5a622a50b47560e4b29387b2fd4cfb33881a Mon Sep 17 00:00:00 2001
+From: Sven Eckelmann <sven@narfation.org>
+Date: Mon, 16 Dec 2024 19:37:12 +0100
+Subject: [PATCH 05/10] batman-adv: Map VID 0 to untagged TT VLAN
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+VID 0 is not a valid VLAN according to "802.1Q-2011" "Table 9-2—Reserved
+VID values". It is only used to indicate "priority tag" frames which only
+contain priority information and no VID.
+
+The 8021q is also redirecting the priority tagged frames to the underlying
+interface since commit ad1afb003939 ("vlan_dev: VLAN 0 should be treated as
+"no vlan tag" (802.1p packet)"). But at the same time, it automatically
+adds the VID 0 to all devices to ensure that VID 0 is in the allowed list
+of the HW filter. This resulted in a VLAN 0 which was always announced in
+OGM messages.
+
+batman-adv should therefore not create a new batadv_softif_vlan for VID 0
+and handle all VID 0 related frames using the "untagged" global/local
+translation tables.
+
+Signed-off-by: Sven Eckelmann <sven@narfation.org>
+Acked-by: Antonio Quartulli <antonio@mandelbit.com>
+Signed-off-by: Simon Wunderlich <sw@simonwunderlich.de>
+---
+ net/batman-adv/main.c           |  7 +++++++
+ net/batman-adv/soft-interface.c | 14 ++++++++++++++
+ 2 files changed, 21 insertions(+)
+
+diff --git a/net/batman-adv/main.c b/net/batman-adv/main.c
+index 8e0f44c71696f6..333e947afcce7c 100644
+--- a/net/batman-adv/main.c
++++ b/net/batman-adv/main.c
+@@ -637,6 +637,13 @@ unsigned short batadv_get_vid(struct sk_buff *skb, size_t header_len)
+ 
+ 	vhdr = (struct vlan_ethhdr *)(skb->data + header_len);
+ 	vid = ntohs(vhdr->h_vlan_TCI) & VLAN_VID_MASK;
++
++	/* VID 0 is only used to indicate "priority tag" frames which only
++	 * contain priority information and no VID.
++	 */
++	if (vid == 0)
++		return BATADV_NO_FLAGS;
++
+ 	vid |= BATADV_VLAN_HAS_TAG;
+ 
+ 	return vid;
+diff --git a/net/batman-adv/soft-interface.c b/net/batman-adv/soft-interface.c
+index 5666c268cead28..822d788a5f86bb 100644
+--- a/net/batman-adv/soft-interface.c
++++ b/net/batman-adv/soft-interface.c
+@@ -637,6 +637,14 @@ static int batadv_interface_add_vid(struct net_device *dev, __be16 proto,
+ 	if (proto != htons(ETH_P_8021Q))
+ 		return -EINVAL;
+ 
++	/* VID 0 is only used to indicate "priority tag" frames which only
++	 * contain priority information and no VID. No management structures
++	 * should be created for this VID and it should be handled like an
++	 * untagged frame.
++	 */
++	if (vid == 0)
++		return 0;
++
+ 	vid |= BATADV_VLAN_HAS_TAG;
+ 
+ 	/* if a new vlan is getting created and it already exists, it means that
+@@ -684,6 +692,12 @@ static int batadv_interface_kill_vid(struct net_device *dev, __be16 proto,
+ 	if (proto != htons(ETH_P_8021Q))
+ 		return -EINVAL;
+ 
++	/* "priority tag" frames are handled like "untagged" frames
++	 * and no softif_vlan needs to be destroyed
++	 */
++	if (vid == 0)
++		return 0;
++
+ 	vlan = batadv_softif_vlan_get(bat_priv, vid | BATADV_VLAN_HAS_TAG);
+ 	if (!vlan)
+ 		return -ENOENT;
+
+From 7bce3f75189c1c2d7b43af8184b284d783e51375 Mon Sep 17 00:00:00 2001
+From: Marek Lindner <marek.lindner@mailbox.org>
+Date: Fri, 27 Dec 2024 10:19:12 +0100
+Subject: [PATCH 06/10] MAINTAINERS: update email address of Marek Linder
+
+Signed-off-by: Marek Lindner <marek.lindner@mailbox.org>
+Signed-off-by: Sven Eckelmann <sven@narfation.org>
+Signed-off-by: Simon Wunderlich <sw@simonwunderlich.de>
+---
+ .mailmap                                | 2 ++
+ Documentation/networking/batman-adv.rst | 2 +-
+ MAINTAINERS                             | 2 +-
+ net/batman-adv/main.h                   | 2 +-
+ 4 files changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/.mailmap b/.mailmap
+index 5ff0e5d681e7cf..53e038f5f6545f 100644
+--- a/.mailmap
++++ b/.mailmap
+@@ -427,6 +427,8 @@ Marcin Nowakowski <marcin.nowakowski@mips.com> <marcin.nowakowski@imgtec.com>
+ Marc Zyngier <maz@kernel.org> <marc.zyngier@arm.com>
+ Marek Behún <kabel@kernel.org> <marek.behun@nic.cz>
+ Marek Behún <kabel@kernel.org> Marek Behun <marek.behun@nic.cz>
++Marek Lindner <marek.lindner@mailbox.org> <lindner_marek@yahoo.de>
++Marek Lindner <marek.lindner@mailbox.org> <mareklindner@neomailbox.ch>
+ Mark Brown <broonie@sirena.org.uk>
+ Mark Starovoytov <mstarovo@pm.me> <mstarovoitov@marvell.com>
+ Markus Schneider-Pargmann <msp@baylibre.com> <mpa@pengutronix.de>
+diff --git a/Documentation/networking/batman-adv.rst b/Documentation/networking/batman-adv.rst
+index 8a0dcb1894b496..44b9b5cc0e24ba 100644
+--- a/Documentation/networking/batman-adv.rst
++++ b/Documentation/networking/batman-adv.rst
+@@ -164,5 +164,5 @@ Mailing-list:
+ 
+ You can also contact the Authors:
+ 
+-* Marek Lindner <mareklindner@neomailbox.ch>
++* Marek Lindner <marek.lindner@mailbox.org>
+ * Simon Wunderlich <sw@simonwunderlich.de>
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 1e930c7a58b13d..c5e909a759e67c 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -3867,7 +3867,7 @@ S:	Maintained
+ F:	drivers/platform/x86/barco-p50-gpio.c
+ 
+ BATMAN ADVANCED
+-M:	Marek Lindner <mareklindner@neomailbox.ch>
++M:	Marek Lindner <marek.lindner@mailbox.org>
+ M:	Simon Wunderlich <sw@simonwunderlich.de>
+ M:	Antonio Quartulli <a@unstable.cc>
+ M:	Sven Eckelmann <sven@narfation.org>
+diff --git a/net/batman-adv/main.h b/net/batman-adv/main.h
+index 1fbe3a4dd96500..964f3088af5b52 100644
+--- a/net/batman-adv/main.h
++++ b/net/batman-adv/main.h
+@@ -7,7 +7,7 @@
+ #ifndef _NET_BATMAN_ADV_MAIN_H_
+ #define _NET_BATMAN_ADV_MAIN_H_
+ 
+-#define BATADV_DRIVER_AUTHOR "Marek Lindner <mareklindner@neomailbox.ch>, " \
++#define BATADV_DRIVER_AUTHOR "Marek Lindner <marek.lindner@mailbox.org>, " \
+ 			     "Simon Wunderlich <sw@simonwunderlich.de>"
+ #define BATADV_DRIVER_DESC   "B.A.T.M.A.N. advanced"
+ #define BATADV_DRIVER_DEVICE "batman-adv"
+
+From 1f5f7ff46435226f34112e0d179f6cbd9eb30b04 Mon Sep 17 00:00:00 2001
+From: Simon Wunderlich <sw@simonwunderlich.de>
+Date: Tue, 31 Dec 2024 10:31:29 +0100
+Subject: [PATCH 07/10] mailmap: add entries for Simon Wunderlich
+
+Map the defunc mail addresses to the currently used mail address (listed in
+MAINTAINERS).
+
+Signed-off-by: Simon Wunderlich <sw@simonwunderlich.de>
+---
+ .mailmap | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/.mailmap b/.mailmap
+index 53e038f5f6545f..efabe03f784925 100644
+--- a/.mailmap
++++ b/.mailmap
+@@ -642,6 +642,11 @@ Simona Vetter <simona.vetter@ffwll.ch> <daniel@biene.ffwll.ch>
+ Simon Horman <horms@kernel.org> <simon.horman@corigine.com>
+ Simon Horman <horms@kernel.org> <simon.horman@netronome.com>
+ Simon Kelley <simon@thekelleys.org.uk>
++Simon Wunderlich <sw@simonwunderlich.de> <simon.wunderlich@open-mesh.com>
++Simon Wunderlich <sw@simonwunderlich.de> <simon.wunderlich@s2003.tu-chemnitz.de>
++Simon Wunderlich <sw@simonwunderlich.de> <simon.wunderlich@saxnet.de>
++Simon Wunderlich <sw@simonwunderlich.de> <simon@open-mesh.com>
++Simon Wunderlich <sw@simonwunderlich.de> <siwu@hrz.tu-chemnitz.de>
+ Sricharan Ramabadhran <quic_srichara@quicinc.com> <sricharan@codeaurora.org>
+ Srinivas Ramana <quic_sramana@quicinc.com> <sramana@codeaurora.org>
+ Sriram R <quic_srirrama@quicinc.com> <srirrama@codeaurora.org>
+
+From 285c72be944089e333ae5f49211b38e460f9528d Mon Sep 17 00:00:00 2001
+From: Sven Eckelmann <sven@narfation.org>
+Date: Tue, 31 Dec 2024 10:31:29 +0100
+Subject: [PATCH 08/10] mailmap: add entries for Sven Eckelmann
+
+Map the defunc mail addresses to the currently used mail address (listed in
+MAINTAINERS).
+
+Signed-off-by: Sven Eckelmann <sven@narfation.org>
+Signed-off-by: Simon Wunderlich <sw@simonwunderlich.de>
+---
+ .mailmap | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+diff --git a/.mailmap b/.mailmap
+index efabe03f784925..41aca254671d0c 100644
+--- a/.mailmap
++++ b/.mailmap
+@@ -667,6 +667,11 @@ Sudarshan Rajagopalan <quic_sudaraja@quicinc.com> <sudaraja@codeaurora.org>
+ Sudeep Holla <sudeep.holla@arm.com> Sudeep KarkadaNagesha <sudeep.karkadanagesha@arm.com>
+ Sumit Semwal <sumit.semwal@ti.com>
+ Surabhi Vishnoi <quic_svishnoi@quicinc.com> <svishnoi@codeaurora.org>
++Sven Eckelmann <sven@narfation.org> <seckelmann@datto.com>
++Sven Eckelmann <sven@narfation.org> <sven.eckelmann@gmx.de>
++Sven Eckelmann <sven@narfation.org> <sven.eckelmann@open-mesh.com>
++Sven Eckelmann <sven@narfation.org> <sven.eckelmann@openmesh.com>
++Sven Eckelmann <sven@narfation.org> <sven@open-mesh.com>
+ Takashi YOSHII <takashi.yoshii.zj@renesas.com>
+ Tamizh Chelvam Raja <quic_tamizhr@quicinc.com> <tamizhr@codeaurora.org>
+ Taniya Das <quic_tdas@quicinc.com> <tdas@codeaurora.org>
+
+From 425970f94b3c761564f65289e37953ffe9445d93 Mon Sep 17 00:00:00 2001
+From: Antonio Quartulli <antonio@mandelbit.com>
+Date: Tue, 7 Jan 2025 16:21:48 +0100
+Subject: [PATCH 09/10] MAINTAINERS: mailmap: add entries for Antonio Quartulli
+
+Update MAINTAINERS and link my various emails to
+my company email address in .mailmap.
+
+Signed-off-by: Antonio Quartulli <antonio@mandelbit.com>
+Signed-off-by: Sven Eckelmann <sven@narfation.org>
+Signed-off-by: Simon Wunderlich <sw@simonwunderlich.de>
+---
+ .mailmap    | 7 +++++++
+ MAINTAINERS | 2 +-
+ 2 files changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/.mailmap b/.mailmap
+index 41aca254671d0c..d55b94d1fe0b27 100644
+--- a/.mailmap
++++ b/.mailmap
+@@ -83,6 +83,13 @@ Anirudh Ghayal <quic_aghayal@quicinc.com> <aghayal@codeaurora.org>
+ Antoine Tenart <atenart@kernel.org> <antoine.tenart@bootlin.com>
+ Antoine Tenart <atenart@kernel.org> <antoine.tenart@free-electrons.com>
+ Antonio Ospite <ao2@ao2.it> <ao2@amarulasolutions.com>
++Antonio Quartulli <antonio@mandelbit.com> <antonio@meshcoding.com>
++Antonio Quartulli <antonio@mandelbit.com> <antonio@open-mesh.com>
++Antonio Quartulli <antonio@mandelbit.com> <antonio.quartulli@open-mesh.com>
++Antonio Quartulli <antonio@mandelbit.com> <ordex@autistici.org>
++Antonio Quartulli <antonio@mandelbit.com> <ordex@ritirata.org>
++Antonio Quartulli <antonio@mandelbit.com> <antonio@openvpn.net>
++Antonio Quartulli <antonio@mandelbit.com> <a@unstable.cc>
+ Anup Patel <anup@brainfault.org> <anup.patel@wdc.com>
+ Archit Taneja <archit@ti.com>
+ Ard Biesheuvel <ardb@kernel.org> <ard.biesheuvel@linaro.org>
+diff --git a/MAINTAINERS b/MAINTAINERS
+index c5e909a759e67c..07206a6a1be59a 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -3869,7 +3869,7 @@ F:	drivers/platform/x86/barco-p50-gpio.c
+ BATMAN ADVANCED
+ M:	Marek Lindner <marek.lindner@mailbox.org>
+ M:	Simon Wunderlich <sw@simonwunderlich.de>
+-M:	Antonio Quartulli <a@unstable.cc>
++M:	Antonio Quartulli <antonio@mandelbit.com>
+ M:	Sven Eckelmann <sven@narfation.org>
+ L:	b.a.t.m.a.n@lists.open-mesh.org (moderated for non-subscribers)
+ S:	Maintained
+
+From 6ecc4fd6c2f43862c5e3b280cf419f0131e45c97 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Linus=20L=C3=BCssing?= <linus.luessing@c0d3.blue>
+Date: Mon, 13 Jan 2025 20:31:39 +0100
+Subject: [PATCH 10/10] batman-adv: netlink: reduce duplicate code by returning
+ interfaces
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Reduce duplicate code by using netlink helpers which return the
+soft/hard interface directly. Instead of returning an interface index
+which we are typically not interested in.
+
+Signed-off-by: Linus Lüssing <linus.luessing@c0d3.blue>
+Signed-off-by: Sven Eckelmann <sven@narfation.org>
+Signed-off-by: Simon Wunderlich <sw@simonwunderlich.de>
+---
+ net/batman-adv/bridge_loop_avoidance.c |  33 ++----
+ net/batman-adv/distributed-arp-table.c |  18 +--
+ net/batman-adv/gateway_client.c        |  18 +--
+ net/batman-adv/multicast.c             |  17 +--
+ net/batman-adv/netlink.c               | 146 +++++++++++++++++--------
+ net/batman-adv/netlink.h               |   5 +-
+ net/batman-adv/originator.c            | 116 +++++++-------------
+ net/batman-adv/translation-table.c     |  30 ++---
+ 8 files changed, 174 insertions(+), 209 deletions(-)
+
+diff --git a/net/batman-adv/bridge_loop_avoidance.c b/net/batman-adv/bridge_loop_avoidance.c
+index 449faf5a548745..8c814f790d177a 100644
+--- a/net/batman-adv/bridge_loop_avoidance.c
++++ b/net/batman-adv/bridge_loop_avoidance.c
+@@ -12,6 +12,7 @@
+ #include <linux/compiler.h>
+ #include <linux/container_of.h>
+ #include <linux/crc16.h>
++#include <linux/err.h>
+ #include <linux/errno.h>
+ #include <linux/etherdevice.h>
+ #include <linux/gfp.h>
+@@ -38,7 +39,6 @@
+ #include <net/arp.h>
+ #include <net/genetlink.h>
+ #include <net/netlink.h>
+-#include <net/sock.h>
+ #include <uapi/linux/batadv_packet.h>
+ #include <uapi/linux/batman_adv.h>
+ 
+@@ -47,7 +47,6 @@
+ #include "log.h"
+ #include "netlink.h"
+ #include "originator.h"
+-#include "soft-interface.h"
+ #include "translation-table.h"
+ 
+ static const u8 batadv_announce_mac[4] = {0x43, 0x05, 0x43, 0x05};
+@@ -2233,25 +2232,16 @@ int batadv_bla_claim_dump(struct sk_buff *msg, struct netlink_callback *cb)
+ {
+ 	struct batadv_hard_iface *primary_if = NULL;
+ 	int portid = NETLINK_CB(cb->skb).portid;
+-	struct net *net = sock_net(cb->skb->sk);
+ 	struct net_device *soft_iface;
+ 	struct batadv_hashtable *hash;
+ 	struct batadv_priv *bat_priv;
+ 	int bucket = cb->args[0];
+ 	int idx = cb->args[1];
+-	int ifindex;
+ 	int ret = 0;
+ 
+-	ifindex = batadv_netlink_get_ifindex(cb->nlh,
+-					     BATADV_ATTR_MESH_IFINDEX);
+-	if (!ifindex)
+-		return -EINVAL;
+-
+-	soft_iface = dev_get_by_index(net, ifindex);
+-	if (!soft_iface || !batadv_softif_is_valid(soft_iface)) {
+-		ret = -ENODEV;
+-		goto out;
+-	}
++	soft_iface = batadv_netlink_get_softif(cb);
++	if (IS_ERR(soft_iface))
++		return PTR_ERR(soft_iface);
+ 
+ 	bat_priv = netdev_priv(soft_iface);
+ 	hash = bat_priv->bla.claim_hash;
+@@ -2403,25 +2393,16 @@ int batadv_bla_backbone_dump(struct sk_buff *msg, struct netlink_callback *cb)
+ {
+ 	struct batadv_hard_iface *primary_if = NULL;
+ 	int portid = NETLINK_CB(cb->skb).portid;
+-	struct net *net = sock_net(cb->skb->sk);
+ 	struct net_device *soft_iface;
+ 	struct batadv_hashtable *hash;
+ 	struct batadv_priv *bat_priv;
+ 	int bucket = cb->args[0];
+ 	int idx = cb->args[1];
+-	int ifindex;
+ 	int ret = 0;
+ 
+-	ifindex = batadv_netlink_get_ifindex(cb->nlh,
+-					     BATADV_ATTR_MESH_IFINDEX);
+-	if (!ifindex)
+-		return -EINVAL;
+-
+-	soft_iface = dev_get_by_index(net, ifindex);
+-	if (!soft_iface || !batadv_softif_is_valid(soft_iface)) {
+-		ret = -ENODEV;
+-		goto out;
+-	}
++	soft_iface = batadv_netlink_get_softif(cb);
++	if (IS_ERR(soft_iface))
++		return PTR_ERR(soft_iface);
+ 
+ 	bat_priv = netdev_priv(soft_iface);
+ 	hash = bat_priv->bla.backbone_hash;
+diff --git a/net/batman-adv/distributed-arp-table.c b/net/batman-adv/distributed-arp-table.c
+index 48b72c2be09803..e5a07152d4ecf0 100644
+--- a/net/batman-adv/distributed-arp-table.c
++++ b/net/batman-adv/distributed-arp-table.c
+@@ -11,6 +11,7 @@
+ #include <linux/bitops.h>
+ #include <linux/byteorder/generic.h>
+ #include <linux/container_of.h>
++#include <linux/err.h>
+ #include <linux/errno.h>
+ #include <linux/etherdevice.h>
+ #include <linux/gfp.h>
+@@ -36,7 +37,6 @@
+ #include <net/arp.h>
+ #include <net/genetlink.h>
+ #include <net/netlink.h>
+-#include <net/sock.h>
+ #include <uapi/linux/batman_adv.h>
+ 
+ #include "bridge_loop_avoidance.h"
+@@ -46,7 +46,6 @@
+ #include "netlink.h"
+ #include "originator.h"
+ #include "send.h"
+-#include "soft-interface.h"
+ #include "translation-table.h"
+ #include "tvlv.h"
+ 
+@@ -937,25 +936,16 @@ int batadv_dat_cache_dump(struct sk_buff *msg, struct netlink_callback *cb)
+ {
+ 	struct batadv_hard_iface *primary_if = NULL;
+ 	int portid = NETLINK_CB(cb->skb).portid;
+-	struct net *net = sock_net(cb->skb->sk);
+ 	struct net_device *soft_iface;
+ 	struct batadv_hashtable *hash;
+ 	struct batadv_priv *bat_priv;
+ 	int bucket = cb->args[0];
+ 	int idx = cb->args[1];
+-	int ifindex;
+ 	int ret = 0;
+ 
+-	ifindex = batadv_netlink_get_ifindex(cb->nlh,
+-					     BATADV_ATTR_MESH_IFINDEX);
+-	if (!ifindex)
+-		return -EINVAL;
+-
+-	soft_iface = dev_get_by_index(net, ifindex);
+-	if (!soft_iface || !batadv_softif_is_valid(soft_iface)) {
+-		ret = -ENODEV;
+-		goto out;
+-	}
++	soft_iface = batadv_netlink_get_softif(cb);
++	if (IS_ERR(soft_iface))
++		return PTR_ERR(soft_iface);
+ 
+ 	bat_priv = netdev_priv(soft_iface);
+ 	hash = bat_priv->dat.hash;
+diff --git a/net/batman-adv/gateway_client.c b/net/batman-adv/gateway_client.c
+index 0ddd8b4b3f4cf2..f68e34ed1f6275 100644
+--- a/net/batman-adv/gateway_client.c
++++ b/net/batman-adv/gateway_client.c
+@@ -10,6 +10,7 @@
+ #include <linux/atomic.h>
+ #include <linux/byteorder/generic.h>
+ #include <linux/container_of.h>
++#include <linux/err.h>
+ #include <linux/errno.h>
+ #include <linux/etherdevice.h>
+ #include <linux/gfp.h>
+@@ -31,7 +32,6 @@
+ #include <linux/sprintf.h>
+ #include <linux/stddef.h>
+ #include <linux/udp.h>
+-#include <net/sock.h>
+ #include <uapi/linux/batadv_packet.h>
+ #include <uapi/linux/batman_adv.h>
+ 
+@@ -40,7 +40,6 @@
+ #include "netlink.h"
+ #include "originator.h"
+ #include "routing.h"
+-#include "soft-interface.h"
+ #include "translation-table.h"
+ 
+ /* These are the offsets of the "hw type" and "hw address length" in the dhcp
+@@ -502,22 +501,13 @@ void batadv_gw_node_free(struct batadv_priv *bat_priv)
+ int batadv_gw_dump(struct sk_buff *msg, struct netlink_callback *cb)
+ {
+ 	struct batadv_hard_iface *primary_if = NULL;
+-	struct net *net = sock_net(cb->skb->sk);
+ 	struct net_device *soft_iface;
+ 	struct batadv_priv *bat_priv;
+-	int ifindex;
+ 	int ret;
+ 
+-	ifindex = batadv_netlink_get_ifindex(cb->nlh,
+-					     BATADV_ATTR_MESH_IFINDEX);
+-	if (!ifindex)
+-		return -EINVAL;
+-
+-	soft_iface = dev_get_by_index(net, ifindex);
+-	if (!soft_iface || !batadv_softif_is_valid(soft_iface)) {
+-		ret = -ENODEV;
+-		goto out;
+-	}
++	soft_iface = batadv_netlink_get_softif(cb);
++	if (IS_ERR(soft_iface))
++		return PTR_ERR(soft_iface);
+ 
+ 	bat_priv = netdev_priv(soft_iface);
+ 
+diff --git a/net/batman-adv/multicast.c b/net/batman-adv/multicast.c
+index 14088c4ff2f66f..d95c418484fa24 100644
+--- a/net/batman-adv/multicast.c
++++ b/net/batman-adv/multicast.c
+@@ -12,6 +12,7 @@
+ #include <linux/bug.h>
+ #include <linux/byteorder/generic.h>
+ #include <linux/container_of.h>
++#include <linux/err.h>
+ #include <linux/errno.h>
+ #include <linux/etherdevice.h>
+ #include <linux/gfp.h>
+@@ -46,7 +47,6 @@
+ #include <net/ip.h>
+ #include <net/ipv6.h>
+ #include <net/netlink.h>
+-#include <net/sock.h>
+ #include <uapi/linux/batadv_packet.h>
+ #include <uapi/linux/batman_adv.h>
+ 
+@@ -56,7 +56,6 @@
+ #include "log.h"
+ #include "netlink.h"
+ #include "send.h"
+-#include "soft-interface.h"
+ #include "translation-table.h"
+ #include "tvlv.h"
+ 
+@@ -2104,21 +2103,13 @@ batadv_mcast_netlink_get_primary(struct netlink_callback *cb,
+ 				 struct batadv_hard_iface **primary_if)
+ {
+ 	struct batadv_hard_iface *hard_iface = NULL;
+-	struct net *net = sock_net(cb->skb->sk);
+ 	struct net_device *soft_iface;
+ 	struct batadv_priv *bat_priv;
+-	int ifindex;
+ 	int ret = 0;
+ 
+-	ifindex = batadv_netlink_get_ifindex(cb->nlh, BATADV_ATTR_MESH_IFINDEX);
+-	if (!ifindex)
+-		return -EINVAL;
+-
+-	soft_iface = dev_get_by_index(net, ifindex);
+-	if (!soft_iface || !batadv_softif_is_valid(soft_iface)) {
+-		ret = -ENODEV;
+-		goto out;
+-	}
++	soft_iface = batadv_netlink_get_softif(cb);
++	if (IS_ERR(soft_iface))
++		return PTR_ERR(soft_iface);
+ 
+ 	bat_priv = netdev_priv(soft_iface);
+ 
+diff --git a/net/batman-adv/netlink.c b/net/batman-adv/netlink.c
+index 9362cd9d6f3d33..eefba5600ded36 100644
+--- a/net/batman-adv/netlink.c
++++ b/net/batman-adv/netlink.c
+@@ -158,8 +158,7 @@ static const struct nla_policy batadv_netlink_policy[NUM_BATADV_ATTR] = {
+  *
+  * Return: interface index, or 0.
+  */
+-int
+-batadv_netlink_get_ifindex(const struct nlmsghdr *nlh, int attrtype)
++static int batadv_netlink_get_ifindex(const struct nlmsghdr *nlh, int attrtype)
+ {
+ 	struct nlattr *attr = nlmsg_find_attr(nlh, GENL_HDRLEN, attrtype);
+ 
+@@ -881,14 +880,14 @@ static int batadv_netlink_notify_hardif(struct batadv_priv *bat_priv,
+ }
+ 
+ /**
+- * batadv_netlink_get_hardif() - Get hardif attributes
++ * batadv_netlink_cmd_get_hardif() - Get hardif attributes
+  * @skb: Netlink message with request data
+  * @info: receiver information
+  *
+  * Return: 0 on success or negative error number in case of failure
+  */
+-static int batadv_netlink_get_hardif(struct sk_buff *skb,
+-				     struct genl_info *info)
++static int batadv_netlink_cmd_get_hardif(struct sk_buff *skb,
++					 struct genl_info *info)
+ {
+ 	struct batadv_hard_iface *hard_iface = info->user_ptr[1];
+ 	struct batadv_priv *bat_priv = info->user_ptr[0];
+@@ -964,28 +963,16 @@ static int batadv_netlink_set_hardif(struct sk_buff *skb,
+ static int
+ batadv_netlink_dump_hardif(struct sk_buff *msg, struct netlink_callback *cb)
+ {
+-	struct net *net = sock_net(cb->skb->sk);
+ 	struct net_device *soft_iface;
+ 	struct batadv_hard_iface *hard_iface;
+ 	struct batadv_priv *bat_priv;
+-	int ifindex;
+ 	int portid = NETLINK_CB(cb->skb).portid;
+ 	int skip = cb->args[0];
+ 	int i = 0;
+ 
+-	ifindex = batadv_netlink_get_ifindex(cb->nlh,
+-					     BATADV_ATTR_MESH_IFINDEX);
+-	if (!ifindex)
+-		return -EINVAL;
+-
+-	soft_iface = dev_get_by_index(net, ifindex);
+-	if (!soft_iface)
+-		return -ENODEV;
+-
+-	if (!batadv_softif_is_valid(soft_iface)) {
+-		dev_put(soft_iface);
+-		return -ENODEV;
+-	}
++	soft_iface = batadv_netlink_get_softif(cb);
++	if (IS_ERR(soft_iface))
++		return PTR_ERR(soft_iface);
+ 
+ 	bat_priv = netdev_priv(soft_iface);
+ 
+@@ -1150,23 +1137,17 @@ static int batadv_netlink_set_vlan(struct sk_buff *skb, struct genl_info *info)
+ }
+ 
+ /**
+- * batadv_get_softif_from_info() - Retrieve soft interface from genl attributes
++ * batadv_netlink_get_softif_from_ifindex() - Get soft-iface from ifindex
+  * @net: the applicable net namespace
+- * @info: receiver information
++ * @ifindex: index of the soft interface
+  *
+  * Return: Pointer to soft interface (with increased refcnt) on success, error
+  *  pointer on error
+  */
+ static struct net_device *
+-batadv_get_softif_from_info(struct net *net, struct genl_info *info)
++batadv_netlink_get_softif_from_ifindex(struct net *net, int ifindex)
+ {
+ 	struct net_device *soft_iface;
+-	int ifindex;
+-
+-	if (!info->attrs[BATADV_ATTR_MESH_IFINDEX])
+-		return ERR_PTR(-EINVAL);
+-
+-	ifindex = nla_get_u32(info->attrs[BATADV_ATTR_MESH_IFINDEX]);
+ 
+ 	soft_iface = dev_get_by_index(net, ifindex);
+ 	if (!soft_iface)
+@@ -1184,28 +1165,61 @@ batadv_get_softif_from_info(struct net *net, struct genl_info *info)
+ }
+ 
+ /**
+- * batadv_get_hardif_from_info() - Retrieve hardif from genl attributes
+- * @bat_priv: the bat priv with all the soft interface information
++ * batadv_netlink_get_softif_from_info() - Get soft-iface from genl attributes
+  * @net: the applicable net namespace
+  * @info: receiver information
+  *
++ * Return: Pointer to soft interface (with increased refcnt) on success, error
++ *  pointer on error
++ */
++static struct net_device *
++batadv_netlink_get_softif_from_info(struct net *net, struct genl_info *info)
++{
++	int ifindex;
++
++	if (!info->attrs[BATADV_ATTR_MESH_IFINDEX])
++		return ERR_PTR(-EINVAL);
++
++	ifindex = nla_get_u32(info->attrs[BATADV_ATTR_MESH_IFINDEX]);
++
++	return batadv_netlink_get_softif_from_ifindex(net, ifindex);
++}
++
++/**
++ * batadv_netlink_get_softif() - Retrieve soft interface from netlink callback
++ * @cb: callback structure containing arguments
++ *
++ * Return: Pointer to soft interface (with increased refcnt) on success, error
++ *  pointer on error
++ */
++struct net_device *batadv_netlink_get_softif(struct netlink_callback *cb)
++{
++	int ifindex = batadv_netlink_get_ifindex(cb->nlh,
++						 BATADV_ATTR_MESH_IFINDEX);
++	if (!ifindex)
++		return ERR_PTR(-ENONET);
++
++	return batadv_netlink_get_softif_from_ifindex(sock_net(cb->skb->sk),
++						      ifindex);
++}
++
++/**
++ * batadv_netlink_get_hardif_from_ifindex() - Get hard-iface from ifindex
++ * @bat_priv: the bat priv with all the soft interface information
++ * @net: the applicable net namespace
++ * @ifindex: index of the hard interface
++ *
+  * Return: Pointer to hard interface (with increased refcnt) on success, error
+  *  pointer on error
+  */
+ static struct batadv_hard_iface *
+-batadv_get_hardif_from_info(struct batadv_priv *bat_priv, struct net *net,
+-			    struct genl_info *info)
++batadv_netlink_get_hardif_from_ifindex(struct batadv_priv *bat_priv,
++				       struct net *net, int ifindex)
+ {
+ 	struct batadv_hard_iface *hard_iface;
+ 	struct net_device *hard_dev;
+-	unsigned int hardif_index;
+-
+-	if (!info->attrs[BATADV_ATTR_HARD_IFINDEX])
+-		return ERR_PTR(-EINVAL);
+-
+-	hardif_index = nla_get_u32(info->attrs[BATADV_ATTR_HARD_IFINDEX]);
+ 
+-	hard_dev = dev_get_by_index(net, hardif_index);
++	hard_dev = dev_get_by_index(net, ifindex);
+ 	if (!hard_dev)
+ 		return ERR_PTR(-ENODEV);
+ 
+@@ -1229,6 +1243,51 @@ batadv_get_hardif_from_info(struct batadv_priv *bat_priv, struct net *net,
+ 	return ERR_PTR(-EINVAL);
+ }
+ 
++/**
++ * batadv_netlink_get_hardif_from_info() - Get hard-iface from genl attributes
++ * @bat_priv: the bat priv with all the soft interface information
++ * @net: the applicable net namespace
++ * @info: receiver information
++ *
++ * Return: Pointer to hard interface (with increased refcnt) on success, error
++ *  pointer on error
++ */
++static struct batadv_hard_iface *
++batadv_netlink_get_hardif_from_info(struct batadv_priv *bat_priv,
++				    struct net *net, struct genl_info *info)
++{
++	int ifindex;
++
++	if (!info->attrs[BATADV_ATTR_HARD_IFINDEX])
++		return ERR_PTR(-EINVAL);
++
++	ifindex = nla_get_u32(info->attrs[BATADV_ATTR_HARD_IFINDEX]);
++
++	return batadv_netlink_get_hardif_from_ifindex(bat_priv, net, ifindex);
++}
++
++/**
++ * batadv_netlink_get_hardif() - Retrieve hard interface from netlink callback
++ * @bat_priv: the bat priv with all the soft interface information
++ * @cb: callback structure containing arguments
++ *
++ * Return: Pointer to hard interface (with increased refcnt) on success, error
++ *  pointer on error
++ */
++struct batadv_hard_iface *
++batadv_netlink_get_hardif(struct batadv_priv *bat_priv,
++			  struct netlink_callback *cb)
++{
++	int ifindex = batadv_netlink_get_ifindex(cb->nlh,
++						 BATADV_ATTR_HARD_IFINDEX);
++	if (!ifindex)
++		return ERR_PTR(-ENONET);
++
++	return batadv_netlink_get_hardif_from_ifindex(bat_priv,
++						      sock_net(cb->skb->sk),
++						      ifindex);
++}
++
+ /**
+  * batadv_get_vlan_from_info() - Retrieve vlan from genl attributes
+  * @bat_priv: the bat priv with all the soft interface information
+@@ -1288,7 +1347,7 @@ static int batadv_pre_doit(const struct genl_split_ops *ops,
+ 		return -EINVAL;
+ 
+ 	if (ops->internal_flags & BATADV_FLAG_NEED_MESH) {
+-		soft_iface = batadv_get_softif_from_info(net, info);
++		soft_iface = batadv_netlink_get_softif_from_info(net, info);
+ 		if (IS_ERR(soft_iface))
+ 			return PTR_ERR(soft_iface);
+ 
+@@ -1297,7 +1356,8 @@ static int batadv_pre_doit(const struct genl_split_ops *ops,
+ 	}
+ 
+ 	if (ops->internal_flags & BATADV_FLAG_NEED_HARDIF) {
+-		hard_iface = batadv_get_hardif_from_info(bat_priv, net, info);
++		hard_iface = batadv_netlink_get_hardif_from_info(bat_priv, net,
++								 info);
+ 		if (IS_ERR(hard_iface)) {
+ 			ret = PTR_ERR(hard_iface);
+ 			goto err_put_softif;
+@@ -1390,7 +1450,7 @@ static const struct genl_small_ops batadv_netlink_ops[] = {
+ 		.validate = GENL_DONT_VALIDATE_STRICT | GENL_DONT_VALIDATE_DUMP,
+ 		/* can be retrieved by unprivileged users */
+ 		.dumpit = batadv_netlink_dump_hardif,
+-		.doit = batadv_netlink_get_hardif,
++		.doit = batadv_netlink_cmd_get_hardif,
+ 		.internal_flags = BATADV_FLAG_NEED_MESH |
+ 				  BATADV_FLAG_NEED_HARDIF,
+ 	},
+diff --git a/net/batman-adv/netlink.h b/net/batman-adv/netlink.h
+index 876d2806a67d28..2097c2ae98f16a 100644
+--- a/net/batman-adv/netlink.h
++++ b/net/batman-adv/netlink.h
+@@ -15,7 +15,10 @@
+ 
+ void batadv_netlink_register(void);
+ void batadv_netlink_unregister(void);
+-int batadv_netlink_get_ifindex(const struct nlmsghdr *nlh, int attrtype);
++struct net_device *batadv_netlink_get_softif(struct netlink_callback *cb);
++struct batadv_hard_iface *
++batadv_netlink_get_hardif(struct batadv_priv *bat_priv,
++			  struct netlink_callback *cb);
+ 
+ int batadv_netlink_tpmeter_notify(struct batadv_priv *bat_priv, const u8 *dst,
+ 				  u8 result, u32 test_time, u64 total_bytes,
+diff --git a/net/batman-adv/originator.c b/net/batman-adv/originator.c
+index 8f6dd2c6ee41d6..bcc2e20e0cd6c7 100644
+--- a/net/batman-adv/originator.c
++++ b/net/batman-adv/originator.c
+@@ -9,6 +9,7 @@
+ 
+ #include <linux/atomic.h>
+ #include <linux/container_of.h>
++#include <linux/err.h>
+ #include <linux/errno.h>
+ #include <linux/etherdevice.h>
+ #include <linux/gfp.h>
+@@ -26,9 +27,7 @@
+ #include <linux/spinlock.h>
+ #include <linux/stddef.h>
+ #include <linux/workqueue.h>
+-#include <net/sock.h>
+ #include <uapi/linux/batadv_packet.h>
+-#include <uapi/linux/batman_adv.h>
+ 
+ #include "bat_algo.h"
+ #include "distributed-arp-table.h"
+@@ -41,7 +40,6 @@
+ #include "netlink.h"
+ #include "network-coding.h"
+ #include "routing.h"
+-#include "soft-interface.h"
+ #include "translation-table.h"
+ 
+ /* hash class keys */
+@@ -755,64 +753,48 @@ batadv_neigh_node_get_or_create(struct batadv_orig_node *orig_node,
+  */
+ int batadv_hardif_neigh_dump(struct sk_buff *msg, struct netlink_callback *cb)
+ {
+-	struct net *net = sock_net(cb->skb->sk);
++	struct batadv_hard_iface *primary_if, *hard_iface;
+ 	struct net_device *soft_iface;
+-	struct net_device *hard_iface = NULL;
+-	struct batadv_hard_iface *hardif = BATADV_IF_DEFAULT;
+ 	struct batadv_priv *bat_priv;
+-	struct batadv_hard_iface *primary_if = NULL;
+ 	int ret;
+-	int ifindex, hard_ifindex;
+ 
+-	ifindex = batadv_netlink_get_ifindex(cb->nlh, BATADV_ATTR_MESH_IFINDEX);
+-	if (!ifindex)
+-		return -EINVAL;
+-
+-	soft_iface = dev_get_by_index(net, ifindex);
+-	if (!soft_iface || !batadv_softif_is_valid(soft_iface)) {
+-		ret = -ENODEV;
+-		goto out;
+-	}
++	soft_iface = batadv_netlink_get_softif(cb);
++	if (IS_ERR(soft_iface))
++		return PTR_ERR(soft_iface);
+ 
+ 	bat_priv = netdev_priv(soft_iface);
+ 
+ 	primary_if = batadv_primary_if_get_selected(bat_priv);
+ 	if (!primary_if || primary_if->if_status != BATADV_IF_ACTIVE) {
+ 		ret = -ENOENT;
+-		goto out;
++		goto out_put_soft_iface;
+ 	}
+ 
+-	hard_ifindex = batadv_netlink_get_ifindex(cb->nlh,
+-						  BATADV_ATTR_HARD_IFINDEX);
+-	if (hard_ifindex) {
+-		hard_iface = dev_get_by_index(net, hard_ifindex);
+-		if (hard_iface)
+-			hardif = batadv_hardif_get_by_netdev(hard_iface);
+-
+-		if (!hardif) {
+-			ret = -ENODEV;
+-			goto out;
+-		}
+-
+-		if (hardif->soft_iface != soft_iface) {
+-			ret = -ENOENT;
+-			goto out;
+-		}
++	hard_iface = batadv_netlink_get_hardif(bat_priv, cb);
++	if (IS_ERR(hard_iface) && PTR_ERR(hard_iface) != -ENONET) {
++		ret = PTR_ERR(hard_iface);
++		goto out_put_primary_if;
++	} else if (IS_ERR(hard_iface)) {
++		/* => PTR_ERR(hard_iface) == -ENONET
++		 * => no hard-iface given, ok
++		 */
++		hard_iface = BATADV_IF_DEFAULT;
+ 	}
+ 
+ 	if (!bat_priv->algo_ops->neigh.dump) {
+ 		ret = -EOPNOTSUPP;
+-		goto out;
++		goto out_put_hard_iface;
+ 	}
+ 
+-	bat_priv->algo_ops->neigh.dump(msg, cb, bat_priv, hardif);
++	bat_priv->algo_ops->neigh.dump(msg, cb, bat_priv, hard_iface);
+ 
+ 	ret = msg->len;
+ 
+- out:
+-	batadv_hardif_put(hardif);
+-	dev_put(hard_iface);
++out_put_hard_iface:
++	batadv_hardif_put(hard_iface);
++out_put_primary_if:
+ 	batadv_hardif_put(primary_if);
++out_put_soft_iface:
+ 	dev_put(soft_iface);
+ 
+ 	return ret;
+@@ -1342,64 +1324,48 @@ static void batadv_purge_orig(struct work_struct *work)
+  */
+ int batadv_orig_dump(struct sk_buff *msg, struct netlink_callback *cb)
+ {
+-	struct net *net = sock_net(cb->skb->sk);
++	struct batadv_hard_iface *primary_if, *hard_iface;
+ 	struct net_device *soft_iface;
+-	struct net_device *hard_iface = NULL;
+-	struct batadv_hard_iface *hardif = BATADV_IF_DEFAULT;
+ 	struct batadv_priv *bat_priv;
+-	struct batadv_hard_iface *primary_if = NULL;
+ 	int ret;
+-	int ifindex, hard_ifindex;
+ 
+-	ifindex = batadv_netlink_get_ifindex(cb->nlh, BATADV_ATTR_MESH_IFINDEX);
+-	if (!ifindex)
+-		return -EINVAL;
+-
+-	soft_iface = dev_get_by_index(net, ifindex);
+-	if (!soft_iface || !batadv_softif_is_valid(soft_iface)) {
+-		ret = -ENODEV;
+-		goto out;
+-	}
++	soft_iface = batadv_netlink_get_softif(cb);
++	if (IS_ERR(soft_iface))
++		return PTR_ERR(soft_iface);
+ 
+ 	bat_priv = netdev_priv(soft_iface);
+ 
+ 	primary_if = batadv_primary_if_get_selected(bat_priv);
+ 	if (!primary_if || primary_if->if_status != BATADV_IF_ACTIVE) {
+ 		ret = -ENOENT;
+-		goto out;
++		goto out_put_soft_iface;
+ 	}
+ 
+-	hard_ifindex = batadv_netlink_get_ifindex(cb->nlh,
+-						  BATADV_ATTR_HARD_IFINDEX);
+-	if (hard_ifindex) {
+-		hard_iface = dev_get_by_index(net, hard_ifindex);
+-		if (hard_iface)
+-			hardif = batadv_hardif_get_by_netdev(hard_iface);
+-
+-		if (!hardif) {
+-			ret = -ENODEV;
+-			goto out;
+-		}
+-
+-		if (hardif->soft_iface != soft_iface) {
+-			ret = -ENOENT;
+-			goto out;
+-		}
++	hard_iface = batadv_netlink_get_hardif(bat_priv, cb);
++	if (IS_ERR(hard_iface) && PTR_ERR(hard_iface) != -ENONET) {
++		ret = PTR_ERR(hard_iface);
++		goto out_put_primary_if;
++	} else if (IS_ERR(hard_iface)) {
++		/* => PTR_ERR(hard_iface) == -ENONET
++		 * => no hard-iface given, ok
++		 */
++		hard_iface = BATADV_IF_DEFAULT;
+ 	}
+ 
+ 	if (!bat_priv->algo_ops->orig.dump) {
+ 		ret = -EOPNOTSUPP;
+-		goto out;
++		goto out_put_hard_iface;
+ 	}
+ 
+-	bat_priv->algo_ops->orig.dump(msg, cb, bat_priv, hardif);
++	bat_priv->algo_ops->orig.dump(msg, cb, bat_priv, hard_iface);
+ 
+ 	ret = msg->len;
+ 
+- out:
+-	batadv_hardif_put(hardif);
+-	dev_put(hard_iface);
++out_put_hard_iface:
++	batadv_hardif_put(hard_iface);
++out_put_primary_if:
+ 	batadv_hardif_put(primary_if);
++out_put_soft_iface:
+ 	dev_put(soft_iface);
+ 
+ 	return ret;
+diff --git a/net/batman-adv/translation-table.c b/net/batman-adv/translation-table.c
+index 76d5517bb5073f..2bc3407f38b299 100644
+--- a/net/batman-adv/translation-table.c
++++ b/net/batman-adv/translation-table.c
+@@ -15,6 +15,7 @@
+ #include <linux/compiler.h>
+ #include <linux/container_of.h>
+ #include <linux/crc32c.h>
++#include <linux/err.h>
+ #include <linux/errno.h>
+ #include <linux/etherdevice.h>
+ #include <linux/gfp.h>
+@@ -39,7 +40,6 @@
+ #include <linux/workqueue.h>
+ #include <net/genetlink.h>
+ #include <net/netlink.h>
+-#include <net/sock.h>
+ #include <uapi/linux/batadv_packet.h>
+ #include <uapi/linux/batman_adv.h>
+ 
+@@ -1115,26 +1115,18 @@ batadv_tt_local_dump_bucket(struct sk_buff *msg, u32 portid,
+  */
+ int batadv_tt_local_dump(struct sk_buff *msg, struct netlink_callback *cb)
+ {
+-	struct net *net = sock_net(cb->skb->sk);
+ 	struct net_device *soft_iface;
+ 	struct batadv_priv *bat_priv;
+ 	struct batadv_hard_iface *primary_if = NULL;
+ 	struct batadv_hashtable *hash;
+ 	int ret;
+-	int ifindex;
+ 	int bucket = cb->args[0];
+ 	int idx = cb->args[1];
+ 	int portid = NETLINK_CB(cb->skb).portid;
+ 
+-	ifindex = batadv_netlink_get_ifindex(cb->nlh, BATADV_ATTR_MESH_IFINDEX);
+-	if (!ifindex)
+-		return -EINVAL;
+-
+-	soft_iface = dev_get_by_index(net, ifindex);
+-	if (!soft_iface || !batadv_softif_is_valid(soft_iface)) {
+-		ret = -ENODEV;
+-		goto out;
+-	}
++	soft_iface = batadv_netlink_get_softif(cb);
++	if (IS_ERR(soft_iface))
++		return PTR_ERR(soft_iface);
+ 
+ 	bat_priv = netdev_priv(soft_iface);
+ 
+@@ -1890,28 +1882,20 @@ batadv_tt_global_dump_bucket(struct sk_buff *msg, u32 portid, u32 seq,
+  */
+ int batadv_tt_global_dump(struct sk_buff *msg, struct netlink_callback *cb)
+ {
+-	struct net *net = sock_net(cb->skb->sk);
+ 	struct net_device *soft_iface;
+ 	struct batadv_priv *bat_priv;
+ 	struct batadv_hard_iface *primary_if = NULL;
+ 	struct batadv_hashtable *hash;
+ 	struct hlist_head *head;
+ 	int ret;
+-	int ifindex;
+ 	int bucket = cb->args[0];
+ 	int idx = cb->args[1];
+ 	int sub = cb->args[2];
+ 	int portid = NETLINK_CB(cb->skb).portid;
+ 
+-	ifindex = batadv_netlink_get_ifindex(cb->nlh, BATADV_ATTR_MESH_IFINDEX);
+-	if (!ifindex)
+-		return -EINVAL;
+-
+-	soft_iface = dev_get_by_index(net, ifindex);
+-	if (!soft_iface || !batadv_softif_is_valid(soft_iface)) {
+-		ret = -ENODEV;
+-		goto out;
+-	}
++	soft_iface = batadv_netlink_get_softif(cb);
++	if (IS_ERR(soft_iface))
++		return PTR_ERR(soft_iface);
+ 
+ 	bat_priv = netdev_priv(soft_iface);
+ 
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e759e1e4a4bd2926d082afe56046a90224433a31 ---
+
+From e759e1e4a4bd2926d082afe56046a90224433a31 Mon Sep 17 00:00:00 2001
+From: Eric Dumazet <edumazet@google.com>
+Date: Wed, 29 Jan 2025 14:27:26 +0000
+Subject: [PATCH] net: revert RTNL changes in
+ unregister_netdevice_many_notify()
+
+This patch reverts following changes:
+
+83419b61d187 net: reduce RTNL hold duration in unregister_netdevice_many_notify() (part 2)
+ae646f1a0bb9 net: reduce RTNL hold duration in unregister_netdevice_many_notify() (part 1)
+cfa579f66656 net: no longer hold RTNL while calling flush_all_backlogs()
+
+This caused issues in layers holding a private mutex:
+
+cleanup_net()
+  rtnl_lock();
+	mutex_lock(subsystem_mutex);
+
+	unregister_netdevice();
+
+	   rtnl_unlock();		// LOCKDEP violation
+	   rtnl_lock();
+
+I will revisit this in next cycle, opt-in for the new behavior
+from safe contexts only.
+
+Fixes: cfa579f66656 ("net: no longer hold RTNL while calling flush_all_backlogs()")
+Fixes: ae646f1a0bb9 ("net: reduce RTNL hold duration in unregister_netdevice_many_notify() (part 1)")
+Fixes: 83419b61d187 ("net: reduce RTNL hold duration in unregister_netdevice_many_notify() (part 2)")
+Reported-by: syzbot+5b9196ecf74447172a9a@syzkaller.appspotmail.com
+Closes: https://lore.kernel.org/netdev/6789d55f.050a0220.20d369.004e.GAE@google.com/
+Signed-off-by: Eric Dumazet <edumazet@google.com>
+Reviewed-by: Kuniyuki Iwashima <kuniyu@amazon.com>
+Link: https://patch.msgid.link/20250129142726.747726-1-edumazet@google.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+---
+ net/core/dev.c | 33 +++------------------------------
+ 1 file changed, 3 insertions(+), 30 deletions(-)
+
+diff --git a/net/core/dev.c b/net/core/dev.c
+index 02cd75b512f927..c0021cbd28fc11 100644
+--- a/net/core/dev.c
++++ b/net/core/dev.c
+@@ -10264,37 +10264,14 @@ static bool from_cleanup_net(void)
+ #endif
+ }
+ 
+-static void rtnl_drop_if_cleanup_net(void)
+-{
+-	if (from_cleanup_net())
+-		__rtnl_unlock();
+-}
+-
+-static void rtnl_acquire_if_cleanup_net(void)
+-{
+-	if (from_cleanup_net())
+-		rtnl_lock();
+-}
+-
+ /* Delayed registration/unregisteration */
+ LIST_HEAD(net_todo_list);
+-static LIST_HEAD(net_todo_list_for_cleanup_net);
+-
+-/* TODO: net_todo_list/net_todo_list_for_cleanup_net should probably
+- * be provided by callers, instead of being static, rtnl protected.
+- */
+-static struct list_head *todo_list(void)
+-{
+-	return from_cleanup_net() ? &net_todo_list_for_cleanup_net :
+-				    &net_todo_list;
+-}
+-
+ DECLARE_WAIT_QUEUE_HEAD(netdev_unregistering_wq);
+ atomic_t dev_unreg_count = ATOMIC_INIT(0);
+ 
+ static void net_set_todo(struct net_device *dev)
+ {
+-	list_add_tail(&dev->todo_list, todo_list());
++	list_add_tail(&dev->todo_list, &net_todo_list);
+ }
+ 
+ static netdev_features_t netdev_sync_upper_features(struct net_device *lower,
+@@ -11144,7 +11121,7 @@ void netdev_run_todo(void)
+ #endif
+ 
+ 	/* Snapshot list, allow later requests */
+-	list_replace_init(todo_list(), &list);
++	list_replace_init(&net_todo_list, &list);
+ 
+ 	__rtnl_unlock();
+ 
+@@ -11789,11 +11766,9 @@ void unregister_netdevice_many_notify(struct list_head *head,
+ 		WRITE_ONCE(dev->reg_state, NETREG_UNREGISTERING);
+ 		netdev_unlock(dev);
+ 	}
+-
+-	rtnl_drop_if_cleanup_net();
+ 	flush_all_backlogs();
++
+ 	synchronize_net();
+-	rtnl_acquire_if_cleanup_net();
+ 
+ 	list_for_each_entry(dev, head, unreg_list) {
+ 		struct sk_buff *skb = NULL;
+@@ -11853,9 +11828,7 @@ void unregister_netdevice_many_notify(struct list_head *head,
+ #endif
+ 	}
+ 
+-	rtnl_drop_if_cleanup_net();
+ 	synchronize_net();
+-	rtnl_acquire_if_cleanup_net();
+ 
+ 	list_for_each_entry(dev, head, unreg_list) {
+ 		netdev_put(dev, &dev->dev_registered_tracker);

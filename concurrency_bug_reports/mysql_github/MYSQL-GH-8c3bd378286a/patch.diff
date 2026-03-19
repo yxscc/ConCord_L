@@ -1,0 +1,309 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/8c3bd378286a7b066e09a155de2f3e192650f574 ---
+
+From 8c3bd378286a7b066e09a155de2f3e192650f574 Mon Sep 17 00:00:00 2001
+From: Kapil Agrawal <kapil.agrawal@oracle.com>
+Date: Mon, 18 May 2020 11:34:13 +0530
+Subject: [PATCH] Bug#29719364 - THE BUGFIX FOR BUG#28511326 SEEMS INCORRECT
+
+Problem
+-------
+The transaction dependency writeset history map doesn't
+have protection from concurrent access.
+
+Analysis
+--------
+This is because we are not locking m_writeset_history by
+LOCK_slave_trans_dep_tracker at all places wherever it is
+accessed whereas the same object is getting locked while
+clearing the history map.
+
+Fix
+---
+The Writeset_history::m_writeset_history is now guarded by
+LOCK_slave_trans_dep_tracker where ever it is accessed and
+this protects concurrent update on Writeset_history::
+m_writeset_history.
+
+Note : This bug fix also protects m_opt_tracking_mode variable
+       explicitly using atomics.
+
+RB#24402
+---
+ .../binlog_writeset_history_protection.result | 15 ++++
+ .../t/binlog_writeset_history_protection.test | 81 +++++++++++++++++++
+ sql/binlog.cc                                 |  2 +
+ sql/mysqld.cc                                 | 10 +++
+ sql/mysqld.h                                  |  5 ++
+ sql/rpl_trx_tracking.cc                       |  8 +-
+ sql/rpl_trx_tracking.h                        |  7 +-
+ sql/sys_vars.cc                               |  9 ++-
+ 8 files changed, 132 insertions(+), 5 deletions(-)
+ create mode 100644 mysql-test/suite/binlog/r/binlog_writeset_history_protection.result
+ create mode 100644 mysql-test/suite/binlog/t/binlog_writeset_history_protection.test
+
+diff --git a/mysql-test/suite/binlog/r/binlog_writeset_history_protection.result b/mysql-test/suite/binlog/r/binlog_writeset_history_protection.result
+new file mode 100644
+index 000000000000..aa25c13029f5
+--- /dev/null
++++ b/mysql-test/suite/binlog/r/binlog_writeset_history_protection.result
+@@ -0,0 +1,15 @@
++CREATE TABLE t1 (i INT PRIMARY KEY);
++SET GLOBAL TRANSACTION_WRITE_SET_EXTRACTION = 'XXHASH64';
++SET GLOBAL BINLOG_TRANSACTION_DEPENDENCY_TRACKING = WRITESET;
++BEGIN;
++INSERT INTO t1 VALUES(1);
++SET DEBUG_SYNC="wait_in_get_dependency SIGNAL dep_tracker WAIT_FOR go_ahead_dml";
++commit;
++SET DEBUG_SYNC= "now WAIT_FOR dep_tracker";
++SET GLOBAL BINLOG_TRANSACTION_DEPENDENCY_TRACKING=WRITESET_SESSION;
++include/assert.inc [con2 is waiting for LOCK_slave_trans_dep_tracker.]
++SET DEBUG_SYNC="now SIGNAL go_ahead_dml";
++SET GLOBAL BINLOG_TRANSACTION_DEPENDENCY_TRACKING= TRACKING_MODE;
++SET GLOBAL TRANSACTION_WRITE_SET_EXTRACTION= EXTRACTION_ALG;
++SET DEBUG_SYNC="RESET";
++DROP TABLE t1;
+diff --git a/mysql-test/suite/binlog/t/binlog_writeset_history_protection.test b/mysql-test/suite/binlog/t/binlog_writeset_history_protection.test
+new file mode 100644
+index 000000000000..5d75318b9f2c
+--- /dev/null
++++ b/mysql-test/suite/binlog/t/binlog_writeset_history_protection.test
+@@ -0,0 +1,81 @@
++#=== Purpose ===
++#
++# This test verifies that the transaction dependency writeset
++# history map has protection from concurrent access.
++#
++# === Implementation ===
++#
++# 1. Do a DML on server such that it writes the GTID in the binlog and then halt
++#    the thread in get_dependency function using debug sync utility.
++# 2. Execute 'set global binlog_transaction_dependency_tracking=WRITESET or
++#    WRITESET_SESSION'.
++# 3. Verify that the thread in step 2 waits until LOCK_slave_trans_dep_tracker
++#    lock is released by the thread in step 1.
++#
++# === References ===
++#
++# Bug#29719364 THE BUGFIX FOR BUG#28511326 SEEMS INCORRECT
++#
++# This test case is binlog_format agnostic
++--source include/have_binlog_format_row.inc
++# This test case uses debug_sync
++--source include/have_debug.inc
++--source include/have_debug_sync.inc
++CREATE TABLE t1 (i INT PRIMARY KEY);
++
++# Save the current tracking mode and extraction algorithm.
++--let $old_trx_tracker = `SELECT @@GLOBAL.BINLOG_TRANSACTION_DEPENDENCY_TRACKING`
++--let $old_trx_write_set_extraction = `SELECT @@GLOBAL.TRANSACTION_WRITE_SET_EXTRACTION`
++
++# Set the global transaction extraction algorithm and tracking mode.
++SET GLOBAL TRANSACTION_WRITE_SET_EXTRACTION = 'XXHASH64';
++SET GLOBAL BINLOG_TRANSACTION_DEPENDENCY_TRACKING = WRITESET;
++
++--connect(con1,localhost,root,,)
++--connect(con2,localhost,root,,)
++
++# Do a DML such that it writes GTID and calls
++# get_dependency to update writeset history map.
++--connection con1
++BEGIN;
++INSERT INTO t1 VALUES(1);
++SET DEBUG_SYNC="wait_in_get_dependency SIGNAL dep_tracker WAIT_FOR go_ahead_dml";
++--send commit
++
++# Set transaction dependency tracking mode to writeset
++# so that it clears the writeset history.
++--connection con2
++--let $thread_id = `SELECT THREAD_ID FROM performance_schema.threads WHERE PROCESSLIST_ID =CONNECTION_ID()`
++SET DEBUG_SYNC= "now WAIT_FOR dep_tracker";
++--send SET GLOBAL BINLOG_TRANSACTION_DEPENDENCY_TRACKING=WRITESET_SESSION
++
++--connection default
++# wait until it tries to take LOCK_slave_trans_dep_tracker.
++--let $wait_condition= SELECT EVENT_NAME= 'wait/synch/mutex/sql/LOCK_slave_trans_dep_tracker' FROM performance_schema.events_waits_current WHERE THREAD_ID=$thread_id
++--source include/wait_condition.inc
++
++# since one thread has taken the LOCK_slave_trans_dep_tracker,
++# the other thread has to wait in order to aquire this lock.
++--connection default
++--let $assert_text= con2 is waiting for LOCK_slave_trans_dep_tracker.
++--let $assert_cond= "[SELECT EVENT_NAME FROM performance_schema.events_waits_current WHERE THREAD_ID=$thread_id]" = "wait/synch/mutex/sql/LOCK_slave_trans_dep_tracker"
++--source include/assert.inc
++
++#Signal the thread waiting in get_dependency.
++SET DEBUG_SYNC="now SIGNAL go_ahead_dml";
++
++--connection con1
++--reap
++--connection con2
++--reap
++
++#Cleanup
++--disconnect con1
++--disconnect con2
++--connection default
++--replace_result $old_trx_tracker TRACKING_MODE
++--eval SET GLOBAL BINLOG_TRANSACTION_DEPENDENCY_TRACKING= $old_trx_tracker
++--replace_result $old_trx_write_set_extraction EXTRACTION_ALG
++--eval SET GLOBAL TRANSACTION_WRITE_SET_EXTRACTION= $old_trx_write_set_extraction
++SET DEBUG_SYNC="RESET";
++DROP TABLE t1;
+diff --git a/sql/binlog.cc b/sql/binlog.cc
+index 87dd0c5df7c2..2818c0526856 100644
+--- a/sql/binlog.cc
++++ b/sql/binlog.cc
+@@ -5010,7 +5010,9 @@ bool MYSQL_BIN_LOG::open_binlog(
+     At every rotate memorize the last transaction counter state to use it as
+     offset at logging the transaction logical timestamps.
+   */
++  mysql_mutex_lock(&LOCK_slave_trans_dep_tracker);
+   m_dependency_tracker.rotate();
++  mysql_mutex_unlock(&LOCK_slave_trans_dep_tracker);
+ 
+   close_purge_index_file();
+ 
+diff --git a/sql/mysqld.cc b/sql/mysqld.cc
+index 5f6a90155c8e..682e8d5ae136 100644
+--- a/sql/mysqld.cc
++++ b/sql/mysqld.cc
+@@ -4937,6 +4937,7 @@ int init_common_variables() {
+     return 1;
+   }
+ 
++  set_mysqld_opt_tracking_mode();
+   if (global_system_variables.transaction_write_set_extraction ==
+           HASH_ALGORITHM_OFF &&
+       mysql_bin_log.m_dependency_tracker.m_opt_tracking_mode !=
+@@ -11601,3 +11602,12 @@ bool mysqld_partial_revokes() {
+ void set_mysqld_partial_revokes(bool value) {
+   partial_revokes.store(value, std::memory_order_relaxed);
+ }
++
++/**
++  Set m_opt_tracking_mode with a user given value associated with sysvar.
++*/
++void set_mysqld_opt_tracking_mode() {
++  mysql_bin_log.m_dependency_tracker.m_opt_tracking_mode.store(
++      mysql_bin_log.m_dependency_tracker.m_opt_tracking_mode_value,
++      std::memory_order_relaxed);
++}
+diff --git a/sql/mysqld.h b/sql/mysqld.h
+index 0db3f7235d59..d43bf6718d6c 100644
+--- a/sql/mysqld.h
++++ b/sql/mysqld.h
+@@ -761,6 +761,11 @@ bool mysqld_partial_revokes();
+ */
+ void set_mysqld_partial_revokes(bool value);
+ 
++/**
++  Set m_opt_tracking_mode with a user given value associated with sysvar.
++*/
++void set_mysqld_opt_tracking_mode();
++
+ #ifdef _WIN32
+ 
+ bool is_windows_service();
+diff --git a/sql/rpl_trx_tracking.cc b/sql/rpl_trx_tracking.cc
+index cce7522e6fde..927f55b8d7b2 100644
+--- a/sql/rpl_trx_tracking.cc
++++ b/sql/rpl_trx_tracking.cc
+@@ -1,4 +1,4 @@
+-/* Copyright (c) 2018, 2019, Oracle and/or its affiliates. All rights reserved.
++/* Copyright (c) 2018, 2020, Oracle and/or its affiliates.
+ 
+    This program is free software; you can redistribute it and/or modify
+    it under the terms of the GNU General Public License, version 2.0,
+@@ -26,6 +26,7 @@
+ #include <utility>
+ #include <vector>
+ 
++#include "debug_sync.h"
+ #include "libbinlogevents/include/binlog_event.h"
+ #include "my_inttypes.h"
+ #include "my_sqlcommand.h"
+@@ -242,6 +243,7 @@ void Writeset_trx_dependency_tracker::get_dependency(THD *thd,
+       !write_set_ctx->get_has_related_foreign_keys();
+   bool exceeds_capacity = false;
+ 
++  mysql_mutex_lock(&LOCK_slave_trans_dep_tracker);
+   if (can_use_writesets) {
+     /*
+      Check if adding this transaction exceeds the capacity of the writeset
+@@ -255,6 +257,7 @@ void Writeset_trx_dependency_tracker::get_dependency(THD *thd,
+      Compute the greatest sequence_number among all conflicts and add the
+      transaction's row hashes to the history.
+     */
++    DEBUG_SYNC(thd, "wait_in_get_dependency");
+     int64 last_parent = m_writeset_history_start;
+     for (std::vector<uint64>::iterator it = writeset->begin();
+          it != writeset->end(); ++it) {
+@@ -290,6 +293,7 @@ void Writeset_trx_dependency_tracker::get_dependency(THD *thd,
+     m_writeset_history_start = sequence_number;
+     m_writeset_history.clear();
+   }
++  mysql_mutex_unlock(&LOCK_slave_trans_dep_tracker);
+ }
+ 
+ void Writeset_trx_dependency_tracker::rotate(int64 start) {
+@@ -328,7 +332,7 @@ void Transaction_dependency_tracker::get_dependency(THD *thd,
+                                                     int64 &commit_parent) {
+   sequence_number = commit_parent = 0;
+ 
+-  switch (m_opt_tracking_mode) {
++  switch (m_opt_tracking_mode.load(std::memory_order_relaxed)) {
+     case DEPENDENCY_TRACKING_COMMIT_ORDER:
+       m_commit_order.get_dependency(thd, sequence_number, commit_parent);
+       break;
+diff --git a/sql/rpl_trx_tracking.h b/sql/rpl_trx_tracking.h
+index f902fa955876..036d0ad340a9 100644
+--- a/sql/rpl_trx_tracking.h
++++ b/sql/rpl_trx_tracking.h
+@@ -1,5 +1,5 @@
+ #ifndef RPL_TRX_TRACKING_INCLUDED
+-/* Copyright (c) 2017, 2019, Oracle and/or its affiliates. All rights reserved.
++/* Copyright (c) 2017, 2020, Oracle and/or its affiliates.
+ 
+    This program is free software; you can redistribute it and/or modify
+    it under the terms of the GNU General Public License, version 2.0,
+@@ -230,7 +230,10 @@ class Transaction_dependency_tracker {
+ 
+  public:
+   /* option opt_binlog_transaction_dependency_tracking */
+-  long m_opt_tracking_mode;
++  std::atomic<long> m_opt_tracking_mode;
++
++  /* option opt_binlog_transaction_dependency_tracking associated with sysvar */
++  long m_opt_tracking_mode_value;
+ 
+   Writeset_trx_dependency_tracker *get_writeset() { return &m_writeset; }
+ 
+diff --git a/sql/sys_vars.cc b/sql/sys_vars.cc
+index f02c8e82680f..13166eee940f 100644
+--- a/sql/sys_vars.cc
++++ b/sql/sys_vars.cc
+@@ -3753,6 +3753,13 @@ static bool check_binlog_transaction_dependency_tracking(sys_var *, THD *,
+ 
+ static bool update_binlog_transaction_dependency_tracking(sys_var *, THD *,
+                                                           enum_var_type) {
++  /*
++    m_opt_tracking_mode is read and written in an atomic way based
++    on the value of m_opt_tracking_mode_value that is associated
++    with the sys_var variable.
++  */
++  set_mysqld_opt_tracking_mode();
++
+   /*
+     the writeset_history_start needs to be set to 0 whenever there is a
+     change in the transaction dependency source so that WS and COMMIT
+@@ -3772,7 +3779,7 @@ static Sys_var_enum Binlog_transaction_dependency_tracking(
+     "assess which transactions can be executed in parallel by the "
+     "slave's multi-threaded applier. "
+     "Possible values are COMMIT_ORDER, WRITESET and WRITESET_SESSION.",
+-    GLOBAL_VAR(mysql_bin_log.m_dependency_tracker.m_opt_tracking_mode),
++    GLOBAL_VAR(mysql_bin_log.m_dependency_tracker.m_opt_tracking_mode_value),
+     CMD_LINE(REQUIRED_ARG), opt_binlog_transaction_dependency_tracking_names,
+     DEFAULT(DEPENDENCY_TRACKING_COMMIT_ORDER), &PLock_slave_trans_dep_tracker,
+     NOT_IN_BINLOG, ON_CHECK(check_binlog_transaction_dependency_tracking),

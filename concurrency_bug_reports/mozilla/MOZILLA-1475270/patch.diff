@@ -1,0 +1,96 @@
+# --- Patch attachment: webvr_android_race.diff (id=8991651) ---
+# HG changeset patch
+# User Imanol Fernandez <mortimergoro@gmail.com>
+# Date 1531408940 -7200
+#      Thu Jul 12 17:22:20 2018 +0200
+# Branch race
+# Node ID 624eaacf5adef14320dd8a3794642c5a60721b79
+# Parent  fe17acc6e291e54463db3ea82697c714ae5a4b27
+Bug 1475270 - Avoid deadlock when pausing the compositor while gfxVRExternal is waiting for a SubmitFrame result; r?kip
+
+diff --git a/gfx/vr/external_api/moz_external_vr.h b/gfx/vr/external_api/moz_external_vr.h
+--- a/gfx/vr/external_api/moz_external_vr.h
++++ b/gfx/vr/external_api/moz_external_vr.h
+@@ -262,6 +262,7 @@ struct VRDisplayState
+ 
+ #if defined(__ANDROID__)
+   bool shutdown;
++  bool pausingCompositor;
+ #endif // defined(__ANDROID__)
+   char mDisplayName[kVRDisplayNameMaxLen];
+   VRDisplayCapabilityFlags mCapabilityFlags;
+diff --git a/gfx/vr/gfxVRExternal.cpp b/gfx/vr/gfxVRExternal.cpp
+--- a/gfx/vr/gfxVRExternal.cpp
++++ b/gfx/vr/gfxVRExternal.cpp
+@@ -239,6 +239,15 @@ VRDisplayExternal::SubmitFrame(const lay
+         // Service has shut down or hardware has been disconnected
+         return false;
+       }
++#if defined(MOZ_WIDGET_ANDROID)
++      if (displayState.pausingCompositor) {
++        // Prevent a deadlock when the External implementation is pausing the compositor
++        // while we are waiting here for an updated frame
++        return false;
++      }
++#endif
++
++
+     }
+ #ifdef XP_WIN
+     Sleep(0);
+
+
+# --- Patch attachment: webvr_android_race.diff (id=8991725) ---
+# HG changeset patch
+# User Imanol Fernandez <mortimergoro@gmail.com>
+# Date 1531408940 -7200
+#      Thu Jul 12 17:22:20 2018 +0200
+# Branch race
+# Node ID 341baa332af78e939440402f4fa367cfd5883907
+# Parent  fe17acc6e291e54463db3ea82697c714ae5a4b27
+Bug 1475270 - Avoid deadlock when pausing the compositor while gfxVRExternal is waiting for a SubmitFrame result; r?kip
+
+diff --git a/gfx/vr/external_api/moz_external_vr.h b/gfx/vr/external_api/moz_external_vr.h
+--- a/gfx/vr/external_api/moz_external_vr.h
++++ b/gfx/vr/external_api/moz_external_vr.h
+@@ -268,6 +268,7 @@ struct VRDisplayState
+   VRFieldOfView mEyeFOV[VRDisplayState::NumEyes];
+   Point3D_POD mEyeTranslation[VRDisplayState::NumEyes];
+   IntSize_POD mEyeResolution;
++  bool mSuppressFrames;
+   bool mIsConnected;
+   bool mIsMounted;
+   FloatSize_POD mStageSize;
+diff --git a/gfx/vr/gfxVRExternal.cpp b/gfx/vr/gfxVRExternal.cpp
+--- a/gfx/vr/gfxVRExternal.cpp
++++ b/gfx/vr/gfxVRExternal.cpp
+@@ -235,8 +235,8 @@ VRDisplayExternal::SubmitFrame(const lay
+   memset(&displayState, 0, sizeof(VRDisplayState));
+   while (displayState.mLastSubmittedFrameId < aFrameId) {
+     if (manager->PullState(&displayState, &mLastSensorState, mDisplayInfo.mControllerState)) {
+-      if (!displayState.mIsConnected) {
+-        // Service has shut down or hardware has been disconnected
++      if (displayState.mSuppressFrames || !displayState.mIsConnected) {
++        // External implementation wants to supress frames, service has shut down or hardware has been disconnected.
+         return false;
+       }
+     }
+diff --git a/gfx/vr/ipc/VRMessageUtils.h b/gfx/vr/ipc/VRMessageUtils.h
+--- a/gfx/vr/ipc/VRMessageUtils.h
++++ b/gfx/vr/ipc/VRMessageUtils.h
+@@ -44,6 +44,7 @@ struct ParamTraits<mozilla::gfx::VRDispl
+     WriteParam(aMsg, aParam.mCapabilityFlags);
+     WriteParam(aMsg, aParam.mEyeResolution.width);
+     WriteParam(aMsg, aParam.mEyeResolution.height);
++    WriteParam(aMsg, aParam.mSuppressFrames);
+     WriteParam(aMsg, aParam.mIsConnected);
+     WriteParam(aMsg, aParam.mIsMounted);
+     WriteParam(aMsg, aParam.mStageSize.width);
+@@ -71,6 +72,7 @@ struct ParamTraits<mozilla::gfx::VRDispl
+         !ReadParam(aMsg, aIter, &(aResult->mCapabilityFlags)) ||
+         !ReadParam(aMsg, aIter, &(aResult->mEyeResolution.width)) ||
+         !ReadParam(aMsg, aIter, &(aResult->mEyeResolution.height)) ||
++        !ReadParam(aMsg, aIter, &(aResult->mSuppressFrames)) ||
+         !ReadParam(aMsg, aIter, &(aResult->mIsConnected)) ||
+         !ReadParam(aMsg, aIter, &(aResult->mIsMounted)) ||
+         !ReadParam(aMsg, aIter, &(aResult->mStageSize.width)) ||

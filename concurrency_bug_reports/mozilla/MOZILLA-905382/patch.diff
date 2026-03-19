@@ -1,0 +1,3722 @@
+# --- Patch attachment: 905382.patch (id=810132) ---
+# HG changeset patch
+# User Andrew McCreight <amccreight@mozilla.com>
+# Date 1380142810 25200
+#      Wed Sep 25 14:00:10 2013 -0700
+# Node ID 089da8edc0806ab8a37ed471c53af6cccf2a7170
+# Parent  605348626e66fa65b5fae9e2836e2f5ef66c92b9
+Bug 905382 - Implement per-zone string conversion cache.
+
+diff --git a/js/xpconnect/src/XPCJSRuntime.cpp b/js/xpconnect/src/XPCJSRuntime.cpp
+--- a/js/xpconnect/src/XPCJSRuntime.cpp
++++ b/js/xpconnect/src/XPCJSRuntime.cpp
+@@ -686,18 +686,16 @@ XPCJSRuntime::FinalizeCallback(JSFreeOp 
+             // We add them to the array now and Release the array members
+             // later to avoid the posibility of doing any JS GCThing
+             // allocations during the gc cycle.
+             self->mWrappedJSMap->FindDyingJSObjects(dyingWrappedJSArray);
+ 
+             // Find dying scopes.
+             XPCWrappedNativeScope::StartFinalizationPhaseOfGC(fop, self);
+ 
+-            XPCStringConvert::ClearCache();
+-
+             self->mDoingFinalization = true;
+             break;
+         }
+         case JSFINALIZE_GROUP_END:
+         {
+             MOZ_ASSERT(self->mDoingFinalization, "bad state");
+             self->mDoingFinalization = false;
+ 
+diff --git a/js/xpconnect/src/XPCString.cpp b/js/xpconnect/src/XPCString.cpp
+--- a/js/xpconnect/src/XPCString.cpp
++++ b/js/xpconnect/src/XPCString.cpp
+@@ -19,34 +19,47 @@
+  */
+ 
+ #include "nscore.h"
+ #include "nsStringGlue.h"
+ #include "nsStringBuffer.h"
+ #include "jsapi.h"
+ #include "xpcpublic.h"
+ 
+-// One-slot cache, because it turns out it's common for web pages to
+-// get the same string a few times in a row.  We get about a 40% cache
+-// hit rate on this cache last it was measured.  We'd get about 70%
+-// hit rate with a hashtable with removal on finalization, but that
+-// would take a lot more machinery.
+-nsStringBuffer* XPCStringConvert::sCachedBuffer = nullptr;
+-JSString* XPCStringConvert::sCachedString = nullptr;
+-
+-// Called from GC finalize callback to make sure we don't hand out a pointer to
+-// a JSString that's about to be finalized by incremental sweeping.
+ // static
+ void
+-XPCStringConvert::ClearCache()
++XPCStringConvert::FreeZoneCache(JS::Zone *zone)
+ {
+-    sCachedBuffer = nullptr;
+-    sCachedString = nullptr;
++    // Put the zone user data into an AutoPtr (which will do the cleanup for us),
++    // and null out the user data (which may already be null).
++    nsAutoPtr<ZoneStringCache> cache(static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone)));
++    JS_SetZoneUserData(zone, nullptr);
+ }
+ 
++// static
++void
++XPCStringConvert::ClearZoneCache(JS::Zone *zone)
++{
++    ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone));
++    if (cache) {
++        cache->mString = nullptr;
++        cache->mBuffer = nullptr;
++    }
++}
++
++// Called from the GC callback at the start of a GC to make sure
++// we don't hand out a pointer to a JSString that's about to be freed.
++// static
++void
++XPCStringConvert::ClearRuntimeCaches(JSRuntime *rt)
++{
++    JS_IterateZones(rt, ClearZoneCache);
++}
++
++// static
+ void
+ XPCStringConvert::FinalizeDOMString(const JSStringFinalizer *fin, jschar *chars)
+ {
+     nsStringBuffer* buf = nsStringBuffer::FromData(chars);
+     buf->Release();
+ }
+ 
+ const JSStringFinalizer XPCStringConvert::sDOMStringFinalizer =
+diff --git a/js/xpconnect/src/xpcpublic.h b/js/xpconnect/src/xpcpublic.h
+--- a/js/xpconnect/src/xpcpublic.h
++++ b/js/xpconnect/src/xpcpublic.h
+@@ -163,58 +163,74 @@ xpc_UnmarkSkippableJSHolders();
+ NS_EXPORT_(void)
+ xpc_ActivateDebugMode();
+ 
+ class nsIMemoryReporterCallback;
+ 
+ // readable string conversions, static methods and members only
+ class XPCStringConvert
+ {
++    // One-slot cache, because it turns out it's common for web pages to
++    // get the same string a few times in a row.  We get about a 40% cache
++    // hit rate on this cache last it was measured.  We'd get about 70%
++    // hit rate with a hashtable with removal on finalization, but that
++    // would take a lot more machinery.
++    struct ZoneStringCache
++    {
++        nsStringBuffer* mBuffer;
++        JSString* mString;
++    };
++
+ public:
+ 
+     // If the string shares the readable's buffer, that buffer will
+     // get assigned to *sharedBuffer.  Otherwise null will be
+     // assigned.
+     static jsval ReadableToJSVal(JSContext *cx, const nsAString &readable,
+                                  nsStringBuffer** sharedBuffer);
+ 
+     // Convert the given stringbuffer/length pair to a jsval
+     static MOZ_ALWAYS_INLINE bool
+     StringBufferToJSVal(JSContext* cx, nsStringBuffer* buf, uint32_t length,
+                         JS::Value* rval, bool* sharedBuffer)
+     {
+-        if (buf == sCachedBuffer &&
+-            JS::GetGCThingZone(sCachedString) == js::GetContextZone(cx))
+-        {
+-            *rval = JS::StringValue(sCachedString);
++        JS::Zone *zone = js::GetContextZone(cx);
++        ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone));
++        if (cache && buf == cache->mBuffer) {
++            MOZ_ASSERT(JS::GetGCThingZone(cache->mString) == zone);
++            *rval = JS::StringValue(cache->mString);
+             *sharedBuffer = false;
+             return true;
+         }
+ 
+         JSString *str = JS_NewExternalString(cx,
+                                              static_cast<jschar*>(buf->Data()),
+                                              length, &sDOMStringFinalizer);
+         if (!str) {
+             return false;
+         }
+         *rval = JS::StringValue(str);
+-        sCachedString = str;
+-        sCachedBuffer = buf;
++        if (!cache) {
++            cache = new ZoneStringCache();
++            JS_SetZoneUserData(zone, cache);
++        }
++        cache->mString = str;
++        cache->mBuffer = buf;
+         *sharedBuffer = true;
+         return true;
+     }
+ 
+-    static void ClearCache();
++    static void FreeZoneCache(JS::Zone *zone);
++    static void ClearRuntimeCaches(JSRuntime *rt);
+ 
+ private:
+-    static nsStringBuffer* sCachedBuffer;
+-    static JSString* sCachedString;
+     static const JSStringFinalizer sDOMStringFinalizer;
+ 
+     static void FinalizeDOMString(const JSStringFinalizer *fin, jschar *chars);
++    static void ClearZoneCache(JS::Zone *zone);
+ 
+     XPCStringConvert();         // not implemented
+ };
+ 
+ namespace xpc {
+ 
+ // If these functions return false, then an exception will be set on cx.
+ NS_EXPORT_(bool) Base64Encode(JSContext *cx, JS::Value val, JS::Value *out);
+diff --git a/xpcom/base/CycleCollectedJSRuntime.cpp b/xpcom/base/CycleCollectedJSRuntime.cpp
+--- a/xpcom/base/CycleCollectedJSRuntime.cpp
++++ b/xpcom/base/CycleCollectedJSRuntime.cpp
+@@ -450,16 +450,17 @@ CycleCollectedJSRuntime::CycleCollectedJ
+   }
+ 
+   if (!JS_AddExtraGCRootsTracer(mJSRuntime, TraceBlackJS, this)) {
+     MOZ_CRASH();
+   }
+   JS_SetGrayGCRootsTracer(mJSRuntime, TraceGrayJS, this);
+   JS_SetGCCallback(mJSRuntime, GCCallback, this);
+   JS_SetContextCallback(mJSRuntime, ContextCallback, this);
++  JS_SetDestroyZoneCallback(mJSRuntime, XPCStringConvert::FreeZoneCache);
+ 
+   nsCycleCollector_registerJSRuntime(this);
+ }
+ 
+ void
+ CycleCollectedJSRuntime::DestroyRuntime()
+ {
+   if (!mJSRuntime) {
+@@ -717,17 +718,17 @@ CycleCollectedJSRuntime::TraceGrayJS(JST
+ CycleCollectedJSRuntime::GCCallback(JSRuntime* aRuntime,
+                                     JSGCStatus aStatus,
+                                     void* aData)
+ {
+   CycleCollectedJSRuntime* self = static_cast<CycleCollectedJSRuntime*>(aData);
+ 
+   MOZ_ASSERT(aRuntime == self->Runtime());
+ 
+-  self->OnGC(aStatus);
++  self->OnGC(aRuntime, aStatus);
+ }
+ 
+ /* static */ bool
+ CycleCollectedJSRuntime::ContextCallback(JSContext* aContext,
+                                          unsigned aOperation,
+                                          void* aData)
+ {
+   CycleCollectedJSRuntime* self = static_cast<CycleCollectedJSRuntime*>(aData);
+@@ -1109,20 +1110,21 @@ CycleCollectedJSRuntime::FinalizeDeferre
+     NS_DispatchToCurrentThread(mFinalizeRunnable);
+   } else {
+     mFinalizeRunnable->ReleaseNow(false);
+     MOZ_ASSERT(!mFinalizeRunnable);
+   }
+ }
+ 
+ void
+-CycleCollectedJSRuntime::OnGC(JSGCStatus aStatus)
++CycleCollectedJSRuntime::OnGC(JSRuntime* aRuntime, JSGCStatus aStatus)
+ {
+   switch (aStatus) {
+     case JSGC_BEGIN:
++      XPCStringConvert::ClearRuntimeCaches(aRuntime);
+       break;
+     case JSGC_END:
+     {
+       /*
+        * If the previous GC created a runnable to finalize objects
+        * incrementally, and if it hasn't finished yet, finish it now. We
+        * don't want these to build up. We also don't want to allow any
+        * existing incremental finalize runnables to run after a
+diff --git a/xpcom/base/CycleCollectedJSRuntime.h b/xpcom/base/CycleCollectedJSRuntime.h
+--- a/xpcom/base/CycleCollectedJSRuntime.h
++++ b/xpcom/base/CycleCollectedJSRuntime.h
+@@ -162,17 +162,17 @@ private:
+ 
+   enum DeferredFinalizeType {
+     FinalizeIncrementally,
+     FinalizeNow,
+   };
+ 
+   void FinalizeDeferredThings(DeferredFinalizeType aType);
+ 
+-  void OnGC(JSGCStatus aStatus);
++  void OnGC(JSRuntime* aRuntime, JSGCStatus aStatus);
+ 
+ public:
+   void AddJSHolder(void* aHolder, nsScriptObjectTracer* aTracer);
+   void RemoveJSHolder(void* aHolder);
+ #ifdef DEBUG
+   bool IsJSHolder(void* aHolder);
+   void SetObjectToUnlink(void* aObject) { mObjectToUnlink = aObject; }
+   void AssertNoObjectsToTrace(void* aPossibleJSHolder);
+
+
+# --- Patch attachment: 905382.patch (id=810847) ---
+# HG changeset patch
+# User Andrew McCreight <amccreight@mozilla.com>
+# Date 1380237507 25200
+#      Thu Sep 26 16:18:27 2013 -0700
+# Node ID 8ff090decf806abd18075100f4f5de1c4ed3e311
+# Parent  488f1130d79a192e73ba5211071404d59b4cb066
+Bug 905382 - Implement per-zone string conversion cache.
+
+diff --git a/js/xpconnect/src/XPCJSRuntime.cpp b/js/xpconnect/src/XPCJSRuntime.cpp
+--- a/js/xpconnect/src/XPCJSRuntime.cpp
++++ b/js/xpconnect/src/XPCJSRuntime.cpp
+@@ -686,18 +686,16 @@ XPCJSRuntime::FinalizeCallback(JSFreeOp 
+             // We add them to the array now and Release the array members
+             // later to avoid the posibility of doing any JS GCThing
+             // allocations during the gc cycle.
+             self->mWrappedJSMap->FindDyingJSObjects(dyingWrappedJSArray);
+ 
+             // Find dying scopes.
+             XPCWrappedNativeScope::StartFinalizationPhaseOfGC(fop, self);
+ 
+-            XPCStringConvert::ClearCache();
+-
+             self->mDoingFinalization = true;
+             break;
+         }
+         case JSFINALIZE_GROUP_END:
+         {
+             MOZ_ASSERT(self->mDoingFinalization, "bad state");
+             self->mDoingFinalization = false;
+ 
+diff --git a/js/xpconnect/src/XPCString.cpp b/js/xpconnect/src/XPCString.cpp
+--- a/js/xpconnect/src/XPCString.cpp
++++ b/js/xpconnect/src/XPCString.cpp
+@@ -19,34 +19,47 @@
+  */
+ 
+ #include "nscore.h"
+ #include "nsStringGlue.h"
+ #include "nsStringBuffer.h"
+ #include "jsapi.h"
+ #include "xpcpublic.h"
+ 
+-// One-slot cache, because it turns out it's common for web pages to
+-// get the same string a few times in a row.  We get about a 40% cache
+-// hit rate on this cache last it was measured.  We'd get about 70%
+-// hit rate with a hashtable with removal on finalization, but that
+-// would take a lot more machinery.
+-nsStringBuffer* XPCStringConvert::sCachedBuffer = nullptr;
+-JSString* XPCStringConvert::sCachedString = nullptr;
+-
+-// Called from GC finalize callback to make sure we don't hand out a pointer to
+-// a JSString that's about to be finalized by incremental sweeping.
+ // static
+ void
+-XPCStringConvert::ClearCache()
++XPCStringConvert::FreeZoneCache(JS::Zone *zone)
+ {
+-    sCachedBuffer = nullptr;
+-    sCachedString = nullptr;
++    // Put the zone user data into an AutoPtr (which will do the cleanup for us),
++    // and null out the user data (which may already be null).
++    nsAutoPtr<ZoneStringCache> cache(static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone)));
++    JS_SetZoneUserData(zone, nullptr);
+ }
+ 
++// static
++void
++XPCStringConvert::ClearZoneCache(JS::Zone *zone)
++{
++    ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone));
++    if (cache) {
++        cache->mString = nullptr;
++        cache->mBuffer = nullptr;
++    }
++}
++
++// Called from the GC callback at the start of a GC to make sure
++// we don't hand out a pointer to a JSString that's about to be freed.
++// static
++void
++XPCStringConvert::ClearRuntimeCaches(JSRuntime *rt)
++{
++    JS_IterateZones(rt, ClearZoneCache);
++}
++
++// static
+ void
+ XPCStringConvert::FinalizeDOMString(const JSStringFinalizer *fin, jschar *chars)
+ {
+     nsStringBuffer* buf = nsStringBuffer::FromData(chars);
+     buf->Release();
+ }
+ 
+ const JSStringFinalizer XPCStringConvert::sDOMStringFinalizer =
+diff --git a/js/xpconnect/src/xpcpublic.h b/js/xpconnect/src/xpcpublic.h
+--- a/js/xpconnect/src/xpcpublic.h
++++ b/js/xpconnect/src/xpcpublic.h
+@@ -163,58 +163,75 @@ xpc_UnmarkSkippableJSHolders();
+ NS_EXPORT_(void)
+ xpc_ActivateDebugMode();
+ 
+ class nsIMemoryReporterCallback;
+ 
+ // readable string conversions, static methods and members only
+ class XPCStringConvert
+ {
++    // One-slot cache, because it turns out it's common for web pages to
++    // get the same string a few times in a row.  We get about a 40% cache
++    // hit rate on this cache last it was measured.  We'd get about 70%
++    // hit rate with a hashtable with removal on finalization, but that
++    // would take a lot more machinery.
++    struct ZoneStringCache
++    {
++        nsStringBuffer* mBuffer;
++        JSString* mString;
++    };
++
+ public:
+ 
+     // If the string shares the readable's buffer, that buffer will
+     // get assigned to *sharedBuffer.  Otherwise null will be
+     // assigned.
+     static jsval ReadableToJSVal(JSContext *cx, const nsAString &readable,
+                                  nsStringBuffer** sharedBuffer);
+ 
+     // Convert the given stringbuffer/length pair to a jsval
+     static MOZ_ALWAYS_INLINE bool
+     StringBufferToJSVal(JSContext* cx, nsStringBuffer* buf, uint32_t length,
+                         JS::Value* rval, bool* sharedBuffer)
+     {
+-        if (buf == sCachedBuffer &&
+-            JS::GetGCThingZone(sCachedString) == js::GetContextZone(cx))
++        JS::Zone *zone = js::GetContextZone(cx);
++        ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone));
++        if (cache && buf == cache->mBuffer &&
++            JS::GetGCThingZone(cache->mString) == zone)
+         {
+-            *rval = JS::StringValue(sCachedString);
++            *rval = JS::StringValue(cache->mString);
+             *sharedBuffer = false;
+             return true;
+         }
+ 
+         JSString *str = JS_NewExternalString(cx,
+                                              static_cast<jschar*>(buf->Data()),
+                                              length, &sDOMStringFinalizer);
+         if (!str) {
+             return false;
+         }
+         *rval = JS::StringValue(str);
+-        sCachedString = str;
+-        sCachedBuffer = buf;
++        if (!cache) {
++            cache = new ZoneStringCache();
++            JS_SetZoneUserData(zone, cache);
++        }
++        cache->mString = str;
++        cache->mBuffer = buf;
+         *sharedBuffer = true;
+         return true;
+     }
+ 
+-    static void ClearCache();
++    static void FreeZoneCache(JS::Zone *zone);
++    static void ClearRuntimeCaches(JSRuntime *rt);
+ 
+ private:
+-    static nsStringBuffer* sCachedBuffer;
+-    static JSString* sCachedString;
+     static const JSStringFinalizer sDOMStringFinalizer;
+ 
+     static void FinalizeDOMString(const JSStringFinalizer *fin, jschar *chars);
++    static void ClearZoneCache(JS::Zone *zone);
+ 
+     XPCStringConvert();         // not implemented
+ };
+ 
+ namespace xpc {
+ 
+ // If these functions return false, then an exception will be set on cx.
+ NS_EXPORT_(bool) Base64Encode(JSContext *cx, JS::Value val, JS::Value *out);
+diff --git a/xpcom/base/CycleCollectedJSRuntime.cpp b/xpcom/base/CycleCollectedJSRuntime.cpp
+--- a/xpcom/base/CycleCollectedJSRuntime.cpp
++++ b/xpcom/base/CycleCollectedJSRuntime.cpp
+@@ -450,16 +450,17 @@ CycleCollectedJSRuntime::CycleCollectedJ
+   }
+ 
+   if (!JS_AddExtraGCRootsTracer(mJSRuntime, TraceBlackJS, this)) {
+     MOZ_CRASH();
+   }
+   JS_SetGrayGCRootsTracer(mJSRuntime, TraceGrayJS, this);
+   JS_SetGCCallback(mJSRuntime, GCCallback, this);
+   JS_SetContextCallback(mJSRuntime, ContextCallback, this);
++  JS_SetDestroyZoneCallback(mJSRuntime, XPCStringConvert::FreeZoneCache);
+ 
+   nsCycleCollector_registerJSRuntime(this);
+ }
+ 
+ void
+ CycleCollectedJSRuntime::DestroyRuntime()
+ {
+   if (!mJSRuntime) {
+@@ -717,17 +718,17 @@ CycleCollectedJSRuntime::TraceGrayJS(JST
+ CycleCollectedJSRuntime::GCCallback(JSRuntime* aRuntime,
+                                     JSGCStatus aStatus,
+                                     void* aData)
+ {
+   CycleCollectedJSRuntime* self = static_cast<CycleCollectedJSRuntime*>(aData);
+ 
+   MOZ_ASSERT(aRuntime == self->Runtime());
+ 
+-  self->OnGC(aStatus);
++  self->OnGC(aRuntime, aStatus);
+ }
+ 
+ /* static */ bool
+ CycleCollectedJSRuntime::ContextCallback(JSContext* aContext,
+                                          unsigned aOperation,
+                                          void* aData)
+ {
+   CycleCollectedJSRuntime* self = static_cast<CycleCollectedJSRuntime*>(aData);
+@@ -1109,20 +1110,21 @@ CycleCollectedJSRuntime::FinalizeDeferre
+     NS_DispatchToCurrentThread(mFinalizeRunnable);
+   } else {
+     mFinalizeRunnable->ReleaseNow(false);
+     MOZ_ASSERT(!mFinalizeRunnable);
+   }
+ }
+ 
+ void
+-CycleCollectedJSRuntime::OnGC(JSGCStatus aStatus)
++CycleCollectedJSRuntime::OnGC(JSRuntime* aRuntime, JSGCStatus aStatus)
+ {
+   switch (aStatus) {
+     case JSGC_BEGIN:
++      XPCStringConvert::ClearRuntimeCaches(aRuntime);
+       break;
+     case JSGC_END:
+     {
+       /*
+        * If the previous GC created a runnable to finalize objects
+        * incrementally, and if it hasn't finished yet, finish it now. We
+        * don't want these to build up. We also don't want to allow any
+        * existing incremental finalize runnables to run after a
+diff --git a/xpcom/base/CycleCollectedJSRuntime.h b/xpcom/base/CycleCollectedJSRuntime.h
+--- a/xpcom/base/CycleCollectedJSRuntime.h
++++ b/xpcom/base/CycleCollectedJSRuntime.h
+@@ -162,17 +162,17 @@ private:
+ 
+   enum DeferredFinalizeType {
+     FinalizeIncrementally,
+     FinalizeNow,
+   };
+ 
+   void FinalizeDeferredThings(DeferredFinalizeType aType);
+ 
+-  void OnGC(JSGCStatus aStatus);
++  void OnGC(JSRuntime* aRuntime, JSGCStatus aStatus);
+ 
+ public:
+   void AddJSHolder(void* aHolder, nsScriptObjectTracer* aTracer);
+   void RemoveJSHolder(void* aHolder);
+ #ifdef DEBUG
+   bool IsJSHolder(void* aHolder);
+   void SetObjectToUnlink(void* aObject) { mObjectToUnlink = aObject; }
+   void AssertNoObjectsToTrace(void* aPossibleJSHolder);
+
+
+# --- Patch attachment: 905382b.patch (id=810848) ---
+# HG changeset patch
+# User Andrew McCreight <amccreight@mozilla.com>
+# Date 1380237603 25200
+#      Thu Sep 26 16:20:03 2013 -0700
+# Node ID 55e36857247597306bf9dd0498808645ef54e7da
+# Parent  8ff090decf806abd18075100f4f5de1c4ed3e311
+imported patch StringBufferOutline
+
+diff --git a/js/xpconnect/src/XPCString.cpp b/js/xpconnect/src/XPCString.cpp
+--- a/js/xpconnect/src/XPCString.cpp
++++ b/js/xpconnect/src/XPCString.cpp
+@@ -19,16 +19,49 @@
+  */
+ 
+ #include "nscore.h"
+ #include "nsStringGlue.h"
+ #include "nsStringBuffer.h"
+ #include "jsapi.h"
+ #include "xpcpublic.h"
+ 
++    bool
++    XPCStringConvert::StringBufferToJSVal(
++                        JSContext* cx, nsStringBuffer* buf, uint32_t length,
++                        JS::Value* rval, bool* sharedBuffer)
++    {
++        MOZ_ASSERT(buf);
++        JS::Zone *zone = js::GetContextZone(cx);
++        ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone));
++        if (cache && buf == cache->mBuffer &&
++            JS::GetGCThingZone(cache->mString) == zone)
++        {
++            *rval = JS::StringValue(cache->mString);
++            *sharedBuffer = false;
++            return true;
++        }
++
++        JSString *str = JS_NewExternalString(cx,
++                                             static_cast<jschar*>(buf->Data()),
++                                             length, &sDOMStringFinalizer);
++        if (!str) {
++            return false;
++        }
++        *rval = JS::StringValue(str);
++        if (!cache) {
++            cache = new ZoneStringCache();
++            JS_SetZoneUserData(zone, cache);
++        }
++        cache->mString = str;
++        cache->mBuffer = buf;
++        *sharedBuffer = true;
++        return true;
++    }
++
+ // static
+ void
+ XPCStringConvert::FreeZoneCache(JS::Zone *zone)
+ {
+     // Put the zone user data into an AutoPtr (which will do the cleanup for us),
+     // and null out the user data (which may already be null).
+     nsAutoPtr<ZoneStringCache> cache(static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone)));
+     JS_SetZoneUserData(zone, nullptr);
+diff --git a/js/xpconnect/src/xpcpublic.h b/js/xpconnect/src/xpcpublic.h
+--- a/js/xpconnect/src/xpcpublic.h
++++ b/js/xpconnect/src/xpcpublic.h
+@@ -183,46 +183,19 @@ public:
+ 
+     // If the string shares the readable's buffer, that buffer will
+     // get assigned to *sharedBuffer.  Otherwise null will be
+     // assigned.
+     static jsval ReadableToJSVal(JSContext *cx, const nsAString &readable,
+                                  nsStringBuffer** sharedBuffer);
+ 
+     // Convert the given stringbuffer/length pair to a jsval
+-    static MOZ_ALWAYS_INLINE bool
++    static bool
+     StringBufferToJSVal(JSContext* cx, nsStringBuffer* buf, uint32_t length,
+-                        JS::Value* rval, bool* sharedBuffer)
+-    {
+-        JS::Zone *zone = js::GetContextZone(cx);
+-        ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone));
+-        if (cache && buf == cache->mBuffer &&
+-            JS::GetGCThingZone(cache->mString) == zone)
+-        {
+-            *rval = JS::StringValue(cache->mString);
+-            *sharedBuffer = false;
+-            return true;
+-        }
+-
+-        JSString *str = JS_NewExternalString(cx,
+-                                             static_cast<jschar*>(buf->Data()),
+-                                             length, &sDOMStringFinalizer);
+-        if (!str) {
+-            return false;
+-        }
+-        *rval = JS::StringValue(str);
+-        if (!cache) {
+-            cache = new ZoneStringCache();
+-            JS_SetZoneUserData(zone, cache);
+-        }
+-        cache->mString = str;
+-        cache->mBuffer = buf;
+-        *sharedBuffer = true;
+-        return true;
+-    }
++                        JS::Value* rval, bool* sharedBuffer);
+ 
+     static void FreeZoneCache(JS::Zone *zone);
+     static void ClearRuntimeCaches(JSRuntime *rt);
+ 
+ private:
+     static const JSStringFinalizer sDOMStringFinalizer;
+ 
+     static void FinalizeDOMString(const JSStringFinalizer *fin, jschar *chars);
+
+
+# --- Patch attachment: 905382c.patch (id=810850) ---
+# HG changeset patch
+# User Andrew McCreight <amccreight@mozilla.com>
+# Date 1380237641 25200
+#      Thu Sep 26 16:20:41 2013 -0700
+# Node ID 43b0eb4103b38077a330048eb84ffe760ca29a1f
+# Parent  55e36857247597306bf9dd0498808645ef54e7da
+imported patch BufferFix
+
+diff --git a/js/xpconnect/src/XPCString.cpp b/js/xpconnect/src/XPCString.cpp
+--- a/js/xpconnect/src/XPCString.cpp
++++ b/js/xpconnect/src/XPCString.cpp
+@@ -27,59 +27,71 @@
+     bool
+     XPCStringConvert::StringBufferToJSVal(
+                         JSContext* cx, nsStringBuffer* buf, uint32_t length,
+                         JS::Value* rval, bool* sharedBuffer)
+     {
+         MOZ_ASSERT(buf);
+         JS::Zone *zone = js::GetContextZone(cx);
+         ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone));
++        if (cache && cache->mString) {
++            JS_ASSERT_STRING_IS_FLAT(cache->mString);
++            MOZ_ASSERT(JS_IsExternalString(cache->mString), "Cache entry shouldn't be dead");
++        }
+         if (cache && buf == cache->mBuffer &&
+             JS::GetGCThingZone(cache->mString) == zone)
+         {
++            MOZ_ASSERT(cache->mString);
++            MOZ_ASSERT(JS_IsExternalString(cache->mString));
++            MOZ_ASSERT(JS_GetFlatStringChars((JSFlatString*)cache->mString) == buf->Data());
+             *rval = JS::StringValue(cache->mString);
+             *sharedBuffer = false;
+             return true;
+         }
+ 
+         JSString *str = JS_NewExternalString(cx,
+                                              static_cast<jschar*>(buf->Data()),
+                                              length, &sDOMStringFinalizer);
+         if (!str) {
+             return false;
+         }
+         *rval = JS::StringValue(str);
+         if (!cache) {
+             cache = new ZoneStringCache();
+             JS_SetZoneUserData(zone, cache);
+         }
++        cache->mBuffer = buf;
+         cache->mString = str;
+-        cache->mBuffer = buf;
+         *sharedBuffer = true;
+         return true;
+     }
+ 
+ // static
+ void
+ XPCStringConvert::FreeZoneCache(JS::Zone *zone)
+ {
+     // Put the zone user data into an AutoPtr (which will do the cleanup for us),
+     // and null out the user data (which may already be null).
+     nsAutoPtr<ZoneStringCache> cache(static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone)));
+     JS_SetZoneUserData(zone, nullptr);
++    // XXX maybe we're using a dead cache, somehow...
++    if (cache) {
++        cache->mBuffer = (nsStringBuffer*)0xDEADBEEF;
++        cache->mString = (JSString*)0xDEADBEEF;
++    }
+ }
+ 
+ // static
+ void
+ XPCStringConvert::ClearZoneCache(JS::Zone *zone)
+ {
+     ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone));
+     if (cache) {
++        cache->mBuffer = nullptr;
+         cache->mString = nullptr;
+-        cache->mBuffer = nullptr;
+     }
+ }
+ 
+ // Called from the GC callback at the start of a GC to make sure
+ // we don't hand out a pointer to a JSString that's about to be freed.
+ // static
+ void
+ XPCStringConvert::ClearRuntimeCaches(JSRuntime *rt)
+
+
+# --- Patch attachment: 905382.patch (id=819836) ---
+# HG changeset patch
+# User Andrew McCreight <amccreight@mozilla.com>
+# Date 1382375765 25200
+#      Mon Oct 21 10:16:05 2013 -0700
+# Node ID 856cf00cd24e4f5983ffc74171a051b49b18e937
+# Parent  c6fc35c53c3726c452bcb8b220234be031bfdca1
+Bug 905382 - Check for main thread in XPCStringConvert::StringBufferToJSVal.
+
+diff --git a/js/xpconnect/src/xpcpublic.h b/js/xpconnect/src/xpcpublic.h
+--- a/js/xpconnect/src/xpcpublic.h
++++ b/js/xpconnect/src/xpcpublic.h
+@@ -147,33 +147,37 @@ public:
+     static jsval ReadableToJSVal(JSContext *cx, const nsAString &readable,
+                                  nsStringBuffer** sharedBuffer);
+ 
+     // Convert the given stringbuffer/length pair to a jsval
+     static MOZ_ALWAYS_INLINE bool
+     StringBufferToJSVal(JSContext* cx, nsStringBuffer* buf, uint32_t length,
+                         JS::MutableHandleValue rval, bool* sharedBuffer)
+     {
+-        if (buf == sCachedBuffer &&
++        bool isMainThread = NS_IsMainThread();
++        if (isMainThread &&
++            buf == sCachedBuffer &&
+             JS::GetGCThingZone(sCachedString) == js::GetContextZone(cx))
+         {
+             rval.set(JS::StringValue(sCachedString));
+             *sharedBuffer = false;
+             return true;
+         }
+ 
+         JSString *str = JS_NewExternalString(cx,
+                                              static_cast<jschar*>(buf->Data()),
+                                              length, &sDOMStringFinalizer);
+         if (!str) {
+             return false;
+         }
+         rval.setString(str);
+-        sCachedString = str;
+-        sCachedBuffer = buf;
++        if (isMainThread) {
++            sCachedString = str;
++            sCachedBuffer = buf;
++        }
+         *sharedBuffer = true;
+         return true;
+     }
+ 
+     static void ClearCache();
+ 
+ private:
+     static nsStringBuffer* sCachedBuffer;
+
+
+# --- Patch attachment: 905382.patch (id=819854) ---
+# HG changeset patch
+# User Andrew McCreight <amccreight@mozilla.com>
+# Date 1382376725 25200
+#      Mon Oct 21 10:32:05 2013 -0700
+# Node ID d5112061df29a378513dd2185800189ce7b17f4d
+# Parent  c6fc35c53c3726c452bcb8b220234be031bfdca1
+Bug 905382 - Check for main thread in XPCStringConvert::StringBufferToJSVal.
+
+diff --git a/js/xpconnect/src/xpcpublic.h b/js/xpconnect/src/xpcpublic.h
+--- a/js/xpconnect/src/xpcpublic.h
++++ b/js/xpconnect/src/xpcpublic.h
+@@ -18,16 +18,17 @@
+ #include "nsIPrincipal.h"
+ #include "nsWrapperCache.h"
+ #include "nsStringGlue.h"
+ #include "nsTArray.h"
+ #include "mozilla/dom/JSSlots.h"
+ #include "nsMathUtils.h"
+ #include "nsStringBuffer.h"
+ #include "mozilla/dom/BindingDeclarations.h"
++#include "MainThreadUtils.h"
+ 
+ class nsIPrincipal;
+ class nsScriptNameSpaceManager;
+ class nsIGlobalObject;
+ class nsIMemoryReporterCallback;
+ 
+ #ifndef BAD_TLS_INDEX
+ #define BAD_TLS_INDEX ((uint32_t) -1)
+@@ -147,33 +148,37 @@ public:
+     static jsval ReadableToJSVal(JSContext *cx, const nsAString &readable,
+                                  nsStringBuffer** sharedBuffer);
+ 
+     // Convert the given stringbuffer/length pair to a jsval
+     static MOZ_ALWAYS_INLINE bool
+     StringBufferToJSVal(JSContext* cx, nsStringBuffer* buf, uint32_t length,
+                         JS::MutableHandleValue rval, bool* sharedBuffer)
+     {
+-        if (buf == sCachedBuffer &&
++        bool isMainThread = NS_IsMainThread();
++        if (isMainThread &&
++            buf == sCachedBuffer &&
+             JS::GetGCThingZone(sCachedString) == js::GetContextZone(cx))
+         {
+             rval.set(JS::StringValue(sCachedString));
+             *sharedBuffer = false;
+             return true;
+         }
+ 
+         JSString *str = JS_NewExternalString(cx,
+                                              static_cast<jschar*>(buf->Data()),
+                                              length, &sDOMStringFinalizer);
+         if (!str) {
+             return false;
+         }
+         rval.setString(str);
+-        sCachedString = str;
+-        sCachedBuffer = buf;
++        if (isMainThread) {
++            sCachedString = str;
++            sCachedBuffer = buf;
++        }
+         *sharedBuffer = true;
+         return true;
+     }
+ 
+     static void ClearCache();
+ 
+ private:
+     static nsStringBuffer* sCachedBuffer;
+
+
+# --- Patch attachment: 905382.patch (id=824103) ---
+# HG changeset patch
+# User Andrew McCreight <amccreight@mozilla.com>
+# Date 1380237507 25200
+#      Thu Sep 26 16:18:27 2013 -0700
+# Node ID 8d0706796cb02458cee2f585389099589ee72b92
+# Parent  ca397b75c77b33f6027885c3b2407e74f77ff46c
+Bug 905382 - Implement per-zone string conversion cache.
+
+diff --git a/js/xpconnect/src/XPCJSRuntime.cpp b/js/xpconnect/src/XPCJSRuntime.cpp
+--- a/js/xpconnect/src/XPCJSRuntime.cpp
++++ b/js/xpconnect/src/XPCJSRuntime.cpp
+@@ -716,18 +716,16 @@ XPCJSRuntime::FinalizeCallback(JSFreeOp 
+             // We add them to the array now and Release the array members
+             // later to avoid the posibility of doing any JS GCThing
+             // allocations during the gc cycle.
+             self->mWrappedJSMap->FindDyingJSObjects(dyingWrappedJSArray);
+ 
+             // Find dying scopes.
+             XPCWrappedNativeScope::StartFinalizationPhaseOfGC(fop, self);
+ 
+-            XPCStringConvert::ClearCache();
+-
+             self->mDoingFinalization = true;
+             break;
+         }
+         case JSFINALIZE_GROUP_END:
+         {
+             MOZ_ASSERT(self->mDoingFinalization, "bad state");
+             self->mDoingFinalization = false;
+ 
+diff --git a/js/xpconnect/src/XPCString.cpp b/js/xpconnect/src/XPCString.cpp
+--- a/js/xpconnect/src/XPCString.cpp
++++ b/js/xpconnect/src/XPCString.cpp
+@@ -19,34 +19,49 @@
+  */
+ 
+ #include "nscore.h"
+ #include "nsString.h"
+ #include "nsStringBuffer.h"
+ #include "jsapi.h"
+ #include "xpcpublic.h"
+ 
+-// One-slot cache, because it turns out it's common for web pages to
+-// get the same string a few times in a row.  We get about a 40% cache
+-// hit rate on this cache last it was measured.  We'd get about 70%
+-// hit rate with a hashtable with removal on finalization, but that
+-// would take a lot more machinery.
+-nsStringBuffer* XPCStringConvert::sCachedBuffer = nullptr;
+-JSString* XPCStringConvert::sCachedString = nullptr;
+ 
+-// Called from GC finalize callback to make sure we don't hand out a pointer to
+-// a JSString that's about to be finalized by incremental sweeping.
+ // static
+ void
+-XPCStringConvert::ClearCache()
++XPCStringConvert::FreeZoneCache(JS::Zone *zone)
+ {
+-    sCachedBuffer = nullptr;
+-    sCachedString = nullptr;
++    // Put the zone user data into an AutoPtr (which will do the cleanup for us),
++    // and null out the user data (which may already be null).
++    nsAutoPtr<ZoneStringCache> cache(static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone)));
++    JS_SetZoneUserData(zone, nullptr);
+ }
+ 
++// static
++void
++XPCStringConvert::ClearZoneCache(JS::Zone *zone)
++{
++    ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone));
++    if (cache) {
++        cache->mBuffer = nullptr;
++        cache->mString = nullptr;
++    }
++}
++
++// The zone caches only weakly hold their strings, so at the start of a GC we need
++// to clear all of the caches to ensure that we don't hand out a string that ends up
++// getting freed.
++// static
++void
++XPCStringConvert::ClearRuntimeCaches(JSRuntime *rt)
++{
++    JS_IterateZones(rt, ClearZoneCache);
++}
++
++// static
+ void
+ XPCStringConvert::FinalizeDOMString(const JSStringFinalizer *fin, jschar *chars)
+ {
+     nsStringBuffer* buf = nsStringBuffer::FromData(chars);
+     buf->Release();
+ }
+ 
+ const JSStringFinalizer XPCStringConvert::sDOMStringFinalizer =
+diff --git a/js/xpconnect/src/xpcpublic.h b/js/xpconnect/src/xpcpublic.h
+--- a/js/xpconnect/src/xpcpublic.h
++++ b/js/xpconnect/src/xpcpublic.h
+@@ -134,58 +134,74 @@ xpc_UnmarkSkippableJSHolders();
+ // No JS can be on the stack when this is called. Probably only useful from
+ // xpcshell.
+ NS_EXPORT_(void)
+ xpc_ActivateDebugMode();
+ 
+ // readable string conversions, static methods and members only
+ class XPCStringConvert
+ {
++    // One-slot cache, because it turns out it's common for web pages to
++    // get the same string a few times in a row.  We get about a 40% cache
++    // hit rate on this cache last it was measured.  We'd get about 70%
++    // hit rate with a hashtable with removal on finalization, but that
++    // would take a lot more machinery.
++    struct ZoneStringCache
++    {
++        nsStringBuffer* mBuffer;
++        JSString* mString;
++    };
++
+ public:
+ 
+     // If the string shares the readable's buffer, that buffer will
+     // get assigned to *sharedBuffer.  Otherwise null will be
+     // assigned.
+     static jsval ReadableToJSVal(JSContext *cx, const nsAString &readable,
+                                  nsStringBuffer** sharedBuffer);
+ 
+     // Convert the given stringbuffer/length pair to a jsval
+     static MOZ_ALWAYS_INLINE bool
+     StringBufferToJSVal(JSContext* cx, nsStringBuffer* buf, uint32_t length,
+                         JS::MutableHandleValue rval, bool* sharedBuffer)
+     {
+-        if (buf == sCachedBuffer &&
+-            JS::GetGCThingZone(sCachedString) == js::GetContextZone(cx))
+-        {
+-            rval.set(JS::StringValue(sCachedString));
++        JS::Zone *zone = js::GetContextZone(cx);
++        ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone));
++        if (cache && buf == cache->mBuffer) {
++            MOZ_ASSERT(JS::GetGCThingZone(cache->mString) == zone);
++            rval.setString(cache->mString);
+             *sharedBuffer = false;
+             return true;
+         }
+ 
+         JSString *str = JS_NewExternalString(cx,
+                                              static_cast<jschar*>(buf->Data()),
+                                              length, &sDOMStringFinalizer);
+         if (!str) {
+             return false;
+         }
+         rval.setString(str);
+-        sCachedString = str;
+-        sCachedBuffer = buf;
++        if (!cache) {
++            cache = new ZoneStringCache();
++            JS_SetZoneUserData(zone, cache);
++        }
++        cache->mBuffer = buf;
++        cache->mString = str;
+         *sharedBuffer = true;
+         return true;
+     }
+ 
+-    static void ClearCache();
++    static void FreeZoneCache(JS::Zone *zone);
++    static void ClearRuntimeCaches(JSRuntime *rt);
+ 
+ private:
+-    static nsStringBuffer* sCachedBuffer;
+-    static JSString* sCachedString;
+     static const JSStringFinalizer sDOMStringFinalizer;
+ 
+     static void FinalizeDOMString(const JSStringFinalizer *fin, jschar *chars);
++    static void ClearZoneCache(JS::Zone *zone);
+ 
+     XPCStringConvert();         // not implemented
+ };
+ 
+ namespace xpc {
+ 
+ // If these functions return false, then an exception will be set on cx.
+ NS_EXPORT_(bool) Base64Encode(JSContext *cx, JS::Value val, JS::Value *out);
+diff --git a/xpcom/base/CycleCollectedJSRuntime.cpp b/xpcom/base/CycleCollectedJSRuntime.cpp
+--- a/xpcom/base/CycleCollectedJSRuntime.cpp
++++ b/xpcom/base/CycleCollectedJSRuntime.cpp
+@@ -447,16 +447,17 @@ CycleCollectedJSRuntime::CycleCollectedJ
+   }
+ 
+   if (!JS_AddExtraGCRootsTracer(mJSRuntime, TraceBlackJS, this)) {
+     MOZ_CRASH();
+   }
+   JS_SetGrayGCRootsTracer(mJSRuntime, TraceGrayJS, this);
+   JS_SetGCCallback(mJSRuntime, GCCallback, this);
+   JS_SetContextCallback(mJSRuntime, ContextCallback, this);
++  JS_SetDestroyZoneCallback(mJSRuntime, XPCStringConvert::FreeZoneCache);
+ 
+   nsCycleCollector_registerJSRuntime(this);
+ }
+ 
+ void
+ CycleCollectedJSRuntime::DestroyRuntime()
+ {
+   if (!mJSRuntime) {
+@@ -714,17 +715,17 @@ CycleCollectedJSRuntime::TraceGrayJS(JST
+ CycleCollectedJSRuntime::GCCallback(JSRuntime* aRuntime,
+                                     JSGCStatus aStatus,
+                                     void* aData)
+ {
+   CycleCollectedJSRuntime* self = static_cast<CycleCollectedJSRuntime*>(aData);
+ 
+   MOZ_ASSERT(aRuntime == self->Runtime());
+ 
+-  self->OnGC(aStatus);
++  self->OnGC(aRuntime, aStatus);
+ }
+ 
+ /* static */ bool
+ CycleCollectedJSRuntime::ContextCallback(JSContext* aContext,
+                                          unsigned aOperation,
+                                          void* aData)
+ {
+   CycleCollectedJSRuntime* self = static_cast<CycleCollectedJSRuntime*>(aData);
+@@ -1106,20 +1107,21 @@ CycleCollectedJSRuntime::FinalizeDeferre
+     NS_DispatchToCurrentThread(mFinalizeRunnable);
+   } else {
+     mFinalizeRunnable->ReleaseNow(false);
+     MOZ_ASSERT(!mFinalizeRunnable);
+   }
+ }
+ 
+ void
+-CycleCollectedJSRuntime::OnGC(JSGCStatus aStatus)
++CycleCollectedJSRuntime::OnGC(JSRuntime* aRuntime, JSGCStatus aStatus)
+ {
+   switch (aStatus) {
+     case JSGC_BEGIN:
++      XPCStringConvert::ClearRuntimeCaches(aRuntime);
+       break;
+     case JSGC_END:
+     {
+       /*
+        * If the previous GC created a runnable to finalize objects
+        * incrementally, and if it hasn't finished yet, finish it now. We
+        * don't want these to build up. We also don't want to allow any
+        * existing incremental finalize runnables to run after a
+diff --git a/xpcom/base/CycleCollectedJSRuntime.h b/xpcom/base/CycleCollectedJSRuntime.h
+--- a/xpcom/base/CycleCollectedJSRuntime.h
++++ b/xpcom/base/CycleCollectedJSRuntime.h
+@@ -156,17 +156,17 @@ private:
+ 
+   enum DeferredFinalizeType {
+     FinalizeIncrementally,
+     FinalizeNow,
+   };
+ 
+   void FinalizeDeferredThings(DeferredFinalizeType aType);
+ 
+-  void OnGC(JSGCStatus aStatus);
++  void OnGC(JSRuntime* aRuntime, JSGCStatus aStatus);
+ 
+ public:
+   void AddJSHolder(void* aHolder, nsScriptObjectTracer* aTracer);
+   void RemoveJSHolder(void* aHolder);
+ #ifdef DEBUG
+   bool IsJSHolder(void* aHolder);
+   void AssertNoObjectsToTrace(void* aPossibleJSHolder);
+ #endif
+
+
+# --- Patch attachment: 905382b.patch (id=824105) ---
+# HG changeset patch
+# User Andrew McCreight <amccreight@mozilla.com>
+# Date 1383067085 25200
+#      Tue Oct 29 10:18:05 2013 -0700
+# Node ID 00172fecf70fef7c7c6681a284db318a55b85ff3
+# Parent  8d0706796cb02458cee2f585389099589ee72b92
+Inline {Get,Set}ZoneUserData
+
+diff --git a/js/public/HeapAPI.h b/js/public/HeapAPI.h
+--- a/js/public/HeapAPI.h
++++ b/js/public/HeapAPI.h
+@@ -66,21 +66,23 @@ struct ArenaHeader
+ struct Zone
+ {
+   protected:
+     JSRuntime *const runtime_;
+     JSTracer *const barrierTracer_;     // A pointer to the JSRuntime's |gcMarker|.
+ 
+   public:
+     bool needsBarrier_;
++    void *data;                         // Per-zone data for use by an embedder.
+ 
+     Zone(JSRuntime *runtime, JSTracer *barrierTracerArg)
+       : runtime_(runtime),
+         barrierTracer_(barrierTracerArg),
+-        needsBarrier_(false)
++        needsBarrier_(false),
++        data(nullptr)
+     {}
+ 
+     bool needsBarrier() const {
+         return needsBarrier_;
+     }
+ 
+     JSTracer *barrierTracer() {
+         JS_ASSERT(needsBarrier_);
+@@ -97,16 +99,24 @@ struct Zone
+     // thread can easily lead to races. Use this method very carefully.
+     JSRuntime *runtimeFromAnyThread() const {
+         return runtime_;
+     }
+ 
+     static JS::shadow::Zone *asShadowZone(JS::Zone *zone) {
+         return reinterpret_cast<JS::shadow::Zone*>(zone);
+     }
++
++    void setUserData(void *data_) {
++        data = data_;
++    }
++
++    void *getUserData() const {
++        return data;
++    }
+ };
+ 
+ } /* namespace shadow */
+ } /* namespace JS */
+ 
+ namespace js {
+ namespace gc {
+ 
+@@ -200,11 +210,23 @@ static JS_ALWAYS_INLINE bool
+ IsIncrementalBarrierNeededOnGCThing(shadow::Runtime *rt, void *thing, JSGCTraceKind kind)
+ {
+     if (!rt->needsBarrier_)
+         return false;
+     JS::Zone *zone = GetGCThingZone(thing);
+     return reinterpret_cast<shadow::Zone *>(zone)->needsBarrier_;
+ }
+ 
++static JS_ALWAYS_INLINE void
++SetZoneUserData(Zone *zone, void *data)
++{
++    shadow::Zone::asShadowZone(zone)->setUserData(data);
++}
++
++static JS_ALWAYS_INLINE void*
++GetZoneUserData(Zone *zone)
++{
++    return shadow::Zone::asShadowZone(zone)->getUserData();
++}
++
+ } /* namespace JS */
+ 
+ #endif /* js_HeapAPI_h */
+diff --git a/js/src/gc/Zone.cpp b/js/src/gc/Zone.cpp
+--- a/js/src/gc/Zone.cpp
++++ b/js/src/gc/Zone.cpp
+@@ -34,17 +34,16 @@ JS::Zone::Zone(JSRuntime *rt)
+     gcTriggerBytes(0),
+     gcHeapGrowthFactor(3.0),
+     isSystem(false),
+     usedByExclusiveThread(false),
+     scheduledForDestruction(false),
+     maybeAlive(true),
+     gcMallocBytes(0),
+     gcGrayRoots(),
+-    data(NULL),
+     types(this)
+ {
+     /* Ensure that there are no vtables to mess us up here. */
+     JS_ASSERT(reinterpret_cast<JS::shadow::Zone *>(this) ==
+               static_cast<JS::shadow::Zone *>(this));
+ 
+     setGCMaxMallocBytes(rt->gcMaxMallocBytes * 0.9);
+ }
+diff --git a/js/src/gc/Zone.h b/js/src/gc/Zone.h
+--- a/js/src/gc/Zone.h
++++ b/js/src/gc/Zone.h
+@@ -247,19 +247,16 @@ struct Zone : public JS::shadow::Zone,
+      * gcMaxMallocBytes down to zero. This counter should be used only when it's
+      * not possible to know the size of a free.
+      */
+     ptrdiff_t                    gcMallocBytes;
+ 
+     /* This compartment's gray roots. */
+     js::Vector<js::GrayRoot, 0, js::SystemAllocPolicy> gcGrayRoots;
+ 
+-    /* Per-zone data for use by an embedder. */
+-    void *data;
+-
+     Zone(JSRuntime *rt);
+     ~Zone();
+     bool init(JSContext *cx);
+ 
+     void findOutgoingEdges(js::gc::ComponentFinder<JS::Zone> &finder);
+ 
+     void discardJitCode(js::FreeOp *fop);
+ 
+diff --git a/js/src/jsapi.cpp b/js/src/jsapi.cpp
+--- a/js/src/jsapi.cpp
++++ b/js/src/jsapi.cpp
+@@ -1148,23 +1148,23 @@ JS_PUBLIC_API(void *)
+ JS_GetCompartmentPrivate(JSCompartment *compartment)
+ {
+     return compartment->data;
+ }
+ 
+ JS_PUBLIC_API(void)
+ JS_SetZoneUserData(JS::Zone *zone, void *data)
+ {
+-    zone->data = data;
++    JS::SetZoneUserData(zone, data);
+ }
+ 
+ JS_PUBLIC_API(void *)
+ JS_GetZoneUserData(JS::Zone *zone)
+ {
+-    return zone->data;
++    return JS::GetZoneUserData(zone);
+ }
+ 
+ JS_PUBLIC_API(bool)
+ JS_WrapObject(JSContext *cx, MutableHandleObject objp)
+ {
+     AssertHeapIsIdle(cx);
+     CHECK_REQUEST(cx);
+     if (objp)
+diff --git a/js/xpconnect/src/XPCString.cpp b/js/xpconnect/src/XPCString.cpp
+--- a/js/xpconnect/src/XPCString.cpp
++++ b/js/xpconnect/src/XPCString.cpp
+@@ -26,25 +26,25 @@
+ 
+ 
+ // static
+ void
+ XPCStringConvert::FreeZoneCache(JS::Zone *zone)
+ {
+     // Put the zone user data into an AutoPtr (which will do the cleanup for us),
+     // and null out the user data (which may already be null).
+-    nsAutoPtr<ZoneStringCache> cache(static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone)));
+-    JS_SetZoneUserData(zone, nullptr);
++    nsAutoPtr<ZoneStringCache> cache(static_cast<ZoneStringCache*>(JS::GetZoneUserData(zone)));
++    JS::SetZoneUserData(zone, nullptr);
+ }
+ 
+ // static
+ void
+ XPCStringConvert::ClearZoneCache(JS::Zone *zone)
+ {
+-    ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone));
++    ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS::GetZoneUserData(zone));
+     if (cache) {
+         cache->mBuffer = nullptr;
+         cache->mString = nullptr;
+     }
+ }
+ 
+ // The zone caches only weakly hold their strings, so at the start of a GC we need
+ // to clear all of the caches to ensure that we don't hand out a string that ends up
+diff --git a/js/xpconnect/src/xpcpublic.h b/js/xpconnect/src/xpcpublic.h
+--- a/js/xpconnect/src/xpcpublic.h
++++ b/js/xpconnect/src/xpcpublic.h
+@@ -159,34 +159,34 @@ public:
+                                  nsStringBuffer** sharedBuffer);
+ 
+     // Convert the given stringbuffer/length pair to a jsval
+     static MOZ_ALWAYS_INLINE bool
+     StringBufferToJSVal(JSContext* cx, nsStringBuffer* buf, uint32_t length,
+                         JS::MutableHandleValue rval, bool* sharedBuffer)
+     {
+         JS::Zone *zone = js::GetContextZone(cx);
+-        ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone));
++        ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS::GetZoneUserData(zone));
+         if (cache && buf == cache->mBuffer) {
+             MOZ_ASSERT(JS::GetGCThingZone(cache->mString) == zone);
+             rval.setString(cache->mString);
+             *sharedBuffer = false;
+             return true;
+         }
+ 
+         JSString *str = JS_NewExternalString(cx,
+                                              static_cast<jschar*>(buf->Data()),
+                                              length, &sDOMStringFinalizer);
+         if (!str) {
+             return false;
+         }
+         rval.setString(str);
+         if (!cache) {
+             cache = new ZoneStringCache();
+-            JS_SetZoneUserData(zone, cache);
++            JS::SetZoneUserData(zone, cache);
+         }
+         cache->mBuffer = buf;
+         cache->mString = str;
+         *sharedBuffer = true;
+         return true;
+     }
+ 
+     static void FreeZoneCache(JS::Zone *zone);
+
+
+# --- Patch attachment: 905382alt.patch (id=824390) ---
+# HG changeset patch
+# User Andrew McCreight <amccreight@mozilla.com>
+# Date 1383096028 25200
+#      Tue Oct 29 18:20:28 2013 -0700
+# Node ID 261823d543b07a6eddc9cd38be1f416fe95a0ee9
+# Parent  f1010aef5c033fbb33e5162203c27a42608431a0
+[mq]: NoStringCache
+
+diff --git a/content/base/src/nsDOMFileReader.cpp b/content/base/src/nsDOMFileReader.cpp
+--- a/content/base/src/nsDOMFileReader.cpp
++++ b/content/base/src/nsDOMFileReader.cpp
+@@ -202,17 +202,17 @@ nsDOMFileReader::GetResult(JSContext* aC
+     if (!JS_WrapValue(aCx, &result)) {
+       return NS_ERROR_FAILURE;
+     }
+     *aResult = result;
+     return NS_OK;
+   }
+ 
+   nsString tmpResult = mResult;
+-  if (!xpc::StringToJsval(aCx, tmpResult, &result)) {
++  if (!xpc::StringToJsval(aCx, true, tmpResult, &result)) {
+     return NS_ERROR_FAILURE;
+   }
+   *aResult = result;
+   return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsDOMFileReader::GetError(nsISupports** aError)
+diff --git a/content/base/src/nsXMLHttpRequest.cpp b/content/base/src/nsXMLHttpRequest.cpp
+--- a/content/base/src/nsXMLHttpRequest.cpp
++++ b/content/base/src/nsXMLHttpRequest.cpp
+@@ -962,17 +962,17 @@ nsXMLHttpRequest::GetResponse(JSContext*
+   case XML_HTTP_RESPONSE_TYPE_CHUNKED_TEXT:
+   {
+     nsString str;
+     aRv = GetResponseText(str);
+     if (aRv.Failed()) {
+       return JSVAL_NULL;
+     }
+     JS::Rooted<JS::Value> result(aCx);
+-    if (!xpc::StringToJsval(aCx, str, &result)) {
++    if (!xpc::StringToJsval(aCx, true, str, &result)) {
+       aRv.Throw(NS_ERROR_OUT_OF_MEMORY);
+       return JSVAL_NULL;
+     }
+     return result;
+   }
+ 
+   case XML_HTTP_RESPONSE_TYPE_ARRAYBUFFER:
+   case XML_HTTP_RESPONSE_TYPE_CHUNKED_ARRAYBUFFER:
+diff --git a/content/html/content/src/nsGenericHTMLElement.cpp b/content/html/content/src/nsGenericHTMLElement.cpp
+--- a/content/html/content/src/nsGenericHTMLElement.cpp
++++ b/content/html/content/src/nsGenericHTMLElement.cpp
+@@ -3150,17 +3150,17 @@ nsGenericHTMLElement::GetItemValue(JSCon
+       return JS::UndefinedValue();
+     }
+     return v;
+   }
+ 
+   nsString string;
+   GetItemValueText(string);
+   JS::Rooted<JS::Value> v(aCx);
+-  if (!xpc::NonVoidStringToJsval(aCx, string, &v)) {
++  if (!xpc::NonVoidStringToJsval(aCx, true, string, &v)) {
+     aError.Throw(NS_ERROR_FAILURE);
+     return JS::UndefinedValue();
+   }
+   return v;
+ }
+ 
+ NS_IMETHODIMP
+ nsGenericHTMLElement::GetItemValue(nsIVariant** aValue)
+diff --git a/dom/base/nsDOMClassInfo.cpp b/dom/base/nsDOMClassInfo.cpp
+--- a/dom/base/nsDOMClassInfo.cpp
++++ b/dom/base/nsDOMClassInfo.cpp
+@@ -4324,17 +4324,17 @@ nsStringArraySH::GetProperty(nsIXPConnec
+   NS_ENSURE_SUCCESS(rv, rv);
+ 
+   if (DOMStringIsNull(val)) {
+     *vp = JSVAL_VOID;
+     return NS_SUCCESS_I_DID_SOMETHING;
+   }
+ 
+   JS::Rooted<JS::Value> rval(cx);
+-  NS_ENSURE_TRUE(xpc::NonVoidStringToJsval(cx, val, &rval),
++  NS_ENSURE_TRUE(xpc::NonVoidStringToJsval(cx, true, val, &rval),
+                  NS_ERROR_OUT_OF_MEMORY);
+   *vp = rval;
+   return NS_SUCCESS_I_DID_SOMETHING;
+ }
+ 
+ 
+ // MediaList helper
+ 
+diff --git a/dom/bindings/BindingUtils.cpp b/dom/bindings/BindingUtils.cpp
+--- a/dom/bindings/BindingUtils.cpp
++++ b/dom/bindings/BindingUtils.cpp
+@@ -354,17 +354,17 @@ InterfaceObjectToString(JSContext* cx, u
+   str.AppendLiteral("function ");
+   str.Append(name, length);
+   str.AppendLiteral("() {");
+   str.Append('\n');
+   str.AppendLiteral("    [native code]");
+   str.Append('\n');
+   str.AppendLiteral("}");
+ 
+-  return xpc::NonVoidStringToJsval(cx, str, args.rval());
++  return xpc::NonVoidStringToJsval(cx, false, str, args.rval());
+ }
+ 
+ bool
+ Constructor(JSContext* cx, unsigned argc, JS::Value* vp)
+ {
+   JSObject* callee = JSVAL_TO_OBJECT(JS_CALLEE(cx, vp));
+   const JS::Value& v =
+     js::GetFunctionNativeReserved(callee,
+@@ -1471,17 +1471,17 @@ HasPropertyOnPrototype(JSContext* cx, JS
+ bool
+ AppendNamedPropertyIds(JSContext* cx, JS::Handle<JSObject*> proxy,
+                        nsTArray<nsString>& names,
+                        bool shadowPrototypeProperties,
+                        JS::AutoIdVector& props)
+ {
+   for (uint32_t i = 0; i < names.Length(); ++i) {
+     JS::Rooted<JS::Value> v(cx);
+-    if (!xpc::NonVoidStringToJsval(cx, names[i], &v)) {
++    if (!xpc::NonVoidStringToJsval(cx, false, names[i], &v)) {
+       return false;
+     }
+ 
+     JS::Rooted<jsid> id(cx);
+     if (!JS_ValueToId(cx, v, id.address())) {
+       return false;
+     }
+ 
+diff --git a/dom/bindings/Bindings.conf b/dom/bindings/Bindings.conf
+--- a/dom/bindings/Bindings.conf
++++ b/dom/bindings/Bindings.conf
+@@ -265,20 +265,19 @@ DOMInterfaces = {
+ 'DataChannel': {
+     'nativeType': 'nsDOMDataChannel',
+ },
+ 
+ 'DataContainerEvent': {
+     'nativeType': 'nsDOMDataContainerEvent',
+ },
+ 
+-'DelayNode': [
+-{
++'DelayNode': {
+     'resultNotAddRefed': [ 'delayTime' ],
+-}],
++},
+ 
+ 'DeviceMotionEvent': {
+     'nativeType': 'nsDOMDeviceMotionEvent',
+ },
+ 
+ 'DeviceStorage': {
+     'nativeType': 'nsDOMDeviceStorage',
+     'headerFile': 'DeviceStorage.h',
+@@ -652,20 +651,19 @@ DOMInterfaces = {
+ {
+     'nativeType': 'nsIJSID',
+     'headerFile': 'xpcjsid.h',
+ },
+ {
+     'workers': True,
+ }],
+ 
+-'ImageData': [
+-{
++'ImageData': {
+     'wrapperCache': False,
+-}],
++},
+ 
+ 'InputStream': [
+ {
+     'nativeType': 'nsIInputStream',
+     'notflattened': True
+ },
+ {
+     'workers': True,
+@@ -857,20 +855,19 @@ DOMInterfaces = {
+ },
+ 
+ 'PaintRequestList': {
+     'nativeType': 'nsPaintRequestList',
+     'headerFile': 'nsPaintRequest.h',
+     'resultNotAddRefed': [ 'item' ]
+ },
+ 
+-'PannerNode': [
+-{
++'PannerNode': {
+     'resultNotAddRefed': [ 'coneGain', 'distanceGain' ],
+-}],
++},
+ 
+ 'PeerConnectionImpl': {
+     'nativeType': 'sipcc::PeerConnectionImpl',
+     'headerFile': 'PeerConnectionImpl.h',
+     'wrapperCache': False
+ },
+ 
+ 'Performance': {
+diff --git a/dom/bindings/Codegen.py b/dom/bindings/Codegen.py
+--- a/dom/bindings/Codegen.py
++++ b/dom/bindings/Codegen.py
+@@ -525,18 +525,18 @@ class CGIncludeGuard(CGWrapper):
+                            declarePre='#ifndef %s\n#define %s\n\n' % (define, define),
+                            declarePost='\n#endif // %s\n' % define)
+ 
+ def getRelevantProviders(descriptor, config):
+     if descriptor is not None:
+         return [descriptor]
+     # Do both the non-worker and worker versions
+     return [
+-        config.getDescriptorProvider(False),
+-        config.getDescriptorProvider(True)
++        config.getDescriptorProvider(False, True),
++        config.getDescriptorProvider(True, False)
+         ]
+ 
+ 
+ def getAllTypes(descriptors, dictionaries, callbacks):
+     """
+     Generate all the types we're dealing with.  For each type, a tuple
+     containing type, descriptor, dictionary is yielded.  The
+     descriptor and dictionary can be None if the type does not come
+@@ -4143,20 +4143,43 @@ if (!returnArray) {
+                 getIID = ""
+             wrap = "WrapObject(cx, ${obj}, %s, %s${jsvalHandle})" % (result, getIID)
+             failed = None
+ 
+         wrappingCode += wrapAndSetPtr(wrap, failed)
+         return (wrappingCode, False)
+ 
+     if type.isDOMString():
++        workerAndNotWorker = ['MessageEvent', 'ErrorEvent', 'ProgressEvent',
++                              'Blob', 'File',
++                              'DOMException', 'Event', 'FileReader', 'ImageData',
++                              'TextDecoder', 'TextEncoder']
++        # Any time useCache is true, we need to emit NS_IsMainThread() checks in constructor etc.
++        if descriptorProvider.workers:
++            # Never cache for worker-only classes.
++            useCache = 'false'
++        elif descriptorProvider.mainthreadonlycats:
++            # This class has a separate worker binding, so we hopefully aren't used in workers.
++            useCache = 'true'
++        else:
++            try:
++                if descriptorProvider.interface.identifier.name in workerAndNotWorker:
++                    # Bindings used from both worker and main thread, so disable caching.
++                    useCache = 'false'
++                else:
++                    # Not really used on workers. We think.
++                    useCache = 'true'
++            except AttributeError:
++                # I'm not sure what these are, but they don't seem to be workerAndNotWorker.
++                useCache = 'true'
++
+         if type.nullable():
+-            return (wrapAndSetPtr("xpc::StringToJsval(cx, %s, ${jsvalHandle})" % result), False)
+-        else:
+-            return (wrapAndSetPtr("xpc::NonVoidStringToJsval(cx, %s, ${jsvalHandle})" % result), False)
++            return (wrapAndSetPtr("xpc::StringToJsval(cx, %s, %s, ${jsvalHandle})" % (useCache, result)), False)
++        else:
++            return (wrapAndSetPtr("xpc::NonVoidStringToJsval(cx, %s, %s, ${jsvalHandle})" % (useCache, result)), False)
+ 
+     if type.isByteString():
+         if type.nullable():
+             return (wrapAndSetPtr("ByteStringToJsval(cx, %s, ${jsvalHandle})" % result), False)
+         else:
+             return (wrapAndSetPtr("NonVoidByteStringToJsval(cx, %s, ${jsvalHandle})" % result), False)
+ 
+     if type.isEnum():
+@@ -8977,17 +9000,17 @@ class CGBindingRoot(CGThing):
+                 bindingHeaders.get(header, False) or
+                 any(map(typeChecker,
+                         getAllTypes(descriptors + callbackDescriptors,
+                                     dictionaries,
+                                     mainCallbacks + workerCallbacks))))
+ 
+         bindingHeaders["nsDOMQS.h"] = any(d.hasXPConnectImpls for d in descriptors)
+         # Only mainthread things can have hasXPConnectImpls
+-        provider = config.getDescriptorProvider(False)
++        provider = config.getDescriptorProvider(False, True) #??!?!?
+         def checkForXPConnectImpls(typeInfo):
+             (type, _, _) = typeInfo
+             type = type.unroll()
+             if not type.isInterface() or not type.isGeckoInterface():
+                 return False
+             try:
+                 typeDesc = provider.getDescriptor(type.inner.identifier.name)
+             except NoSuchDescriptorError:
+@@ -9008,27 +9031,27 @@ class CGBindingRoot(CGThing):
+ 
+         bindingHeaders["WrapperFactory.h"] = descriptors
+         bindingHeaders["mozilla/dom/DOMJSClass.h"] = descriptors
+ 
+         # Do codegen for all the dictionaries.  We have to be a bit careful
+         # here, because we have to generate these in order from least derived
+         # to most derived so that class inheritance works out.  We also have to
+         # generate members before the dictionary that contains them.
+-        cgthings.extend([CGDictionary(d, config.getDescriptorProvider(False))
++        cgthings.extend([CGDictionary(d, config.getDescriptorProvider(False, False))
+                          for d in
+                          dependencySortObjects(dictionaries,
+                                                CGDictionary.getDictionaryDependencies,
+                                                lambda d: d.identifier.name)])
+ 
+         # Do codegen for all the callbacks.
+-        cgthings.extend(CGCallbackFunction(c, config.getDescriptorProvider(False))
++        cgthings.extend(CGCallbackFunction(c, config.getDescriptorProvider(False, False))
+                         for c in mainCallbacks)
+ 
+-        cgthings.extend(CGCallbackFunction(c, config.getDescriptorProvider(True))
++        cgthings.extend(CGCallbackFunction(c, config.getDescriptorProvider(True, False))
+                         for c in workerCallbacks if c not in mainCallbacks)
+ 
+         # Do codegen for all the descriptors
+         cgthings.extend([CGDescriptor(x) for x in descriptors])
+ 
+         # Do codegen for all the callback interfaces.  Skip worker callbacks.
+         cgthings.extend([CGCallbackInterface(x) for x in callbackDescriptors if
+                          not x.workers])
+diff --git a/dom/bindings/Configuration.py b/dom/bindings/Configuration.py
+--- a/dom/bindings/Configuration.py
++++ b/dom/bindings/Configuration.py
+@@ -41,21 +41,38 @@ class Configuration:
+                 if iface.isConsequential() and not iface.hasInterfaceObject():
+                     continue
+                 entry = {}
+             else:
+                 entry = config[iface.identifier.name]
+             if not isinstance(entry, list):
+                 assert isinstance(entry, dict)
+                 entry = [entry]
+-            elif len(entry) == 1 and entry[0].get("workers", False):
+-                # List with only a workers descriptor means we should
+-                # infer a mainthread descriptor.  If you want only
+-                # workers bindings, don't use a list here.
+-                entry.append({})
++            elif len(entry) == 1:
++                if entry[0].get("workers", False):
++                    # List with only a workers descriptor means we should
++                    # infer a mainthread descriptor.  If you want only
++                    # workers bindings, don't use a list here.
++                    entry.append({})
++                else:
++                    raise TypeError("Non-worker-only interface " + iface.identifier.name +
++                                    " in a single-element array, which is silly.")
++            elif len(entry) == 2:
++                if entry[0].get("workers", False) == entry[1].get("workers", False):
++                    raise TypeError("Both entries for interface " + iface.identifier.name +
++                                    " have the same value for 'workers'")
++                if entry[0].get("workers", False):
++                    which = 1
++                else:
++                    which = 0
++                print 'Setting entry ' + str(which) + ' to True for ' + iface.identifier.name
++                entry[which]["mainthreadonlycats"] = True
++            else:
++                raise TypeError("Interface " + iface.identifier.name +
++                                " has " + str(len(entry))+ " entries, which is way too many!")
+             self.descriptors.extend([Descriptor(self, iface, x) for x in entry])
+ 
+         # Keep the descriptor list sorted for determinism.
+         self.descriptors.sort(lambda x,y: cmp(x.name, y.name))
+ 
+         self.descriptorsByName = {}
+         for d in self.descriptors:
+             self.descriptorsByName.setdefault(d.interface.identifier.name,
+@@ -161,49 +178,53 @@ class Configuration:
+         Gets the appropriate descriptor for the given interface name
+         and the given workers boolean.
+         """
+         for d in self.descriptorsByName[interfaceName]:
+             if d.workers == workers:
+                 return d
+ 
+         raise NoSuchDescriptorError("For " + interfaceName + " found no matches");
+-    def getDescriptorProvider(self, workers):
++    def getDescriptorProvider(self, workers, mainthreadonlycats):
+         """
+         Gets a descriptor provider that can provide descriptors as needed,
+         for the given workers boolean
+         """
+-        return DescriptorProvider(self, workers)
++        assert(not workers or not mainthreadonlycats)
++        return DescriptorProvider(self, workers, mainthreadonlycats)
+ 
+ class NoSuchDescriptorError(TypeError):
+     def __init__(self, str):
+         TypeError.__init__(self, str)
+ 
+ class DescriptorProvider:
+     """
+     A way of getting descriptors for interface names
+     """
+-    def __init__(self, config, workers):
++    def __init__(self, config, workers, mainthreadonlycats):
++        assert(not workers or not mainthreadonlycats)
+         self.config = config
+         self.workers = workers
++        self.mainthreadonlycats = mainthreadonlycats
+ 
+     def getDescriptor(self, interfaceName):
+         """
+         Gets the appropriate descriptor for the given interface name given the
+         context of the current descriptor. This selects the appropriate
+         implementation for cases like workers.
+         """
+         return self.config.getDescriptor(interfaceName, self.workers)
+ 
+ class Descriptor(DescriptorProvider):
+     """
+     Represents a single descriptor for an interface. See Bindings.conf.
+     """
+     def __init__(self, config, interface, desc):
+-        DescriptorProvider.__init__(self, config, desc.get('workers', False))
++        DescriptorProvider.__init__(self, config, desc.get('workers', False),
++                                    desc.get('mainthreadonlycats', False))
+         self.interface = interface
+ 
+         # Read the desc, and fill in the relevant defaults.
+         ifaceName = self.interface.identifier.name
+         if self.interface.isExternal():
+             if self.workers:
+                 nativeTypeDefault = "JSObject"
+             else:
+diff --git a/dom/devicestorage/nsDeviceStorage.cpp b/dom/devicestorage/nsDeviceStorage.cpp
+--- a/dom/devicestorage/nsDeviceStorage.cpp
++++ b/dom/devicestorage/nsDeviceStorage.cpp
+@@ -1437,17 +1437,17 @@ JS::Value StringToJsval(nsPIDOMWindow* a
+   }
+ 
+   AutoPushJSContext cx(scriptContext->GetNativeContext());
+   if (!cx) {
+     return JSVAL_NULL;
+   }
+ 
+   JS::Rooted<JS::Value> result(cx);
+-  if (!xpc::StringToJsval(cx, aString, &result)) {
++  if (!xpc::StringToJsval(cx, true, aString, &result)) {
+     return JSVAL_NULL;
+   }
+ 
+   return result;
+ }
+ 
+ class DeviceStorageCursorRequest MOZ_FINAL
+   : public nsIContentPermissionRequest
+diff --git a/dom/file/LockedFile.cpp b/dom/file/LockedFile.cpp
+--- a/dom/file/LockedFile.cpp
++++ b/dom/file/LockedFile.cpp
+@@ -1062,17 +1062,17 @@ ReadTextHelper::GetSuccessResult(JSConte
+   }
+ 
+   nsString tmpString;
+   rv = nsContentUtils::ConvertStringFromCharset(charset, mStream->Data(),
+                                                 tmpString);
+   NS_ENSURE_SUCCESS(rv, rv);
+ 
+   JS::Rooted<JS::Value> rval(aCx);
+-  if (!xpc::StringToJsval(aCx, tmpString, &rval)) {
++  if (!xpc::StringToJsval(aCx, false, tmpString, &rval)) {
+     NS_WARNING("Failed to convert string!");
+     return NS_ERROR_FAILURE;
+   }
+ 
+   *aVal = rval;
+   return NS_OK;
+ }
+ 
+diff --git a/dom/indexedDB/Key.cpp b/dom/indexedDB/Key.cpp
+--- a/dom/indexedDB/Key.cpp
++++ b/dom/indexedDB/Key.cpp
+@@ -223,17 +223,17 @@ Key::DecodeJSValInternal(const unsigned 
+                  "Should have found end-of-array marker");
+     ++aPos;
+ 
+     aVal.setObject(*array);
+   }
+   else if (*aPos - aTypeOffset == eString) {
+     nsString key;
+     DecodeString(aPos, aEnd, key);
+-    if (!xpc::StringToJsval(aCx, key, aVal)) {
++    if (!xpc::StringToJsval(aCx, false, key, aVal)) {
+       return NS_ERROR_DOM_INDEXEDDB_UNKNOWN_ERR;
+     }
+   }
+   else if (*aPos - aTypeOffset == eDate) {
+     double msec = static_cast<double>(DecodeNumber(aPos, aEnd));
+     JSObject* date = JS_NewDateObjectMsec(aCx, msec);
+     if (!date) {
+       NS_WARNING("Failed to make date!");
+diff --git a/dom/indexedDB/KeyPath.cpp b/dom/indexedDB/KeyPath.cpp
+--- a/dom/indexedDB/KeyPath.cpp
++++ b/dom/indexedDB/KeyPath.cpp
+@@ -37,17 +37,17 @@ IsValidKeyPathString(JSContext* aCx, con
+   while (tokenizer.hasMoreTokens()) {
+     nsString token(tokenizer.nextToken());
+ 
+     if (!token.Length()) {
+       return false;
+     }
+ 
+     JS::Rooted<JS::Value> stringVal(aCx);
+-    if (!xpc::StringToJsval(aCx, token, &stringVal)) {
++    if (!xpc::StringToJsval(aCx, false, token, &stringVal)) {
+       return false;
+     }
+ 
+     NS_ASSERTION(stringVal.toString(), "This should never happen");
+     JS::RootedString str(aCx, stringVal.toString());
+ 
+     bool isIdentifier = false;
+     if (!JS_IsIdentifier(aCx, str, &isIdentifier) || !isIdentifier) {
+@@ -497,32 +497,32 @@ KeyPath::ToJSVal(JSContext* aCx, JS::Mut
+     if (!array) {
+       NS_WARNING("Failed to make array!");
+       return NS_ERROR_DOM_INDEXEDDB_UNKNOWN_ERR;
+     }
+ 
+     for (uint32_t i = 0; i < len; ++i) {
+       JS::Rooted<JS::Value> val(aCx);
+       nsString tmp(mStrings[i]);
+-      if (!xpc::StringToJsval(aCx, tmp, &val)) {
++      if (!xpc::StringToJsval(aCx, false, tmp, &val)) {
+         return NS_ERROR_DOM_INDEXEDDB_UNKNOWN_ERR;
+       }
+ 
+       if (!JS_SetElement(aCx, array, i, &val)) {
+         return NS_ERROR_DOM_INDEXEDDB_UNKNOWN_ERR;
+       }
+     }
+ 
+     aValue.setObject(*array);
+     return NS_OK;
+   }
+ 
+   if (IsString()) {
+     nsString tmp(mStrings[0]);
+-    if (!xpc::StringToJsval(aCx, tmp, aValue)) {
++    if (!xpc::StringToJsval(aCx, false, tmp, aValue)) {
+       return NS_ERROR_DOM_INDEXEDDB_UNKNOWN_ERR;
+     }
+     return NS_OK;
+   }
+ 
+   aValue.setNull();
+   return NS_OK;
+ }
+diff --git a/js/xpconnect/src/XPCConvert.cpp b/js/xpconnect/src/XPCConvert.cpp
+--- a/js/xpconnect/src/XPCConvert.cpp
++++ b/js/xpconnect/src/XPCConvert.cpp
+@@ -189,17 +189,17 @@ XPCConvert::NativeData2JS(MutableHandleV
+         case nsXPTType::T_DOMSTRING:
+             {
+                 const nsAString* p = *((const nsAString**)s);
+                 if (!p)
+                     break;
+ 
+                 if (!p->IsVoid()) {
+                     nsStringBuffer* buf;
+-                    jsval str = XPCStringConvert::ReadableToJSVal(cx, *p, &buf);
++                    jsval str = XPCStringConvert::ReadableToJSVal(cx, true, *p, &buf);
+                     if (JSVAL_IS_NULL(str))
+                         return false;
+                     if (buf)
+                         buf->AddRef();
+ 
+                     d.set(str);
+                 }
+ 
+diff --git a/js/xpconnect/src/XPCQuickStubs.cpp b/js/xpconnect/src/XPCQuickStubs.cpp
+--- a/js/xpconnect/src/XPCQuickStubs.cpp
++++ b/js/xpconnect/src/XPCQuickStubs.cpp
+@@ -786,54 +786,56 @@ xpc_qsJsvalToWcharStr(JSContext *cx, jsv
+ 
+     *pstr = static_cast<const PRUnichar *>(chars);
+     return true;
+ }
+ 
+ namespace xpc {
+ 
+ bool
+-NonVoidStringToJsval(JSContext *cx, nsAString &str, MutableHandleValue rval)
++NonVoidStringToJsval(JSContext *cx, bool isParasite, nsAString &str, MutableHandleValue rval)
+ {
+     nsStringBuffer* sharedBuffer;
+-    jsval jsstr = XPCStringConvert::ReadableToJSVal(cx, str, &sharedBuffer);
++    jsval jsstr = XPCStringConvert::ReadableToJSVal(cx, isParasite, str, &sharedBuffer);
+     if (JSVAL_IS_NULL(jsstr))
+         return false;
+     rval.set(jsstr);
+     if (sharedBuffer) {
+         // The string was shared but ReadableToJSVal didn't addref it.
+         // Move the ownership from str to jsstr.
+         str.ForgetSharedBuffer();
+     }
+     return true;
+ }
+ 
+ } // namespace xpc
+ 
++/* is this used?
+ bool
+ xpc_qsStringToJsstring(JSContext *cx, nsString &str, JSString **rval)
+ {
+     // From the T_DOMSTRING case in XPCConvert::NativeData2JS.
+     if (str.IsVoid()) {
+         *rval = nullptr;
+         return true;
+     }
+ 
+     nsStringBuffer* sharedBuffer;
+-    jsval jsstr = XPCStringConvert::ReadableToJSVal(cx, str, &sharedBuffer);
++    jsval jsstr = XPCStringConvert::ReadableToJSVal(cx, isParasite, str, &sharedBuffer);
+     if (JSVAL_IS_NULL(jsstr))
+         return false;
+     *rval = JSVAL_TO_STRING(jsstr);
+     if (sharedBuffer) {
+         // The string was shared but ReadableToJSVal didn't addref it.
+         // Move the ownership from str to jsstr.
+         str.ForgetSharedBuffer();
+     }
+     return true;
+ }
++*/
+ 
+ bool
+ xpc_qsXPCOMObjectToJsval(JSContext *cx, qsObjectHelper &aHelper,
+                          const nsIID *iid, XPCNativeInterface **iface,
+                          MutableHandleValue rval)
+ {
+     NS_PRECONDITION(iface, "Who did that and why?");
+ 
+diff --git a/js/xpconnect/src/XPCQuickStubs.h b/js/xpconnect/src/XPCQuickStubs.h
+--- a/js/xpconnect/src/XPCQuickStubs.h
++++ b/js/xpconnect/src/XPCQuickStubs.h
+@@ -358,18 +358,18 @@ struct xpc_qsSelfRef
+ bool
+ xpc_qsJsvalToCharStr(JSContext *cx, jsval v, JSAutoByteString *bytes);
+ 
+ bool
+ xpc_qsJsvalToWcharStr(JSContext *cx, jsval v, JS::MutableHandleValue pval, const PRUnichar **pstr);
+ 
+ 
+ /** Convert an nsString to JSString, returning true on success. This will sometimes modify |str| to be empty. */
+-bool
+-xpc_qsStringToJsstring(JSContext *cx, nsString &str, JSString **rval);
++//bool  is this used?  need to add parasite param if so
++//xpc_qsStringToJsstring(JSContext *cx, nsString &str, JSString **rval);
+ 
+ nsresult
+ getWrapper(JSContext *cx,
+            JSObject *obj,
+            XPCWrappedNative **wrapper,
+            JSObject **cur,
+            XPCWrappedNativeTearOff **tearoff);
+ 
+diff --git a/js/xpconnect/src/XPCString.cpp b/js/xpconnect/src/XPCString.cpp
+--- a/js/xpconnect/src/XPCString.cpp
++++ b/js/xpconnect/src/XPCString.cpp
+@@ -51,32 +51,33 @@ XPCStringConvert::FinalizeDOMString(cons
+ 
+ const JSStringFinalizer XPCStringConvert::sDOMStringFinalizer =
+     { XPCStringConvert::FinalizeDOMString };
+ 
+ // convert a readable to a JSString, copying string data
+ // static
+ jsval
+ XPCStringConvert::ReadableToJSVal(JSContext *cx,
++                                  bool isParasite,
+                                   const nsAString &readable,
+                                   nsStringBuffer** sharedBuffer)
+ {
+     JSString *str;
+     *sharedBuffer = nullptr;
+ 
+     uint32_t length = readable.Length();
+ 
+     if (length == 0)
+         return JS_GetEmptyStringValue(cx);
+ 
+     nsStringBuffer *buf = nsStringBuffer::FromString(readable);
+     if (buf) {
+         JS::RootedValue val(cx);
+         bool shared;
+-        bool ok = StringBufferToJSVal(cx, buf, length, &val, &shared);
++        bool ok = StringBufferToJSVal(cx, isParasite, buf, length, &val, &shared);
+         if (!ok) {
+             return JS::NullValue();
+         }
+ 
+         if (shared) {
+             *sharedBuffer = buf;
+         }
+         return val;
+diff --git a/js/xpconnect/src/XPCWrappedJSClass.cpp b/js/xpconnect/src/XPCWrappedJSClass.cpp
+--- a/js/xpconnect/src/XPCWrappedJSClass.cpp
++++ b/js/xpconnect/src/XPCWrappedJSClass.cpp
+@@ -332,17 +332,17 @@ nsXPCWrappedJSClass::GetNamedPropertyAsV
+ 
+     AutoScriptEvaluate scriptEval(cx);
+     if (!scriptEval.StartEvaluating(aJSObj))
+         return NS_ERROR_FAILURE;
+ 
+     // Wrap the string in a jsval after the AutoScriptEvaluate, so that the
+     // resulting value ends up in the correct compartment.
+     nsStringBuffer* buf;
+-    jsval jsstr = XPCStringConvert::ReadableToJSVal(ccx, aName, &buf);
++    jsval jsstr = XPCStringConvert::ReadableToJSVal(ccx, true, aName, &buf);
+     if (JSVAL_IS_NULL(jsstr))
+         return NS_ERROR_OUT_OF_MEMORY;
+     if (buf)
+         buf->AddRef();
+ 
+     ok = JS_ValueToId(cx, jsstr, id.address()) &&
+         GetNamedPropertyAsVariantRaw(ccx, aJSObj, id, aResult, &rv);
+ 
+diff --git a/js/xpconnect/src/qsgen.py b/js/xpconnect/src/qsgen.py
+--- a/js/xpconnect/src/qsgen.py
++++ b/js/xpconnect/src/qsgen.py
+@@ -667,20 +667,20 @@ resultConvTemplates = {
+         "    ${jsvalRef} =  JS_NumberValue(result);\n"
+         "    return true;\n",
+ 
+     'boolean':
+         "    ${jsvalRef} = (result ? JSVAL_TRUE : JSVAL_FALSE);\n"
+         "    return true;\n",
+ 
+     '[astring]':
+-        "    return xpc::StringToJsval(cx, result, ${jsvalPtr});\n",
++        "    return xpc::StringToJsval(cx, true, result, ${jsvalPtr});\n",
+ 
+     '[domstring]':
+-        "    return xpc::StringToJsval(cx, result, ${jsvalPtr});\n",
++        "    return xpc::StringToJsval(cx, true, result, ${jsvalPtr});\n",
+ 
+     '[jsval]':
+         "    ${jsvalPtr}.set(result);\n"
+         "    return JS_WrapValue(cx, ${jsvalPtr});\n"
+     }
+ 
+ def isVariantType(t):
+     return isSpecificInterfaceType(t, 'nsIVariant')
+diff --git a/js/xpconnect/src/xpcpublic.h b/js/xpconnect/src/xpcpublic.h
+--- a/js/xpconnect/src/xpcpublic.h
++++ b/js/xpconnect/src/xpcpublic.h
+@@ -18,16 +18,17 @@
+ #include "nsIPrincipal.h"
+ #include "nsWrapperCache.h"
+ #include "nsStringGlue.h"
+ #include "nsTArray.h"
+ #include "mozilla/dom/JSSlots.h"
+ #include "nsMathUtils.h"
+ #include "nsStringBuffer.h"
+ #include "mozilla/dom/BindingDeclarations.h"
++#include "MainThreadUtils.h"
+ 
+ class nsIPrincipal;
+ class nsScriptNameSpaceManager;
+ class nsIGlobalObject;
+ class nsIMemoryReporterCallback;
+ 
+ #ifndef BAD_TLS_INDEX
+ #define BAD_TLS_INDEX ((uint32_t) -1)
+@@ -139,41 +140,47 @@ xpc_ActivateDebugMode();
+ // readable string conversions, static methods and members only
+ class XPCStringConvert
+ {
+ public:
+ 
+     // If the string shares the readable's buffer, that buffer will
+     // get assigned to *sharedBuffer.  Otherwise null will be
+     // assigned.
+-    static jsval ReadableToJSVal(JSContext *cx, const nsAString &readable,
++    static jsval ReadableToJSVal(JSContext *cx, bool isParasite,
++                                 const nsAString &readable,
+                                  nsStringBuffer** sharedBuffer);
+ 
+     // Convert the given stringbuffer/length pair to a jsval
+     static MOZ_ALWAYS_INLINE bool
+-    StringBufferToJSVal(JSContext* cx, nsStringBuffer* buf, uint32_t length,
++    StringBufferToJSVal(JSContext* cx, bool isParasite,
++                        nsStringBuffer* buf, uint32_t length,
+                         JS::MutableHandleValue rval, bool* sharedBuffer)
+     {
+-        if (buf == sCachedBuffer &&
++        MOZ_ASSERT_IF(isParasite, NS_IsMainThread());
++        if (MOZ_LIKELY(isParasite) &&
++            buf == sCachedBuffer &&
+             JS::GetGCThingZone(sCachedString) == js::GetContextZone(cx))
+         {
+             rval.set(JS::StringValue(sCachedString));
+             *sharedBuffer = false;
+             return true;
+         }
+ 
+         JSString *str = JS_NewExternalString(cx,
+                                              static_cast<jschar*>(buf->Data()),
+                                              length, &sDOMStringFinalizer);
+         if (!str) {
+             return false;
+         }
+         rval.setString(str);
+-        sCachedString = str;
+-        sCachedBuffer = buf;
++        if (MOZ_LIKELY(isParasite)) {
++            sCachedString = str;
++            sCachedBuffer = buf;
++        }
+         *sharedBuffer = true;
+         return true;
+     }
+ 
+     static void ClearCache();
+ 
+ private:
+     static nsStringBuffer* sCachedBuffer;
+@@ -191,81 +198,86 @@ namespace xpc {
+ NS_EXPORT_(bool) Base64Encode(JSContext *cx, JS::Value val, JS::Value *out);
+ NS_EXPORT_(bool) Base64Decode(JSContext *cx, JS::Value val, JS::Value *out);
+ 
+ /**
+  * Convert an nsString to jsval, returning true on success.
+  * Note, the ownership of the string buffer may be moved from str to rval.
+  * If that happens, str will point to an empty string after this call.
+  */
+-bool NonVoidStringToJsval(JSContext *cx, nsAString &str, JS::MutableHandleValue rval);
+-inline bool StringToJsval(JSContext *cx, nsAString &str, JS::MutableHandleValue rval)
++bool NonVoidStringToJsval(JSContext *cx, bool isParasite, nsAString &str,
++                          JS::MutableHandleValue rval);
++
++inline bool StringToJsval(JSContext *cx, bool isParasite, nsAString &str,
++                          JS::MutableHandleValue rval)
+ {
+     // From the T_DOMSTRING case in XPCConvert::NativeData2JS.
+     if (str.IsVoid()) {
+         rval.setNull();
+         return true;
+     }
+-    return NonVoidStringToJsval(cx, str, rval);
++    return NonVoidStringToJsval(cx, isParasite, str, rval);
+ }
+ 
+ inline bool
+-NonVoidStringToJsval(JSContext* cx, const nsAString& str, JS::MutableHandleValue rval)
++NonVoidStringToJsval(JSContext* cx, bool isParasite, const nsAString& str,
++                     JS::MutableHandleValue rval)
+ {
+     nsString mutableCopy(str);
+-    return NonVoidStringToJsval(cx, mutableCopy, rval);
++    return NonVoidStringToJsval(cx, isParasite, mutableCopy, rval);
+ }
+ 
+ inline bool
+-StringToJsval(JSContext* cx, const nsAString& str, JS::MutableHandleValue rval)
++StringToJsval(JSContext* cx, bool isParasite, const nsAString& str, JS::MutableHandleValue rval)
+ {
+     nsString mutableCopy(str);
+-    return StringToJsval(cx, mutableCopy, rval);
++    return StringToJsval(cx, isParasite, mutableCopy, rval);
+ }
+ 
+ /**
+  * As above, but for mozilla::dom::DOMString.
+  */
+ MOZ_ALWAYS_INLINE
+-bool NonVoidStringToJsval(JSContext* cx, mozilla::dom::DOMString& str,
++bool NonVoidStringToJsval(JSContext* cx, bool isParasite,
++                          mozilla::dom::DOMString& str,
+                           JS::MutableHandleValue rval)
+ {
+     if (!str.HasStringBuffer()) {
+         // It's an actual XPCOM string
+-        return NonVoidStringToJsval(cx, str.AsAString(), rval);
++        return NonVoidStringToJsval(cx, isParasite, str.AsAString(), rval);
+     }
+ 
+     uint32_t length = str.StringBufferLength();
+     if (length == 0) {
+         rval.set(JS_GetEmptyStringValue(cx));
+         return true;
+     }
+ 
+     nsStringBuffer* buf = str.StringBuffer();
+     bool shared;
+-    if (!XPCStringConvert::StringBufferToJSVal(cx, buf, length, rval,
+-                                               &shared)) {
++    if (!XPCStringConvert::StringBufferToJSVal(cx, isParasite, buf, length,
++                                               rval, &shared)) {
+         return false;
+     }
+     if (shared) {
+         // JS now needs to hold a reference to the buffer
+         buf->AddRef();
+     }
+     return true;
+ }
+ 
+ MOZ_ALWAYS_INLINE
+-bool StringToJsval(JSContext* cx, mozilla::dom::DOMString& str,
++bool StringToJsval(JSContext* cx, bool isParasite, mozilla::dom::DOMString& str,
+                    JS::MutableHandleValue rval)
+ {
+     if (str.IsNull()) {
+         rval.setNull();
+         return true;
+     }
+-    return NonVoidStringToJsval(cx, str, rval);
++    return NonVoidStringToJsval(cx, isParasite, str, rval);
+ }
+ 
+ nsIPrincipal *GetCompartmentPrincipal(JSCompartment *compartment);
+ 
+ bool IsXBLScope(JSCompartment *compartment);
+ 
+ void SetLocationForGlobal(JSObject *global, const nsACString& location);
+ void SetLocationForGlobal(JSObject *global, nsIURI *locationURI);
+
+
+# --- Patch attachment: 905382.patch (id=825650) ---
+diff --git a/dom/bindings/BindingUtils.cpp b/dom/bindings/BindingUtils.cpp
+--- a/dom/bindings/BindingUtils.cpp
++++ b/dom/bindings/BindingUtils.cpp
+@@ -355,17 +355,17 @@ InterfaceObjectToString(JSContext* cx, u
+   str.AppendLiteral("function ");
+   str.Append(name, length);
+   str.AppendLiteral("() {");
+   str.Append('\n');
+   str.AppendLiteral("    [native code]");
+   str.Append('\n');
+   str.AppendLiteral("}");
+ 
+-  return xpc::NonVoidStringToJsval(cx, str, args.rval());
++  return xpc::NonVoidStringToJsvalNoCache(cx, str, args.rval());
+ }
+ 
+ bool
+ Constructor(JSContext* cx, unsigned argc, JS::Value* vp)
+ {
+   JSObject* callee = JSVAL_TO_OBJECT(JS_CALLEE(cx, vp));
+   const JS::Value& v =
+     js::GetFunctionNativeReserved(callee,
+@@ -1472,17 +1472,17 @@ HasPropertyOnPrototype(JSContext* cx, JS
+ bool
+ AppendNamedPropertyIds(JSContext* cx, JS::Handle<JSObject*> proxy,
+                        nsTArray<nsString>& names,
+                        bool shadowPrototypeProperties,
+                        JS::AutoIdVector& props)
+ {
+   for (uint32_t i = 0; i < names.Length(); ++i) {
+     JS::Rooted<JS::Value> v(cx);
+-    if (!xpc::NonVoidStringToJsval(cx, names[i], &v)) {
++    if (!xpc::NonVoidStringToJsvalNoCache(cx, names[i], &v)) {
+       return false;
+     }
+ 
+     JS::Rooted<jsid> id(cx);
+     if (!JS_ValueToId(cx, v, id.address())) {
+       return false;
+     }
+ 
+diff --git a/dom/bindings/Bindings.conf b/dom/bindings/Bindings.conf
+--- a/dom/bindings/Bindings.conf
++++ b/dom/bindings/Bindings.conf
+@@ -69,16 +69,30 @@
+ #                         that require a JSContext as the first argument
+ #   * resultNotAddRefed - attributes and methods specified in the .webidl file
+ #                         that do not AddRef the return value
+ #
+ # A descriptor can also have 'skipGen': True specified if it should be skipped
+ # when deciding what header includes to generate and should never have an
+ # implementation generated for it.  This is only needed in special cases like
+ # worker descriptors for objects that will never actually appear in workers.
++#
++# The value for an interface can be a list or a dictionary, which affects which
++# bindings are generated for that interface.
++# - If the value for the interface is just a record, then a single binding for
++#   will be generated using those settings.
++# - If it is a list with a single record which has 'workers':True, then that
++#   record will be used to generate bindings for workers, plus the default
++#   settings will be used to generate bindings for the main thread.
++# - If it is a list with two records, then one should have 'workers':True,
++#   and the other should have 'workers':False (or left unset). These will
++#   be used to generate bindings for workers and for mainthread, as you would
++#   expect.
++# Nothing else is allowed.  If you have a list with a single 'workers':False
++# entry, just make it not a list.
+ 
+ DOMInterfaces = {
+ 
+ 'MozActivity': {
+     'nativeType': 'mozilla::dom::Activity',
+ },
+ 
+ 'AbstractWorker': {
+@@ -265,20 +279,19 @@ DOMInterfaces = {
+ 'DataChannel': {
+     'nativeType': 'nsDOMDataChannel',
+ },
+ 
+ 'DataContainerEvent': {
+     'nativeType': 'nsDOMDataContainerEvent',
+ },
+ 
+-'DelayNode': [
+-{
++'DelayNode': {
+     'resultNotAddRefed': [ 'delayTime' ],
+-}],
++},
+ 
+ 'DeviceMotionEvent': {
+     'nativeType': 'nsDOMDeviceMotionEvent',
+ },
+ 
+ 'DeviceStorage': {
+     'nativeType': 'nsDOMDeviceStorage',
+     'headerFile': 'DeviceStorage.h',
+@@ -652,20 +665,19 @@ DOMInterfaces = {
+ {
+     'nativeType': 'nsIJSID',
+     'headerFile': 'xpcjsid.h',
+ },
+ {
+     'workers': True,
+ }],
+ 
+-'ImageData': [
+-{
++'ImageData': {
+     'wrapperCache': False,
+-}],
++},
+ 
+ 'InputStream': [
+ {
+     'nativeType': 'nsIInputStream',
+     'notflattened': True
+ },
+ {
+     'workers': True,
+@@ -857,20 +869,19 @@ DOMInterfaces = {
+ },
+ 
+ 'PaintRequestList': {
+     'nativeType': 'nsPaintRequestList',
+     'headerFile': 'nsPaintRequest.h',
+     'resultNotAddRefed': [ 'item' ]
+ },
+ 
+-'PannerNode': [
+-{
++'PannerNode': {
+     'resultNotAddRefed': [ 'coneGain', 'distanceGain' ],
+-}],
++},
+ 
+ 'PeerConnectionImpl': {
+     'nativeType': 'sipcc::PeerConnectionImpl',
+     'headerFile': 'PeerConnectionImpl.h',
+     'wrapperCache': False
+ },
+ 
+ 'Performance': {
+diff --git a/dom/bindings/Codegen.py b/dom/bindings/Codegen.py
+--- a/dom/bindings/Codegen.py
++++ b/dom/bindings/Codegen.py
+@@ -4144,20 +4144,24 @@ if (!returnArray) {
+             wrap = "WrapObject(cx, ${obj}, %s, %s${jsvalHandle})" % (result, getIID)
+             failed = None
+ 
+         wrappingCode += wrapAndSetPtr(wrap, failed)
+         return (wrappingCode, False)
+ 
+     if type.isDOMString():
+         if type.nullable():
+-            return (wrapAndSetPtr("xpc::StringToJsval(cx, %s, ${jsvalHandle})" % result), False)
+-        else:
+-            return (wrapAndSetPtr("xpc::NonVoidStringToJsval(cx, %s, ${jsvalHandle})" % result), False)
+-
++            prefix = ''
++        else:
++            prefix = 'NonVoid'
++        if descriptorProvider.useStringCache:
++            useCache = 'true'
++        else:
++            useCache = 'false'
++        return (wrapAndSetPtr("xpc::%sStringToJsval(cx, %s, %s, ${jsvalHandle})" % (prefix, useCache, result)), False)
+     if type.isByteString():
+         if type.nullable():
+             return (wrapAndSetPtr("ByteStringToJsval(cx, %s, ${jsvalHandle})" % result), False)
+         else:
+             return (wrapAndSetPtr("NonVoidByteStringToJsval(cx, %s, ${jsvalHandle})" % result), False)
+ 
+     if type.isEnum():
+         if type.nullable():
+diff --git a/dom/bindings/Configuration.py b/dom/bindings/Configuration.py
+--- a/dom/bindings/Configuration.py
++++ b/dom/bindings/Configuration.py
+@@ -41,21 +41,37 @@ class Configuration:
+                 if iface.isConsequential() and not iface.hasInterfaceObject():
+                     continue
+                 entry = {}
+             else:
+                 entry = config[iface.identifier.name]
+             if not isinstance(entry, list):
+                 assert isinstance(entry, dict)
+                 entry = [entry]
+-            elif len(entry) == 1 and entry[0].get("workers", False):
+-                # List with only a workers descriptor means we should
+-                # infer a mainthread descriptor.  If you want only
+-                # workers bindings, don't use a list here.
+-                entry.append({})
++            elif len(entry) == 1:
++                if entry[0].get("workers", False):
++                    # List with only a workers descriptor means we should
++                    # infer a mainthread descriptor.  If you want only
++                    # workers bindings, don't use a list here.
++                    entry.append({})
++                else:
++                    raise TypeError("Don't use a single-element list for "
++                                    "non-worker-only interface " + iface.identifier.name)
++            elif len(entry) == 2:
++                if entry[0].get("workers", False) == entry[1].get("workers", False):
++                    raise TypeError("The two entries for interface " + iface.identifier.name +
++                                    " should not have the same value for 'workers'")
++                if not entry[0].get("workers", False):
++                    notWorkerEntry = 0
++                else:
++                    notWorkerEntry = 1
++                entry[notWorkerEntry]["mainThreadOnly"] = True
++            else:
++                raise TypeError("Interface " + iface.identifier.name +
++                                " should have no more than two entries")
+             self.descriptors.extend([Descriptor(self, iface, x) for x in entry])
+ 
+         # Keep the descriptor list sorted for determinism.
+         self.descriptors.sort(lambda x,y: cmp(x.name, y.name))
+ 
+         self.descriptorsByName = {}
+         for d in self.descriptors:
+             self.descriptorsByName.setdefault(d.interface.identifier.name,
+@@ -179,25 +195,54 @@ class NoSuchDescriptorError(TypeError):
+ 
+ class DescriptorProvider:
+     """
+     A way of getting descriptors for interface names
+     """
+     def __init__(self, config, workers):
+         self.config = config
+         self.workers = workers
++        self.useStringCache = False
+ 
+     def getDescriptor(self, interfaceName):
+         """
+         Gets the appropriate descriptor for the given interface name given the
+         context of the current descriptor. This selects the appropriate
+         implementation for cases like workers.
+         """
+         return self.config.getDescriptor(interfaceName, self.workers)
+ 
++# This is a list based on CreateGlobalScope in dom/workers/WorkerScope.cpp
++# of classes used on workers, so they shouldn't use the string cache unless they
++# have separate bindings for the main thread and worker threads.
++classesUsedInWorkers = ['MessageEvent', 'ErrorEvent', 'ProgressEvent',
++                        'Blob', 'File',
++                        'DOMException', 'Event', 'FileReader', 'ImageData',
++                        'TextDecoder', 'TextEncoder',
++                        'XMLHttpRequest', 'URL', 'WorkerLocation', 'WorkerNavigator']
++
++def useStringCache(descriptor, mainThreadOnly):
++    if descriptor.workers:
++        # Never use the cache for worker-only classes.
++        print descriptor.interface.identifier.name, "False (worker only)"
++        return False
++    elif mainThreadOnly:
++        # This has a separate worker binding, so this binding won't be used in workers.
++        print descriptor.interface.identifier.name, "True (mainthread only)"
++        return True
++    elif descriptor.interface.identifier.name in classesUsedInWorkers:
++        # This binding is used from both worker and main thread, so disable caching.
++        print descriptor.interface.identifier.name, "False (hard coded override)"
++        return False
++    else:
++        # We've found no reason to think this binding is used on workers, so let's assume
++        # it isn't.
++        print descriptor.interface.identifier.name, "True (final case)"
++        return True
++
+ class Descriptor(DescriptorProvider):
+     """
+     Represents a single descriptor for an interface. See Bindings.conf.
+     """
+     def __init__(self, config, interface, desc):
+         DescriptorProvider.__init__(self, config, desc.get('workers', False))
+         self.interface = interface
+ 
+@@ -399,16 +444,18 @@ class Descriptor(DescriptorProvider):
+                 addExtendedAttribute(attribute, desc.get(attribute, {}))
+ 
+         self.binaryNames = desc.get('binaryNames', {})
+         if '__legacycaller' not in self.binaryNames:
+             self.binaryNames["__legacycaller"] = "LegacyCall"
+         if '__stringifier' not in self.binaryNames:
+             self.binaryNames["__stringifier"] = "Stringify"
+ 
++        self.useStringCache = useStringCache(self, desc.get('mainThreadOnly', False))
++
+         # Build the prototype chain.
+         self.prototypeChain = []
+         parent = interface
+         while parent:
+             self.prototypeChain.insert(0, make_name(parent.identifier.name))
+             parent = parent.parent
+         config.maxProtoChainLength = max(config.maxProtoChainLength,
+                                          len(self.prototypeChain))
+diff --git a/dom/file/LockedFile.cpp b/dom/file/LockedFile.cpp
+--- a/dom/file/LockedFile.cpp
++++ b/dom/file/LockedFile.cpp
+@@ -1062,17 +1062,17 @@ ReadTextHelper::GetSuccessResult(JSConte
+   }
+ 
+   nsString tmpString;
+   rv = nsContentUtils::ConvertStringFromCharset(charset, mStream->Data(),
+                                                 tmpString);
+   NS_ENSURE_SUCCESS(rv, rv);
+ 
+   JS::Rooted<JS::Value> rval(aCx);
+-  if (!xpc::StringToJsval(aCx, tmpString, &rval)) {
++  if (!xpc::StringToJsvalNoCache(aCx, tmpString, &rval)) {
+     NS_WARNING("Failed to convert string!");
+     return NS_ERROR_FAILURE;
+   }
+ 
+   *aVal = rval;
+   return NS_OK;
+ }
+ 
+diff --git a/dom/indexedDB/Key.cpp b/dom/indexedDB/Key.cpp
+--- a/dom/indexedDB/Key.cpp
++++ b/dom/indexedDB/Key.cpp
+@@ -223,17 +223,17 @@ Key::DecodeJSValInternal(const unsigned 
+                  "Should have found end-of-array marker");
+     ++aPos;
+ 
+     aVal.setObject(*array);
+   }
+   else if (*aPos - aTypeOffset == eString) {
+     nsString key;
+     DecodeString(aPos, aEnd, key);
+-    if (!xpc::StringToJsval(aCx, key, aVal)) {
++    if (!xpc::StringToJsvalNoCache(aCx, key, aVal)) {
+       return NS_ERROR_DOM_INDEXEDDB_UNKNOWN_ERR;
+     }
+   }
+   else if (*aPos - aTypeOffset == eDate) {
+     double msec = static_cast<double>(DecodeNumber(aPos, aEnd));
+     JSObject* date = JS_NewDateObjectMsec(aCx, msec);
+     if (!date) {
+       NS_WARNING("Failed to make date!");
+diff --git a/dom/indexedDB/KeyPath.cpp b/dom/indexedDB/KeyPath.cpp
+--- a/dom/indexedDB/KeyPath.cpp
++++ b/dom/indexedDB/KeyPath.cpp
+@@ -37,17 +37,17 @@ IsValidKeyPathString(JSContext* aCx, con
+   while (tokenizer.hasMoreTokens()) {
+     nsString token(tokenizer.nextToken());
+ 
+     if (!token.Length()) {
+       return false;
+     }
+ 
+     JS::Rooted<JS::Value> stringVal(aCx);
+-    if (!xpc::StringToJsval(aCx, token, &stringVal)) {
++    if (!xpc::StringToJsvalNoCache(aCx, token, &stringVal)) {
+       return false;
+     }
+ 
+     NS_ASSERTION(stringVal.toString(), "This should never happen");
+     JS::RootedString str(aCx, stringVal.toString());
+ 
+     bool isIdentifier = false;
+     if (!JS_IsIdentifier(aCx, str, &isIdentifier) || !isIdentifier) {
+@@ -497,32 +497,32 @@ KeyPath::ToJSVal(JSContext* aCx, JS::Mut
+     if (!array) {
+       NS_WARNING("Failed to make array!");
+       return NS_ERROR_DOM_INDEXEDDB_UNKNOWN_ERR;
+     }
+ 
+     for (uint32_t i = 0; i < len; ++i) {
+       JS::Rooted<JS::Value> val(aCx);
+       nsString tmp(mStrings[i]);
+-      if (!xpc::StringToJsval(aCx, tmp, &val)) {
++      if (!xpc::StringToJsvalNoCache(aCx, tmp, &val)) {
+         return NS_ERROR_DOM_INDEXEDDB_UNKNOWN_ERR;
+       }
+ 
+       if (!JS_SetElement(aCx, array, i, &val)) {
+         return NS_ERROR_DOM_INDEXEDDB_UNKNOWN_ERR;
+       }
+     }
+ 
+     aValue.setObject(*array);
+     return NS_OK;
+   }
+ 
+   if (IsString()) {
+     nsString tmp(mStrings[0]);
+-    if (!xpc::StringToJsval(aCx, tmp, aValue)) {
++    if (!xpc::StringToJsvalNoCache(aCx, tmp, aValue)) {
+       return NS_ERROR_DOM_INDEXEDDB_UNKNOWN_ERR;
+     }
+     return NS_OK;
+   }
+ 
+   aValue.setNull();
+   return NS_OK;
+ }
+diff --git a/js/xpconnect/src/XPCQuickStubs.cpp b/js/xpconnect/src/XPCQuickStubs.cpp
+--- a/js/xpconnect/src/XPCQuickStubs.cpp
++++ b/js/xpconnect/src/XPCQuickStubs.cpp
+@@ -801,20 +801,20 @@ xpc_qsJsvalToWcharStr(JSContext *cx, jsv
+ 
+     *pstr = static_cast<const PRUnichar *>(chars);
+     return true;
+ }
+ 
+ namespace xpc {
+ 
+ bool
+-NonVoidStringToJsval(JSContext *cx, nsAString &str, MutableHandleValue rval)
++NonVoidStringToJsval(JSContext *cx, bool useCache, nsAString &str, MutableHandleValue rval)
+ {
+     nsStringBuffer* sharedBuffer;
+-    jsval jsstr = XPCStringConvert::ReadableToJSVal(cx, str, &sharedBuffer);
++    jsval jsstr = XPCStringConvert::ReadableToJSVal(cx, useCache, str, &sharedBuffer);
+     if (JSVAL_IS_NULL(jsstr))
+         return false;
+     rval.set(jsstr);
+     if (sharedBuffer) {
+         // The string was shared but ReadableToJSVal didn't addref it.
+         // Move the ownership from str to jsstr.
+         str.ForgetSharedBuffer();
+     }
+diff --git a/js/xpconnect/src/XPCString.cpp b/js/xpconnect/src/XPCString.cpp
+--- a/js/xpconnect/src/XPCString.cpp
++++ b/js/xpconnect/src/XPCString.cpp
+@@ -51,32 +51,33 @@ XPCStringConvert::FinalizeDOMString(cons
+ 
+ const JSStringFinalizer XPCStringConvert::sDOMStringFinalizer =
+     { XPCStringConvert::FinalizeDOMString };
+ 
+ // convert a readable to a JSString, copying string data
+ // static
+ jsval
+ XPCStringConvert::ReadableToJSVal(JSContext *cx,
++                                  bool useCache,
+                                   const nsAString &readable,
+                                   nsStringBuffer** sharedBuffer)
+ {
+     JSString *str;
+     *sharedBuffer = nullptr;
+ 
+     uint32_t length = readable.Length();
+ 
+     if (length == 0)
+         return JS_GetEmptyStringValue(cx);
+ 
+     nsStringBuffer *buf = nsStringBuffer::FromString(readable);
+     if (buf) {
+         JS::RootedValue val(cx);
+         bool shared;
+-        bool ok = StringBufferToJSVal(cx, buf, length, &val, &shared);
++        bool ok = StringBufferToJSVal(cx, useCache, buf, length, &val, &shared);
+         if (!ok) {
+             return JS::NullValue();
+         }
+ 
+         if (shared) {
+             *sharedBuffer = buf;
+         }
+         return val;
+diff --git a/js/xpconnect/src/xpcpublic.h b/js/xpconnect/src/xpcpublic.h
+--- a/js/xpconnect/src/xpcpublic.h
++++ b/js/xpconnect/src/xpcpublic.h
+@@ -18,16 +18,17 @@
+ #include "nsIPrincipal.h"
+ #include "nsWrapperCache.h"
+ #include "nsStringGlue.h"
+ #include "nsTArray.h"
+ #include "mozilla/dom/JSSlots.h"
+ #include "nsMathUtils.h"
+ #include "nsStringBuffer.h"
+ #include "mozilla/dom/BindingDeclarations.h"
++#include "MainThreadUtils.h"
+ 
+ class nsIPrincipal;
+ class nsScriptNameSpaceManager;
+ class nsIGlobalObject;
+ class nsIMemoryReporterCallback;
+ 
+ #ifndef BAD_TLS_INDEX
+ #define BAD_TLS_INDEX ((uint32_t) -1)
+@@ -139,41 +140,54 @@ xpc_ActivateDebugMode();
+ // readable string conversions, static methods and members only
+ class XPCStringConvert
+ {
+ public:
+ 
+     // If the string shares the readable's buffer, that buffer will
+     // get assigned to *sharedBuffer.  Otherwise null will be
+     // assigned.
+-    static jsval ReadableToJSVal(JSContext *cx, const nsAString &readable,
++    static jsval ReadableToJSVal(JSContext *cx, bool useCache,
++                                 const nsAString &readable,
+                                  nsStringBuffer** sharedBuffer);
+ 
++    static inline jsval
++    ReadableToJSVal(JSContext *cx, const nsAString &readable,
++                    nsStringBuffer** sharedBuffer)
++    {
++        return ReadableToJSVal(cx, true, readable, sharedBuffer);
++    }
++
+     // Convert the given stringbuffer/length pair to a jsval
+     static MOZ_ALWAYS_INLINE bool
+-    StringBufferToJSVal(JSContext* cx, nsStringBuffer* buf, uint32_t length,
++    StringBufferToJSVal(JSContext* cx, bool useCache,
++                        nsStringBuffer* buf, uint32_t length,
+                         JS::MutableHandleValue rval, bool* sharedBuffer)
+     {
+-        if (buf == sCachedBuffer &&
++        MOZ_ASSERT_IF(useCache, NS_IsMainThread());
++        if (MOZ_LIKELY(useCache) &&
++            buf == sCachedBuffer &&
+             JS::GetGCThingZone(sCachedString) == js::GetContextZone(cx))
+         {
+             rval.set(JS::StringValue(sCachedString));
+             *sharedBuffer = false;
+             return true;
+         }
+ 
+         JSString *str = JS_NewExternalString(cx,
+                                              static_cast<jschar*>(buf->Data()),
+                                              length, &sDOMStringFinalizer);
+         if (!str) {
+             return false;
+         }
+         rval.setString(str);
+-        sCachedString = str;
+-        sCachedBuffer = buf;
++        if (MOZ_LIKELY(useCache)) {
++            sCachedString = str;
++            sCachedBuffer = buf;
++        }
+         *sharedBuffer = true;
+         return true;
+     }
+ 
+     static void ClearCache();
+ 
+ private:
+     static nsStringBuffer* sCachedBuffer;
+@@ -191,81 +205,112 @@ namespace xpc {
+ NS_EXPORT_(bool) Base64Encode(JSContext *cx, JS::Value val, JS::Value *out);
+ NS_EXPORT_(bool) Base64Decode(JSContext *cx, JS::Value val, JS::Value *out);
+ 
+ /**
+  * Convert an nsString to jsval, returning true on success.
+  * Note, the ownership of the string buffer may be moved from str to rval.
+  * If that happens, str will point to an empty string after this call.
+  */
+-bool NonVoidStringToJsval(JSContext *cx, nsAString &str, JS::MutableHandleValue rval);
+-inline bool StringToJsval(JSContext *cx, nsAString &str, JS::MutableHandleValue rval)
++bool NonVoidStringToJsval(JSContext *cx, bool useCache, nsAString &str,
++                          JS::MutableHandleValue rval);
++
++inline bool StringToJsval(JSContext *cx, bool useCache, nsAString &str,
++                          JS::MutableHandleValue rval)
+ {
+     // From the T_DOMSTRING case in XPCConvert::NativeData2JS.
+     if (str.IsVoid()) {
+         rval.setNull();
+         return true;
+     }
+-    return NonVoidStringToJsval(cx, str, rval);
++    return NonVoidStringToJsval(cx, useCache, str, rval);
+ }
+ 
+ inline bool
+-NonVoidStringToJsval(JSContext* cx, const nsAString& str, JS::MutableHandleValue rval)
++NonVoidStringToJsval(JSContext* cx, bool useCache, const nsAString& str,
++                     JS::MutableHandleValue rval)
+ {
+     nsString mutableCopy(str);
+-    return NonVoidStringToJsval(cx, mutableCopy, rval);
++    return NonVoidStringToJsval(cx, useCache, mutableCopy, rval);
++}
++
++inline bool
++NonVoidStringToJsval(JSContext* cx, const nsAString& str,
++                     JS::MutableHandleValue rval)
++{
++    return NonVoidStringToJsval(cx, true, str, rval);
++}
++
++inline bool
++NonVoidStringToJsvalNoCache(JSContext* cx, const nsAString& str,
++                            JS::MutableHandleValue rval)
++{
++    return NonVoidStringToJsval(cx, false, str, rval);
++}
++
++inline bool
++StringToJsval(JSContext* cx, bool useCache, const nsAString& str, JS::MutableHandleValue rval)
++{
++    nsString mutableCopy(str);
++    return StringToJsval(cx, useCache, mutableCopy, rval);
+ }
+ 
+ inline bool
+ StringToJsval(JSContext* cx, const nsAString& str, JS::MutableHandleValue rval)
+ {
+-    nsString mutableCopy(str);
+-    return StringToJsval(cx, mutableCopy, rval);
++    return StringToJsval(cx, true, str, rval);
++}
++
++inline bool
++StringToJsvalNoCache(JSContext* cx, const nsAString& str, JS::MutableHandleValue rval)
++{
++    return StringToJsval(cx, false, str, rval);
+ }
+ 
+ /**
+  * As above, but for mozilla::dom::DOMString.
+  */
+ MOZ_ALWAYS_INLINE
+-bool NonVoidStringToJsval(JSContext* cx, mozilla::dom::DOMString& str,
++bool NonVoidStringToJsval(JSContext* cx, bool useCache,
++                          mozilla::dom::DOMString& str,
+                           JS::MutableHandleValue rval)
+ {
+     if (!str.HasStringBuffer()) {
+         // It's an actual XPCOM string
+-        return NonVoidStringToJsval(cx, str.AsAString(), rval);
++        return NonVoidStringToJsval(cx, useCache, str.AsAString(), rval);
+     }
+ 
+     uint32_t length = str.StringBufferLength();
+     if (length == 0) {
+         rval.set(JS_GetEmptyStringValue(cx));
+         return true;
+     }
+ 
+     nsStringBuffer* buf = str.StringBuffer();
+     bool shared;
+-    if (!XPCStringConvert::StringBufferToJSVal(cx, buf, length, rval,
+-                                               &shared)) {
++    if (!XPCStringConvert::StringBufferToJSVal(cx, useCache, buf, length,
++                                               rval, &shared)) {
+         return false;
+     }
+     if (shared) {
+         // JS now needs to hold a reference to the buffer
+         buf->AddRef();
+     }
+     return true;
+ }
+ 
+ MOZ_ALWAYS_INLINE
+-bool StringToJsval(JSContext* cx, mozilla::dom::DOMString& str,
++bool StringToJsval(JSContext* cx, bool useCache, mozilla::dom::DOMString& str,
+                    JS::MutableHandleValue rval)
+ {
+     if (str.IsNull()) {
+         rval.setNull();
+         return true;
+     }
+-    return NonVoidStringToJsval(cx, str, rval);
++    return NonVoidStringToJsval(cx, useCache, str, rval);
+ }
+ 
+ nsIPrincipal *GetCompartmentPrincipal(JSCompartment *compartment);
+ 
+ bool IsXBLScope(JSCompartment *compartment);
+ 
+ void SetLocationForGlobal(JSObject *global, const nsACString& location);
+ void SetLocationForGlobal(JSObject *global, nsIURI *locationURI);
+
+
+# --- Patch attachment: 905382altalt.patch (id=826838) ---
+diff --git a/js/src/gc/Zone.cpp b/js/src/gc/Zone.cpp
+--- a/js/src/gc/Zone.cpp
++++ b/js/src/gc/Zone.cpp
+@@ -34,16 +34,17 @@ JS::Zone::Zone(JSRuntime *rt)
+     gcTriggerBytes(0),
+     gcHeapGrowthFactor(3.0),
+     isSystem(false),
+     usedByExclusiveThread(false),
+     scheduledForDestruction(false),
+     maybeAlive(true),
+     gcMallocBytes(0),
+     gcGrayRoots(),
++    data(nullptr),
+     types(this)
+ {
+     /* Ensure that there are no vtables to mess us up here. */
+     JS_ASSERT(reinterpret_cast<JS::shadow::Zone *>(this) ==
+               static_cast<JS::shadow::Zone *>(this));
+ 
+     setGCMaxMallocBytes(rt->gcMaxMallocBytes * 0.9);
+ }
+diff --git a/js/src/gc/Zone.h b/js/src/gc/Zone.h
+--- a/js/src/gc/Zone.h
++++ b/js/src/gc/Zone.h
+@@ -247,16 +247,19 @@ struct Zone : public JS::shadow::Zone,
+      * gcMaxMallocBytes down to zero. This counter should be used only when it's
+      * not possible to know the size of a free.
+      */
+     ptrdiff_t                    gcMallocBytes;
+ 
+     /* This compartment's gray roots. */
+     js::Vector<js::GrayRoot, 0, js::SystemAllocPolicy> gcGrayRoots;
+ 
++    /* Per-zone data for use by an embedder. */
++    void *data;
++
+     Zone(JSRuntime *rt);
+     ~Zone();
+     bool init(JSContext *cx);
+ 
+     void findOutgoingEdges(js::gc::ComponentFinder<JS::Zone> &finder);
+ 
+     void discardJitCode(js::FreeOp *fop);
+ 
+diff --git a/js/src/jsapi.cpp b/js/src/jsapi.cpp
+--- a/js/src/jsapi.cpp
++++ b/js/src/jsapi.cpp
+@@ -977,16 +977,28 @@ JS_GetImplementationVersion(void)
+ 
+ JS_PUBLIC_API(void)
+ JS_SetDestroyCompartmentCallback(JSRuntime *rt, JSDestroyCompartmentCallback callback)
+ {
+     rt->destroyCompartmentCallback = callback;
+ }
+ 
+ JS_PUBLIC_API(void)
++JS_SetDestroyZoneCallback(JSRuntime *rt, JSZoneCallback callback)
++{
++    rt->destroyZoneCallback = callback;
++}
++
++JS_PUBLIC_API(void)
++JS_SetSweepZoneCallback(JSRuntime *rt, JSZoneCallback callback)
++{
++    rt->sweepZoneCallback = callback;
++}
++
++JS_PUBLIC_API(void)
+ JS_SetCompartmentNameCallback(JSRuntime *rt, JSCompartmentNameCallback callback)
+ {
+     rt->compartmentNameCallback = callback;
+ }
+ 
+ JS_PUBLIC_API(JSWrapObjectCallback)
+ JS_SetWrapObjectCallbacks(JSRuntime *rt,
+                           JSWrapObjectCallback callback,
+@@ -1056,16 +1068,28 @@ JS_SetCompartmentPrivate(JSCompartment *
+ }
+ 
+ JS_PUBLIC_API(void *)
+ JS_GetCompartmentPrivate(JSCompartment *compartment)
+ {
+     return compartment->data;
+ }
+ 
++JS_PUBLIC_API(void)
++JS_SetZoneUserData(JS::Zone *zone, void *data)
++{
++    zone->data = data;
++}
++
++JS_PUBLIC_API(void *)
++JS_GetZoneUserData(JS::Zone *zone)
++{
++    return zone->data;
++}
++
+ JS_PUBLIC_API(bool)
+ JS_WrapObject(JSContext *cx, MutableHandleObject objp)
+ {
+     AssertHeapIsIdle(cx);
+     CHECK_REQUEST(cx);
+     if (objp)
+         JS::ExposeGCThingToActiveJS(objp, JSTRACE_OBJECT);
+     return cx->compartment()->wrap(cx, objp);
+diff --git a/js/src/jsapi.h b/js/src/jsapi.h
+--- a/js/src/jsapi.h
++++ b/js/src/jsapi.h
+@@ -837,16 +837,19 @@ typedef JSObject *
+  */
+ typedef JSObject *
+ (* JSSameCompartmentWrapObjectCallback)(JSContext *cx, JS::Handle<JSObject*> obj);
+ 
+ typedef void
+ (* JSDestroyCompartmentCallback)(JSFreeOp *fop, JSCompartment *compartment);
+ 
+ typedef void
++(* JSZoneCallback)(JS::Zone *zone);
++
++typedef void
+ (* JSCompartmentNameCallback)(JSRuntime *rt, JSCompartment *compartment,
+                               char *buf, size_t bufsize);
+ 
+ /************************************************************************/
+ 
+ static JS_ALWAYS_INLINE jsval
+ JS_NumberValue(double d)
+ {
+@@ -1663,30 +1666,42 @@ JS_SetJitHardening(JSRuntime *rt, bool e
+ 
+ extern JS_PUBLIC_API(const char *)
+ JS_GetImplementationVersion(void);
+ 
+ extern JS_PUBLIC_API(void)
+ JS_SetDestroyCompartmentCallback(JSRuntime *rt, JSDestroyCompartmentCallback callback);
+ 
+ extern JS_PUBLIC_API(void)
++JS_SetDestroyZoneCallback(JSRuntime *rt, JSZoneCallback callback);
++
++extern JS_PUBLIC_API(void)
++JS_SetSweepZoneCallback(JSRuntime *rt, JSZoneCallback callback);
++
++extern JS_PUBLIC_API(void)
+ JS_SetCompartmentNameCallback(JSRuntime *rt, JSCompartmentNameCallback callback);
+ 
+ extern JS_PUBLIC_API(JSWrapObjectCallback)
+ JS_SetWrapObjectCallbacks(JSRuntime *rt,
+                           JSWrapObjectCallback callback,
+                           JSSameCompartmentWrapObjectCallback sccallback,
+                           JSPreWrapCallback precallback);
+ 
+ extern JS_PUBLIC_API(void)
+ JS_SetCompartmentPrivate(JSCompartment *compartment, void *data);
+ 
+ extern JS_PUBLIC_API(void *)
+ JS_GetCompartmentPrivate(JSCompartment *compartment);
+ 
++extern JS_PUBLIC_API(void)
++JS_SetZoneUserData(JS::Zone *zone, void *data);
++
++extern JS_PUBLIC_API(void *)
++JS_GetZoneUserData(JS::Zone *zone);
++
+ extern JS_PUBLIC_API(bool)
+ JS_WrapObject(JSContext *cx, JS::MutableHandleObject objp);
+ 
+ extern JS_PUBLIC_API(bool)
+ JS_WrapValue(JSContext *cx, JS::MutableHandleValue vp);
+ 
+ extern JS_PUBLIC_API(bool)
+ JS_WrapId(JSContext *cx, jsid *idp);
+@@ -1745,16 +1760,17 @@ class JS_PUBLIC_API(JSAutoCompartment)
+ /* NB: This API is infallible; a nullptr return value does not indicate error. */
+ extern JS_PUBLIC_API(JSCompartment *)
+ JS_EnterCompartment(JSContext *cx, JSObject *target);
+ 
+ extern JS_PUBLIC_API(void)
+ JS_LeaveCompartment(JSContext *cx, JSCompartment *oldCompartment);
+ 
+ typedef void (*JSIterateCompartmentCallback)(JSRuntime *rt, void *data, JSCompartment *compartment);
++typedef void (*JSIterateZoneCallback)(JS::Zone *zone);
+ 
+ /*
+  * This function calls |compartmentCallback| on every compartment.  Beware that
+  * there is no guarantee that the compartment will survive after the callback
+  * returns.
+  */
+ extern JS_PUBLIC_API(void)
+ JS_IterateCompartments(JSRuntime *rt, void *data,
+diff --git a/js/src/jsgc.cpp b/js/src/jsgc.cpp
+--- a/js/src/jsgc.cpp
++++ b/js/src/jsgc.cpp
+@@ -2602,30 +2602,33 @@ SweepCompartments(FreeOp *fop, Zone *zon
+     zone->compartments.resize(write - zone->compartments.begin());
+     JS_ASSERT_IF(keepAtleastOne, !zone->compartments.empty());
+ }
+ 
+ static void
+ SweepZones(FreeOp *fop, bool lastGC)
+ {
+     JSRuntime *rt = fop->runtime();
++    JSZoneCallback callback = rt->destroyZoneCallback;
+ 
+     /* Skip the atomsCompartment zone. */
+     Zone **read = rt->zones.begin() + 1;
+     Zone **end = rt->zones.end();
+     Zone **write = read;
+     JS_ASSERT(rt->zones.length() >= 1);
+     JS_ASSERT(rt->isAtomsZone(rt->zones[0]));
+ 
+     while (read < end) {
+         Zone *zone = *read++;
+ 
+         if (!zone->hold && zone->wasGCStarted()) {
+             if (zone->allocator.arenas.arenaListsAreEmpty() || lastGC) {
+                 zone->allocator.arenas.checkEmptyFreeLists();
++                if (callback)
++                    callback(zone);
+                 SweepCompartments(fop, zone, false, lastGC);
+                 JS_ASSERT(zone->compartments.empty());
+                 fop->delete_(zone);
+                 continue;
+             }
+             SweepCompartments(fop, zone, true, lastGC);
+         }
+         *write++ = zone;
+@@ -3702,16 +3705,19 @@ BeginSweepingZoneGroup(JSRuntime *rt)
+         JS_ASSERT(zone->isGCMarking());
+         zone->setGCState(Zone::Sweep);
+ 
+         /* Purge the ArenaLists before sweeping. */
+         zone->allocator.arenas.purge();
+ 
+         if (rt->isAtomsZone(zone))
+             sweepingAtoms = true;
++
++        if (rt->sweepZoneCallback)
++            rt->sweepZoneCallback(zone);
+     }
+ 
+     ValidateIncrementalMarking(rt);
+ 
+     FreeOp fop(rt, rt->gcSweepOnBackgroundThread);
+ 
+     {
+         gcstats::AutoPhase ap(rt->gcStats, gcstats::PHASE_FINALIZE_START);
+diff --git a/js/src/vm/Runtime.cpp b/js/src/vm/Runtime.cpp
+--- a/js/src/vm/Runtime.cpp
++++ b/js/src/vm/Runtime.cpp
+@@ -141,16 +141,18 @@ JSRuntime::JSRuntime(JSUseHelperThreads 
+     freeLifoAlloc(TEMP_LIFO_ALLOC_PRIMARY_CHUNK_SIZE),
+     execAlloc_(nullptr),
+     bumpAlloc_(nullptr),
+     jitRuntime_(nullptr),
+     selfHostingGlobal_(nullptr),
+     nativeStackBase(0),
+     cxCallback(nullptr),
+     destroyCompartmentCallback(nullptr),
++    destroyZoneCallback(nullptr),
++    sweepZoneCallback(nullptr),
+     compartmentNameCallback(nullptr),
+     activityCallback(nullptr),
+     activityCallbackArg(nullptr),
+ #ifdef JS_THREADSAFE
+     requestDepth(0),
+ # ifdef DEBUG
+     checkRequestDepth(0),
+ # endif
+diff --git a/js/src/vm/Runtime.h b/js/src/vm/Runtime.h
+--- a/js/src/vm/Runtime.h
++++ b/js/src/vm/Runtime.h
+@@ -945,16 +945,22 @@ struct JSRuntime : public JS::shadow::Ru
+ 
+     /* Context create/destroy callback. */
+     JSContextCallback   cxCallback;
+     void               *cxCallbackData;
+ 
+     /* Compartment destroy callback. */
+     JSDestroyCompartmentCallback destroyCompartmentCallback;
+ 
++    /* Zone destroy callback. */
++    JSZoneCallback destroyZoneCallback;
++
++    /* Zone sweep callback. */
++    JSZoneCallback sweepZoneCallback;
++
+     /* Call this to get the name of a compartment. */
+     JSCompartmentNameCallback compartmentNameCallback;
+ 
+     js::ActivityCallback  activityCallback;
+     void                 *activityCallbackArg;
+ 
+ #ifdef JS_THREADSAFE
+     /* The request depth for this thread. */
+diff --git a/js/xpconnect/src/XPCJSRuntime.cpp b/js/xpconnect/src/XPCJSRuntime.cpp
+--- a/js/xpconnect/src/XPCJSRuntime.cpp
++++ b/js/xpconnect/src/XPCJSRuntime.cpp
+@@ -716,18 +716,16 @@ XPCJSRuntime::FinalizeCallback(JSFreeOp 
+             // We add them to the array now and Release the array members
+             // later to avoid the posibility of doing any JS GCThing
+             // allocations during the gc cycle.
+             self->mWrappedJSMap->FindDyingJSObjects(dyingWrappedJSArray);
+ 
+             // Find dying scopes.
+             XPCWrappedNativeScope::StartFinalizationPhaseOfGC(fop, self);
+ 
+-            XPCStringConvert::ClearCache();
+-
+             self->mDoingFinalization = true;
+             break;
+         }
+         case JSFINALIZE_GROUP_END:
+         {
+             MOZ_ASSERT(self->mDoingFinalization, "bad state");
+             self->mDoingFinalization = false;
+ 
+diff --git a/js/xpconnect/src/XPCString.cpp b/js/xpconnect/src/XPCString.cpp
+--- a/js/xpconnect/src/XPCString.cpp
++++ b/js/xpconnect/src/XPCString.cpp
+@@ -19,34 +19,39 @@
+  */
+ 
+ #include "nscore.h"
+ #include "nsString.h"
+ #include "nsStringBuffer.h"
+ #include "jsapi.h"
+ #include "xpcpublic.h"
+ 
+-// One-slot cache, because it turns out it's common for web pages to
+-// get the same string a few times in a row.  We get about a 40% cache
+-// hit rate on this cache last it was measured.  We'd get about 70%
+-// hit rate with a hashtable with removal on finalization, but that
+-// would take a lot more machinery.
+-nsStringBuffer* XPCStringConvert::sCachedBuffer = nullptr;
+-JSString* XPCStringConvert::sCachedString = nullptr;
+ 
+-// Called from GC finalize callback to make sure we don't hand out a pointer to
+-// a JSString that's about to be finalized by incremental sweeping.
+ // static
+ void
+-XPCStringConvert::ClearCache()
++XPCStringConvert::FreeZoneCache(JS::Zone *zone)
+ {
+-    sCachedBuffer = nullptr;
+-    sCachedString = nullptr;
++    // Put the zone user data into an AutoPtr (which will do the cleanup for us),
++    // and null out the user data (which may already be null).
++    nsAutoPtr<ZoneStringCache> cache(static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone)));
++    JS_SetZoneUserData(zone, nullptr);
+ }
+ 
++// static
++void
++XPCStringConvert::ClearZoneCache(JS::Zone *zone)
++{
++    ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone));
++    if (cache) {
++        cache->mBuffer = nullptr;
++        cache->mString = nullptr;
++    }
++}
++
++// static
+ void
+ XPCStringConvert::FinalizeDOMString(const JSStringFinalizer *fin, jschar *chars)
+ {
+     nsStringBuffer* buf = nsStringBuffer::FromData(chars);
+     buf->Release();
+ }
+ 
+ const JSStringFinalizer XPCStringConvert::sDOMStringFinalizer =
+diff --git a/js/xpconnect/src/xpcpublic.h b/js/xpconnect/src/xpcpublic.h
+--- a/js/xpconnect/src/xpcpublic.h
++++ b/js/xpconnect/src/xpcpublic.h
+@@ -131,58 +131,96 @@ xpc_TryUnmarkWrappedGrayObject(nsISuppor
+ extern void
+ xpc_UnmarkSkippableJSHolders();
+ 
+ // No JS can be on the stack when this is called. Probably only useful from
+ // xpcshell.
+ NS_EXPORT_(void)
+ xpc_ActivateDebugMode();
+ 
++// move to GCAPI.h
++namespace JS {
++
++static JS_ALWAYS_INLINE void
++ReadBarrierGCThing(JSRuntime *rt_, void *thing, JSGCTraceKind kind)
++{
++    shadow::Runtime *rt = shadow::Runtime::asShadowRuntime(rt_);
++#ifdef JSGC_GENERATIONAL
++    /*
++     * Any object in the nursery will not be freed during any GC running at that time.
++     */
++    if (js::gc::IsInsideNursery(rt, thing))
++        return;
++#endif
++    MOZ_ASSERT(js::GCThingTraceKind(thing) == kind);
++    if (IsIncrementalBarrierNeededOnGCThing(rt, thing, kind))
++        IncrementalReferenceBarrier(thing, kind);
++}
++
++}; // namespace JS
++
+ // readable string conversions, static methods and members only
+ class XPCStringConvert
+ {
++    // One-slot cache, because it turns out it's common for web pages to
++    // get the same string a few times in a row.  We get about a 40% cache
++    // hit rate on this cache last it was measured.  We'd get about 70%
++    // hit rate with a hashtable with removal on finalization, but that
++    // would take a lot more machinery.
++    struct ZoneStringCache
++    {
++        nsStringBuffer* mBuffer;
++        JSString* mString;
++    };
++
+ public:
+ 
+     // If the string shares the readable's buffer, that buffer will
+     // get assigned to *sharedBuffer.  Otherwise null will be
+     // assigned.
+     static jsval ReadableToJSVal(JSContext *cx, const nsAString &readable,
+                                  nsStringBuffer** sharedBuffer);
+ 
+     // Convert the given stringbuffer/length pair to a jsval
+     static MOZ_ALWAYS_INLINE bool
+     StringBufferToJSVal(JSContext* cx, nsStringBuffer* buf, uint32_t length,
+                         JS::MutableHandleValue rval, bool* sharedBuffer)
+     {
+-        if (buf == sCachedBuffer &&
+-            JS::GetGCThingZone(sCachedString) == js::GetContextZone(cx))
+-        {
+-            rval.set(JS::StringValue(sCachedString));
++        JS::Zone *zone = js::GetContextZone(cx);
++        ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone));
++        if (cache && buf == cache->mBuffer) {
++            MOZ_ASSERT(JS::GetGCThingZone(cache->mString) == zone);
++            JSRuntime *rt = JS::shadow::Zone::asShadowZone(zone)->runtimeFromMainThread();
++            JS::ReadBarrierGCThing(rt, cache->mString, JSTRACE_STRING);
++            rval.setString(cache->mString);
+             *sharedBuffer = false;
+             return true;
+         }
+ 
+         JSString *str = JS_NewExternalString(cx,
+                                              static_cast<jschar*>(buf->Data()),
+                                              length, &sDOMStringFinalizer);
+         if (!str) {
+             return false;
+         }
+         rval.setString(str);
+-        sCachedString = str;
+-        sCachedBuffer = buf;
++        if (!cache) {
++            cache = new ZoneStringCache();
++            JS_SetZoneUserData(zone, cache);
++        }
++        cache->mBuffer = buf;
++        cache->mString = str;
+         *sharedBuffer = true;
+         return true;
+     }
+ 
+-    static void ClearCache();
++    static void FreeZoneCache(JS::Zone *zone);
++    static void ClearZoneCache(JS::Zone *zone);
+ 
+ private:
+-    static nsStringBuffer* sCachedBuffer;
+-    static JSString* sCachedString;
+     static const JSStringFinalizer sDOMStringFinalizer;
+ 
+     static void FinalizeDOMString(const JSStringFinalizer *fin, jschar *chars);
+ 
+     XPCStringConvert();         // not implemented
+ };
+ 
+ namespace xpc {
+diff --git a/xpcom/base/CycleCollectedJSRuntime.cpp b/xpcom/base/CycleCollectedJSRuntime.cpp
+--- a/xpcom/base/CycleCollectedJSRuntime.cpp
++++ b/xpcom/base/CycleCollectedJSRuntime.cpp
+@@ -447,16 +447,18 @@ CycleCollectedJSRuntime::CycleCollectedJ
+   }
+ 
+   if (!JS_AddExtraGCRootsTracer(mJSRuntime, TraceBlackJS, this)) {
+     MOZ_CRASH();
+   }
+   JS_SetGrayGCRootsTracer(mJSRuntime, TraceGrayJS, this);
+   JS_SetGCCallback(mJSRuntime, GCCallback, this);
+   JS_SetContextCallback(mJSRuntime, ContextCallback, this);
++  JS_SetDestroyZoneCallback(mJSRuntime, XPCStringConvert::FreeZoneCache);
++  JS_SetSweepZoneCallback(mJSRuntime, XPCStringConvert::ClearZoneCache);
+ 
+   nsCycleCollector_registerJSRuntime(this);
+ }
+ 
+ void
+ CycleCollectedJSRuntime::DestroyRuntime()
+ {
+   if (!mJSRuntime) {
+
+
+# --- Patch attachment: 905382a.patch (id=827057) ---
+# HG changeset patch
+# User Andrew McCreight <amccreight@mozilla.com>
+# Date 1383606098 28800
+#      Mon Nov 04 15:01:38 2013 -0800
+# Node ID c466a99f503edc578d4c890fdf73fd12447d894e
+# Parent  03877758e93d43473ca663dbf1e20c20d273de33
+Bug 905382, part 1 - Implement a read barrier for GC things. r=jonco
+
+diff --git a/js/public/GCAPI.h b/js/public/GCAPI.h
+--- a/js/public/GCAPI.h
++++ b/js/public/GCAPI.h
+@@ -306,11 +306,36 @@ ExposeValueToActiveJS(const Value &v)
+ }
+ 
+ static JS_ALWAYS_INLINE void
+ ExposeObjectToActiveJS(JSObject *obj)
+ {
+     ExposeGCThingToActiveJS(obj, JSTRACE_OBJECT);
+ }
+ 
++/*
++ * If a GC is currently marking, mark the object black.
++ */
++static JS_ALWAYS_INLINE void
++MarkGCThingAsLive(JSRuntime *rt_, void *thing, JSGCTraceKind kind)
++{
++    shadow::Runtime *rt = shadow::Runtime::asShadowRuntime(rt_);
++#ifdef JSGC_GENERATIONAL
++    /*
++     * Any object in the nursery will not be freed during any GC running at that time.
++     */
++    if (js::gc::IsInsideNursery(rt, thing))
++        return;
++#endif
++    if (IsIncrementalBarrierNeededOnGCThing(rt, thing, kind))
++        IncrementalReferenceBarrier(thing, kind);
++}
++
++static JS_ALWAYS_INLINE void
++MarkStringAsLive(Zone *zone, JSString *string)
++{
++    JSRuntime *rt = JS::shadow::Zone::asShadowZone(zone)->runtimeFromMainThread();
++    MarkGCThingAsLive(rt, string, JSTRACE_STRING);
++}
++
+ } /* namespace JS */
+ 
+ #endif /* js_GCAPI_h */
+
+
+# --- Patch attachment: 905382b.patch (id=827058) ---
+# HG changeset patch
+# User Andrew McCreight <amccreight@mozilla.com>
+# Date 1380237507 25200
+#      Thu Sep 26 16:18:27 2013 -0700
+# Node ID f8deb0c6da43559c368b1433c1d7628943e332de
+# Parent  c466a99f503edc578d4c890fdf73fd12447d894e
+Bug 905382, part 2 - Implement per-zone string conversion cache. r=bz
+
+diff --git a/js/xpconnect/src/XPCJSRuntime.cpp b/js/xpconnect/src/XPCJSRuntime.cpp
+--- a/js/xpconnect/src/XPCJSRuntime.cpp
++++ b/js/xpconnect/src/XPCJSRuntime.cpp
+@@ -716,18 +716,16 @@ XPCJSRuntime::FinalizeCallback(JSFreeOp 
+             // We add them to the array now and Release the array members
+             // later to avoid the posibility of doing any JS GCThing
+             // allocations during the gc cycle.
+             self->mWrappedJSMap->FindDyingJSObjects(dyingWrappedJSArray);
+ 
+             // Find dying scopes.
+             XPCWrappedNativeScope::StartFinalizationPhaseOfGC(fop, self);
+ 
+-            XPCStringConvert::ClearCache();
+-
+             self->mDoingFinalization = true;
+             break;
+         }
+         case JSFINALIZE_GROUP_END:
+         {
+             MOZ_ASSERT(self->mDoingFinalization, "bad state");
+             self->mDoingFinalization = false;
+ 
+diff --git a/js/xpconnect/src/XPCString.cpp b/js/xpconnect/src/XPCString.cpp
+--- a/js/xpconnect/src/XPCString.cpp
++++ b/js/xpconnect/src/XPCString.cpp
+@@ -19,34 +19,39 @@
+  */
+ 
+ #include "nscore.h"
+ #include "nsString.h"
+ #include "nsStringBuffer.h"
+ #include "jsapi.h"
+ #include "xpcpublic.h"
+ 
+-// One-slot cache, because it turns out it's common for web pages to
+-// get the same string a few times in a row.  We get about a 40% cache
+-// hit rate on this cache last it was measured.  We'd get about 70%
+-// hit rate with a hashtable with removal on finalization, but that
+-// would take a lot more machinery.
+-nsStringBuffer* XPCStringConvert::sCachedBuffer = nullptr;
+-JSString* XPCStringConvert::sCachedString = nullptr;
+ 
+-// Called from GC finalize callback to make sure we don't hand out a pointer to
+-// a JSString that's about to be finalized by incremental sweeping.
+ // static
+ void
+-XPCStringConvert::ClearCache()
++XPCStringConvert::FreeZoneCache(JS::Zone *zone)
+ {
+-    sCachedBuffer = nullptr;
+-    sCachedString = nullptr;
++    // Put the zone user data into an AutoPtr (which will do the cleanup for us),
++    // and null out the user data (which may already be null).
++    nsAutoPtr<ZoneStringCache> cache(static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone)));
++    JS_SetZoneUserData(zone, nullptr);
+ }
+ 
++// static
++void
++XPCStringConvert::ClearZoneCache(JS::Zone *zone)
++{
++    ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone));
++    if (cache) {
++        cache->mBuffer = nullptr;
++        cache->mString = nullptr;
++    }
++}
++
++// static
+ void
+ XPCStringConvert::FinalizeDOMString(const JSStringFinalizer *fin, jschar *chars)
+ {
+     nsStringBuffer* buf = nsStringBuffer::FromData(chars);
+     buf->Release();
+ }
+ 
+ const JSStringFinalizer XPCStringConvert::sDOMStringFinalizer =
+diff --git a/js/xpconnect/src/xpcpublic.h b/js/xpconnect/src/xpcpublic.h
+--- a/js/xpconnect/src/xpcpublic.h
++++ b/js/xpconnect/src/xpcpublic.h
+@@ -134,55 +134,71 @@ xpc_UnmarkSkippableJSHolders();
+ // No JS can be on the stack when this is called. Probably only useful from
+ // xpcshell.
+ NS_EXPORT_(void)
+ xpc_ActivateDebugMode();
+ 
+ // readable string conversions, static methods and members only
+ class XPCStringConvert
+ {
++    // One-slot cache, because it turns out it's common for web pages to
++    // get the same string a few times in a row.  We get about a 40% cache
++    // hit rate on this cache last it was measured.  We'd get about 70%
++    // hit rate with a hashtable with removal on finalization, but that
++    // would take a lot more machinery.
++    struct ZoneStringCache
++    {
++        nsStringBuffer* mBuffer;
++        JSString* mString;
++    };
++
+ public:
+ 
+     // If the string shares the readable's buffer, that buffer will
+     // get assigned to *sharedBuffer.  Otherwise null will be
+     // assigned.
+     static jsval ReadableToJSVal(JSContext *cx, const nsAString &readable,
+                                  nsStringBuffer** sharedBuffer);
+ 
+     // Convert the given stringbuffer/length pair to a jsval
+     static MOZ_ALWAYS_INLINE bool
+     StringBufferToJSVal(JSContext* cx, nsStringBuffer* buf, uint32_t length,
+                         JS::MutableHandleValue rval, bool* sharedBuffer)
+     {
+-        if (buf == sCachedBuffer &&
+-            JS::GetGCThingZone(sCachedString) == js::GetContextZone(cx))
+-        {
+-            rval.set(JS::StringValue(sCachedString));
++        JS::Zone *zone = js::GetContextZone(cx);
++        ZoneStringCache *cache = static_cast<ZoneStringCache*>(JS_GetZoneUserData(zone));
++        if (cache && buf == cache->mBuffer) {
++            MOZ_ASSERT(JS::GetGCThingZone(cache->mString) == zone);
++            JS::MarkStringAsLive(zone, cache->mString);
++            rval.setString(cache->mString);
+             *sharedBuffer = false;
+             return true;
+         }
+ 
+         JSString *str = JS_NewExternalString(cx,
+                                              static_cast<jschar*>(buf->Data()),
+                                              length, &sDOMStringFinalizer);
+         if (!str) {
+             return false;
+         }
+         rval.setString(str);
+-        sCachedString = str;
+-        sCachedBuffer = buf;
++        if (!cache) {
++            cache = new ZoneStringCache();
++            JS_SetZoneUserData(zone, cache);
++        }
++        cache->mBuffer = buf;
++        cache->mString = str;
+         *sharedBuffer = true;
+         return true;
+     }
+ 
+-    static void ClearCache();
++    static void FreeZoneCache(JS::Zone *zone);
++    static void ClearZoneCache(JS::Zone *zone);
+ 
+ private:
+-    static nsStringBuffer* sCachedBuffer;
+-    static JSString* sCachedString;
+     static const JSStringFinalizer sDOMStringFinalizer;
+ 
+     static void FinalizeDOMString(const JSStringFinalizer *fin, jschar *chars);
+ 
+     XPCStringConvert();         // not implemented
+ };
+ 
+ namespace xpc {
+diff --git a/xpcom/base/CycleCollectedJSRuntime.cpp b/xpcom/base/CycleCollectedJSRuntime.cpp
+--- a/xpcom/base/CycleCollectedJSRuntime.cpp
++++ b/xpcom/base/CycleCollectedJSRuntime.cpp
+@@ -447,16 +447,18 @@ CycleCollectedJSRuntime::CycleCollectedJ
+   }
+ 
+   if (!JS_AddExtraGCRootsTracer(mJSRuntime, TraceBlackJS, this)) {
+     MOZ_CRASH();
+   }
+   JS_SetGrayGCRootsTracer(mJSRuntime, TraceGrayJS, this);
+   JS_SetGCCallback(mJSRuntime, GCCallback, this);
+   JS_SetContextCallback(mJSRuntime, ContextCallback, this);
++  JS_SetDestroyZoneCallback(mJSRuntime, XPCStringConvert::FreeZoneCache);
++  JS_SetSweepZoneCallback(mJSRuntime, XPCStringConvert::ClearZoneCache);
+ 
+   nsCycleCollector_registerJSRuntime(this);
+ }
+ 
+ void
+ CycleCollectedJSRuntime::DestroyRuntime()
+ {
+   if (!mJSRuntime) {

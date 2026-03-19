@@ -1,0 +1,294 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "kernel/bpf/helpers.c",
+          "changed_lines": [
+            "-\tstruct cgroup *cgrp = task_dfl_cgroup(current);",
+            "+\tstruct cgroup *cgrp;",
+            "+\tu64 cgrp_id;",
+            "-\treturn cgroup_id(cgrp);",
+            "+\trcu_read_lock();",
+            "+\tcgrp = task_dfl_cgroup(current);",
+            "+\tcgrp_id = cgroup_id(cgrp);",
+            "+\trcu_read_unlock();",
+            "+",
+            "+\treturn cgrp_id;",
+            "-\tstruct cgroup *cgrp = task_dfl_cgroup(current);",
+            "+\tstruct cgroup *cgrp;",
+            "+\tu64 cgrp_id;",
+            "+\trcu_read_lock();",
+            "+\tcgrp = task_dfl_cgroup(current);",
+            "-\tif (!ancestor)",
+            "-\t\treturn 0;",
+            "-\treturn cgroup_id(ancestor);",
+            "+\tcgrp_id = ancestor ? cgroup_id(ancestor) : 0;",
+            "+\trcu_read_unlock();",
+            "+",
+            "+\treturn cgrp_id;"
+          ],
+          "hunks": [
+            {
+              "old_start": 353,
+              "new_start": 353
+            },
+            {
+              "old_start": 366,
+              "new_start": 372
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] bpf: Add rcu_read_lock in\n bpf_get_current_[ancestor_]cgroup_id() helpers\n\nCurrently, if bpf_get_current_cgroup_id() or\nbpf_get_current_ancestor_cgroup_id() helper is\ncalled with sleepable programs e.g., sleepable\nfentry/fmod_ret/fexit/lsm programs, a rcu warning\nmay appear. For example, if I added the following\nhack to test_progs/test_lsm sleepable fentry program\ntest_sys_setdomainname:\n\n  --- a/tools/testing/selftests/bpf/progs/lsm.c\n  +++ b/tools/testing/selftests/bpf/progs/lsm.c\n  @@ -168,6 +168,10 @@ int BPF_PROG(test_sys_setdomainname, struct pt_regs *regs)\n          int buf = 0;\n          long ret;\n\n  +       __u64 cg_id = bpf_get_current_cgroup_id();\n  +       if (cg_id == 1000)\n  +               copy_test++;\n  +\n          ret = bpf_copy_from_user(&buf, sizeof(buf), ptr);\n          if (len == -2 && ret == 0 && buf == 1234)\n                  copy_test++;\n\nI will hit the following rcu warning:\n\n  include/linux/cgroup.h:481 suspicious rcu_dereference_check() usage!\n  other info that might help us debug this:\n    rcu_scheduler_active = 2, debug_locks = 1\n    1 lock held by test_progs/260:\n      #0: ffffffffa5173360 (rcu_read_lock_trace){....}-{0:0}, at: __bpf_prog_enter_sleepable+0x0/0xa0\n    stack backtrace:\n    CPU: 1 PID: 260 Comm: test_progs Tainted: G           O      5.14.0-rc2+ #176\n    Hardware name: QEMU Standard PC (i440FX + PIIX, 1996), BIOS rel-1.14.0-0-g155821a1990b-prebuilt.qemu.org 04/01/2014\n    Call Trace:\n      dump_stack_lvl+0x56/0x7b\n      bpf_get_current_cgroup_id+0x9c/0xb1\n      bpf_prog_a29888d1c6706e09_test_sys_setdomainname+0x3e/0x89c\n      bpf_trampoline_6442469132_0+0x2d/0x1000\n      __x64_sys_setdomainname+0x5/0x110\n      do_syscall_64+0x3a/0x80\n      entry_SYSCALL_64_after_hwframe+0x44/0xae\n\nI can get similar warning using bpf_get_current_ancestor_cgroup_id() helper.\nsyzbot reported a similar issue in [1] for syscall program. Helper\nbpf_get_current_cgroup_id() or bpf_get_current_ancestor_cgroup_id()\nhas the following callchai",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=2d3a1e3615c5449a4583010f41a6f824a4ffa03e"
+    },
+    {
+      "files": [
+        {
+          "path": "include/linux/bpf.h",
+          "changed_lines": [
+            "+int bpf_prog_test_run_syscall(struct bpf_prog *prog,",
+            "+\t\t\t      const union bpf_attr *kattr,",
+            "+\t\t\t      union bpf_attr __user *uattr);",
+            "+",
+            "+static inline int bpf_prog_test_run_syscall(struct bpf_prog *prog,",
+            "+\t\t\t\t\t    const union bpf_attr *kattr,",
+            "+\t\t\t\t\t    union bpf_attr __user *uattr)",
+            "+{",
+            "+\treturn -ENOTSUPP;",
+            "+}"
+          ],
+          "hunks": [
+            {
+              "old_start": 1826,
+              "new_start": 1826
+            },
+            {
+              "old_start": 1851,
+              "new_start": 1854
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "include/linux/bpf_types.h",
+          "changed_lines": [
+            "+BPF_PROG_TYPE(BPF_PROG_TYPE_SYSCALL, bpf_syscall,",
+            "+\t      void *, void *)"
+          ],
+          "hunks": [
+            {
+              "old_start": 77,
+              "new_start": 77
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "include/uapi/linux/bpf.h",
+          "changed_lines": [
+            "+\tBPF_PROG_TYPE_SYSCALL, /* a program that can execute syscalls */",
+            "+ *",
+            "+ * long bpf_sys_bpf(u32 cmd, void *attr, u32 attr_size)",
+            "+ * \tDescription",
+            "+ * \t\tExecute bpf syscall with given arguments.",
+            "+ * \tReturn",
+            "+ * \t\tA syscall result.",
+            "+\tFN(sys_bpf),\t\t\t\\"
+          ],
+          "hunks": [
+            {
+              "old_start": 937,
+              "new_start": 937
+            },
+            {
+              "old_start": 4735,
+              "new_start": 4736
+            },
+            {
+              "old_start": 4903,
+              "new_start": 4910
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "kernel/bpf/syscall.c",
+          "changed_lines": [
+            "+\tcase BPF_PROG_TYPE_SYSCALL:",
+            "+",
+            "+static bool syscall_prog_is_valid_access(int off, int size,",
+            "+\t\t\t\t\t enum bpf_access_type type,",
+            "+\t\t\t\t\t const struct bpf_prog *prog,",
+            "+\t\t\t\t\t struct bpf_insn_access_aux *info)",
+            "+{",
+            "+\tif (off < 0 || off >= U16_MAX)",
+            "+\t\treturn false;",
+            "+\tif (off % size != 0)",
+            "+\t\treturn false;",
+            "+\treturn true;",
+            "+}",
+            "+",
+            "+BPF_CALL_3(bpf_sys_bpf, int, cmd, void *, attr, u32, attr_size)",
+            "+{",
+            "+\treturn -EINVAL;",
+            "+}",
+            "+",
+            "+const struct bpf_func_proto bpf_sys_bpf_proto = {",
+            "+\t.func\t\t= bpf_sys_bpf,",
+            "+\t.gpl_only\t= false,",
+            "+\t.ret_type\t= RET_INTEGER,",
+            "+\t.arg1_type\t= ARG_ANYTHING,",
+            "+\t.arg2_type\t= ARG_PTR_TO_MEM,",
+            "+\t.arg3_type\t= ARG_CONST_SIZE,",
+            "+};",
+            "+",
+            "+const struct bpf_func_proto * __weak",
+            "+tracing_prog_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)",
+            "+{",
+            "+\treturn bpf_base_func_proto(func_id);",
+            "+}",
+            "+",
+            "+static const struct bpf_func_proto *",
+            "+syscall_prog_func_proto(enum bpf_func_id func_id, const struct bpf_prog *prog)",
+            "+{",
+            "+\tswitch (func_id) {",
+            "+\tcase BPF_FUNC_sys_bpf:",
+            "+\t\treturn &bpf_sys_bpf_proto;",
+            "+\tdefault:",
+            "+\t\treturn tracing_prog_func_proto(func_id, prog);",
+            "+\t}",
+            "+}",
+            "+",
+            "+const struct bpf_verifier_ops bpf_syscall_verifier_ops = {",
+            "+\t.get_func_proto  = syscall_prog_func_proto,",
+            "+\t.is_valid_access = syscall_prog_is_valid_access,",
+            "+};",
+            "+",
+            "+const struct bpf_prog_ops bpf_syscall_prog_ops = {",
+            "+\t.test_run = bpf_prog_test_run_syscall,",
+            "+};"
+          ],
+          "hunks": [
+            {
+              "old_start": 2014,
+              "new_start": 2014
+            },
+            {
+              "old_start": 4508,
+              "new_start": 4509
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "kernel/bpf/verifier.c",
+          "changed_lines": [
+            "+\tif (prog->type == BPF_PROG_TYPE_SYSCALL) {",
+            "+\t\tif (prog->aux->sleepable)",
+            "+\t\t\t/* attach_btf_id checked to be zero already */",
+            "+\t\t\treturn 0;",
+            "+\t\tverbose(env, \"Syscall programs can only be sleepable\\n\");",
+            "+\t\treturn -EINVAL;",
+            "+\t}",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 13196,
+              "new_start": 13196
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/bpf/test_run.c",
+          "changed_lines": [
+            "+",
+            "+int bpf_prog_test_run_syscall(struct bpf_prog *prog,",
+            "+\t\t\t      const union bpf_attr *kattr,",
+            "+\t\t\t      union bpf_attr __user *uattr)",
+            "+{",
+            "+\tvoid __user *ctx_in = u64_to_user_ptr(kattr->test.ctx_in);",
+            "+\t__u32 ctx_size_in = kattr->test.ctx_size_in;",
+            "+\tvoid *ctx = NULL;",
+            "+\tu32 retval;",
+            "+\tint err = 0;",
+            "+",
+            "+\t/* doesn't support data_in/out, ctx_out, duration, or repeat or flags */",
+            "+\tif (kattr->test.data_in || kattr->test.data_out ||",
+            "+\t    kattr->test.ctx_out || kattr->test.duration ||",
+            "+\t    kattr->test.repeat || kattr->test.flags)",
+            "+\t\treturn -EINVAL;",
+            "+",
+            "+\tif (ctx_size_in < prog->aux->max_ctx_offset ||",
+            "+\t    ctx_size_in > U16_MAX)",
+            "+\t\treturn -EINVAL;",
+            "+",
+            "+\tif (ctx_size_in) {",
+            "+\t\tctx = kzalloc(ctx_size_in, GFP_USER);",
+            "+\t\tif (!ctx)",
+            "+\t\t\treturn -ENOMEM;",
+            "+\t\tif (copy_from_user(ctx, ctx_in, ctx_size_in)) {",
+            "+\t\t\terr = -EFAULT;",
+            "+\t\t\tgoto out;",
+            "+\t\t}",
+            "+\t}",
+            "+\tretval = bpf_prog_run_pin_on_cpu(prog, ctx);",
+            "+",
+            "+\tif (copy_to_user(&uattr->test.retval, &retval, sizeof(u32))) {",
+            "+\t\terr = -EFAULT;",
+            "+\t\tgoto out;",
+            "+\t}",
+            "+\tif (ctx_size_in)",
+            "+\t\tif (copy_to_user(ctx_in, ctx, ctx_size_in))",
+            "+\t\t\terr = -EFAULT;",
+            "+out:",
+            "+\tkfree(ctx);",
+            "+\treturn err;",
+            "+}"
+          ],
+          "hunks": [
+            {
+              "old_start": 918,
+              "new_start": 918
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "tools/include/uapi/linux/bpf.h",
+          "changed_lines": [
+            "+\tBPF_PROG_TYPE_SYSCALL, /* a program that can execute syscalls */",
+            "+ *",
+            "+ * long bpf_sys_bpf(u32 cmd, void *attr, u32 attr_size)",
+            "+ * \tDescription",
+            "+ * \t\tExecute bpf syscall with given arguments.",
+            "+ * \tReturn",
+            "+ * \t\tA syscall result.",
+            "+\tFN(sys_bpf),\t\t\t\\"
+          ],
+          "hunks": [
+            {
+              "old_start": 937,
+              "new_start": 937
+            },
+            {
+              "old_start": 4735,
+              "new_start": 4736
+            },
+            {
+              "old_start": 4903,
+              "new_start": 4910
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] bpf: Introduce bpf_sys_bpf() helper and program type.\n\nAdd placeholders for bpf_sys_bpf() helper and new program type.\nMake sure to check that expected_attach_type is zero for future extensibility.\nAllow tracing helper functions to be used in this program type, since they will\nonly execute from user context via bpf_prog_test_run.\n\nSigned-off-by: Alexei Starovoitov <ast@kernel.org>\nSigned-off-by: Daniel Borkmann <daniel@iogearbox.net>\nAcked-by: John Fastabend <john.fastabend@gmail.com>\nAcked-by: Andrii Nakryiko <andrii@kernel.org>\nLink: https://lore.kernel.org/bpf/20210514003623.28033-2-alexei.starovoitov@gmail.com\n---\n include/linux/bpf.h            | 10 +++++++\n include/linux/bpf_types.h      |  2 ++\n include/uapi/linux/bpf.h       |  8 +++++\n kernel/bpf/syscall.c           | 53 ++++++++++++++++++++++++++++++++++\n kernel/bpf/verifier.c          |  8 +++++\n net/bpf/test_run.c             | 43 +++++++++++++++++++++++++++\n tools/include/uapi/linux/bpf.h |  8 +++++\n 7 files changed, 132 insertions(+)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/commit/?id=79a7f8bdb159d9914b58740f3d31d602a6e4aca8"
+    }
+  ]
+}

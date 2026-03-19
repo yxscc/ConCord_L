@@ -1,0 +1,470 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/b4fee85bcd1199f6c29c268f13489a34aa9c3b2d ---
+
+From b4fee85bcd1199f6c29c268f13489a34aa9c3b2d Mon Sep 17 00:00:00 2001
+From: Jan Kneschke <jan.kneschke@oracle.com>
+Date: Thu, 2 Jul 2020 20:29:48 +0200
+Subject: [PATCH] Bug#31575084 data-race on quarantine_
+
+Problem
+=======
+
+The quarantine thread in the round-robin routing strategy checks
+if a backend is reachable again.
+
+Adding a backend to quarantine and checking if a backend is
+quarantined may happen in different threads and is only partially
+protected by a mutex.
+
+When running routertest_component_logging:
+
+- TSAN reports data-race on 'quarantine_'
+
+Change
+======
+
+- remove quarantine_manager_mutex as it is unused.
+- use quarantine_mutex in all places where quarantine_ is accessed.
+- refactored the quarantined data into its own class
+- added stdx::monitor
+
+RB: 24736
+---
+ .../include/mysql/harness/stdx/monitor.h      | 104 ++++++++++++++++++
+ router/src/harness/tests/CMakeLists.txt       |   1 +
+ router/src/harness/tests/test_stdx_monitor.cc |  87 +++++++++++++++
+ router/src/routing/src/dest_round_robin.cc    |  81 ++++++++------
+ router/src/routing/src/dest_round_robin.h     |  39 ++++---
+ 5 files changed, 263 insertions(+), 49 deletions(-)
+ create mode 100644 router/src/harness/include/mysql/harness/stdx/monitor.h
+ create mode 100644 router/src/harness/tests/test_stdx_monitor.cc
+
+diff --git a/router/src/harness/include/mysql/harness/stdx/monitor.h b/router/src/harness/include/mysql/harness/stdx/monitor.h
+new file mode 100644
+index 000000000000..94a600f3dde2
+--- /dev/null
++++ b/router/src/harness/include/mysql/harness/stdx/monitor.h
+@@ -0,0 +1,104 @@
++/*
++  Copyright (c) 2020, Oracle and/or its affiliates.
++
++  This program is free software; you can redistribute it and/or modify
++  it under the terms of the GNU General Public License, version 2.0,
++  as published by the Free Software Foundation.
++
++  This program is also distributed with certain software (including
++  but not limited to OpenSSL) that is licensed under separate terms,
++  as designated in a particular file or component or in included license
++  documentation.  The authors of MySQL hereby grant you an additional
++  permission to link the program and your derivative works with the
++  separately licensed software that they have included with MySQL.
++
++  This program is distributed in the hope that it will be useful,
++  but WITHOUT ANY WARRANTY; without even the implied warranty of
++  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++  GNU General Public License for more details.
++
++  You should have received a copy of the GNU General Public License
++  along with this program; if not, write to the Free Software
++  Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
++*/
++
++#ifndef MYSQL_HARNESS_STDX_MONITOR_H_INCLUDED
++#define MYSQL_HARNESS_STDX_MONITOR_H_INCLUDED
++
++#include <condition_variable>
++#include <mutex>
++#include <utility>  // move
++
++/**
++ * Monitor pattern.
++ *
++ * implemented based on Herb Sutters example.
++ */
++template <class T>
++class Monitor {
++ public:
++  Monitor(T t) : t_{std::move(t)} {}
++
++  template <class F>
++  auto operator()(F f) const {
++    std::lock_guard<std::mutex> lk{mtx_};
++
++    return f(t_);
++  }
++
++ protected:
++  mutable T t_;
++
++  mutable std::mutex mtx_;
++};
++
++/**
++ * Wrapper to make Base notifyable.
++ *
++ * adds a method 'notify_one()' to the wrapped class.
++ *
++ * used by WaitableMonitor.
++ */
++template <class Base>
++class Notifyable : public Base {
++ public:
++  template <class... Args>
++  Notifyable(std::condition_variable &cv, Args &&... args)
++      : Base{std::forward<Args>(args)...}, cv_{cv} {}
++
++  void notify_one() noexcept { cv_.notify_one(); }
++
++ private:
++  std::condition_variable &cv_;
++};
++
++/**
++ * Monitor can be waited for.
++ *
++ * wraps T by with Notifyable to add '.notify_one' to T.
++ */
++template <class T>
++class WaitableMonitor : public Monitor<Notifyable<T>> {
++ public:
++  WaitableMonitor(T t)
++      : Monitor<Notifyable<T>>{Notifyable<T>{cv_, std::move(t)}} {}
++
++  /**
++   * wait_for time or pred is true.
++   *
++   * @param rel_time time to wait max
++   * @param pred invocable that receives the monitored T
++   */
++  template <class Rep, class Period, class Pred>
++  auto wait_for(const std::chrono::duration<Rep, Period> &rel_time, Pred pred) {
++    std::unique_lock<std::mutex> lk{this->mtx_};
++
++    return cv_.wait_for(lk, rel_time,
++                        [this, pred]() { return pred(this->t_); });
++  }
++
++ private:
++  std::condition_variable cv_;
++};
++
++#endif
+diff --git a/router/src/harness/tests/CMakeLists.txt b/router/src/harness/tests/CMakeLists.txt
+index d69d3fb8aca4..0e2e3a534ca9 100644
+--- a/router/src/harness/tests/CMakeLists.txt
++++ b/router/src/harness/tests/CMakeLists.txt
+@@ -121,6 +121,7 @@ ADD_TEST_FILE(test_net_ts_local.cc
+   )
+ 
+ SET(TESTS
++  test_stdx_monitor.cc
+   test_stdx_io_file_handle.cc
+ )
+ 
+diff --git a/router/src/harness/tests/test_stdx_monitor.cc b/router/src/harness/tests/test_stdx_monitor.cc
+new file mode 100644
+index 000000000000..5c77e2710226
+--- /dev/null
++++ b/router/src/harness/tests/test_stdx_monitor.cc
+@@ -0,0 +1,87 @@
++/*
++  Copyright (c) 2020, Oracle and/or its affiliates.
++
++  This program is free software; you can redistribute it and/or modify
++  it under the terms of the GNU General Public License, version 2.0,
++  as published by the Free Software Foundation.
++
++  This program is also distributed with certain software (including
++  but not limited to OpenSSL) that is licensed under separate terms,
++  as designated in a particular file or component or in included license
++  documentation.  The authors of MySQL hereby grant you an additional
++  permission to link the program and your derivative works with the
++  separately licensed software that they have included with MySQL.
++
++  This program is distributed in the hope that it will be useful,
++  but WITHOUT ANY WARRANTY; without even the implied warranty of
++  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++  GNU General Public License for more details.
++
++  You should have received a copy of the GNU General Public License
++  along with this program; if not, write to the Free Software
++  Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
++*/
++
++#include "mysql/harness/stdx/monitor.h"
++
++#include <thread>
++
++#include <gmock/gmock.h>
++
++using namespace std::chrono_literals;
++
++template <class T>
++class MoveOnly {
++ public:
++  using value_type = T;
++
++  MoveOnly(value_type v) : v_{v} {}
++
++  MoveOnly(const MoveOnly &rhs) = delete;
++  MoveOnly &operator=(const MoveOnly &rhs) = delete;
++
++  MoveOnly(MoveOnly &&rhs) = default;
++  MoveOnly &operator=(MoveOnly &&rhs) = default;
++
++  value_type value() const { return v_; }
++  void value(value_type v) { v_ = v; }
++
++ private:
++  value_type v_;
++};
++
++TEST(Monitor, trivial) {
++  Monitor<int> m{1};
++
++  EXPECT_EQ(1, m([](auto &v) { return v; }));
++}
++
++TEST(Monitor, move_only) {
++  Monitor<MoveOnly<int>> m{1};
++
++  EXPECT_EQ(1, m([](auto &v) { return v.value(); }));
++}
++
++TEST(WaitableMonitor, move_only) {
++  WaitableMonitor<MoveOnly<int>> m{0};
++
++  EXPECT_EQ(0, m([](const auto &v) { return v.value(); }));
++
++  std::thread thr([&m]() {
++    m([](auto &v) {
++      v.value(1);
++      v.notify_one();
++    });
++  });
++
++  m.wait_for(100ms, [](const auto &v) { return v.value() == 1; });
++
++  EXPECT_EQ(1, m([](const auto &v) { return v.value(); }));
++
++  thr.join();
++}
++
++int main(int argc, char *argv[]) {
++  ::testing::InitGoogleTest(&argc, argv);
++  return RUN_ALL_TESTS();
++}
+diff --git a/router/src/routing/src/dest_round_robin.cc b/router/src/routing/src/dest_round_robin.cc
+index b7caac88dca8..f7ae8554393f 100644
+--- a/router/src/routing/src/dest_round_robin.cc
++++ b/router/src/routing/src/dest_round_robin.cc
+@@ -42,11 +42,11 @@ using mysql_harness::TCPAddress;
+ using namespace std::chrono_literals;
+ 
+ // Timeout for trying to connect with quarantined servers
+-static constexpr std::chrono::milliseconds kQuarantinedConnectTimeout(1 * 1000);
++static constexpr auto kQuarantinedConnectTimeout = 1000ms;
+ // How long we pause before checking quarantined servers again (seconds)
+-static const int kQuarantineCleanupInterval = 3;
++static const auto kQuarantineCleanupInterval = 3s;
+ // Make sure Quarantine Manager Thread is run even with nothing in quarantine
+-static const int kTimeoutQuarantineConditional = 2;
++static const auto kTimeoutQuarantineConditional = 2s;
+ 
+ void *DestRoundRobin::run_thread(void *context) {
+   static_cast<DestRoundRobin *>(context)->quarantine_manager_thread();
+@@ -130,7 +130,8 @@ Destinations DestRoundRobin::destinations() {
+ 
+ DestRoundRobin::~DestRoundRobin() {
+   stopper_.set_value();
+-  condvar_quarantine_.notify_one();
++
++  quarantine_([](auto &q) { q.notify_one(); });
+   quarantine_thread_.join();
+ }
+ 
+@@ -140,12 +141,16 @@ void DestRoundRobin::add_to_quarantine(const size_t index) noexcept {
+     log_debug("Impossible server being quarantined (index %zu)", index);
+     return;
+   }
+-  if (!is_quarantined(index)) {
+-    log_debug("Quarantine destination server %s (index %zu)",
+-              destinations_.at(index).str().c_str(), index);
+-    quarantined_.push_back(index);
+-    condvar_quarantine_.notify_one();
+-  }
++
++  quarantine_([this, index](auto &q) {
++    if (!q.has(index)) {
++      log_debug("Quarantine destination server %s (index %zu)",
++                destinations_.at(index).str().c_str(), index);
++
++      q.add(index);
++      q.notify_one();
++    }
++  });
+ }
+ 
+ static stdx::expected<void, std::error_code> tcp_port_alive(
+@@ -208,16 +213,31 @@ static stdx::expected<void, std::error_code> tcp_port_alive(
+   return stdx::make_unexpected(last_ec);
+ }
+ 
++std::vector<size_t> Quarantine::quarantined() const { return quarantined_; }
++
++void Quarantine::add(size_t ndx) { quarantined_.push_back(ndx); }
++
++bool Quarantine::has(size_t ndx) const {
++  const auto it = std::find(quarantined_.begin(), quarantined_.end(), ndx);
++
++  return it != quarantined_.end();
++}
++
++size_t Quarantine::size() const { return quarantined_.size(); }
++
++bool Quarantine::empty() const { return quarantined_.empty(); }
++
++void Quarantine::erase(size_t ndx) {
++  quarantined_.erase(std::remove(quarantined_.begin(), quarantined_.end(), ndx),
++                     quarantined_.end());
++}
++
+ void DestRoundRobin::cleanup_quarantine() noexcept {
+-  mutex_quarantine_.lock();
++  auto cpy_quarantined(
++      quarantine_([](auto const &q) { return q.quarantined(); }));
++
+   // Nothing to do when nothing quarantined
+-  if (quarantined_.empty()) {
+-    mutex_quarantine_.unlock();
+-    return;
+-  }
+-  // We work on a copy; updating the original
+-  auto cpy_quarantined(quarantined_);
+-  mutex_quarantine_.unlock();
++  if (cpy_quarantined.empty()) return;
+ 
+   for (auto const ndx : cpy_quarantined) {
+     if (stopped_.wait_for(0s) == std::future_status::ready) {
+@@ -231,9 +251,7 @@ void DestRoundRobin::cleanup_quarantine() noexcept {
+     if (sock_res) {
+       log_debug("Unquarantine destination server %s (index %zu)",
+                 addr.str().c_str(), ndx);
+-      std::lock_guard<std::mutex> lock(mutex_quarantine_);
+-      quarantined_.erase(
+-          std::remove(quarantined_.begin(), quarantined_.end(), ndx));
++      quarantine_([ndx](auto &q) { q.erase(ndx); });
+     }
+   }
+ }
+@@ -242,28 +260,21 @@ void DestRoundRobin::quarantine_manager_thread() noexcept {
+   mysql_harness::rename_thread(
+       "RtQ:<unknown>");  // TODO change <unknown> to instance name
+ 
+-  std::unique_lock<std::mutex> lock(mutex_quarantine_manager_);
+-  while (stopped_.wait_for(std::chrono::seconds(0)) !=
+-         std::future_status::ready) {
++  while (stopped_.wait_for(0s) != std::future_status::ready) {
+     // wait until something got added to quarantie or shutdown
+-    condvar_quarantine_.wait_for(
+-        lock, std::chrono::seconds(kTimeoutQuarantineConditional), [this] {
+-          return !quarantined_.empty() ||
+-                 (stopped_.wait_for(std::chrono::seconds(0)) ==
+-                  std::future_status::ready);
+-        });
++    quarantine_.wait_for(kTimeoutQuarantineConditional, [this](auto &q) {
++      return !q.empty() || stopped_.wait_for(0s) == std::future_status::ready;
++    });
+ 
+     // if we aren't shutting down, cleanup and wait
+-    if (stopped_.wait_for(std::chrono::seconds(0)) !=
+-        std::future_status::ready) {
++    if (stopped_.wait_for(0s) != std::future_status::ready) {
+       cleanup_quarantine();
+       // Temporize
+-      stopped_.wait_for(std::chrono::seconds(kQuarantineCleanupInterval));
++      stopped_.wait_for(kQuarantineCleanupInterval);
+     }
+   }
+ }
+ 
+ size_t DestRoundRobin::size_quarantine() {
+-  std::lock_guard<std::mutex> lock(mutex_quarantine_);
+-  return quarantined_.size();
++  return quarantine_([](auto &q) { return q.size(); });
+ }
+diff --git a/router/src/routing/src/dest_round_robin.h b/router/src/routing/src/dest_round_robin.h
+index 899f4936970b..03104154d89f 100644
+--- a/router/src/routing/src/dest_round_robin.h
++++ b/router/src/routing/src/dest_round_robin.h
+@@ -26,14 +26,35 @@
+ #define ROUTING_DEST_ROUND_ROBIN_INCLUDED
+ 
+ #include <algorithm>
++#include <condition_variable>
+ #include <future>
++#include <mutex>
+ 
+ #include "destination.h"
++#include "mysql/harness/stdx/monitor.h"
+ #include "mysql_router_thread.h"
+ #include "mysqlrouter/routing.h"
+ 
+ class QuanrantinableDestination;
+ 
++class Quarantine {
++ public:
++  std::vector<size_t> quarantined() const;
++
++  void add(size_t ndx);
++
++  bool has(size_t ndx) const;
++
++  void erase(size_t ndx);
++
++  size_t size() const;
++
++  bool empty() const;
++
++ private:
++  std::vector<size_t> quarantined_;
++};
++
+ class DestRoundRobin : public RouteDestination {
+  public:
+   /** @brief Default constructor
+@@ -82,11 +103,11 @@ class DestRoundRobin : public RouteDestination {
+    * @return True if destination is quarantined
+    */
+   virtual bool is_quarantined(const size_t index) {
+-    return std::find(quarantined_.begin(), quarantined_.end(), index) !=
+-           quarantined_.end();
++    return quarantine_([=](auto &q) { return q.has(index); });
+   }
+ 
+-  /** @brief Adds server to quarantine
++  /**
++   * Adds server to quarantine.
+    *
+    * Adds the given server address to the quarantine list. The index argument
+    * is the index of the server in the destination list.
+@@ -117,17 +138,7 @@ class DestRoundRobin : public RouteDestination {
+    */
+   virtual void cleanup_quarantine() noexcept;
+ 
+-  /** @brief List of destinations which are quarantined */
+-  std::vector<size_t> quarantined_;
+-
+-  /** @brief Conditional variable blocking quarantine manager thread */
+-  std::condition_variable condvar_quarantine_;
+-
+-  /** @brief Mutex for quarantine manager thread */
+-  std::mutex mutex_quarantine_manager_;
+-
+-  /** @brief Mutex for updating quarantine */
+-  std::mutex mutex_quarantine_;
++  WaitableMonitor<Quarantine> quarantine_{Quarantine{}};
+ 
+   /** @brief refresh thread facade */
+   mysql_harness::MySQLRouterThread quarantine_thread_;

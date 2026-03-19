@@ -1,0 +1,825 @@
+# --- Patch attachment: bug-920017.diff (id=809164) ---
+# HG changeset patch
+# Parent 4983e12ad89616831f446362c69c8633703792c0
+# User Paolo Amadini <paolo.mozmail@amadzone.org>
+Bug 920017 - Race condition in BackgroundFileSaver when setTarget is called multiple times in append mode. r=mcmanus
+
+diff --git a/netwerk/base/src/BackgroundFileSaver.cpp b/netwerk/base/src/BackgroundFileSaver.cpp
+--- a/netwerk/base/src/BackgroundFileSaver.cpp
++++ b/netwerk/base/src/BackgroundFileSaver.cpp
+@@ -78,18 +78,20 @@ BackgroundFileSaver::BackgroundFileSaver
+ , mPipeInputStream(nullptr)
+ , mObserver(nullptr)
+ , mLock("BackgroundFileSaver.mLock")
+ , mWorkerThreadAttentionRequested(false)
+ , mFinishRequested(false)
+ , mComplete(false)
+ , mStatus(NS_OK)
+ , mAppend(false)
+-, mAssignedTarget(nullptr)
+-, mAssignedTargetKeepPartial(false)
++, mInitialTarget(nullptr)
++, mInitialTargetKeepPartial(false)
++, mRenamedTarget(nullptr)
++, mRenamedTargetKeepPartial(false)
+ , mAsyncCopyContext(nullptr)
+ , mSha256Enabled(false)
+ , mActualTarget(nullptr)
+ , mActualTargetKeepPartial(false)
+ , mDigestContext(nullptr)
+ {
+ }
+ 
+@@ -177,18 +179,23 @@ BackgroundFileSaver::EnableAppend()
+ 
+ // Called on the control thread.
+ NS_IMETHODIMP
+ BackgroundFileSaver::SetTarget(nsIFile *aTarget, bool aKeepPartial)
+ {
+   NS_ENSURE_ARG(aTarget);
+   {
+     MutexAutoLock lock(mLock);
+-    aTarget->Clone(getter_AddRefs(mAssignedTarget));
+-    mAssignedTargetKeepPartial = aKeepPartial;
++    if (!mInitialTarget) {
++      aTarget->Clone(getter_AddRefs(mInitialTarget));
++      mInitialTargetKeepPartial = aKeepPartial;
++    } else {
++      aTarget->Clone(getter_AddRefs(mRenamedTarget));
++      mRenamedTargetKeepPartial = aKeepPartial;
++    }
+   }
+ 
+   // After the worker thread wakes up because attention is requested, it will
+   // rename or create the target file as requested, and start copying data.
+   return GetWorkerThreadAttention(true);
+ }
+ 
+ // Called on the control thread.
+@@ -369,87 +376,100 @@ BackgroundFileSaver::ProcessStateChange(
+   nsresult rv;
+ 
+   // We might have been notified because the operation is complete, verify.
+   if (CheckCompletion()) {
+     return NS_OK;
+   }
+ 
+   // Get a copy of the current shared state for the worker thread.
+-  nsCOMPtr<nsIFile> target;
+-  bool targetKeepPartial;
+-  bool sha256Enabled = false;
+-  bool append = false;
++  nsCOMPtr<nsIFile> initialTarget;
++  bool initialTargetKeepPartial;
++  nsCOMPtr<nsIFile> renamedTarget;
++  bool renamedTargetKeepPartial;
++  bool sha256Enabled;
++  bool append;
+   {
+     MutexAutoLock lock(mLock);
+ 
+-    target = mAssignedTarget;
+-    targetKeepPartial = mAssignedTargetKeepPartial;
++    initialTarget = mInitialTarget;
++    initialTargetKeepPartial = mInitialTargetKeepPartial;
++    renamedTarget = mRenamedTarget;
++    renamedTargetKeepPartial = mRenamedTargetKeepPartial;
+     sha256Enabled = mSha256Enabled;
+     append = mAppend;
+ 
+     // From now on, another attention event needs to be posted if state changes.
+     mWorkerThreadAttentionRequested = false;
+   }
+ 
+-  // The target can only be null if it has never been assigned.  In this case,
+-  // there is nothing to do since we never created any output file.
+-  if (!target) {
++  // The initial target can only be null if it has never been assigned.  In this
++  // case, there is nothing to do since we never created any output file.
++  if (!initialTarget) {
+     return NS_OK;
+   }
+ 
++  // Determine if we are processing the attention request for the first time.
+   bool isContinuation = !!mActualTarget;
+-
+-  // We will append to the initial target file only if it was requested by the
+-  // caller, but we'll always append on subsequent accesses to the target file.
+-  int32_t creationIoFlags;
+-  if (isContinuation) {
+-    creationIoFlags = PR_APPEND;
+-  } else {
+-    creationIoFlags = (append ? PR_APPEND : PR_TRUNCATE) | PR_CREATE_FILE;
++  if (!isContinuation) {
++    // Assign the target file for the first time.
++    mActualTarget = initialTarget;
++    mActualTargetKeepPartial = initialTargetKeepPartial;
+   }
+ 
+   // Verify whether we have actually been instructed to use a different file.
++  // This may happen the first time this function is executed, if SetTarget was
++  // called two times before the worker thread processed the attention request.
+   bool equalToCurrent = false;
+-  if (isContinuation) {
+-    rv = mActualTarget->Equals(target, &equalToCurrent);
++  if (renamedTarget) {
++    rv = mActualTarget->Equals(renamedTarget, &equalToCurrent);
+     NS_ENSURE_SUCCESS(rv, rv);
+     if (!equalToCurrent)
+     {
+-      // We are moving the previous target file to a different location.
+-      nsCOMPtr<nsIFile> targetParentDir;
+-      rv = target->GetParent(getter_AddRefs(targetParentDir));
+-      NS_ENSURE_SUCCESS(rv, rv);
++      // If we were asked to rename the file but the initial file did not exist,
++      // we simply create the file in the renamed location.  We avoid this check
++      // if we have already started writing the output file ourselves.
++      bool exists = true;
++      if (!isContinuation) {
++        rv = mActualTarget->Exists(&exists);
++        NS_ENSURE_SUCCESS(rv, rv);
++      }
++      if (exists) {
++        // We are moving the previous target file to a different location.
++        nsCOMPtr<nsIFile> renamedTargetParentDir;
++        rv = renamedTarget->GetParent(getter_AddRefs(renamedTargetParentDir));
++        NS_ENSURE_SUCCESS(rv, rv);
+ 
+-      nsAutoString targetName;
+-      rv = target->GetLeafName(targetName);
+-      NS_ENSURE_SUCCESS(rv, rv);
++        nsAutoString renamedTargetName;
++        rv = renamedTarget->GetLeafName(renamedTargetName);
++        NS_ENSURE_SUCCESS(rv, rv);
+ 
+-      // We must delete any existing target file before moving the current one.
+-      bool exists = false;
+-      rv = target->Exists(&exists);
+-      NS_ENSURE_SUCCESS(rv, rv);
+-      if (exists) {
+-        rv = target->Remove(false);
++        // We must delete any existing target file before moving the current
++        // one.
++        rv = renamedTarget->Exists(&exists);
++        NS_ENSURE_SUCCESS(rv, rv);
++        if (exists) {
++          rv = renamedTarget->Remove(false);
++          NS_ENSURE_SUCCESS(rv, rv);
++        }
++
++        // Move the file.  If this fails, we still reference the original file
++        // in mActualTarget, so that it is deleted if requested.  If this
++        // succeeds, the nsIFile instance referenced by mActualTarget mutates
++        // and starts pointing to the new file, but we'll discard the reference.
++        rv = mActualTarget->MoveTo(renamedTargetParentDir, renamedTargetName);
+         NS_ENSURE_SUCCESS(rv, rv);
+       }
+ 
+-      // Move the file.  If this fails, we still reference the original file
+-      // in mActualTarget, so that it is deleted if requested.  If this
+-      // succeeds, the nsIFile instance referenced by mActualTarget mutates and
+-      // starts pointing to the new file, but we'll discard the reference.
+-      rv = mActualTarget->MoveTo(targetParentDir, targetName);
+-      NS_ENSURE_SUCCESS(rv, rv);
++      // Now we can update the actual target file name.
++      mActualTarget = renamedTarget;
++      mActualTargetKeepPartial = renamedTargetKeepPartial;
+     }
+   }
+ 
+-  // Now we can update the actual target file name.
+-  mActualTarget = target;
+-  mActualTargetKeepPartial = targetKeepPartial;
+-
+   // Notify if the target file name actually changed.
+   if (!equalToCurrent) {
+     // We must clone the nsIFile instance because mActualTarget is not
+     // immutable, it may change if the target is renamed later.
+     nsCOMPtr<nsIFile> actualTargetToNotify;
+     rv = mActualTarget->Clone(getter_AddRefs(actualTargetToNotify));
+     NS_ENSURE_SUCCESS(rv, rv);
+ 
+@@ -524,16 +544,25 @@ BackgroundFileSaver::ProcessStateChange(
+         NS_ENSURE_SUCCESS(rv, rv);
+       }
+ 
+       rv = inputStream->Close();
+       NS_ENSURE_SUCCESS(rv, rv);
+     }
+   }
+ 
++  // We will append to the initial target file only if it was requested by the
++  // caller, but we'll always append on subsequent accesses to the target file.
++  int32_t creationIoFlags;
++  if (isContinuation) {
++    creationIoFlags = PR_APPEND;
++  } else {
++    creationIoFlags = (append ? PR_APPEND : PR_TRUNCATE) | PR_CREATE_FILE;
++  }
++
+   // Create the target file, or append to it if we already started writing it.
+   nsCOMPtr<nsIOutputStream> outputStream;
+   rv = NS_NewLocalFileOutputStream(getter_AddRefs(outputStream),
+                                    mActualTarget,
+                                    PR_WRONLY | creationIoFlags, 0600);
+   NS_ENSURE_SUCCESS(rv, rv);
+ 
+   outputStream = NS_BufferOutputStream(outputStream, BUFFERED_IO_SIZE);
+@@ -600,17 +629,17 @@ BackgroundFileSaver::CheckCompletion()
+ 
+     // If an error occurred, we don't need to do the checks in this code block,
+     // and the operation can be completed immediately with a failure code.
+     if (NS_SUCCEEDED(mStatus)) {
+       failed = false;
+ 
+       // On success, if there is a pending rename operation, we must process it
+       // before finishing.  Otherwise, we can finish now if requested.
+-      if ((mAssignedTarget && mAssignedTarget != mActualTarget) ||
++      if ((mRenamedTarget && mRenamedTarget != mActualTarget) ||
+           !mFinishRequested) {
+         return false;
+       }
+ 
+       // If completion was requested, but we still have data to write to the
+       // output file, allow the copy operation to resume.  The Available getter
+       // may return an error if one of the pipe's streams has been already closed.
+       uint64_t available;
+diff --git a/netwerk/base/src/BackgroundFileSaver.h b/netwerk/base/src/BackgroundFileSaver.h
+--- a/netwerk/base/src/BackgroundFileSaver.h
++++ b/netwerk/base/src/BackgroundFileSaver.h
+@@ -156,27 +156,47 @@ private:
+ 
+   /**
+    * True if we should append data to the initial target file, instead of
+    * overwriting it.
+    */
+   bool mAppend;
+ 
+   /**
+-   * Set by the control thread to the target file name that will be used by the
+-   * worker thread, as soon as it is possible to update mActualTarget and open
+-   * the file.  This is null if no target was ever assigned to this object.
++   * This is set by the first SetTarget call on the control thread, and contains
++   * the target file name that will be used by the worker thread, as soon as it
++   * is possible to update mActualTarget and open the file.  This is null if no
++   * target was ever assigned to this object.
+    */
+-  nsCOMPtr<nsIFile> mAssignedTarget;
++  nsCOMPtr<nsIFile> mInitialTarget;
+ 
+   /**
+-   * Indicates whether mAssignedTarget should be kept as partially completed,
++   * This is set by the first SetTarget call on the control thread, and
++   * indicates whether mInitialTarget should be kept as partially completed,
+    * rather than deleted, if the operation fails or is canceled.
+    */
+-  bool mAssignedTargetKeepPartial;
++  bool mInitialTargetKeepPartial;
++
++  /**
++   * This is set by subsequent SetTarget calls on the control thread, and
++   * contains the new target file name to which the worker thread will move the
++   * target file, as soon as it can be done.  This is null if SetTarget was
++   * called only once, or no target was ever assigned to this object.
++   *
++   * The target file can be renamed multiple times, though only the most recent
++   * rename is guaranteed to be processed by the worker thread.
++   */
++  nsCOMPtr<nsIFile> mRenamedTarget;
++
++  /**
++   * This is set by subsequent SetTarget calls on the control thread, and
++   * indicates whether mRenamedTarget should be kept as partially completed,
++   * rather than deleted, if the operation fails or is canceled.
++   */
++  bool mRenamedTargetKeepPartial;
+ 
+   /**
+    * While NS_AsyncCopy is in progress, allows canceling it.  Null otherwise.
+    * This is read by both threads but only written by the worker thread.
+    */
+   nsCOMPtr<nsISupports> mAsyncCopyContext;
+ 
+   /**
+diff --git a/netwerk/test/unit/test_backgroundfilesaver.js b/netwerk/test/unit/test_backgroundfilesaver.js
+--- a/netwerk/test/unit/test_backgroundfilesaver.js
++++ b/netwerk/test/unit/test_backgroundfilesaver.js
+@@ -424,16 +424,39 @@ add_task(function test_setTarget_after_c
+     do_check_eq(EXPECTED_HASHES[TEST_DATA_SHORT.length],
+                 toHex(saver.sha256Hash));
+   }
+ 
+   // Clean up.
+   destFile.remove(false);
+ });
+ 
++add_task(function test_setTarget_fast()
++{
++  // This test checks a fast rename of the target file.
++  let destFile1 = getTempFile(TEST_FILE_NAME_1);
++  let destFile2 = getTempFile(TEST_FILE_NAME_2);
++  let saver = new BackgroundFileSaverOutputStream();
++  let completionPromise = promiseSaverComplete(saver);
++
++  // Set the initial name after the stream is closed, then rename immediately.
++  yield promiseCopyToSaver(TEST_DATA_SHORT, saver, true);
++  saver.setTarget(destFile1, false);
++  saver.setTarget(destFile2, false);
++
++  // Wait for all the operations to complete.
++  saver.finish(Cr.NS_OK);
++  yield completionPromise;
++
++  // Verify results and clean up.
++  do_check_false(destFile1.exists());
++  yield promiseVerifyContents(destFile2, TEST_DATA_SHORT);
++  destFile2.remove(false);
++});
++
+ add_task(function test_setTarget_multiple()
+ {
+   // This test checks multiple renames of the target file.
+   let destFile = getTempFile(TEST_FILE_NAME_1);
+   let saver = new BackgroundFileSaverOutputStream();
+   let completionPromise = promiseSaverComplete(saver);
+ 
+   // Rename both before and after the stream is closed.
+@@ -477,16 +500,53 @@ add_task(function test_enableAppend()
+                                    : TEST_DATA_LONG + TEST_DATA_LONG);
+     yield promiseVerifyContents(destFile, expectedContents);
+   }
+ 
+   // Clean up.
+   destFile.remove(false);
+ });
+ 
++add_task(function test_enableAppend_setTarget_fast()
++{
++  // This test checks a fast rename of the target file in append mode.
++  let destFile1 = getTempFile(TEST_FILE_NAME_1);
++  let destFile2 = getTempFile(TEST_FILE_NAME_2);
++
++  // Test the case where the file does not already exists first, then the case
++  // where the file already exists.
++  for (let i = 0; i < 2; i++) {
++    let saver = new BackgroundFileSaverOutputStream();
++    saver.enableAppend();
++    let completionPromise = promiseSaverComplete(saver);
++
++    yield promiseCopyToSaver(TEST_DATA_SHORT, saver, true);
++
++    // The first time, we start appending to the first file and rename to the
++    // second file.  The second time, we start appending to the second file,
++    // that was created the first time, and rename back to the first file.
++    let firstFile = (i == 0) ? destFile1 : destFile2;
++    let secondFile = (i == 0) ? destFile2 : destFile1;
++    saver.setTarget(firstFile, false);
++    saver.setTarget(secondFile, false);
++
++    saver.finish(Cr.NS_OK);
++    yield completionPromise;
++
++    // Verify results.
++    do_check_false(firstFile.exists());
++    let expectedContents = (i == 0 ? TEST_DATA_SHORT
++                                   : TEST_DATA_SHORT + TEST_DATA_SHORT);
++    yield promiseVerifyContents(secondFile, expectedContents);
++  }
++
++  // Clean up.
++  destFile1.remove(false);
++});
++
+ add_task(function test_enableAppend_hash()
+ {
+   // This test checks append mode, also verifying that the computed hash
+   // includes the contents of the existing data.
+   let destFile = getTempFile(TEST_FILE_NAME_1);
+ 
+   // Test the case where the file does not already exists first, then the case
+   // where the file already exists.
+
+
+# --- Patch attachment: bug-920017.diff (id=809752) ---
+# HG changeset patch
+# Parent 4983e12ad89616831f446362c69c8633703792c0
+# User Paolo Amadini <paolo.mozmail@amadzone.org>
+Bug 920017 - Race condition in BackgroundFileSaver when setTarget is called multiple times in append mode. r=mcmanus
+
+diff --git a/netwerk/base/src/BackgroundFileSaver.cpp b/netwerk/base/src/BackgroundFileSaver.cpp
+--- a/netwerk/base/src/BackgroundFileSaver.cpp
++++ b/netwerk/base/src/BackgroundFileSaver.cpp
+@@ -78,18 +78,20 @@ BackgroundFileSaver::BackgroundFileSaver
+ , mPipeInputStream(nullptr)
+ , mObserver(nullptr)
+ , mLock("BackgroundFileSaver.mLock")
+ , mWorkerThreadAttentionRequested(false)
+ , mFinishRequested(false)
+ , mComplete(false)
+ , mStatus(NS_OK)
+ , mAppend(false)
+-, mAssignedTarget(nullptr)
+-, mAssignedTargetKeepPartial(false)
++, mInitialTarget(nullptr)
++, mInitialTargetKeepPartial(false)
++, mRenamedTarget(nullptr)
++, mRenamedTargetKeepPartial(false)
+ , mAsyncCopyContext(nullptr)
+ , mSha256Enabled(false)
+ , mActualTarget(nullptr)
+ , mActualTargetKeepPartial(false)
+ , mDigestContext(nullptr)
+ {
+ }
+ 
+@@ -177,18 +179,23 @@ BackgroundFileSaver::EnableAppend()
+ 
+ // Called on the control thread.
+ NS_IMETHODIMP
+ BackgroundFileSaver::SetTarget(nsIFile *aTarget, bool aKeepPartial)
+ {
+   NS_ENSURE_ARG(aTarget);
+   {
+     MutexAutoLock lock(mLock);
+-    aTarget->Clone(getter_AddRefs(mAssignedTarget));
+-    mAssignedTargetKeepPartial = aKeepPartial;
++    if (!mInitialTarget) {
++      aTarget->Clone(getter_AddRefs(mInitialTarget));
++      mInitialTargetKeepPartial = aKeepPartial;
++    } else {
++      aTarget->Clone(getter_AddRefs(mRenamedTarget));
++      mRenamedTargetKeepPartial = aKeepPartial;
++    }
+   }
+ 
+   // After the worker thread wakes up because attention is requested, it will
+   // rename or create the target file as requested, and start copying data.
+   return GetWorkerThreadAttention(true);
+ }
+ 
+ // Called on the control thread.
+@@ -369,87 +376,100 @@ BackgroundFileSaver::ProcessStateChange(
+   nsresult rv;
+ 
+   // We might have been notified because the operation is complete, verify.
+   if (CheckCompletion()) {
+     return NS_OK;
+   }
+ 
+   // Get a copy of the current shared state for the worker thread.
+-  nsCOMPtr<nsIFile> target;
+-  bool targetKeepPartial;
+-  bool sha256Enabled = false;
+-  bool append = false;
++  nsCOMPtr<nsIFile> initialTarget;
++  bool initialTargetKeepPartial;
++  nsCOMPtr<nsIFile> renamedTarget;
++  bool renamedTargetKeepPartial;
++  bool sha256Enabled;
++  bool append;
+   {
+     MutexAutoLock lock(mLock);
+ 
+-    target = mAssignedTarget;
+-    targetKeepPartial = mAssignedTargetKeepPartial;
++    initialTarget = mInitialTarget;
++    initialTargetKeepPartial = mInitialTargetKeepPartial;
++    renamedTarget = mRenamedTarget;
++    renamedTargetKeepPartial = mRenamedTargetKeepPartial;
+     sha256Enabled = mSha256Enabled;
+     append = mAppend;
+ 
+     // From now on, another attention event needs to be posted if state changes.
+     mWorkerThreadAttentionRequested = false;
+   }
+ 
+-  // The target can only be null if it has never been assigned.  In this case,
+-  // there is nothing to do since we never created any output file.
+-  if (!target) {
++  // The initial target can only be null if it has never been assigned.  In this
++  // case, there is nothing to do since we never created any output file.
++  if (!initialTarget) {
+     return NS_OK;
+   }
+ 
++  // Determine if we are processing the attention request for the first time.
+   bool isContinuation = !!mActualTarget;
+-
+-  // We will append to the initial target file only if it was requested by the
+-  // caller, but we'll always append on subsequent accesses to the target file.
+-  int32_t creationIoFlags;
+-  if (isContinuation) {
+-    creationIoFlags = PR_APPEND;
+-  } else {
+-    creationIoFlags = (append ? PR_APPEND : PR_TRUNCATE) | PR_CREATE_FILE;
++  if (!isContinuation) {
++    // Assign the target file for the first time.
++    mActualTarget = initialTarget;
++    mActualTargetKeepPartial = initialTargetKeepPartial;
+   }
+ 
+   // Verify whether we have actually been instructed to use a different file.
++  // This may happen the first time this function is executed, if SetTarget was
++  // called two times before the worker thread processed the attention request.
+   bool equalToCurrent = false;
+-  if (isContinuation) {
+-    rv = mActualTarget->Equals(target, &equalToCurrent);
++  if (renamedTarget) {
++    rv = mActualTarget->Equals(renamedTarget, &equalToCurrent);
+     NS_ENSURE_SUCCESS(rv, rv);
+     if (!equalToCurrent)
+     {
+-      // We are moving the previous target file to a different location.
+-      nsCOMPtr<nsIFile> targetParentDir;
+-      rv = target->GetParent(getter_AddRefs(targetParentDir));
+-      NS_ENSURE_SUCCESS(rv, rv);
++      // If we were asked to rename the file but the initial file did not exist,
++      // we simply create the file in the renamed location.  We avoid this check
++      // if we have already started writing the output file ourselves.
++      bool exists = true;
++      if (!isContinuation) {
++        rv = mActualTarget->Exists(&exists);
++        NS_ENSURE_SUCCESS(rv, rv);
++      }
++      if (exists) {
++        // We are moving the previous target file to a different location.
++        nsCOMPtr<nsIFile> renamedTargetParentDir;
++        rv = renamedTarget->GetParent(getter_AddRefs(renamedTargetParentDir));
++        NS_ENSURE_SUCCESS(rv, rv);
+ 
+-      nsAutoString targetName;
+-      rv = target->GetLeafName(targetName);
+-      NS_ENSURE_SUCCESS(rv, rv);
++        nsAutoString renamedTargetName;
++        rv = renamedTarget->GetLeafName(renamedTargetName);
++        NS_ENSURE_SUCCESS(rv, rv);
+ 
+-      // We must delete any existing target file before moving the current one.
+-      bool exists = false;
+-      rv = target->Exists(&exists);
+-      NS_ENSURE_SUCCESS(rv, rv);
+-      if (exists) {
+-        rv = target->Remove(false);
++        // We must delete any existing target file before moving the current
++        // one.
++        rv = renamedTarget->Exists(&exists);
++        NS_ENSURE_SUCCESS(rv, rv);
++        if (exists) {
++          rv = renamedTarget->Remove(false);
++          NS_ENSURE_SUCCESS(rv, rv);
++        }
++
++        // Move the file.  If this fails, we still reference the original file
++        // in mActualTarget, so that it is deleted if requested.  If this
++        // succeeds, the nsIFile instance referenced by mActualTarget mutates
++        // and starts pointing to the new file, but we'll discard the reference.
++        rv = mActualTarget->MoveTo(renamedTargetParentDir, renamedTargetName);
+         NS_ENSURE_SUCCESS(rv, rv);
+       }
+ 
+-      // Move the file.  If this fails, we still reference the original file
+-      // in mActualTarget, so that it is deleted if requested.  If this
+-      // succeeds, the nsIFile instance referenced by mActualTarget mutates and
+-      // starts pointing to the new file, but we'll discard the reference.
+-      rv = mActualTarget->MoveTo(targetParentDir, targetName);
+-      NS_ENSURE_SUCCESS(rv, rv);
++      // Now we can update the actual target file name.
++      mActualTarget = renamedTarget;
++      mActualTargetKeepPartial = renamedTargetKeepPartial;
+     }
+   }
+ 
+-  // Now we can update the actual target file name.
+-  mActualTarget = target;
+-  mActualTargetKeepPartial = targetKeepPartial;
+-
+   // Notify if the target file name actually changed.
+   if (!equalToCurrent) {
+     // We must clone the nsIFile instance because mActualTarget is not
+     // immutable, it may change if the target is renamed later.
+     nsCOMPtr<nsIFile> actualTargetToNotify;
+     rv = mActualTarget->Clone(getter_AddRefs(actualTargetToNotify));
+     NS_ENSURE_SUCCESS(rv, rv);
+ 
+@@ -524,16 +544,25 @@ BackgroundFileSaver::ProcessStateChange(
+         NS_ENSURE_SUCCESS(rv, rv);
+       }
+ 
+       rv = inputStream->Close();
+       NS_ENSURE_SUCCESS(rv, rv);
+     }
+   }
+ 
++  // We will append to the initial target file only if it was requested by the
++  // caller, but we'll always append on subsequent accesses to the target file.
++  int32_t creationIoFlags;
++  if (isContinuation) {
++    creationIoFlags = PR_APPEND;
++  } else {
++    creationIoFlags = (append ? PR_APPEND : PR_TRUNCATE) | PR_CREATE_FILE;
++  }
++
+   // Create the target file, or append to it if we already started writing it.
+   nsCOMPtr<nsIOutputStream> outputStream;
+   rv = NS_NewLocalFileOutputStream(getter_AddRefs(outputStream),
+                                    mActualTarget,
+                                    PR_WRONLY | creationIoFlags, 0600);
+   NS_ENSURE_SUCCESS(rv, rv);
+ 
+   outputStream = NS_BufferOutputStream(outputStream, BUFFERED_IO_SIZE);
+@@ -598,26 +627,34 @@ BackgroundFileSaver::CheckCompletion()
+       return true;
+     }
+ 
+     // If an error occurred, we don't need to do the checks in this code block,
+     // and the operation can be completed immediately with a failure code.
+     if (NS_SUCCEEDED(mStatus)) {
+       failed = false;
+ 
+-      // On success, if there is a pending rename operation, we must process it
+-      // before finishing.  Otherwise, we can finish now if requested.
+-      if ((mAssignedTarget && mAssignedTarget != mActualTarget) ||
+-          !mFinishRequested) {
++      // We did not incur in an error, so we must determine if we can stop now.
++      // If the Finish method has not been called, we can just continue now.
++      if (!mFinishRequested) {
+         return false;
+       }
+ 
+-      // If completion was requested, but we still have data to write to the
+-      // output file, allow the copy operation to resume.  The Available getter
+-      // may return an error if one of the pipe's streams has been already closed.
++      // We can only stop when all the operations requested by the control
++      // thread have been processed.  First, we check whether we have processed
++      // the first SetTarget call, if any.  Then, we check whether we have
++      // processed any rename requested by subsequent SetTarget calls.
++      if ((mInitialTarget && !mActualTarget) ||
++          (mRenamedTarget && mRenamedTarget != mActualTarget)) {
++        return false;
++      }
++
++      // If we still have data to write to the output file, allow the copy
++      // operation to resume.  The Available getter may return an error if one
++      // of the pipe's streams has been already closed.
+       uint64_t available;
+       rv = mPipeInputStream->Available(&available);
+       if (NS_SUCCEEDED(rv) && available != 0) {
+         return false;
+       }
+     }
+ 
+     mComplete = true;
+diff --git a/netwerk/base/src/BackgroundFileSaver.h b/netwerk/base/src/BackgroundFileSaver.h
+--- a/netwerk/base/src/BackgroundFileSaver.h
++++ b/netwerk/base/src/BackgroundFileSaver.h
+@@ -156,27 +156,47 @@ private:
+ 
+   /**
+    * True if we should append data to the initial target file, instead of
+    * overwriting it.
+    */
+   bool mAppend;
+ 
+   /**
+-   * Set by the control thread to the target file name that will be used by the
+-   * worker thread, as soon as it is possible to update mActualTarget and open
+-   * the file.  This is null if no target was ever assigned to this object.
++   * This is set by the first SetTarget call on the control thread, and contains
++   * the target file name that will be used by the worker thread, as soon as it
++   * is possible to update mActualTarget and open the file.  This is null if no
++   * target was ever assigned to this object.
+    */
+-  nsCOMPtr<nsIFile> mAssignedTarget;
++  nsCOMPtr<nsIFile> mInitialTarget;
+ 
+   /**
+-   * Indicates whether mAssignedTarget should be kept as partially completed,
++   * This is set by the first SetTarget call on the control thread, and
++   * indicates whether mInitialTarget should be kept as partially completed,
+    * rather than deleted, if the operation fails or is canceled.
+    */
+-  bool mAssignedTargetKeepPartial;
++  bool mInitialTargetKeepPartial;
++
++  /**
++   * This is set by subsequent SetTarget calls on the control thread, and
++   * contains the new target file name to which the worker thread will move the
++   * target file, as soon as it can be done.  This is null if SetTarget was
++   * called only once, or no target was ever assigned to this object.
++   *
++   * The target file can be renamed multiple times, though only the most recent
++   * rename is guaranteed to be processed by the worker thread.
++   */
++  nsCOMPtr<nsIFile> mRenamedTarget;
++
++  /**
++   * This is set by subsequent SetTarget calls on the control thread, and
++   * indicates whether mRenamedTarget should be kept as partially completed,
++   * rather than deleted, if the operation fails or is canceled.
++   */
++  bool mRenamedTargetKeepPartial;
+ 
+   /**
+    * While NS_AsyncCopy is in progress, allows canceling it.  Null otherwise.
+    * This is read by both threads but only written by the worker thread.
+    */
+   nsCOMPtr<nsISupports> mAsyncCopyContext;
+ 
+   /**
+diff --git a/netwerk/test/unit/test_backgroundfilesaver.js b/netwerk/test/unit/test_backgroundfilesaver.js
+--- a/netwerk/test/unit/test_backgroundfilesaver.js
++++ b/netwerk/test/unit/test_backgroundfilesaver.js
+@@ -424,16 +424,39 @@ add_task(function test_setTarget_after_c
+     do_check_eq(EXPECTED_HASHES[TEST_DATA_SHORT.length],
+                 toHex(saver.sha256Hash));
+   }
+ 
+   // Clean up.
+   destFile.remove(false);
+ });
+ 
++add_task(function test_setTarget_fast()
++{
++  // This test checks a fast rename of the target file.
++  let destFile1 = getTempFile(TEST_FILE_NAME_1);
++  let destFile2 = getTempFile(TEST_FILE_NAME_2);
++  let saver = new BackgroundFileSaverOutputStream();
++  let completionPromise = promiseSaverComplete(saver);
++
++  // Set the initial name after the stream is closed, then rename immediately.
++  yield promiseCopyToSaver(TEST_DATA_SHORT, saver, true);
++  saver.setTarget(destFile1, false);
++  saver.setTarget(destFile2, false);
++
++  // Wait for all the operations to complete.
++  saver.finish(Cr.NS_OK);
++  yield completionPromise;
++
++  // Verify results and clean up.
++  do_check_false(destFile1.exists());
++  yield promiseVerifyContents(destFile2, TEST_DATA_SHORT);
++  destFile2.remove(false);
++});
++
+ add_task(function test_setTarget_multiple()
+ {
+   // This test checks multiple renames of the target file.
+   let destFile = getTempFile(TEST_FILE_NAME_1);
+   let saver = new BackgroundFileSaverOutputStream();
+   let completionPromise = promiseSaverComplete(saver);
+ 
+   // Rename both before and after the stream is closed.
+@@ -477,16 +500,53 @@ add_task(function test_enableAppend()
+                                    : TEST_DATA_LONG + TEST_DATA_LONG);
+     yield promiseVerifyContents(destFile, expectedContents);
+   }
+ 
+   // Clean up.
+   destFile.remove(false);
+ });
+ 
++add_task(function test_enableAppend_setTarget_fast()
++{
++  // This test checks a fast rename of the target file in append mode.
++  let destFile1 = getTempFile(TEST_FILE_NAME_1);
++  let destFile2 = getTempFile(TEST_FILE_NAME_2);
++
++  // Test the case where the file does not already exists first, then the case
++  // where the file already exists.
++  for (let i = 0; i < 2; i++) {
++    let saver = new BackgroundFileSaverOutputStream();
++    saver.enableAppend();
++    let completionPromise = promiseSaverComplete(saver);
++
++    yield promiseCopyToSaver(TEST_DATA_SHORT, saver, true);
++
++    // The first time, we start appending to the first file and rename to the
++    // second file.  The second time, we start appending to the second file,
++    // that was created the first time, and rename back to the first file.
++    let firstFile = (i == 0) ? destFile1 : destFile2;
++    let secondFile = (i == 0) ? destFile2 : destFile1;
++    saver.setTarget(firstFile, false);
++    saver.setTarget(secondFile, false);
++
++    saver.finish(Cr.NS_OK);
++    yield completionPromise;
++
++    // Verify results.
++    do_check_false(firstFile.exists());
++    let expectedContents = (i == 0 ? TEST_DATA_SHORT
++                                   : TEST_DATA_SHORT + TEST_DATA_SHORT);
++    yield promiseVerifyContents(secondFile, expectedContents);
++  }
++
++  // Clean up.
++  destFile1.remove(false);
++});
++
+ add_task(function test_enableAppend_hash()
+ {
+   // This test checks append mode, also verifying that the computed hash
+   // includes the contents of the existing data.
+   let destFile = getTempFile(TEST_FILE_NAME_1);
+ 
+   // Test the case where the file does not already exists first, then the case
+   // where the file already exists.

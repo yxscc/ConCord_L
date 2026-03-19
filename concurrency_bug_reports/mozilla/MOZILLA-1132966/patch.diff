@@ -1,0 +1,83 @@
+# --- Patch attachment: use-relaxed-Atomic-integers-for-tracking-graphics-.patch (id=8642563) ---
+# HG changeset patch
+# User Nathan Froyd <froydnj@gmail.com>
+
+use relaxed Atomic integers for tracking graphics surface memory usage; r=njn
+
+Graphics surface memory usage tracking is done manually, with a global
+array containing the number of bytes per each type of surface used.
+Since the members of the array can be touched by several different
+threads, dynamic race checkers such as TSan complain about To assuage
+TSan's sensibilities, we need to use atomics with relaxed memory
+consistency; this change generates code identical to what we had before,
+but the atomic type assures TSan that it's OK to access members on
+multiple threads.  We use the relaxed memory consistency to avoid memory
+barriers in the generated code.
+
+diff --git a/gfx/thebes/gfxASurface.cpp b/gfx/thebes/gfxASurface.cpp
+index 2587f97..9887c65 100644
+--- a/gfx/thebes/gfxASurface.cpp
++++ b/gfx/thebes/gfxASurface.cpp
+@@ -565,17 +565,23 @@ static const SurfaceMemoryReporterAttrs sSurfaceMemoryReporterAttrs[] = {
+ 
+ PR_STATIC_ASSERT(MOZ_ARRAY_LENGTH(sSurfaceMemoryReporterAttrs) ==
+                  size_t(gfxSurfaceType::Max));
+ PR_STATIC_ASSERT(uint32_t(CAIRO_SURFACE_TYPE_SKIA) ==
+                  uint32_t(gfxSurfaceType::Skia));
+ 
+ /* Surface size memory reporting */
+ 
+-static int64_t gSurfaceMemoryUsed[size_t(gfxSurfaceType::Max)] = { 0 };
++// We can touch this array on several different threads, and we don't
++// want to introduce memory barriers when recording the memory used.  To
++// assure dynamic race checkers like TSan that this is OK, we use
++// relaxed memory ordering here.  We do have to be careful to not
++// perform read-write-modify memory operations with these values, as
++// such operations would still require some sort of barrier.
++static Atomic<int64_t, Relaxed> gSurfaceMemoryUsed[size_t(gfxSurfaceType::Max)];
+ 
+ class SurfaceMemoryReporter final : public nsIMemoryReporter
+ {
+     ~SurfaceMemoryReporter() {}
+ 
+ public:
+     NS_DECL_ISUPPORTS
+ 
+@@ -590,17 +596,17 @@ public:
+                 const char *path = sSurfaceMemoryReporterAttrs[i].path;
+                 const char *desc = sSurfaceMemoryReporterAttrs[i].description;
+                 if (!desc) {
+                     desc = sDefaultSurfaceDescription;
+                 }
+ 
+                 nsresult rv = aCb->Callback(EmptyCString(), nsCString(path),
+                                             KIND_OTHER, UNITS_BYTES,
+-                                            gSurfaceMemoryUsed[i],
++                                            amount,
+                                             nsCString(desc), aClosure);
+                 NS_ENSURE_SUCCESS(rv, rv);
+             }
+         }
+ 
+         return NS_OK;
+     }
+ };
+@@ -617,17 +623,17 @@ gfxASurface::RecordMemoryUsedForSurfaceType(gfxSurfaceType aType,
+     }
+ 
+     static bool registered = false;
+     if (!registered) {
+         RegisterStrongMemoryReporter(new SurfaceMemoryReporter());
+         registered = true;
+     }
+ 
+-    gSurfaceMemoryUsed[size_t(aType)] += aBytes;
++    gSurfaceMemoryUsed[size_t(aType)] = gSurfaceMemoryUsed[size_t(aType)] + aBytes;
+ }
+ 
+ void
+ gfxASurface::RecordMemoryUsed(int32_t aBytes)
+ {
+     RecordMemoryUsedForSurfaceType(GetType(), aBytes);
+     mBytesRecorded += aBytes;
+ }

@@ -1,0 +1,70 @@
+# SYZBOT-7230f6ce2b63a730 - Syzbot Bug Report
+
+## Title
+possible deadlock in unix_set_peek_off
+
+- **Crash Type**: 
+- **Subsystem**: 
+- **Reproducer**: 4
+- **Bisect**: 
+- **Crash Count**: 
+
+## References
+- Syzbot: https://syzkaller.appspot.com/bug?id=7230f6ce2b63a730e35891e51fc33cfefb0bf028
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=56667da7399eb19af857e30f41bea89aa6fa812c (net: implement lockless setsockopt(SO_PEEK_OFF))
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/unix/af_unix.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n789 (net/unix/af_unix.c:789)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/net/sock.h?id=39133352cbed6626956d38ed72012f49b0421e7b#n1691 (include/net/sock.h:1691)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/sock.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n1060 (net/core/sock.c:1060)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/sock.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n1193 (net/core/sock.c:1193)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n5754 (kernel/locking/lockdep.c:5754)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/sock.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n3524 (net/core/sock.c:3524)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/net/sock.h?id=39133352cbed6626956d38ed72012f49b0421e7b#n1691 (include/net/sock.h:1691)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/unix/af_unix.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n2415 (net/unix/af_unix.c:2415)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n1046 (net/socket.c:1046)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n2801 (net/socket.c:2801)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n2845 (net/socket.c:2845)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n2939 (net/socket.c:2939)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n3018 (net/socket.c:3018)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n3041 (net/socket.c:3041)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n3034 (net/socket.c:3034)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n3034 (net/socket.c:3034)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n3134 (kernel/locking/lockdep.c:3134)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n3253 (kernel/locking/lockdep.c:3253)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n3869 (kernel/locking/lockdep.c:3869)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n5137 (kernel/locking/lockdep.c:5137)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n5754 (kernel/locking/lockdep.c:5754)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/mutex.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n608 (kernel/locking/mutex.c:608)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/mutex.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n752 (kernel/locking/mutex.c:752)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/unix/af_unix.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n789 (net/unix/af_unix.c:789)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n2307 (net/socket.c:2307)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n2334 (net/socket.c:2334)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n2343 (net/socket.c:2343)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n2340 (net/socket.c:2340)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n2340 (net/socket.c:2340)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/net/sock.h?id=39133352cbed6626956d38ed72012f49b0421e7b#n1691 (include/net/sock.h:1691)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/sock.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n1060 (net/core/sock.c:1060)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/sock.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n1193 (net/core/sock.c:1193)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/dump_stack.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n88 (lib/dump_stack.c:88)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/dump_stack.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n106 (lib/dump_stack.c:106)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n2187 (kernel/locking/lockdep.c:2187)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n3134 (kernel/locking/lockdep.c:3134)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n3253 (kernel/locking/lockdep.c:3253)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n3869 (kernel/locking/lockdep.c:3869)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n5137 (kernel/locking/lockdep.c:5137)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n5754 (kernel/locking/lockdep.c:5754)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/mutex.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n608 (kernel/locking/mutex.c:608)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/mutex.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n752 (kernel/locking/mutex.c:752)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/unix/af_unix.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n789 (net/unix/af_unix.c:789)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n2307 (net/socket.c:2307)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n2334 (net/socket.c:2334)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n2343 (net/socket.c:2343)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n2340 (net/socket.c:2340)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/socket.c?id=39133352cbed6626956d38ed72012f49b0421e7b#n2340 (net/socket.c:2340)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=39133352cbed6626956d38ed72012f49b0421e7b (39133352cbed)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=39133352cbed6626956d38ed72012f49b0421e7b (39133352cbed)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=9fc1ccccfd8d53dc7936fe6d633f2373fc9f62e8 (9fc1ccccfd8d)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=fca7526b7d8910c6125cb1ebc3e78ccd5f50ec52 (fca7526b7d89)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=fca7526b7d8910c6125cb1ebc3e78ccd5f50ec52 (fca7526b7d89)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=c02197fc9076e7d991c8f6adc11759c5ba52ddc6 (c02197fc9076)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=f2667e0c32404a68496891b2d2015825de189b06 (f2667e0c3240)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=0f1dd5e91e2ba3990143645faff2bcce2d99778e (0f1dd5e91e2b)

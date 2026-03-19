@@ -1,0 +1,212 @@
+# --- Patch attachment: Bug844759-backgroundFinalizeState (id=823252) ---
+
+# HG changeset patch
+# User Jon Coppeard <jcoppeard@mozilla.com>
+# Date 1382720341 -3600
+# Node ID 816af1644b8d5b50c7e44d178d6a3be6ba26059b
+# Parent  c79088ab4e0c3c44a3352610effae537dc5b698b
+Bug 844759 - Use atomics for backgroundFinalizeState
+
+diff --git a/js/src/jsgc.cpp b/js/src/jsgc.cpp
+--- a/js/src/jsgc.cpp
++++ b/js/src/jsgc.cpp
+@@ -1216,17 +1216,17 @@ ArenaLists::allocateFromArenaInline(Zone
+      */
+ 
+     Chunk *chunk = nullptr;
+ 
+     ArenaList *al = &arenaLists[thingKind];
+     AutoLockGC maybeLock;
+ 
+ #ifdef JS_THREADSAFE
+-    volatile uintptr_t *bfs = &backgroundFinalizeState[thingKind];
++    ArenaLists::BackgroundFinalizeState *bfs = &backgroundFinalizeState[thingKind];
+     if (*bfs != BFS_DONE) {
+         /*
+          * We cannot search the arena list for free things while the
+          * background finalization runs and can modify head or cursor at any
+          * moment. So we always allocate a new arena in that case.
+          */
+         maybeLock.lock(zone->runtimeFromAnyThread());
+         if (*bfs == BFS_RUN) {
+@@ -5167,17 +5167,18 @@ ArenaLists::adoptArenas(JSRuntime *rt, A
+ 
+     fromArenaLists->purge();
+ 
+     for (size_t thingKind = 0; thingKind != FINALIZE_LIMIT; thingKind++) {
+ #ifdef JS_THREADSAFE
+         // When we enter a parallel section, we join the background
+         // thread, and we do not run GC while in the parallel section,
+         // so no finalizer should be active!
+-        volatile uintptr_t *bfs = &backgroundFinalizeState[thingKind];
++
++        ArenaLists::BackgroundFinalizeState *bfs = &backgroundFinalizeState[thingKind];
+         switch (*bfs) {
+           case BFS_DONE:
+             break;
+           case BFS_JUST_FINISHED:
+             // No allocations between end of last sweep and now.
+             // Transfering over arenas is a kind of allocation.
+             *bfs = BFS_DONE;
+             break;
+diff --git a/js/src/jsgc.h b/js/src/jsgc.h
+--- a/js/src/jsgc.h
++++ b/js/src/jsgc.h
+@@ -4,16 +4,17 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ /* JS Garbage Collector. */
+ 
+ #ifndef jsgc_h
+ #define jsgc_h
+ 
++#include "mozilla/Atomics.h"
+ #include "mozilla/DebugOnly.h"
+ #include "mozilla/MemoryReporting.h"
+ 
+ #include "jslock.h"
+ #include "jsobj.h"
+ 
+ #include "js/GCAPI.h"
+ #include "js/Tracer.h"
+@@ -392,23 +393,26 @@ class ArenaLists
+      * outside the GC lock.
+      *
+      * In BFS_RUN and BFS_JUST_FINISHED the allocation thread must take the
+      * lock. The former indicates that the finalization still runs. The latter
+      * signals that finalization just added to the list finalized arenas. In
+      * that case the lock effectively serves as a read barrier to ensure that
+      * the allocation thread see all the writes done during finalization.
+      */
+-    enum BackgroundFinalizeState {
++    enum BackgroundFinalizeStateEnum {
+         BFS_DONE,
+         BFS_RUN,
+         BFS_JUST_FINISHED
+     };
+ 
+-    volatile uintptr_t backgroundFinalizeState[FINALIZE_LIMIT];
++    typedef mozilla::Atomic<BackgroundFinalizeStateEnum, mozilla::ReleaseAcquire>
++        BackgroundFinalizeState;
++
++    BackgroundFinalizeState backgroundFinalizeState[FINALIZE_LIMIT];
+ 
+   public:
+     /* For each arena kind, a list of arenas remaining to be swept. */
+     ArenaHeader *arenaListsToSweep[FINALIZE_LIMIT];
+ 
+     /* Shape arenas to be swept in the foreground. */
+     ArenaHeader *gcShapeArenasToSweep;
+ 
+
+
+
+# --- Patch attachment: bug844759-atomic-bfs (id=8421032) ---
+
+# HG changeset patch
+# User Jon Coppeard <jcoppeard@mozilla.com>
+# Date 1382720341 -3600
+# Node ID 816af1644b8d5b50c7e44d178d6a3be6ba26059b
+# Parent f773b60b87209d3cf5584ebf8754a7b3c0fb6857
+Bug 844759 - Use atomics for backgroundFinalizeState
+
+diff --git a/js/src/jsgc.cpp b/js/src/jsgc.cpp
+--- a/js/src/jsgc.cpp
++++ b/js/src/jsgc.cpp
+@@ -1503,24 +1503,24 @@ ArenaLists::allocateFromArenaInline(Zone
+      */
+ 
+     Chunk *chunk = nullptr;
+ 
+     ArenaList *al = &arenaLists[thingKind];
+     AutoLockGC maybeLock;
+ 
+ #ifdef JS_THREADSAFE
+-    volatile uintptr_t *bfs = &backgroundFinalizeState[thingKind];
++    ArenaLists::BackgroundFinalizeState *bfs = &backgroundFinalizeState[thingKind];
+     if (*bfs != BFS_DONE) {
+         /*
+          * We cannot search the arena list for free things while background
+          * finalization runs and can modify it at any moment. So we always
+          * allocate a new arena in that case.
+          */
+-        JSRuntime *rt = zone->runtimeFromAnyThread(); 
++        JSRuntime *rt = zone->runtimeFromAnyThread();
+         maybeLock.lock(rt);
+         if (*bfs == BFS_RUN) {
+             JS_ASSERT(al->isCursorAtEnd());
+             chunk = rt->gc.pickChunk(zone);
+             if (!chunk) {
+                 /*
+                  * Let the caller to wait for the background allocation to
+                  * finish and restart the allocation attempt.
+@@ -5356,17 +5356,17 @@ js::PurgeJITCaches(Zone *zone)
+         jit::PurgeCaches(script, zone);
+     }
+ #endif
+ }
+ 
+ void
+ ArenaLists::normalizeBackgroundFinalizeState(AllocKind thingKind)
+ {
+-    volatile uintptr_t *bfs = &backgroundFinalizeState[thingKind];
++    ArenaLists::BackgroundFinalizeState *bfs = &backgroundFinalizeState[thingKind];
+     switch (*bfs) {
+       case BFS_DONE:
+         break;
+       case BFS_JUST_FINISHED:
+         // No allocations between end of last sweep and now.
+         // Transfering over arenas is a kind of allocation.
+         *bfs = BFS_DONE;
+         break;
+diff --git a/js/src/jsgc.h b/js/src/jsgc.h
+--- a/js/src/jsgc.h
++++ b/js/src/jsgc.h
+@@ -4,16 +4,17 @@
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ /* JS Garbage Collector. */
+ 
+ #ifndef jsgc_h
+ #define jsgc_h
+ 
++#include "mozilla/Atomics.h"
+ #include "mozilla/DebugOnly.h"
+ #include "mozilla/MemoryReporting.h"
+ 
+ #include "jslock.h"
+ #include "jsobj.h"
+ 
+ #include "js/GCAPI.h"
+ #include "js/SliceBudget.h"
+@@ -554,23 +555,26 @@ class ArenaLists
+      * outside the GC lock.
+      *
+      * In BFS_RUN and BFS_JUST_FINISHED the allocation thread must take the
+      * lock. The former indicates that the finalization still runs. The latter
+      * signals that finalization just added to the list finalized arenas. In
+      * that case the lock effectively serves as a read barrier to ensure that
+      * the allocation thread sees all the writes done during finalization.
+      */
+-    enum BackgroundFinalizeState {
++    enum BackgroundFinalizeStateEnum {
+         BFS_DONE,
+         BFS_RUN,
+         BFS_JUST_FINISHED
+     };
+ 
+-    volatile uintptr_t backgroundFinalizeState[FINALIZE_LIMIT];
++    typedef mozilla::Atomic<BackgroundFinalizeStateEnum, mozilla::ReleaseAcquire>
++        BackgroundFinalizeState;
++
++    BackgroundFinalizeState backgroundFinalizeState[FINALIZE_LIMIT];
+ 
+   public:
+     /* For each arena kind, a list of arenas remaining to be swept. */
+     ArenaHeader *arenaListsToSweep[FINALIZE_LIMIT];
+ 
+     /* Shape arenas to be swept in the foreground. */
+     ArenaHeader *gcShapeArenasToSweep;
+ 

@@ -1,0 +1,144 @@
+# --- Patch attachment: Bug-1122021---make-numberconstants-internal-to-jsI.patch (id=8569235) ---
+# HG changeset patch
+# User Nathan Froyd <froydnj@gmail.com>
+
+Bug 1122021 - make number_constants internal to js_InitNumberClass; r=jorendorff
+
+ThreadSanitizer reports write-after-write conflicts to number_constants
+while initializing JSRuntimes on different threads.  While an argument
+could be made that these writes are entirely safe (they are, after all,
+writing the same value every time), it seems better to move to a more
+obviously not-racy solution.
+
+This patch implements such a solution, by moving number_constants prior
+to its only use in js_InitNumberClass, and forcing the initialization of
+the "problematic" constants (infinities, NaNs, etc.) to take place at
+static construction time.  Adding a static initializer is not ideal, but
+we can't get the behavior we want from std::numeric_limits<double>:
+while the infinity() and min() methods there are appropriately
+constexpr, we still need the ability to select a particular NaN that
+plays nicely with our Value representation.  Other alternatives, like
+defining number_constants entirely in assembly with C linkage, do not
+seem appealing either.  This seems like the least bad approach that
+removes the data races.
+
+In passing, this patch also removes the unused nc_slot enum.
+
+diff --git a/js/src/jsnum.cpp b/js/src/jsnum.cpp
+index 462d7cc..890b881 100644
+--- a/js/src/jsnum.cpp
++++ b/js/src/jsnum.cpp
+@@ -1030,49 +1030,16 @@ static const JSFunctionSpec number_static_methods[] = {
+     JS_SELF_HOSTED_FN("isNaN", "Number_isNaN", 1,0),
+     JS_SELF_HOSTED_FN("isSafeInteger", "Number_isSafeInteger", 1,0),
+     JS_FN("parseFloat", num_parseFloat, 1, 0),
+     JS_FN("parseInt", num_parseInt, 2, 0),
+     JS_FS_END
+ };
+ 
+ 
+-/* NB: Keep this in synch with number_constants[]. */
+-enum nc_slot {
+-    NC_NaN,
+-    NC_POSITIVE_INFINITY,
+-    NC_NEGATIVE_INFINITY,
+-    NC_MAX_VALUE,
+-    NC_MIN_VALUE,
+-    NC_MAX_SAFE_INTEGER,
+-    NC_MIN_SAFE_INTEGER,
+-    NC_EPSILON,
+-    NC_LIMIT
+-};
+-
+-/*
+- * Some to most C compilers forbid spelling these at compile time, or barf
+- * if you try, so all but MAX_VALUE are set up by InitRuntimeNumberState
+- * using union jsdpun.
+- */
+-static JSConstDoubleSpec number_constants[] = {
+-    {"NaN",               0                          },
+-    {"POSITIVE_INFINITY", 0                          },
+-    {"NEGATIVE_INFINITY", 0                          },
+-    {"MAX_VALUE",         1.7976931348623157E+308    },
+-    {"MIN_VALUE",         0                          },
+-    /* ES6 (April 2014 draft) 20.1.2.6 */
+-    {"MAX_SAFE_INTEGER",  9007199254740991           },
+-    /* ES6 (April 2014 draft) 20.1.2.10 */
+-    {"MIN_SAFE_INTEGER", -9007199254740991,          },
+-    /* ES6 (May 2013 draft) 15.7.3.7 */
+-    {"EPSILON", 2.2204460492503130808472633361816e-16},
+-    {0,0}
+-};
+-
+ /*
+  * Set the exception mask to mask all exceptions and set the FPU precision
+  * to 53 bit mantissa (64 bit doubles).
+  */
+ void
+ js::FIX_FPU()
+ {
+ #if (defined __GNUC__ && defined __i386__) || \
+@@ -1085,27 +1052,16 @@ js::FIX_FPU()
+ #endif
+ }
+ 
+ bool
+ js::InitRuntimeNumberState(JSRuntime *rt)
+ {
+     FIX_FPU();
+ 
+-    /*
+-     * Our NaN must be one particular canonical value, because we rely on NaN
+-     * encoding for our value representation.  See Value.h.
+-     */
+-    number_constants[NC_NaN].val = GenericNaN();
+-
+-    number_constants[NC_POSITIVE_INFINITY].val = mozilla::PositiveInfinity<double>();
+-    number_constants[NC_NEGATIVE_INFINITY].val = mozilla::NegativeInfinity<double>();
+-
+-    number_constants[NC_MIN_VALUE].val = MinNumberValue<double>();
+-
+     // XXX If EXPOSE_INTL_API becomes true all the time at some point,
+     //     js::InitRuntimeNumberState is no longer fallible, and we should
+     //     change its return type.
+ #if !EXPOSE_INTL_API
+     /* Copy locale-specific separators into the runtime strings. */
+     const char *thousandsSeparator, *decimalPoint, *grouping;
+ #ifdef HAVE_LOCALECONV
+     struct lconv *locale = localeconv();
+@@ -1183,16 +1139,35 @@ js_InitNumberClass(JSContext *cx, HandleObject obj)
+     RootedFunction ctor(cx);
+     ctor = global->createConstructor(cx, Number, cx->names().Number, 1);
+     if (!ctor)
+         return nullptr;
+ 
+     if (!LinkConstructorAndPrototype(cx, ctor, numberProto))
+         return nullptr;
+ 
++    /*
++     * Our NaN must be one particular canonical value, because we rely on NaN
++     * encoding for our value representation.  See Value.h.
++     */
++    static JSConstDoubleSpec number_constants[] = {
++        {"NaN",               GenericNaN()               },
++        {"POSITIVE_INFINITY", mozilla::PositiveInfinity<double>() },
++        {"NEGATIVE_INFINITY", mozilla::NegativeInfinity<double>() },
++        {"MAX_VALUE",         1.7976931348623157E+308    },
++        {"MIN_VALUE",         MinNumberValue<double>()   },
++        /* ES6 (April 2014 draft) 20.1.2.6 */
++        {"MAX_SAFE_INTEGER",  9007199254740991           },
++        /* ES6 (April 2014 draft) 20.1.2.10 */
++        {"MIN_SAFE_INTEGER", -9007199254740991,          },
++        /* ES6 (May 2013 draft) 15.7.3.7 */
++        {"EPSILON", 2.2204460492503130808472633361816e-16},
++        {0,0}
++    };
++
+     /* Add numeric constants (MAX_VALUE, NaN, &c.) to the Number constructor. */
+     if (!JS_DefineConstDoubles(cx, ctor, number_constants))
+         return nullptr;
+ 
+     if (!DefinePropertiesAndFunctions(cx, ctor, nullptr, number_static_methods))
+         return nullptr;
+ 
+     if (!DefinePropertiesAndFunctions(cx, numberProto, nullptr, number_methods))

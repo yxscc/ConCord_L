@@ -1,0 +1,710 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e9db4ef6bf4ca9894bb324c76e01b8f1a16b2650 ---
+
+From e9db4ef6bf4ca9894bb324c76e01b8f1a16b2650 Mon Sep 17 00:00:00 2001
+From: John Fastabend <john.fastabend@gmail.com>
+Date: Sat, 30 Jun 2018 06:17:47 -0700
+Subject: [PATCH] bpf: sockhash fix omitted bucket lock in sock_close
+
+First the sk_callback_lock() was being used to protect both the
+sock callback hooks and the psock->maps list. This got overly
+convoluted after the addition of sockhash (in sockmap it made
+some sense because masp and callbacks were tightly coupled) so
+lets split out a specific lock for maps and only use the callback
+lock for its intended purpose. This fixes a couple cases where
+we missed using maps lock when it was in fact needed. Also this
+makes it easier to follow the code because now we can put the
+locking closer to the actual code its serializing.
+
+Next, in sock_hash_delete_elem() the pattern was as follows,
+
+  sock_hash_delete_elem()
+     [...]
+     spin_lock(bucket_lock)
+     l = lookup_elem_raw()
+     if (l)
+        hlist_del_rcu()
+        write_lock(sk_callback_lock)
+         .... destroy psock ...
+        write_unlock(sk_callback_lock)
+     spin_unlock(bucket_lock)
+
+The ordering is necessary because we only know the {p}sock after
+dereferencing the hash table which we can't do unless we have the
+bucket lock held. Once we have the bucket lock and the psock element
+it is deleted from the hashmap to ensure any other path doing a lookup
+will fail. Finally, the refcnt is decremented and if zero the psock
+is destroyed.
+
+In parallel with the above (or free'ing the map) a tcp close event
+may trigger tcp_close(). Which at the moment omits the bucket lock
+altogether (oops!) where the flow looks like this,
+
+  bpf_tcp_close()
+     [...]
+     write_lock(sk_callback_lock)
+     for each psock->maps // list of maps this sock is part of
+         hlist_del_rcu(ref_hash_node);
+         .... destroy psock ...
+     write_unlock(sk_callback_lock)
+
+Obviously, and demonstrated by syzbot, this is broken because
+we can have multiple threads deleting entries via hlist_del_rcu().
+
+To fix this we might be tempted to wrap the hlist operation in a
+bucket lock but that would create a lock inversion problem. In
+summary to follow locking rules the psocks maps list needs the
+sk_callback_lock (after this patch maps_lock) but we need the bucket
+lock to do the hlist_del_rcu.
+
+To resolve the lock inversion problem pop the head of the maps list
+repeatedly and remove the reference until no more are left. If a
+delete happens in parallel from the BPF API that is OK as well because
+it will do a similar action, lookup the lock in the map/hash, delete
+it from the map/hash, and dec the refcnt. We check for this case
+before doing a destroy on the psock to ensure we don't have two
+threads tearing down a psock. The new logic is as follows,
+
+  bpf_tcp_close()
+  e = psock_map_pop(psock->maps) // done with map lock
+  bucket_lock() // lock hash list bucket
+  l = lookup_elem_raw(head, hash, key, key_size);
+  if (l) {
+     //only get here if elmnt was not already removed
+     hlist_del_rcu()
+     ... destroy psock...
+  }
+  bucket_unlock()
+
+And finally for all the above to work add missing locking around  map
+operations per above. Then add RCU annotations and use
+rcu_dereference/rcu_assign_pointer to manage values relying on RCU so
+that the object is not free'd from sock_hash_free() while it is being
+referenced in bpf_tcp_close().
+
+Reported-by: syzbot+0ce137753c78f7b6acc1@syzkaller.appspotmail.com
+Fixes: 81110384441a ("bpf: sockmap, add hash map support")
+Signed-off-by: John Fastabend <john.fastabend@gmail.com>
+Signed-off-by: Daniel Borkmann <daniel@iogearbox.net>
+---
+ kernel/bpf/sockmap.c | 145 ++++++++++++++++++++++++++++---------------
+ 1 file changed, 96 insertions(+), 49 deletions(-)
+
+diff --git a/kernel/bpf/sockmap.c b/kernel/bpf/sockmap.c
+index 65a937ed576285..ac09b35a9567f3 100644
+--- a/kernel/bpf/sockmap.c
++++ b/kernel/bpf/sockmap.c
+@@ -72,6 +72,7 @@ struct bpf_htab {
+ 	u32 n_buckets;
+ 	u32 elem_size;
+ 	struct bpf_sock_progs progs;
++	struct rcu_head rcu;
+ };
+ 
+ struct htab_elem {
+@@ -89,8 +90,8 @@ enum smap_psock_state {
+ struct smap_psock_map_entry {
+ 	struct list_head list;
+ 	struct sock **entry;
+-	struct htab_elem *hash_link;
+-	struct bpf_htab *htab;
++	struct htab_elem __rcu *hash_link;
++	struct bpf_htab __rcu *htab;
+ };
+ 
+ struct smap_psock {
+@@ -120,6 +121,7 @@ struct smap_psock {
+ 	struct bpf_prog *bpf_parse;
+ 	struct bpf_prog *bpf_verdict;
+ 	struct list_head maps;
++	spinlock_t maps_lock;
+ 
+ 	/* Back reference used when sock callback trigger sockmap operations */
+ 	struct sock *sock;
+@@ -258,16 +260,54 @@ static void bpf_tcp_release(struct sock *sk)
+ 	rcu_read_unlock();
+ }
+ 
++static struct htab_elem *lookup_elem_raw(struct hlist_head *head,
++					 u32 hash, void *key, u32 key_size)
++{
++	struct htab_elem *l;
++
++	hlist_for_each_entry_rcu(l, head, hash_node) {
++		if (l->hash == hash && !memcmp(&l->key, key, key_size))
++			return l;
++	}
++
++	return NULL;
++}
++
++static inline struct bucket *__select_bucket(struct bpf_htab *htab, u32 hash)
++{
++	return &htab->buckets[hash & (htab->n_buckets - 1)];
++}
++
++static inline struct hlist_head *select_bucket(struct bpf_htab *htab, u32 hash)
++{
++	return &__select_bucket(htab, hash)->head;
++}
++
+ static void free_htab_elem(struct bpf_htab *htab, struct htab_elem *l)
+ {
+ 	atomic_dec(&htab->count);
+ 	kfree_rcu(l, rcu);
+ }
+ 
++static struct smap_psock_map_entry *psock_map_pop(struct sock *sk,
++						  struct smap_psock *psock)
++{
++	struct smap_psock_map_entry *e;
++
++	spin_lock_bh(&psock->maps_lock);
++	e = list_first_entry_or_null(&psock->maps,
++				     struct smap_psock_map_entry,
++				     list);
++	if (e)
++		list_del(&e->list);
++	spin_unlock_bh(&psock->maps_lock);
++	return e;
++}
++
+ static void bpf_tcp_close(struct sock *sk, long timeout)
+ {
+ 	void (*close_fun)(struct sock *sk, long timeout);
+-	struct smap_psock_map_entry *e, *tmp;
++	struct smap_psock_map_entry *e;
+ 	struct sk_msg_buff *md, *mtmp;
+ 	struct smap_psock *psock;
+ 	struct sock *osk;
+@@ -286,7 +326,6 @@ static void bpf_tcp_close(struct sock *sk, long timeout)
+ 	 */
+ 	close_fun = psock->save_close;
+ 
+-	write_lock_bh(&sk->sk_callback_lock);
+ 	if (psock->cork) {
+ 		free_start_sg(psock->sock, psock->cork);
+ 		kfree(psock->cork);
+@@ -299,20 +338,38 @@ static void bpf_tcp_close(struct sock *sk, long timeout)
+ 		kfree(md);
+ 	}
+ 
+-	list_for_each_entry_safe(e, tmp, &psock->maps, list) {
++	e = psock_map_pop(sk, psock);
++	while (e) {
+ 		if (e->entry) {
+ 			osk = cmpxchg(e->entry, sk, NULL);
+ 			if (osk == sk) {
+-				list_del(&e->list);
+ 				smap_release_sock(psock, sk);
+ 			}
+ 		} else {
+-			hlist_del_rcu(&e->hash_link->hash_node);
+-			smap_release_sock(psock, e->hash_link->sk);
+-			free_htab_elem(e->htab, e->hash_link);
++			struct htab_elem *link = rcu_dereference(e->hash_link);
++			struct bpf_htab *htab = rcu_dereference(e->htab);
++			struct hlist_head *head;
++			struct htab_elem *l;
++			struct bucket *b;
++
++			b = __select_bucket(htab, link->hash);
++			head = &b->head;
++			raw_spin_lock_bh(&b->lock);
++			l = lookup_elem_raw(head,
++					    link->hash, link->key,
++					    htab->map.key_size);
++			/* If another thread deleted this object skip deletion.
++			 * The refcnt on psock may or may not be zero.
++			 */
++			if (l) {
++				hlist_del_rcu(&link->hash_node);
++				smap_release_sock(psock, link->sk);
++				free_htab_elem(htab, link);
++			}
++			raw_spin_unlock_bh(&b->lock);
+ 		}
++		e = psock_map_pop(sk, psock);
+ 	}
+-	write_unlock_bh(&sk->sk_callback_lock);
+ 	rcu_read_unlock();
+ 	close_fun(sk, timeout);
+ }
+@@ -1395,7 +1452,9 @@ static void smap_release_sock(struct smap_psock *psock, struct sock *sock)
+ {
+ 	if (refcount_dec_and_test(&psock->refcnt)) {
+ 		tcp_cleanup_ulp(sock);
++		write_lock_bh(&sock->sk_callback_lock);
+ 		smap_stop_sock(psock, sock);
++		write_unlock_bh(&sock->sk_callback_lock);
+ 		clear_bit(SMAP_TX_RUNNING, &psock->state);
+ 		rcu_assign_sk_user_data(sock, NULL);
+ 		call_rcu_sched(&psock->rcu, smap_destroy_psock);
+@@ -1546,6 +1605,7 @@ static struct smap_psock *smap_init_psock(struct sock *sock, int node)
+ 	INIT_LIST_HEAD(&psock->maps);
+ 	INIT_LIST_HEAD(&psock->ingress);
+ 	refcount_set(&psock->refcnt, 1);
++	spin_lock_init(&psock->maps_lock);
+ 
+ 	rcu_assign_sk_user_data(sock, psock);
+ 	sock_hold(sock);
+@@ -1607,10 +1667,12 @@ static void smap_list_map_remove(struct smap_psock *psock,
+ {
+ 	struct smap_psock_map_entry *e, *tmp;
+ 
++	spin_lock_bh(&psock->maps_lock);
+ 	list_for_each_entry_safe(e, tmp, &psock->maps, list) {
+ 		if (e->entry == entry)
+ 			list_del(&e->list);
+ 	}
++	spin_unlock_bh(&psock->maps_lock);
+ }
+ 
+ static void smap_list_hash_remove(struct smap_psock *psock,
+@@ -1618,12 +1680,14 @@ static void smap_list_hash_remove(struct smap_psock *psock,
+ {
+ 	struct smap_psock_map_entry *e, *tmp;
+ 
++	spin_lock_bh(&psock->maps_lock);
+ 	list_for_each_entry_safe(e, tmp, &psock->maps, list) {
+-		struct htab_elem *c = e->hash_link;
++		struct htab_elem *c = rcu_dereference(e->hash_link);
+ 
+ 		if (c == hash_link)
+ 			list_del(&e->list);
+ 	}
++	spin_unlock_bh(&psock->maps_lock);
+ }
+ 
+ static void sock_map_free(struct bpf_map *map)
+@@ -1649,7 +1713,6 @@ static void sock_map_free(struct bpf_map *map)
+ 		if (!sock)
+ 			continue;
+ 
+-		write_lock_bh(&sock->sk_callback_lock);
+ 		psock = smap_psock_sk(sock);
+ 		/* This check handles a racing sock event that can get the
+ 		 * sk_callback_lock before this case but after xchg happens
+@@ -1660,7 +1723,6 @@ static void sock_map_free(struct bpf_map *map)
+ 			smap_list_map_remove(psock, &stab->sock_map[i]);
+ 			smap_release_sock(psock, sock);
+ 		}
+-		write_unlock_bh(&sock->sk_callback_lock);
+ 	}
+ 	rcu_read_unlock();
+ 
+@@ -1709,7 +1771,6 @@ static int sock_map_delete_elem(struct bpf_map *map, void *key)
+ 	if (!sock)
+ 		return -EINVAL;
+ 
+-	write_lock_bh(&sock->sk_callback_lock);
+ 	psock = smap_psock_sk(sock);
+ 	if (!psock)
+ 		goto out;
+@@ -1719,7 +1780,6 @@ static int sock_map_delete_elem(struct bpf_map *map, void *key)
+ 	smap_list_map_remove(psock, &stab->sock_map[k]);
+ 	smap_release_sock(psock, sock);
+ out:
+-	write_unlock_bh(&sock->sk_callback_lock);
+ 	return 0;
+ }
+ 
+@@ -1800,7 +1860,6 @@ static int __sock_map_ctx_update_elem(struct bpf_map *map,
+ 		}
+ 	}
+ 
+-	write_lock_bh(&sock->sk_callback_lock);
+ 	psock = smap_psock_sk(sock);
+ 
+ 	/* 2. Do not allow inheriting programs if psock exists and has
+@@ -1857,7 +1916,9 @@ static int __sock_map_ctx_update_elem(struct bpf_map *map,
+ 		if (err)
+ 			goto out_free;
+ 		smap_init_progs(psock, verdict, parse);
++		write_lock_bh(&sock->sk_callback_lock);
+ 		smap_start_sock(psock, sock);
++		write_unlock_bh(&sock->sk_callback_lock);
+ 	}
+ 
+ 	/* 4. Place psock in sockmap for use and stop any programs on
+@@ -1867,9 +1928,10 @@ static int __sock_map_ctx_update_elem(struct bpf_map *map,
+ 	 */
+ 	if (map_link) {
+ 		e->entry = map_link;
++		spin_lock_bh(&psock->maps_lock);
+ 		list_add_tail(&e->list, &psock->maps);
++		spin_unlock_bh(&psock->maps_lock);
+ 	}
+-	write_unlock_bh(&sock->sk_callback_lock);
+ 	return err;
+ out_free:
+ 	smap_release_sock(psock, sock);
+@@ -1880,7 +1942,6 @@ static int __sock_map_ctx_update_elem(struct bpf_map *map,
+ 	}
+ 	if (tx_msg)
+ 		bpf_prog_put(tx_msg);
+-	write_unlock_bh(&sock->sk_callback_lock);
+ 	kfree(e);
+ 	return err;
+ }
+@@ -1917,10 +1978,8 @@ static int sock_map_ctx_update_elem(struct bpf_sock_ops_kern *skops,
+ 	if (osock) {
+ 		struct smap_psock *opsock = smap_psock_sk(osock);
+ 
+-		write_lock_bh(&osock->sk_callback_lock);
+ 		smap_list_map_remove(opsock, &stab->sock_map[i]);
+ 		smap_release_sock(opsock, osock);
+-		write_unlock_bh(&osock->sk_callback_lock);
+ 	}
+ out:
+ 	return err;
+@@ -2109,14 +2168,13 @@ static struct bpf_map *sock_hash_alloc(union bpf_attr *attr)
+ 	return ERR_PTR(err);
+ }
+ 
+-static inline struct bucket *__select_bucket(struct bpf_htab *htab, u32 hash)
++static void __bpf_htab_free(struct rcu_head *rcu)
+ {
+-	return &htab->buckets[hash & (htab->n_buckets - 1)];
+-}
++	struct bpf_htab *htab;
+ 
+-static inline struct hlist_head *select_bucket(struct bpf_htab *htab, u32 hash)
+-{
+-	return &__select_bucket(htab, hash)->head;
++	htab = container_of(rcu, struct bpf_htab, rcu);
++	bpf_map_area_free(htab->buckets);
++	kfree(htab);
+ }
+ 
+ static void sock_hash_free(struct bpf_map *map)
+@@ -2135,16 +2193,18 @@ static void sock_hash_free(struct bpf_map *map)
+ 	 */
+ 	rcu_read_lock();
+ 	for (i = 0; i < htab->n_buckets; i++) {
+-		struct hlist_head *head = select_bucket(htab, i);
++		struct bucket *b = __select_bucket(htab, i);
++		struct hlist_head *head;
+ 		struct hlist_node *n;
+ 		struct htab_elem *l;
+ 
++		raw_spin_lock_bh(&b->lock);
++		head = &b->head;
+ 		hlist_for_each_entry_safe(l, n, head, hash_node) {
+ 			struct sock *sock = l->sk;
+ 			struct smap_psock *psock;
+ 
+ 			hlist_del_rcu(&l->hash_node);
+-			write_lock_bh(&sock->sk_callback_lock);
+ 			psock = smap_psock_sk(sock);
+ 			/* This check handles a racing sock event that can get
+ 			 * the sk_callback_lock before this case but after xchg
+@@ -2155,13 +2215,12 @@ static void sock_hash_free(struct bpf_map *map)
+ 				smap_list_hash_remove(psock, l);
+ 				smap_release_sock(psock, sock);
+ 			}
+-			write_unlock_bh(&sock->sk_callback_lock);
+-			kfree(l);
++			free_htab_elem(htab, l);
+ 		}
++		raw_spin_unlock_bh(&b->lock);
+ 	}
+ 	rcu_read_unlock();
+-	bpf_map_area_free(htab->buckets);
+-	kfree(htab);
++	call_rcu(&htab->rcu, __bpf_htab_free);
+ }
+ 
+ static struct htab_elem *alloc_sock_hash_elem(struct bpf_htab *htab,
+@@ -2188,19 +2247,6 @@ static struct htab_elem *alloc_sock_hash_elem(struct bpf_htab *htab,
+ 	return l_new;
+ }
+ 
+-static struct htab_elem *lookup_elem_raw(struct hlist_head *head,
+-					 u32 hash, void *key, u32 key_size)
+-{
+-	struct htab_elem *l;
+-
+-	hlist_for_each_entry_rcu(l, head, hash_node) {
+-		if (l->hash == hash && !memcmp(&l->key, key, key_size))
+-			return l;
+-	}
+-
+-	return NULL;
+-}
+-
+ static inline u32 htab_map_hash(const void *key, u32 key_len)
+ {
+ 	return jhash(key, key_len, 0);
+@@ -2320,9 +2366,12 @@ static int sock_hash_ctx_update_elem(struct bpf_sock_ops_kern *skops,
+ 		goto bucket_err;
+ 	}
+ 
+-	e->hash_link = l_new;
+-	e->htab = container_of(map, struct bpf_htab, map);
++	rcu_assign_pointer(e->hash_link, l_new);
++	rcu_assign_pointer(e->htab,
++			   container_of(map, struct bpf_htab, map));
++	spin_lock_bh(&psock->maps_lock);
+ 	list_add_tail(&e->list, &psock->maps);
++	spin_unlock_bh(&psock->maps_lock);
+ 
+ 	/* add new element to the head of the list, so that
+ 	 * concurrent search will find it before old elem
+@@ -2392,7 +2441,6 @@ static int sock_hash_delete_elem(struct bpf_map *map, void *key)
+ 		struct smap_psock *psock;
+ 
+ 		hlist_del_rcu(&l->hash_node);
+-		write_lock_bh(&sock->sk_callback_lock);
+ 		psock = smap_psock_sk(sock);
+ 		/* This check handles a racing sock event that can get the
+ 		 * sk_callback_lock before this case but after xchg happens
+@@ -2403,7 +2451,6 @@ static int sock_hash_delete_elem(struct bpf_map *map, void *key)
+ 			smap_list_hash_remove(psock, l);
+ 			smap_release_sock(psock, sock);
+ 		}
+-		write_unlock_bh(&sock->sk_callback_lock);
+ 		free_htab_elem(htab, l);
+ 		ret = 0;
+ 	}
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=95fa145479fbc0a0c1fd3274ceb42ec03c042a4a ---
+
+From 95fa145479fbc0a0c1fd3274ceb42ec03c042a4a Mon Sep 17 00:00:00 2001
+From: John Fastabend <john.fastabend@gmail.com>
+Date: Fri, 19 Jul 2019 10:29:22 -0700
+Subject: [PATCH] bpf: sockmap/tls, close can race with map free
+
+When a map free is called and in parallel a socket is closed we
+have two paths that can potentially reset the socket prot ops, the
+bpf close() path and the map free path. This creates a problem
+with which prot ops should be used from the socket closed side.
+
+If the map_free side completes first then we want to call the
+original lowest level ops. However, if the tls path runs first
+we want to call the sockmap ops. Additionally there was no locking
+around prot updates in TLS code paths so the prot ops could
+be changed multiple times once from TLS path and again from sockmap
+side potentially leaving ops pointed at either TLS or sockmap
+when psock and/or tls context have already been destroyed.
+
+To fix this race first only update ops inside callback lock
+so that TLS, sockmap and lowest level all agree on prot state.
+Second and a ULP callback update() so that lower layers can
+inform the upper layer when they are being removed allowing the
+upper layer to reset prot ops.
+
+This gets us close to allowing sockmap and tls to be stacked
+in arbitrary order but will save that patch for *next trees.
+
+v4:
+ - make sure we don't free things for device;
+ - remove the checks which swap the callbacks back
+   only if TLS is at the top.
+
+Reported-by: syzbot+06537213db7ba2745c4a@syzkaller.appspotmail.com
+Fixes: 02c558b2d5d6 ("bpf: sockmap, support for msg_peek in sk_msg with redirect ingress")
+Signed-off-by: John Fastabend <john.fastabend@gmail.com>
+Signed-off-by: Jakub Kicinski <jakub.kicinski@netronome.com>
+Reviewed-by: Dirk van der Merwe <dirk.vandermerwe@netronome.com>
+Signed-off-by: Daniel Borkmann <daniel@iogearbox.net>
+---
+ include/linux/skmsg.h |  8 +++++++-
+ include/net/tcp.h     |  3 +++
+ net/core/skmsg.c      |  4 ++--
+ net/ipv4/tcp_ulp.c    | 13 +++++++++++++
+ net/tls/tls_main.c    | 33 ++++++++++++++++++++++++++++-----
+ 5 files changed, 53 insertions(+), 8 deletions(-)
+
+diff --git a/include/linux/skmsg.h b/include/linux/skmsg.h
+index 50ced8aba9dbf6..e4b3fb4bb77c70 100644
+--- a/include/linux/skmsg.h
++++ b/include/linux/skmsg.h
+@@ -354,7 +354,13 @@ static inline void sk_psock_restore_proto(struct sock *sk,
+ 	sk->sk_write_space = psock->saved_write_space;
+ 
+ 	if (psock->sk_proto) {
+-		sk->sk_prot = psock->sk_proto;
++		struct inet_connection_sock *icsk = inet_csk(sk);
++		bool has_ulp = !!icsk->icsk_ulp_data;
++
++		if (has_ulp)
++			tcp_update_ulp(sk, psock->sk_proto);
++		else
++			sk->sk_prot = psock->sk_proto;
+ 		psock->sk_proto = NULL;
+ 	}
+ }
+diff --git a/include/net/tcp.h b/include/net/tcp.h
+index f42d300f0cfaa8..c82a23470081c0 100644
+--- a/include/net/tcp.h
++++ b/include/net/tcp.h
+@@ -2103,6 +2103,8 @@ struct tcp_ulp_ops {
+ 
+ 	/* initialize ulp */
+ 	int (*init)(struct sock *sk);
++	/* update ulp */
++	void (*update)(struct sock *sk, struct proto *p);
+ 	/* cleanup ulp */
+ 	void (*release)(struct sock *sk);
+ 
+@@ -2114,6 +2116,7 @@ void tcp_unregister_ulp(struct tcp_ulp_ops *type);
+ int tcp_set_ulp(struct sock *sk, const char *name);
+ void tcp_get_available_ulp(char *buf, size_t len);
+ void tcp_cleanup_ulp(struct sock *sk);
++void tcp_update_ulp(struct sock *sk, struct proto *p);
+ 
+ #define MODULE_ALIAS_TCP_ULP(name)				\
+ 	__MODULE_INFO(alias, alias_userspace, name);		\
+diff --git a/net/core/skmsg.c b/net/core/skmsg.c
+index 93bffaad21354d..6832eeb4b78546 100644
+--- a/net/core/skmsg.c
++++ b/net/core/skmsg.c
+@@ -585,12 +585,12 @@ EXPORT_SYMBOL_GPL(sk_psock_destroy);
+ 
+ void sk_psock_drop(struct sock *sk, struct sk_psock *psock)
+ {
+-	rcu_assign_sk_user_data(sk, NULL);
+ 	sk_psock_cork_free(psock);
+ 	sk_psock_zap_ingress(psock);
+-	sk_psock_restore_proto(sk, psock);
+ 
+ 	write_lock_bh(&sk->sk_callback_lock);
++	sk_psock_restore_proto(sk, psock);
++	rcu_assign_sk_user_data(sk, NULL);
+ 	if (psock->progs.skb_parser)
+ 		sk_psock_stop_strp(sk, psock);
+ 	write_unlock_bh(&sk->sk_callback_lock);
+diff --git a/net/ipv4/tcp_ulp.c b/net/ipv4/tcp_ulp.c
+index 3d8a1d83547193..4849edb62d5296 100644
+--- a/net/ipv4/tcp_ulp.c
++++ b/net/ipv4/tcp_ulp.c
+@@ -96,6 +96,19 @@ void tcp_get_available_ulp(char *buf, size_t maxlen)
+ 	rcu_read_unlock();
+ }
+ 
++void tcp_update_ulp(struct sock *sk, struct proto *proto)
++{
++	struct inet_connection_sock *icsk = inet_csk(sk);
++
++	if (!icsk->icsk_ulp_ops) {
++		sk->sk_prot = proto;
++		return;
++	}
++
++	if (icsk->icsk_ulp_ops->update)
++		icsk->icsk_ulp_ops->update(sk, proto);
++}
++
+ void tcp_cleanup_ulp(struct sock *sk)
+ {
+ 	struct inet_connection_sock *icsk = inet_csk(sk);
+diff --git a/net/tls/tls_main.c b/net/tls/tls_main.c
+index 48f1c26459d047..f208f8455ef2e8 100644
+--- a/net/tls/tls_main.c
++++ b/net/tls/tls_main.c
+@@ -328,7 +328,10 @@ static void tls_sk_proto_unhash(struct sock *sk)
+ 
+ 	ctx = tls_get_ctx(sk);
+ 	tls_sk_proto_cleanup(sk, ctx, timeo);
++	write_lock_bh(&sk->sk_callback_lock);
+ 	icsk->icsk_ulp_data = NULL;
++	sk->sk_prot = ctx->sk_proto;
++	write_unlock_bh(&sk->sk_callback_lock);
+ 
+ 	if (ctx->sk_proto->unhash)
+ 		ctx->sk_proto->unhash(sk);
+@@ -337,7 +340,7 @@ static void tls_sk_proto_unhash(struct sock *sk)
+ 
+ static void tls_sk_proto_close(struct sock *sk, long timeout)
+ {
+-	void (*sk_proto_close)(struct sock *sk, long timeout);
++	struct inet_connection_sock *icsk = inet_csk(sk);
+ 	struct tls_context *ctx = tls_get_ctx(sk);
+ 	long timeo = sock_sndtimeo(sk, 0);
+ 	bool free_ctx;
+@@ -347,12 +350,15 @@ static void tls_sk_proto_close(struct sock *sk, long timeout)
+ 
+ 	lock_sock(sk);
+ 	free_ctx = ctx->tx_conf != TLS_HW && ctx->rx_conf != TLS_HW;
+-	sk_proto_close = ctx->sk_proto_close;
+ 
+ 	if (ctx->tx_conf != TLS_BASE || ctx->rx_conf != TLS_BASE)
+ 		tls_sk_proto_cleanup(sk, ctx, timeo);
+ 
++	write_lock_bh(&sk->sk_callback_lock);
++	if (free_ctx)
++		icsk->icsk_ulp_data = NULL;
+ 	sk->sk_prot = ctx->sk_proto;
++	write_unlock_bh(&sk->sk_callback_lock);
+ 	release_sock(sk);
+ 	if (ctx->tx_conf == TLS_SW)
+ 		tls_sw_free_ctx_tx(ctx);
+@@ -360,7 +366,7 @@ static void tls_sk_proto_close(struct sock *sk, long timeout)
+ 		tls_sw_strparser_done(ctx);
+ 	if (ctx->rx_conf == TLS_SW)
+ 		tls_sw_free_ctx_rx(ctx);
+-	sk_proto_close(sk, timeout);
++	ctx->sk_proto_close(sk, timeout);
+ 
+ 	if (free_ctx)
+ 		tls_ctx_free(ctx);
+@@ -827,7 +833,7 @@ static int tls_init(struct sock *sk)
+ 	int rc = 0;
+ 
+ 	if (tls_hw_prot(sk))
+-		goto out;
++		return 0;
+ 
+ 	/* The TLS ulp is currently supported only for TCP sockets
+ 	 * in ESTABLISHED state.
+@@ -838,22 +844,38 @@ static int tls_init(struct sock *sk)
+ 	if (sk->sk_state != TCP_ESTABLISHED)
+ 		return -ENOTSUPP;
+ 
++	tls_build_proto(sk);
++
+ 	/* allocate tls context */
++	write_lock_bh(&sk->sk_callback_lock);
+ 	ctx = create_ctx(sk);
+ 	if (!ctx) {
+ 		rc = -ENOMEM;
+ 		goto out;
+ 	}
+ 
+-	tls_build_proto(sk);
+ 	ctx->tx_conf = TLS_BASE;
+ 	ctx->rx_conf = TLS_BASE;
+ 	ctx->sk_proto = sk->sk_prot;
+ 	update_sk_prot(sk, ctx);
+ out:
++	write_unlock_bh(&sk->sk_callback_lock);
+ 	return rc;
+ }
+ 
++static void tls_update(struct sock *sk, struct proto *p)
++{
++	struct tls_context *ctx;
++
++	ctx = tls_get_ctx(sk);
++	if (likely(ctx)) {
++		ctx->sk_proto_close = p->close;
++		ctx->sk_proto = p;
++	} else {
++		sk->sk_prot = p;
++	}
++}
++
+ void tls_register_device(struct tls_device *device)
+ {
+ 	spin_lock_bh(&device_spinlock);
+@@ -874,6 +896,7 @@ static struct tcp_ulp_ops tcp_tls_ulp_ops __read_mostly = {
+ 	.name			= "tls",
+ 	.owner			= THIS_MODULE,
+ 	.init			= tls_init,
++	.update			= tls_update,
+ };
+ 
+ static int __init tls_register(void)

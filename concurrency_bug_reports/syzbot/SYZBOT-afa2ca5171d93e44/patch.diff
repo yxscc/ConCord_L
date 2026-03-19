@@ -1,0 +1,523 @@
+
+
+# --- Patch from: https://github.com/riteshharjani/linux/commit/948c2fed518ae739db6a8f7f83f1d58b504f87d0 ---
+
+From 948c2fed518ae739db6a8f7f83f1d58b504f87d0 Mon Sep 17 00:00:00 2001
+From: Ritesh Harjani <riteshh@linux.ibm.com>
+Date: Thu, 10 Feb 2022 14:11:55 +0530
+Subject: [PATCH] jbd2: Fix use-after-free of transaction_t race
+
+jbd2_journal_wait_updates() is called with j_state_lock held. But if
+there is a commit in progress, then this transaction might get committed
+and freed via jbd2_journal_commit_transaction() ->
+jbd2_journal_free_transaction(), when we release j_state_lock.
+So check for journal->j_running_transaction everytime we release and
+acquire j_state_lock to avoid use-after-free issue.
+
+Fixes: 4f98186848707f53 ("jbd2: refactor wait logic for transaction updates into a common function")
+Reported-and-tested-by: syzbot+afa2ca5171d93e44b348@syzkaller.appspotmail.com
+Signed-off-by: Ritesh Harjani <riteshh@linux.ibm.com>
+---
+ fs/jbd2/transaction.c | 41 +++++++++++++++++++++++++----------------
+ 1 file changed, 25 insertions(+), 16 deletions(-)
+
+diff --git a/fs/jbd2/transaction.c b/fs/jbd2/transaction.c
+index 8e2f8275a2535a..259e00046a8bdc 100644
+--- a/fs/jbd2/transaction.c
++++ b/fs/jbd2/transaction.c
+@@ -842,27 +842,38 @@ EXPORT_SYMBOL(jbd2_journal_restart);
+  */
+ void jbd2_journal_wait_updates(journal_t *journal)
+ {
+-	transaction_t *commit_transaction = journal->j_running_transaction;
++	DEFINE_WAIT(wait);
+ 
+-	if (!commit_transaction)
+-		return;
++	while (1) {
++		/*
++		 * Note that the running transaction can get freed under us if
++		 * this transaction is getting committed in
++		 * jbd2_journal_commit_transaction() ->
++		 * jbd2_journal_free_transaction(). This can only happen when we
++		 * release j_state_lock -> schedule() -> acquire j_state_lock.
++		 * Hence we should everytime retrieve new j_running_transaction
++		 * value (after j_state_lock release acquire cycle), else it may
++		 * lead to use-after-free of old freed transaction.
++		 */
++		transaction_t *transaction = journal->j_running_transaction;
+ 
+-	spin_lock(&commit_transaction->t_handle_lock);
+-	while (atomic_read(&commit_transaction->t_updates)) {
+-		DEFINE_WAIT(wait);
++		if (!transaction)
++			break;
+ 
++		spin_lock(&transaction->t_handle_lock);
+ 		prepare_to_wait(&journal->j_wait_updates, &wait,
+-					TASK_UNINTERRUPTIBLE);
+-		if (atomic_read(&commit_transaction->t_updates)) {
+-			spin_unlock(&commit_transaction->t_handle_lock);
+-			write_unlock(&journal->j_state_lock);
+-			schedule();
+-			write_lock(&journal->j_state_lock);
+-			spin_lock(&commit_transaction->t_handle_lock);
++				TASK_UNINTERRUPTIBLE);
++		if (!atomic_read(&transaction->t_updates)) {
++			spin_unlock(&transaction->t_handle_lock);
++			finish_wait(&journal->j_wait_updates, &wait);
++			break;
+ 		}
++		spin_unlock(&transaction->t_handle_lock);
++		write_unlock(&journal->j_state_lock);
++		schedule();
+ 		finish_wait(&journal->j_wait_updates, &wait);
++		write_lock(&journal->j_state_lock);
+ 	}
+-	spin_unlock(&commit_transaction->t_handle_lock);
+ }
+ 
+ /**
+@@ -877,8 +888,6 @@ void jbd2_journal_wait_updates(journal_t *journal)
+  */
+ void jbd2_journal_lock_updates(journal_t *journal)
+ {
+-	DEFINE_WAIT(wait);
+-
+ 	jbd2_might_wait_for_commit(journal);
+ 
+ 	write_lock(&journal->j_state_lock);
+
+
+# --- Patch from: https://github.com/riteshharjani/linux/commit/54ccc072c6da60d65d57c86b28376ca960afc4f6 ---
+
+From 54ccc072c6da60d65d57c86b28376ca960afc4f6 Mon Sep 17 00:00:00 2001
+From: Ritesh Harjani <riteshh@linux.ibm.com>
+Date: Sun, 23 Jan 2022 22:53:28 +0530
+Subject: [PATCH] jbd2: Remove CONFIG_JBD2_DEBUG to update t_max_wait
+
+CONFIG_JBD2_DEBUG and jbd2_journal_enable_debug knobs were added in
+update_t_max_wait(), since earlier it used to take a spinlock for updating
+t_max_wait, which could cause a bottleneck while starting a txn
+(start_this_handle()).
+Since in previous patch, we have killed t_handle_lock completely, we
+could get rid of this debug config and knob to let t_max_wait be updated
+by default again.
+
+Signed-off-by: Ritesh Harjani <riteshh@linux.ibm.com>
+Reviewed-by: Jan Kara <jack@suse.cz>
+---
+ fs/jbd2/transaction.c | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/fs/jbd2/transaction.c b/fs/jbd2/transaction.c
+index 00b769e5619cab..16fe1d9a56397a 100644
+--- a/fs/jbd2/transaction.c
++++ b/fs/jbd2/transaction.c
+@@ -141,20 +141,19 @@ static void jbd2_get_transaction(journal_t *journal,
+  * t_max_wait is carefully updated here with use of atomic compare exchange.
+  * Note that there could be multiplre threads trying to do this simultaneously
+  * hence using cmpxchg to avoid any use of locks in this case.
++ * With this t_max_wait can be updated w/o enabling jbd2_journal_enable_debug.
+  */
+ static inline void update_t_max_wait(transaction_t *transaction,
+ 				     unsigned long ts)
+ {
+-#ifdef CONFIG_JBD2_DEBUG
+ 	unsigned long oldts, newts;
+-	if (jbd2_journal_enable_debug &&
+-	    time_after(transaction->t_start, ts)) {
++
++	if (time_after(transaction->t_start, ts)) {
+ 		newts = jbd2_time_diff(ts, transaction->t_start);
+ 		oldts = READ_ONCE(transaction->t_max_wait);
+ 		while (oldts < newts)
+ 			oldts = cmpxchg(&transaction->t_max_wait, oldts, newts);
+ 	}
+-#endif
+ }
+ 
+ /*
+
+
+# --- Patch from: https://github.com/riteshharjani/linux/commit/3ca14294b33a2191adf92e26b0154c4884eebb82 ---
+
+From 3ca14294b33a2191adf92e26b0154c4884eebb82 Mon Sep 17 00:00:00 2001
+From: Ritesh Harjani <riteshh@linux.ibm.com>
+Date: Sun, 23 Jan 2022 22:53:28 +0530
+Subject: [PATCH] jbd2: Remove CONFIG_JBD2_DEBUG to update t_max_wait
+
+CONFIG_JBD2_DEBUG and jbd2_journal_enable_debug knobs were added in
+update_t_max_wait(), since earlier it used to take a spinlock for updating
+t_max_wait, which could cause a bottleneck while starting a txn
+(start_this_handle()).
+Since in previous patch, we have killed t_handle_lock completely, we
+could get rid of this debug config and knob to let t_max_wait be updated
+by default again.
+
+Signed-off-by: Ritesh Harjani <riteshh@linux.ibm.com>
+Reviewed-by: Jan Kara <jack@suse.cz>
+---
+ fs/jbd2/transaction.c | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/fs/jbd2/transaction.c b/fs/jbd2/transaction.c
+index 68dd7de49aff1d..77634e2e118e3f 100644
+--- a/fs/jbd2/transaction.c
++++ b/fs/jbd2/transaction.c
+@@ -141,20 +141,19 @@ static void jbd2_get_transaction(journal_t *journal,
+  * t_max_wait is carefully updated here with use of atomic compare exchange.
+  * Note that there could be multiplre threads trying to do this simultaneously
+  * hence using cmpxchg to avoid any use of locks in this case.
++ * With this t_max_wait can be updated w/o enabling jbd2_journal_enable_debug.
+  */
+ static inline void update_t_max_wait(transaction_t *transaction,
+ 				     unsigned long ts)
+ {
+-#ifdef CONFIG_JBD2_DEBUG
+ 	unsigned long oldts, newts;
+-	if (jbd2_journal_enable_debug &&
+-	    time_after(transaction->t_start, ts)) {
++
++	if (time_after(transaction->t_start, ts)) {
+ 		newts = jbd2_time_diff(ts, transaction->t_start);
+ 		oldts = READ_ONCE(transaction->t_max_wait);
+ 		while (oldts < newts)
+ 			oldts = cmpxchg(&transaction->t_max_wait, oldts, newts);
+ 	}
+-#endif
+ }
+ 
+ /*
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/gregkh/usb.git/commit/?id=6690986da1e21f3bebe1aaa54a70c636f40343b5 ---
+
+From 6690986da1e21f3bebe1aaa54a70c636f40343b5 Mon Sep 17 00:00:00 2001
+From: Ard Biesheuvel <ardb@kernel.org>
+Date: Mon, 5 Sep 2022 13:17:40 +0200
+Subject: [PATCH] usb: clean up after dropping driver registration log spam
+
+Drop another couple of pointless pr_info() calls, and drop a number of
+instances of hcd_name variables that are no longer referenced now that
+they are no longer printed to the log at driver registration time.
+
+Fixes: 10174220f55a ("usb: reduce kernel log spam on driver registration")
+Signed-off-by: Ard Biesheuvel <ardb@kernel.org>
+Link: https://lore.kernel.org/r/20220905111740.352348-1-ardb@kernel.org
+Signed-off-by: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+---
+ drivers/usb/host/ehci-atmel.c    | 2 --
+ drivers/usb/host/ehci-exynos.c   | 1 -
+ drivers/usb/host/ehci-npcm7xx.c  | 1 -
+ drivers/usb/host/ehci-orion.c    | 2 --
+ drivers/usb/host/ehci-platform.c | 2 --
+ drivers/usb/host/ehci-spear.c    | 2 --
+ drivers/usb/host/ehci-st.c       | 2 --
+ drivers/usb/host/ohci-at91.c     | 2 --
+ drivers/usb/host/ohci-exynos.c   | 1 -
+ drivers/usb/host/ohci-platform.c | 2 --
+ drivers/usb/host/ohci-pxa27x.c   | 2 --
+ drivers/usb/host/ohci-s3c2410.c  | 2 --
+ drivers/usb/host/ohci-spear.c    | 1 -
+ drivers/usb/host/ohci-st.c       | 2 --
+ drivers/usb/host/u132-hcd.c      | 1 -
+ drivers/usb/host/uhci-hcd.c      | 2 --
+ 16 files changed, 27 deletions(-)
+
+diff --git a/drivers/usb/host/ehci-atmel.c b/drivers/usb/host/ehci-atmel.c
+index 0e995019c1df91..8b775e7bab0665 100644
+--- a/drivers/usb/host/ehci-atmel.c
++++ b/drivers/usb/host/ehci-atmel.c
+@@ -25,8 +25,6 @@
+ 
+ #define DRIVER_DESC "EHCI Atmel driver"
+ 
+-static const char hcd_name[] = "ehci-atmel";
+-
+ #define EHCI_INSNREG(index)			((index) * 4 + 0x90)
+ #define EHCI_INSNREG08_HSIC_EN			BIT(2)
+ 
+diff --git a/drivers/usb/host/ehci-exynos.c b/drivers/usb/host/ehci-exynos.c
+index a65e365e3a047e..c8e152c2e0ce6d 100644
+--- a/drivers/usb/host/ehci-exynos.c
++++ b/drivers/usb/host/ehci-exynos.c
+@@ -32,7 +32,6 @@
+ 	(EHCI_INSNREG00_ENA_INCR16 | EHCI_INSNREG00_ENA_INCR8 |	\
+ 	 EHCI_INSNREG00_ENA_INCR4 | EHCI_INSNREG00_ENA_INCRX_ALIGN)
+ 
+-static const char hcd_name[] = "ehci-exynos";
+ static struct hc_driver __read_mostly exynos_ehci_hc_driver;
+ 
+ #define PHY_NUMBER 3
+diff --git a/drivers/usb/host/ehci-npcm7xx.c b/drivers/usb/host/ehci-npcm7xx.c
+index f4060b3cba1a86..63af1a827fcbc2 100644
+--- a/drivers/usb/host/ehci-npcm7xx.c
++++ b/drivers/usb/host/ehci-npcm7xx.c
+@@ -24,7 +24,6 @@
+ 
+ #define DRIVER_DESC "EHCI npcm7xx driver"
+ 
+-static const char hcd_name[] = "npcm7xx-ehci";
+ static struct hc_driver __read_mostly ehci_npcm7xx_hc_driver;
+ 
+ static int __maybe_unused ehci_npcm7xx_drv_suspend(struct device *dev)
+diff --git a/drivers/usb/host/ehci-orion.c b/drivers/usb/host/ehci-orion.c
+index 2c8b1e6f1fffeb..a3454a3ea4e000 100644
+--- a/drivers/usb/host/ehci-orion.c
++++ b/drivers/usb/host/ehci-orion.c
+@@ -65,8 +65,6 @@ struct orion_ehci_hcd {
+ 	struct phy *phy;
+ };
+ 
+-static const char hcd_name[] = "ehci-orion";
+-
+ static struct hc_driver __read_mostly ehci_orion_hc_driver;
+ 
+ /*
+diff --git a/drivers/usb/host/ehci-platform.c b/drivers/usb/host/ehci-platform.c
+index 50491eea94092c..fe497c876d7689 100644
+--- a/drivers/usb/host/ehci-platform.c
++++ b/drivers/usb/host/ehci-platform.c
+@@ -53,8 +53,6 @@ struct ehci_platform_priv {
+ 	struct delayed_work poll_work;
+ };
+ 
+-static const char hcd_name[] = "ehci-platform";
+-
+ static int ehci_platform_reset(struct usb_hcd *hcd)
+ {
+ 	struct platform_device *pdev = to_platform_device(hcd->self.controller);
+diff --git a/drivers/usb/host/ehci-spear.c b/drivers/usb/host/ehci-spear.c
+index 13369289d9cc28..c4ddd1022f60c2 100644
+--- a/drivers/usb/host/ehci-spear.c
++++ b/drivers/usb/host/ehci-spear.c
+@@ -24,8 +24,6 @@
+ 
+ #define DRIVER_DESC "EHCI SPEAr driver"
+ 
+-static const char hcd_name[] = "SPEAr-ehci";
+-
+ struct spear_ehci {
+ 	struct clk *clk;
+ };
+diff --git a/drivers/usb/host/ehci-st.c b/drivers/usb/host/ehci-st.c
+index 1086078133f8ba..f731dc98c5331a 100644
+--- a/drivers/usb/host/ehci-st.c
++++ b/drivers/usb/host/ehci-st.c
+@@ -42,8 +42,6 @@ struct st_ehci_platform_priv {
+ #define hcd_to_ehci_priv(h) \
+ 	((struct st_ehci_platform_priv *)hcd_to_ehci(h)->priv)
+ 
+-static const char hcd_name[] = "ehci-st";
+-
+ #define EHCI_CAPS_SIZE 0x10
+ #define AHB2STBUS_INSREG01 (EHCI_CAPS_SIZE + 0x84)
+ 
+diff --git a/drivers/usb/host/ohci-at91.c b/drivers/usb/host/ohci-at91.c
+index adf0998f02992e..533537ef3c21db 100644
+--- a/drivers/usb/host/ohci-at91.c
++++ b/drivers/usb/host/ohci-at91.c
+@@ -62,8 +62,6 @@ struct ohci_at91_priv {
+ 
+ #define DRIVER_DESC "OHCI Atmel driver"
+ 
+-static const char hcd_name[] = "ohci-atmel";
+-
+ static struct hc_driver __read_mostly ohci_at91_hc_driver;
+ 
+ static const struct ohci_driver_overrides ohci_at91_drv_overrides __initconst = {
+diff --git a/drivers/usb/host/ohci-exynos.c b/drivers/usb/host/ohci-exynos.c
+index a060be6ae27423..8d7977fd5d3bd5 100644
+--- a/drivers/usb/host/ohci-exynos.c
++++ b/drivers/usb/host/ohci-exynos.c
+@@ -21,7 +21,6 @@
+ 
+ #define DRIVER_DESC "OHCI Exynos driver"
+ 
+-static const char hcd_name[] = "ohci-exynos";
+ static struct hc_driver __read_mostly exynos_ohci_hc_driver;
+ 
+ #define to_exynos_ohci(hcd) (struct exynos_ohci_hcd *)(hcd_to_ohci(hcd)->priv)
+diff --git a/drivers/usb/host/ohci-platform.c b/drivers/usb/host/ohci-platform.c
+index 79f5c4e08c52c3..a84305091c4348 100644
+--- a/drivers/usb/host/ohci-platform.c
++++ b/drivers/usb/host/ohci-platform.c
+@@ -41,8 +41,6 @@ struct ohci_platform_priv {
+ 	struct reset_control *resets;
+ };
+ 
+-static const char hcd_name[] = "ohci-platform";
+-
+ static int ohci_platform_power_on(struct platform_device *dev)
+ {
+ 	struct usb_hcd *hcd = platform_get_drvdata(dev);
+diff --git a/drivers/usb/host/ohci-pxa27x.c b/drivers/usb/host/ohci-pxa27x.c
+index f2504b884e92e0..a1dad8745622c0 100644
+--- a/drivers/usb/host/ohci-pxa27x.c
++++ b/drivers/usb/host/ohci-pxa27x.c
+@@ -114,8 +114,6 @@
+ 
+ #define PXA_UHC_MAX_PORTNUM    3
+ 
+-static const char hcd_name[] = "ohci-pxa27x";
+-
+ static struct hc_driver __read_mostly ohci_pxa27x_hc_driver;
+ 
+ struct pxa27x_ohci {
+diff --git a/drivers/usb/host/ohci-s3c2410.c b/drivers/usb/host/ohci-s3c2410.c
+index 7207c7a3cf492e..85a0a9ae009540 100644
+--- a/drivers/usb/host/ohci-s3c2410.c
++++ b/drivers/usb/host/ohci-s3c2410.c
+@@ -39,8 +39,6 @@
+ 
+ #define DRIVER_DESC "OHCI S3C2410 driver"
+ 
+-static const char hcd_name[] = "ohci-s3c2410";
+-
+ static struct clk *clk;
+ static struct clk *usb_clk;
+ 
+diff --git a/drivers/usb/host/ohci-spear.c b/drivers/usb/host/ohci-spear.c
+index 71a3f18fe1be55..196951a27f3f27 100644
+--- a/drivers/usb/host/ohci-spear.c
++++ b/drivers/usb/host/ohci-spear.c
+@@ -23,7 +23,6 @@
+ 
+ #define DRIVER_DESC "OHCI SPEAr driver"
+ 
+-static const char hcd_name[] = "SPEAr-ohci";
+ struct spear_ohci {
+ 	struct clk *clk;
+ };
+diff --git a/drivers/usb/host/ohci-st.c b/drivers/usb/host/ohci-st.c
+index 2e542a344aae81..82eef3c62e11d2 100644
+--- a/drivers/usb/host/ohci-st.c
++++ b/drivers/usb/host/ohci-st.c
+@@ -40,8 +40,6 @@ struct st_ohci_platform_priv {
+ #define hcd_to_ohci_priv(h) \
+ 	((struct st_ohci_platform_priv *)hcd_to_ohci(h)->priv)
+ 
+-static const char hcd_name[] = "ohci-st";
+-
+ static int st_ohci_platform_power_on(struct platform_device *dev)
+ {
+ 	struct usb_hcd *hcd = platform_get_drvdata(dev);
+diff --git a/drivers/usb/host/u132-hcd.c b/drivers/usb/host/u132-hcd.c
+index d879d6af57105a..95240c9c45bdbb 100644
+--- a/drivers/usb/host/u132-hcd.c
++++ b/drivers/usb/host/u132-hcd.c
+@@ -3190,7 +3190,6 @@ static int __init u132_hcd_init(void)
+ 	u132_exiting = 0;
+ 	if (usb_disabled())
+ 		return -ENODEV;
+-	printk(KERN_INFO "driver %s\n", hcd_name);
+ 	workqueue = create_singlethread_workqueue("u132");
+ 	if (!workqueue)
+ 		return -ENOMEM;
+diff --git a/drivers/usb/host/uhci-hcd.c b/drivers/usb/host/uhci-hcd.c
+index d90b869f5f409a..c22b51af83fcb9 100644
+--- a/drivers/usb/host/uhci-hcd.c
++++ b/drivers/usb/host/uhci-hcd.c
+@@ -867,8 +867,6 @@ static int __init uhci_hcd_init(void)
+ 	if (usb_disabled())
+ 		return -ENODEV;
+ 
+-	printk(KERN_INFO "uhci_hcd: " DRIVER_DESC "%s\n",
+-			ignore_oc ? ", overcurrent ignored" : "");
+ 	set_bit(USB_UHCI_LOADED, &usb_hcds_loaded);
+ 
+ #ifdef CONFIG_DYNAMIC_DEBUG
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=cc16eecae687912238ee6efbff71ad31e2bc414e ---
+
+From cc16eecae687912238ee6efbff71ad31e2bc414e Mon Sep 17 00:00:00 2001
+From: Ritesh Harjani <riteshh@linux.ibm.com>
+Date: Thu, 10 Feb 2022 21:07:11 +0530
+Subject: [PATCH] jbd2: fix use-after-free of transaction_t race
+
+jbd2_journal_wait_updates() is called with j_state_lock held. But if
+there is a commit in progress, then this transaction might get committed
+and freed via jbd2_journal_commit_transaction() ->
+jbd2_journal_free_transaction(), when we release j_state_lock.
+So check for journal->j_running_transaction everytime we release and
+acquire j_state_lock to avoid use-after-free issue.
+
+Link: https://lore.kernel.org/r/948c2fed518ae739db6a8f7f83f1d58b504f87d0.1644497105.git.ritesh.list@gmail.com
+Fixes: 4f98186848707f53 ("jbd2: refactor wait logic for transaction updates into a common function")
+Cc: stable@kernel.org
+Reported-and-tested-by: syzbot+afa2ca5171d93e44b348@syzkaller.appspotmail.com
+Reviewed-by: Jan Kara <jack@suse.cz>
+Signed-off-by: Ritesh Harjani <riteshh@linux.ibm.com>
+Signed-off-by: Theodore Ts'o <tytso@mit.edu>
+---
+ fs/jbd2/transaction.c | 41 +++++++++++++++++++++++++----------------
+ 1 file changed, 25 insertions(+), 16 deletions(-)
+
+diff --git a/fs/jbd2/transaction.c b/fs/jbd2/transaction.c
+index 8e2f8275a2535a..259e00046a8bdc 100644
+--- a/fs/jbd2/transaction.c
++++ b/fs/jbd2/transaction.c
+@@ -842,27 +842,38 @@ EXPORT_SYMBOL(jbd2_journal_restart);
+  */
+ void jbd2_journal_wait_updates(journal_t *journal)
+ {
+-	transaction_t *commit_transaction = journal->j_running_transaction;
++	DEFINE_WAIT(wait);
+ 
+-	if (!commit_transaction)
+-		return;
++	while (1) {
++		/*
++		 * Note that the running transaction can get freed under us if
++		 * this transaction is getting committed in
++		 * jbd2_journal_commit_transaction() ->
++		 * jbd2_journal_free_transaction(). This can only happen when we
++		 * release j_state_lock -> schedule() -> acquire j_state_lock.
++		 * Hence we should everytime retrieve new j_running_transaction
++		 * value (after j_state_lock release acquire cycle), else it may
++		 * lead to use-after-free of old freed transaction.
++		 */
++		transaction_t *transaction = journal->j_running_transaction;
+ 
+-	spin_lock(&commit_transaction->t_handle_lock);
+-	while (atomic_read(&commit_transaction->t_updates)) {
+-		DEFINE_WAIT(wait);
++		if (!transaction)
++			break;
+ 
++		spin_lock(&transaction->t_handle_lock);
+ 		prepare_to_wait(&journal->j_wait_updates, &wait,
+-					TASK_UNINTERRUPTIBLE);
+-		if (atomic_read(&commit_transaction->t_updates)) {
+-			spin_unlock(&commit_transaction->t_handle_lock);
+-			write_unlock(&journal->j_state_lock);
+-			schedule();
+-			write_lock(&journal->j_state_lock);
+-			spin_lock(&commit_transaction->t_handle_lock);
++				TASK_UNINTERRUPTIBLE);
++		if (!atomic_read(&transaction->t_updates)) {
++			spin_unlock(&transaction->t_handle_lock);
++			finish_wait(&journal->j_wait_updates, &wait);
++			break;
+ 		}
++		spin_unlock(&transaction->t_handle_lock);
++		write_unlock(&journal->j_state_lock);
++		schedule();
+ 		finish_wait(&journal->j_wait_updates, &wait);
++		write_lock(&journal->j_state_lock);
+ 	}
+-	spin_unlock(&commit_transaction->t_handle_lock);
+ }
+ 
+ /**
+@@ -877,8 +888,6 @@ void jbd2_journal_wait_updates(journal_t *journal)
+  */
+ void jbd2_journal_lock_updates(journal_t *journal)
+ {
+-	DEFINE_WAIT(wait);
+-
+ 	jbd2_might_wait_for_commit(journal);
+ 
+ 	write_lock(&journal->j_state_lock);

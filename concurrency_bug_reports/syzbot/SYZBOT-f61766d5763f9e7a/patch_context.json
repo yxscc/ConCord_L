@@ -1,0 +1,470 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "drivers/block/loop.c",
+          "changed_lines": [
+            "-static int unregister_transfer_cb(int id, void *ptr, void *data)",
+            "-{",
+            "-\tstruct loop_device *lo = ptr;",
+            "-\tstruct loop_func_table *xfer = data;",
+            "-",
+            "-\tmutex_lock(&lo->lo_mutex);",
+            "-\tif (lo->lo_encryption == xfer)",
+            "-\t\tloop_release_xfer(lo);",
+            "-\tmutex_unlock(&lo->lo_mutex);",
+            "-\treturn 0;",
+            "-}",
+            "-",
+            "+\t/*",
+            "+\t * This function is called from only cleanup_cryptoloop().",
+            "+\t * Given that each loop device that has a transfer enabled holds a",
+            "+\t * reference to the module implementing it we should never get here",
+            "+\t * with a transfer that is set (unless forced module unloading is",
+            "+\t * requested). Thus, check module's refcount and warn if this is",
+            "+\t * not a clean unloading.",
+            "+\t */",
+            "+#ifdef CONFIG_MODULE_UNLOAD",
+            "+\tif (xfer->owner && module_refcount(xfer->owner) != -1)",
+            "+\t\tpr_err(\"Danger! Unregistering an in use transfer function.\\n\");",
+            "+#endif",
+            "-\tidr_for_each(&loop_index_idr, &unregister_transfer_cb, xfer);",
+            "+\tmutex_unlock(&loop_ctl_mutex);",
+            "-\t\tgoto out_unlock;",
+            "+\t\tgoto out_free_dev;",
+            "+\t/* Make this loop device reachable from pathname. */",
+            "+\t/* Show this loop device. */",
+            "+\tmutex_lock(&loop_ctl_mutex);",
+            "+\tlo->idr_visible = true;",
+            "+\tmutex_lock(&loop_ctl_mutex);",
+            "-out_unlock:",
+            "+\t/* Make this loop device unreachable from pathname. */",
+            "+\tmutex_lock(&loop_ctl_mutex);",
+            "+\tidr_remove(&loop_index_idr, lo->lo_number);",
+            "+\tmutex_unlock(&loop_ctl_mutex);",
+            "+\t/* There is no route which can find this loop device. */",
+            "+\t/* Hide this loop device for serialization. */",
+            "-",
+            "-\tif (!lo) {",
+            "+\tif (!lo || !lo->idr_visible)",
+            "-\t\tgoto out_unlock_ctrl;",
+            "-\t}",
+            "+\telse",
+            "+\t\tlo->idr_visible = false;",
+            "+\tmutex_unlock(&loop_ctl_mutex);",
+            "+\tif (ret)",
+            "+\t\treturn ret;",
+            "+\t/* Check whether this loop device can be removed. */",
+            "-\t\tgoto out_unlock_ctrl;",
+            "+\t\tgoto mark_visible;",
+            "-\t\tgoto out_unlock_ctrl;",
+            "+\t\tgoto mark_visible;",
+            "+\t/* Mark this loop device no longer open()-able. */",
+            "-\tidr_remove(&loop_index_idr, lo->lo_number);",
+            "-out_unlock_ctrl:",
+            "+\treturn 0;",
+            "+",
+            "+mark_visible:",
+            "+\t/* Show this loop device again. */",
+            "+\tmutex_lock(&loop_ctl_mutex);",
+            "+\tlo->idr_visible = true;",
+            "-\t\tif (lo->lo_state == Lo_unbound)",
+            "+\t\t/* Hitting a race results in creating a new loop device which is harmless. */",
+            "+\t\tif (lo->idr_visible && data_race(lo->lo_state) == Lo_unbound)",
+            "-\tmutex_lock(&loop_ctl_mutex);",
+            "+\t/*",
+            "+\t * There is no need to use loop_ctl_mutex here, for nobody else can",
+            "+\t * access loop_index_idr when this module is unloading (unless forced",
+            "+\t * module unloading is requested). If this is not a clean unloading,",
+            "+\t * we have no means to avoid kernel crash.",
+            "+\t */",
+            "-\tmutex_unlock(&loop_ctl_mutex);"
+          ],
+          "hunks": [
+            {
+              "old_start": 2111,
+              "new_start": 2111
+            },
+            {
+              "old_start": 2130,
+              "new_start": 2118
+            },
+            {
+              "old_start": 2323,
+              "new_start": 2322
+            },
+            {
+              "old_start": 2393,
+              "new_start": 2393
+            },
+            {
+              "old_start": 2411,
+              "new_start": 2415
+            },
+            {
+              "old_start": 2437,
+              "new_start": 2446
+            },
+            {
+              "old_start": 2475,
+              "new_start": 2493
+            },
+            {
+              "old_start": 2591,
+              "new_start": 2610
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/block/loop.h",
+          "changed_lines": [
+            "+\tbool\t\t\tidr_visible;"
+          ],
+          "hunks": [
+            {
+              "old_start": 68,
+              "new_start": 68
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] loop: reduce the loop_ctl_mutex scope\n\nsyzbot is reporting circular locking problem at __loop_clr_fd() [1], for\ncommit a160c6159d4a0cf8 (\"block: add an optional probe callback to\nmajor_names\") is calling the module's probe function with major_names_lock\nheld.\n\nFortunately, since commit 990e78116d38059c (\"block: loop: fix deadlock\nbetween open and remove\") stopped holding loop_ctl_mutex in lo_open(),\ncurrent role of loop_ctl_mutex is to serialize access to loop_index_idr\nand loop_add()/loop_remove(); in other words, management of id for IDR.\nTo avoid holding loop_ctl_mutex during whole add/remove operation, use\na bool flag to indicate whether the loop device is ready for use.\n\nloop_unregister_transfer() which is called from cleanup_cryptoloop()\ncurrently has possibility of use-after-free problem due to lack of\nserialization between kfree() from loop_remove() from loop_control_remove()\nand mutex_lock() from unregister_transfer_cb(). But since lo->lo_encryption\nshould be already NULL when this function is called due to module unload,\nand commit 222013f9ac30b9ce (\"cryptoloop: add a deprecation warning\")\nindicates that we will remove this function shortly, this patch updates\nthis function to emit warning instead of checking lo->lo_encryption.\n\nHolding loop_ctl_mutex in loop_exit() is pointless, for all users must\nclose /dev/loop-control and /dev/loop$num (in order to drop module's\nrefcount to 0) before loop_exit() starts, and nobody can open\n/dev/loop-control or /dev/loop$num afterwards.\n\nLink: https://syzkaller.appspot.com/bug?id=7bb10e8b62f83e4d445cdf4c13d69e407e629558 [1]\nReported-by: syzbot <syzbot+f61766d5763f9e7a118f@syzkaller.appspotmail.com>\nSigned-off-by: Tetsuo Handa <penguin-kernel@I-love.SAKURA.ne.jp>\nReviewed-by: Christoph Hellwig <hch@lst.de>\nLink: https://lore.kernel.org/r/adb1e792-fc0e-ee81-7ea0-0906fc36419d@i-love.sakura.ne.jp\nSigned-off-by: Jens Axboe <axboe@kernel.dk>\n---\n drivers/block/loop.c | 75 +++++++++++++++++++++++++++++---------------\n ",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=1c500ad706383f1a6609e63d0b5d1723fd84dab9"
+    },
+    {
+      "files": [
+        {
+          "path": "mm/memory_hotplug.c",
+          "changed_lines": [
+            "+\tlru_cache_enable();"
+          ],
+          "hunks": [
+            {
+              "old_start": 1731,
+              "new_start": 1731
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "MAINTAINERS",
+          "changed_lines": [
+            "-M:\tNamjae Jeon <namjae.jeon@samsung.com>",
+            "+M:\tNamjae Jeon <linkinjeon@kernel.org>"
+          ],
+          "hunks": [
+            {
+              "old_start": 6955,
+              "new_start": 6955
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH 1/2] mm/memory_hotplug: fix potential permanent lru cache\n disable\n\nIf offline_pages failed after lru_cache_disable(), it forgot to do\nlru_cache_enable() in error path.  So we would have lru cache disabled\npermanently in this case.\n\nLink: https://lkml.kernel.org/r/20210821094246.10149-3-linmiaohe@huawei.com\nFixes: d479960e44f2 (\"mm: disable LRU pagevec during the migration temporarily\")\nSigned-off-by: Miaohe Lin <linmiaohe@huawei.com>\nReviewed-by: David Hildenbrand <david@redhat.com>\nReviewed-by: Oscar Salvador <osalvador@suse.de>\nReviewed-by: Naoya Horiguchi <naoya.horiguchi@nec.com>\nCc: Chris Goldsworthy <cgoldswo@codeaurora.org>\nCc: Michal Hocko <mhocko@suse.com>\nCc: Minchan Kim <minchan@kernel.org>\nCc: <stable@vger.kernel.org>\nSigned-off-by: Andrew Morton <akpm@linux-foundation.org>\nSigned-off-by: Linus Torvalds <torvalds@linux-foundation.org>\n---\n mm/memory_hotplug.c | 1 +\n 1 file changed, 1 insertion(+)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=73f3af7b4611d77bdaea303fb639333eb28e37d7"
+    },
+    {
+      "files": [
+        {
+          "path": "mm/kmemleak.c",
+          "changed_lines": [
+            "-\t\t\t     HEX_GROUP_SIZE, ptr, len, HEX_ASCII);",
+            "+\t\t\t     HEX_GROUP_SIZE, kasan_reset_tag((void *)ptr), len, HEX_ASCII);",
+            "-\tobject->checksum = crc32(0, (void *)object->pointer, object->size);",
+            "+\tobject->checksum = crc32(0, kasan_reset_tag((void *)object->pointer), object->size);",
+            "-\t\tpointer = *ptr;",
+            "+\t\tpointer = *(unsigned long *)kasan_reset_tag((void *)ptr);"
+          ],
+          "hunks": [
+            {
+              "old_start": 290,
+              "new_start": 290
+            },
+            {
+              "old_start": 1171,
+              "new_start": 1171
+            },
+            {
+              "old_start": 1246,
+              "new_start": 1246
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "mm/slub.c",
+          "changed_lines": [
+            "-\tprint_hex_dump(level, kasan_reset_tag(text), DUMP_PREFIX_ADDRESS,",
+            "-\t\t\t16, 1, addr, length, 1);",
+            "+\tprint_hex_dump(level, text, DUMP_PREFIX_ADDRESS,",
+            "+\t\t\t16, 1, kasan_reset_tag((void *)addr), length, 1);"
+          ],
+          "hunks": [
+            {
+              "old_start": 576,
+              "new_start": 576
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "mm/slub.c",
+          "changed_lines": [
+            "-static inline void free_nonslab_page(struct page *page)",
+            "+static inline void free_nonslab_page(struct page *page, void *object)",
+            "-\tkfree_hook(page_address(page));",
+            "+\tkfree_hook(object);",
+            "-\t\t\tfree_nonslab_page(page);",
+            "+\t\t\tfree_nonslab_page(page, object);",
+            "-\t\tfree_nonslab_page(page);",
+            "+\t\tfree_nonslab_page(page, object);"
+          ],
+          "hunks": [
+            {
+              "old_start": 3236,
+              "new_start": 3236
+            },
+            {
+              "old_start": 3282,
+              "new_start": 3282
+            },
+            {
+              "old_start": 4258,
+              "new_start": 4258
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "mm/slub.c",
+          "changed_lines": [
+            "+\tslab_flags_t global_flags;",
+            "-\tslub_debug = DEBUG_DEFAULT_FLAGS;",
+            "+\tglobal_flags = DEBUG_DEFAULT_FLAGS;",
+            "-\t\t\tslub_debug = flags;",
+            "+\t\t\tglobal_flags = flags;",
+            "-\t * slabs means debugging is only enabled for those slabs, so the global",
+            "-\t * slub_debug should be 0. We can extended that to multiple lists as",
+            "+\t * slabs means debugging is only changed for those slabs, so the global",
+            "+\t * slub_debug should be unchanged (0 or DEBUG_DEFAULT_FLAGS, depending",
+            "+\t * on CONFIG_SLUB_DEBUG_ON). We can extended that to multiple lists as",
+            "-\t\t\tslub_debug = 0;",
+            "+\t\t\tglobal_flags = slub_debug;",
+            "+\tslub_debug = global_flags;"
+          ],
+          "hunks": [
+            {
+              "old_start": 1400,
+              "new_start": 1400
+            },
+            {
+              "old_start": 1417,
+              "new_start": 1418
+            },
+            {
+              "old_start": 1426,
+              "new_start": 1427
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "mm/gup.c",
+          "changed_lines": [
+            "-\t * See check_vma_flags(): Will return -EFAULT on incompatible mappings",
+            "-\t * or with insufficient permissions.",
+            "+\t * We want to report -EINVAL instead of -EFAULT for any permission",
+            "+\t * problems or incompatible mappings.",
+            "+\tif (check_vma_flags(vma, gup_flags))",
+            "+\t\treturn -EINVAL;",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 1558,
+              "new_start": 1558
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "mm/madvise.c",
+          "changed_lines": [
+            "-\t\t\tcase -EFAULT: /* Incompatible mappings / permissions. */",
+            "+\t\t\tcase -EINVAL: /* Incompatible mappings / permissions. */",
+            "+\t\t\tcase -EFAULT: /* VM_FAULT_SIGBUS or VM_FAULT_SIGSEGV */",
+            "+\t\t\t\treturn -EFAULT;"
+          ],
+          "hunks": [
+            {
+              "old_start": 862,
+              "new_start": 862
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "mm/memcontrol.c",
+          "changed_lines": [
+            "+\t\tstruct pglist_data *oldpg = stock->cached_pgdat;",
+            "+",
+            "-\t\t\tmod_objcg_mlstate(objcg, pgdat, NR_SLAB_RECLAIMABLE_B,",
+            "+\t\t\tmod_objcg_mlstate(objcg, oldpg, NR_SLAB_RECLAIMABLE_B,",
+            "-\t\t\tmod_objcg_mlstate(objcg, pgdat, NR_SLAB_UNRECLAIMABLE_B,",
+            "+\t\t\tmod_objcg_mlstate(objcg, oldpg, NR_SLAB_UNRECLAIMABLE_B,"
+          ],
+          "hunks": [
+            {
+              "old_start": 3106,
+              "new_start": 3106
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "lib/devmem_is_allowed.c",
+          "changed_lines": [
+            "-\tif (iomem_is_exclusive(pfn << PAGE_SHIFT))",
+            "+\tif (iomem_is_exclusive(PFN_PHYS(pfn)))"
+          ],
+          "hunks": [
+            {
+              "old_start": 19,
+              "new_start": 19
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH 1/7] kasan, kmemleak: reset tags when scanning block\n\nPatch series \"kasan, slub: reset tag when printing address\", v3.\n\nWith hardware tag-based kasan enabled, we reset the tag when we access\nmetadata to avoid from false alarm.\n\nThis patch (of 2):\n\nKmemleak needs to scan kernel memory to check memory leak.  With hardware\ntag-based kasan enabled, when it scans on the invalid slab and\ndereference, the issue will occur as below.\n\nHardware tag-based KASAN doesn't use compiler instrumentation, we can not\nuse kasan_disable_current() to ignore tag check.\n\nBased on the below report, there are 11 0xf7 granules, which amounts to\n176 bytes, and the object is allocated from the kmalloc-256 cache.  So\nwhen kmemleak accesses the last 256-176 bytes, it causes faults, as those\nare marked with KASAN_KMALLOC_REDZONE == KASAN_TAG_INVALID == 0xfe.\n\nThus, we reset tags before accessing metadata to avoid from false positives.\n\n  BUG: KASAN: out-of-bounds in scan_block+0x58/0x170\n  Read at addr f7ff0000c0074eb0 by task kmemleak/138\n  Pointer tag: [f7], memory tag: [fe]\n\n  CPU: 7 PID: 138 Comm: kmemleak Not tainted 5.14.0-rc2-00001-g8cae8cd89f05-dirty #134\n  Hardware name: linux,dummy-virt (DT)\n  Call trace:\n   dump_backtrace+0x0/0x1b0\n   show_stack+0x1c/0x30\n   dump_stack_lvl+0x68/0x84\n   print_address_description+0x7c/0x2b4\n   kasan_report+0x138/0x38c\n   __do_kernel_fault+0x190/0x1c4\n   do_tag_check_fault+0x78/0x90\n   do_mem_abort+0x44/0xb4\n   el1_abort+0x40/0x60\n   el1h_64_sync_handler+0xb4/0xd0\n   el1h_64_sync+0x78/0x7c\n   scan_block+0x58/0x170\n   scan_gray_list+0xdc/0x1a0\n   kmemleak_scan+0x2ac/0x560\n   kmemleak_scan_thread+0xb0/0xe0\n   kthread+0x154/0x160\n   ret_from_fork+0x10/0x18\n\n  Allocated by task 0:\n   kasan_save_stack+0x2c/0x60\n   __kasan_kmalloc+0xec/0x104\n   __kmalloc+0x224/0x3c4\n   __register_sysctl_paths+0x200/0x290\n   register_sysctl_table+0x2c/0x40\n   sysctl_init+0x20/0x34\n   proc_sys_init+0x3c/0x48\n   proc_root_init+0x80/0x9c\n   start_kernel+0x648/0x6a4\n   __prima",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=dfa377c35d70c31139b1274ec49f87d380996c42"
+    },
+    {
+      "files": [
+        {
+          "path": "drivers/scsi/lpfc/lpfc_init.c",
+          "changed_lines": [
+            "+\tINIT_LIST_HEAD(&phba->poll_list);",
+            "+",
+            "-\tINIT_LIST_HEAD(&phba->poll_list);"
+          ],
+          "hunks": [
+            {
+              "old_start": 13193,
+              "new_start": 13193
+            },
+            {
+              "old_start": 13327,
+              "new_start": 13329
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/scsi/storvsc_drv.c",
+          "changed_lines": [
+            "-\t    vstor_packet->vm_srb.srb_status != SRB_STATUS_SUCCESS)",
+            "-\t\tstorvsc_log(device, STORVSC_LOGGING_ERROR,",
+            "+\t    vstor_packet->vm_srb.srb_status != SRB_STATUS_SUCCESS) {",
+            "+",
+            "+\t\t/*",
+            "+\t\t * Log TEST_UNIT_READY errors only as warnings. Hyper-V can",
+            "+\t\t * return errors when detecting devices using TEST_UNIT_READY,",
+            "+\t\t * and logging these as errors produces unhelpful noise.",
+            "+\t\t */",
+            "+\t\tint loglevel = (stor_pkt->vm_srb.cdb[0] == TEST_UNIT_READY) ?",
+            "+\t\t\tSTORVSC_LOGGING_WARN : STORVSC_LOGGING_ERROR;",
+            "+",
+            "+\t\tstorvsc_log(device, loglevel,",
+            "+\t}"
+          ],
+          "hunks": [
+            {
+              "old_start": 1199,
+              "new_start": 1199
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/scsi/mpt3sas/mpt3sas_base.c",
+          "changed_lines": [
+            "-\trc = _base_static_config_pages(ioc);",
+            "+\tr = _base_static_config_pages(ioc);"
+          ],
+          "hunks": [
+            {
+              "old_start": 7851,
+              "new_start": 7851
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH 1/3] scsi: lpfc: Move initialization of phba->poll_list\n earlier to avoid crash\n\nThe phba->poll_list is traversed in case of an error in\nlpfc_sli4_hba_setup(), so it must be initialized earlier in case the error\npath is taken.\n\n[  490.030738] lpfc 0000:65:00.0: 0:1413 Failed to init iocb list.\n[  490.036661] BUG: unable to handle kernel NULL pointer dereference at 0000000000000000\n[  490.044485] PGD 0 P4D 0\n[  490.047027] Oops: 0000 [#1] SMP PTI\n[  490.050518] CPU: 0 PID: 7 Comm: kworker/0:1 Kdump: loaded Tainted: G          I      --------- -  - 4.18.\n[  490.060511] Hardware name: Dell Inc. PowerEdge R440/0WKGTH, BIOS 1.4.8 05/22/2018\n[  490.067994] Workqueue: events work_for_cpu_fn\n[  490.072371] RIP: 0010:lpfc_sli4_cleanup_poll_list+0x20/0xb0 [lpfc]\n[  490.078546] Code: cf e9 04 f7 fe ff 0f 1f 40 00 0f 1f 44 00 00 41 57 49 89 ff 41 56 41 55 41 54 4d 8d a79\n[  490.097291] RSP: 0018:ffffbd1a463dbcc8 EFLAGS: 00010246\n[  490.102518] RAX: 0000000000008200 RBX: ffff945cdb8c0000 RCX: 0000000000000000\n[  490.109649] RDX: 0000000000018200 RSI: ffff9468d0e16818 RDI: 0000000000000000\n[  490.116783] RBP: ffff945cdb8c1740 R08: 00000000000015c5 R09: 0000000000000042\n[  490.123915] R10: 0000000000000000 R11: ffffbd1a463dbab0 R12: ffff945cdb8c25c0\n[  490.131049] R13: 00000000fffffff4 R14: 0000000000001800 R15: ffff945cdb8c0000\n[  490.138182] FS:  0000000000000000(0000) GS:ffff9468d0e00000(0000) knlGS:0000000000000000\n[  490.146267] CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033\n[  490.152013] CR2: 0000000000000000 CR3: 000000042ca10002 CR4: 00000000007706f0\n[  490.159146] DR0: 0000000000000000 DR1: 0000000000000000 DR2: 0000000000000000\n[  490.166277] DR3: 0000000000000000 DR6: 00000000fffe0ff0 DR7: 0000000000000400\n[  490.173409] PKRU: 55555554\n[  490.176123] Call Trace:\n[  490.178598]  lpfc_sli4_queue_destroy+0x7f/0x3c0 [lpfc]\n[  490.183745]  lpfc_sli4_hba_setup+0x1bc7/0x23e0 [lpfc]\n[  490.188797]  ? kernfs_activate+0x63/0x80\n[  490.192721]  ? kernfs_add_one+0xe7/0x1",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=0aa78d17099b04fd9d36fe338af48ad6fe2d7fca"
+    },
+    {
+      "files": [
+        {
+          "path": "drivers/s390/block/dasd_fba.c",
+          "changed_lines": [
+            "-static struct ccw_driver dasd_fba_driver; /* see below */",
+            "-static int",
+            "-dasd_fba_probe(struct ccw_device *cdev)",
+            "-{",
+            "-\treturn dasd_generic_probe(cdev);",
+            "-}",
+            "-",
+            "-\t.probe       = dasd_fba_probe,",
+            "+\t.probe       = dasd_generic_probe,"
+          ],
+          "hunks": [
+            {
+              "old_start": 54,
+              "new_start": 54
+            },
+            {
+              "old_start": 73,
+              "new_start": 66
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] s390/dasd: remove dasd_fba_probe() wrapper\n\ncommit e03c5941f904 (\"s390/dasd: Remove unused parameter from\ndasd_generic_probe()\") allows us to wire the generic callback up\ndirectly, avoiding the additional level of indirection.\n\nWhile at it also remove the forward declaration for the dasd_fba_driver\nstruct, it's no longer needed.\n\nSigned-off-by: Julian Wiedmann <jwi@linux.ibm.com>\nReviewed-by: Jan Hoeppner <hoeppner@linux.ibm.com>\nSigned-off-by: Stefan Haberland <sth@linux.ibm.com>\nLink: https://lore.kernel.org/r/20210316094513.2601218-2-sth@linux.ibm.com\nSigned-off-by: Jens Axboe <axboe@kernel.dk>\n---\n drivers/s390/block/dasd_fba.c | 9 +--------\n 1 file changed, 1 insertion(+), 8 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/commit/?id=86f0a011e548774fd8eb952f67bfeb19f3174dd0"
+    },
+    {
+      "files": [
+        {
+          "path": "drivers/scsi/scsi_sysfs.c",
+          "changed_lines": [
+            "-\t * rescan the device to revalidate it, and run the queue to",
+            "-\t * avoid I/O hang.",
+            "+\t * run the queue to avoid I/O hang, and rescan the device",
+            "+\t * to revalidate it. Running the queue first is necessary",
+            "+\t * because another thread may be waiting inside",
+            "+\t * blk_mq_freeze_queue_wait() and because that call may be",
+            "+\t * waiting for pending I/O to finish.",
+            "-\t\tscsi_rescan_device(dev);",
+            "+\t\tscsi_rescan_device(dev);"
+          ],
+          "hunks": [
+            {
+              "old_start": 808,
+              "new_start": 808
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] scsi: core: Fix hang of freezing queue between blocking and\n running device\n\nWe found a hang, the steps to reproduce  are as follows:\n\n  1. blocking device via scsi_device_set_state()\n\n  2. dd if=/dev/sda of=/mnt/t.log bs=1M count=10\n\n  3. echo none > /sys/block/sda/queue/scheduler\n\n  4. echo \"running\" >/sys/block/sda/device/state\n\nStep 3 and 4 should complete after step 4, but they hang.\n\n  CPU#0               CPU#1                CPU#2\n  ---------------     ----------------     ----------------\n                                           Step 1: blocking device\n\n                                           Step 2: dd xxxx\n                                                  ^^^^^^ get request\n                                                         q_usage_counter++\n\n                      Step 3: switching scheculer\n                      elv_iosched_store\n                        elevator_switch\n                          blk_mq_freeze_queue\n                            blk_freeze_queue\n                              > blk_freeze_queue_start\n                                ^^^^^^ mq_freeze_depth++\n\n                              > blk_mq_run_hw_queues\n                                ^^^^^^ can't run queue when dev blocked\n\n                              > blk_mq_freeze_queue_wait\n                                ^^^^^^ Hang here!!!\n                                       wait q_usage_counter==0\n\n  Step 4: running device\n  store_state_field\n    scsi_rescan_device\n      scsi_attach_vpd\n        scsi_vpd_inquiry\n          __scsi_execute\n            blk_get_request\n              blk_mq_alloc_request\n                blk_queue_enter\n                ^^^^^^ Hang here!!!\n                       wait mq_freeze_depth==0\n\n    blk_mq_run_hw_queues\n    ^^^^^^ dispatch IO, q_usage_counter will reduce to zero\n\n                            blk_mq_unfreeze_queue\n                            ^^^^^ mq_freeze_depth--\n\nTo fix this, we need to run queue before rescanning device when the device\nst",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=3f5ad13cb012939e1797ec9cdf43941c169216d2"
+    }
+  ]
+}

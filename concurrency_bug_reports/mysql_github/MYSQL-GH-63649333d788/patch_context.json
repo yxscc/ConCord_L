@@ -1,0 +1,162 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "storage/perfschema/pfs_buffer_container.h",
+          "changed_lines": [
+            "-    if (m_full) {",
+            "+    if (m_full.load()) {",
+            "+    // Immutable",
+            "+    size_t max = m_max.load();",
+            "+    // Immutable",
+            "+    T *ptr = m_ptr.load();",
+            "+",
+            "-    monotonic_max = monotonic + m_max;",
+            "+    monotonic_max = monotonic + max;",
+            "-      monotonic_max = m_max;",
+            "+      monotonic_max = max;",
+            "-      index = monotonic % m_max;",
+            "-      pfs = m_ptr + index;",
+            "+      index = monotonic % max;",
+            "+      pfs = ptr + index;",
+            "-    m_full = true;",
+            "+    m_full.store(true);",
+            "-    m_full = false;",
+            "+",
+            "+    if (m_full.load()) {",
+            "+      m_full.store(false);",
+            "+    }",
+            "-  bool m_full;",
+            "+  /**",
+            "+   Page full flag.",
+            "+",
+            "+   Concurrency profile:",
+            "+   - mostly read during normal operations.",
+            "+   - do not perform useless write,",
+            "+     check for previous value first",
+            "+   - occasional write on state changes",
+            "+  */",
+            "+  std::atomic<bool> m_full{false};",
+            "+",
+            "+  /**",
+            "+   Monotonic counter.",
+            "+   This counter is used to access items in the page.",
+            "+",
+            "+   Concurrency profile:",
+            "+   - frequent read and write, must be on its own cacheline",
+            "+  */",
+            "-  T *m_ptr;",
+            "-  size_t m_max;",
+            "-  /** Container. */",
+            "-  PFS_opaque_container *m_container;",
+            "+",
+            "+  /**",
+            "+   Array of values.",
+            "+",
+            "+   Concurrency profile:",
+            "+   - written once on page creation",
+            "+   - read only during normal operations.",
+            "+  */",
+            "+  std::atomic<T *> m_ptr{nullptr};",
+            "+",
+            "+  /**",
+            "+   Max number of items in the page.",
+            "+",
+            "+   Concurrency profile:",
+            "+   - written once on page creation",
+            "+   - read only during normal operations.",
+            "+  */",
+            "+  std::atomic<size_t> m_max{0};",
+            "+",
+            "+  /**",
+            "+   Container.",
+            "+",
+            "+   Concurrency profile:",
+            "+   - written once on page creation",
+            "+   - read only during normal operations.",
+            "+  */",
+            "+  std::atomic<PFS_opaque_container *> m_container{nullptr};",
+            "+    allocator_type *allocator = m_allocator.load();",
+            "+",
+            "-        m_allocator->free_array(page);",
+            "+        allocator->free_array(page);",
+            "-    if (m_full) {",
+            "+    if (m_full.load()) {",
+            "-          int rc = m_allocator->alloc_array(array);",
+            "+",
+            "+          allocator_type *allocator = m_allocator.load();",
+            "+",
+            "+          int rc = allocator->alloc_array(array);",
+            "-            m_allocator->free_array(array);",
+            "+            allocator->free_array(array);",
+            "-    m_full = true;",
+            "+    m_full.store(true);",
+            "-    page->m_full = false;",
+            "+    if (page->m_full.load()) {",
+            "+      page->m_full.store(false);",
+            "+    }",
+            "-    m_full = false;",
+            "+    if (m_full.load()) {",
+            "+      m_full.store(false);",
+            "+    }",
+            "-    page->m_full = false;",
+            "+    if (page->m_full.load()) {",
+            "+      page->m_full.store(false);",
+            "+    }",
+            "-    container->m_full = false;"
+          ],
+          "hunks": [
+            {
+              "old_start": 94,
+              "new_start": 94
+            },
+            {
+              "old_start": 109,
+              "new_start": 114
+            },
+            {
+              "old_start": 122,
+              "new_start": 127
+            },
+            {
+              "old_start": 445,
+              "new_start": 493
+            },
+            {
+              "old_start": 478,
+              "new_start": 528
+            },
+            {
+              "old_start": 600,
+              "new_start": 650
+            },
+            {
+              "old_start": 639,
+              "new_start": 692
+            },
+            {
+              "old_start": 652,
+              "new_start": 705
+            },
+            {
+              "old_start": 667,
+              "new_start": 724
+            },
+            {
+              "old_start": 675,
+              "new_start": 734
+            },
+            {
+              "old_start": 903,
+              "new_start": 964
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] Bug#36170903 The current_memory for\n performance_schema.table_handles suddenly went up\n\nProblem\n=======\n\nIn production, the memory used by the performance schema can suddenly\nspike up to the maximum theoretical size of a PFS_buffer_scalable_container.\n\nThis was observed in particular for the underlying scalable buffer\nused for table performance_schema.table_handles,\nwhich can consume 1024 entries or 1024 rows each,\nfor a total memory of 9 Gb.\n\nWhen such spike occurs, the content of the buffer appears empty.\n\nRoot cause\n==========\n\nThe problem was never reproduced,\nthe root cause is found by code analysis instead.\n\nThe issue is a race condition in the implementation of\nclass PFS_buffer_scalable_container,\nwhen the buffer is expanded to add a new page.\n\nThe code takes great care to use atomic operations\nto detect that a new page was added, for example in:\n\n```\n      /* (2-a) Atomic Load, array= m_pages[current_page_count] */\n      array = m_pages[current_page_count].load();\n```\n\nThe problem is that ensuring the array pointer itself is seen with\natomic operations is not sufficient.\n\nMembers of the array, for example:\n- PFS_buffer_default_array::m_full\n- PFS_buffer_default_array::m_max\nare not atomic.\n\nAs a result, it is possible that:\n\nThread 1:\n- creates a new page,\n- sets m_full=false\n- sets m_max=1024\n- adds the new page in m_pages[current_page_count]\n\nThread 2:\n- find the new page in m_pages[current_page_count]\n- reads m_full and finds true\n- reads m_max and finds 0\n\nWhen such race occurs, thread 2 considers the newly added page as full.\n\nRepeating the process leads to creation of all pages,\nand to the memory consumption reported.\n\nFix\n===\n\nFor several threads to cooperate correctly on:\n- class PFS_buffer_default_array\n- class PFS_buffer_scalable_container\nevery member accessed concurrently is changed to use atomic operations.\n\nChange-Id: I7e4d25428c2353ad7757e893e6400e73ff1709e3\n---\n storage/perfschema/pfs_buffer_container.h | 189 ++++++++++++++++++----\n 1",
+      "source_url": "https://github.com/mysql/mysql-server/commit/63649333d788d1ac40b9effe4c01f7717167c0df"
+    }
+  ]
+}

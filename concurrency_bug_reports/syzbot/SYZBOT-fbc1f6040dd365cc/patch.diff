@@ -1,0 +1,901 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=bf4baaa087e2be0279991f1dbf9acaa7a4c9148c ---
+
+From bf4baaa087e2be0279991f1dbf9acaa7a4c9148c Mon Sep 17 00:00:00 2001
+From: Kent Overstreet <kent.overstreet@linux.dev>
+Date: Sat, 5 Oct 2024 17:37:02 -0400
+Subject: [PATCH] bcachefs: Fix lockdep splat in bch2_accounting_read
+
+We can't take sb_lock while holding mark_lock, so split out
+replicas_entry_validate() and replicas_entry_sb_validate() -
+replicas_entry_validate() now uses the normal online device interface.
+
+00039 ========= TEST   set_option
+00039
+00039 WATCHDOG 30
+00040 bcachefs (vdb): starting version 1.12: rebalance_work_acct_fix opts=errors=panic
+00040 bcachefs (vdb): initializing new filesystem
+00040 bcachefs (vdb): going read-write
+00040 bcachefs (vdb): marking superblocks
+00040 bcachefs (vdb): initializing freespace
+00040 bcachefs (vdb): done initializing freespace
+00040 bcachefs (vdb): reading snapshots table
+00040 bcachefs (vdb): reading snapshots done
+00040 bcachefs (vdb): done starting filesystem
+00040 zstd
+00041 bcachefs (vdb): shutting down
+00041 bcachefs (vdb): going read-only
+00041 bcachefs (vdb): finished waiting for writes to stop
+00041 bcachefs (vdb): flushing journal and stopping allocators, journal seq 3
+00041 bcachefs (vdb): flushing journal and stopping allocators complete, journal seq 11
+00041 bcachefs (vdb): shutdown complete, journal seq 12
+00041 bcachefs (vdb): marking filesystem clean
+00041 bcachefs (vdb): shutdown complete
+00041 Setting option on offline fs
+00041 bch2_write_super(): fatal error : attempting to write superblock that wasn't version downgraded (1.12: (unknown version) > 1.10: disk_accounting_v3)
+00041 fatal error - emergency read only
+00041 bch2_write_super(): fatal error : attempting to write superblock that wasn't version downgraded (1.12: (unknown version) > 1.10: disk_accounting_v3)
+00042 bcachefs (vdb): starting version 1.12: rebalance_work_acct_fix opts=errors=panic,compression=zstd
+00042 bcachefs (vdb): recovering from clean shutdown, journal seq 12
+00042 bcachefs (vdb): accounting_read...
+00042
+00042 ======================================================
+00042 WARNING: possible circular locking dependency detected
+00042 6.12.0-rc1-ktest-g805e938a8502 #6807 Not tainted
+00042 ------------------------------------------------------
+00042 mount.bcachefs/665 is trying to acquire lock:
+00045 ffffff80cc280908 (&c->sb_lock){+.+.}-{3:3}, at: bch2_replicas_entry_validate (fs/bcachefs/replicas.c:102)
+00045
+00045 but task is already holding lock:
+00048 ffffff80cc284870 (&c->mark_lock){++++}-{0:0}, at: bch2_accounting_read (fs/bcachefs/disk_accounting.c:670 (discriminator 1))
+00048
+00048 which lock already depends on the new lock.
+00048
+00048
+00048 the existing dependency chain (in reverse order) is:
+00048
+00048 -> #1 (&c->mark_lock){++++}-{0:0}:
+00049 percpu_down_write (kernel/locking/percpu-rwsem.c:232)
+00052 bch2_sb_replicas_to_cpu_replicas (fs/bcachefs/replicas.c:583)
+00055 bch2_sb_to_fs (fs/bcachefs/super-io.c:614)
+00057 bch2_fs_open (fs/bcachefs/super.c:828 fs/bcachefs/super.c:2050)
+00060 bch2_fs_get_tree (fs/bcachefs/fs.c:2067)
+00062 vfs_get_tree (fs/super.c:1801)
+00064 path_mount (fs/namespace.c:3507 fs/namespace.c:3834)
+00066 __arm64_sys_mount (fs/namespace.c:3847 fs/namespace.c:4055 fs/namespace.c:4032 fs/namespace.c:4032)
+00067 invoke_syscall.constprop.0 (arch/arm64/include/asm/syscall.h:61 arch/arm64/kernel/syscall.c:54)
+00068 do_el0_svc (include/linux/thread_info.h:127 (discriminator 2) arch/arm64/kernel/syscall.c:140 (discriminator 2) arch/arm64/kernel/syscall.c:151 (discriminator 2))
+00069 el0_svc (arch/arm64/include/asm/irqflags.h:82 arch/arm64/include/asm/irqflags.h:123 arch/arm64/include/asm/irqflags.h:136 arch/arm64/kernel/entry-common.c:165 arch/arm64/kernel/entry-common.c:178 arch/arm64/kernel/entry-common.c:713)
+00069 ========= FAILED TIMEOUT set_option in 30s
+
+Signed-off-by: Kent Overstreet <kent.overstreet@linux.dev>
+---
+ fs/bcachefs/replicas.c | 34 ++++++++++++++++++++++++++--------
+ 1 file changed, 26 insertions(+), 8 deletions(-)
+
+diff --git a/fs/bcachefs/replicas.c b/fs/bcachefs/replicas.c
+index bcb3276747e008..797da103231897 100644
+--- a/fs/bcachefs/replicas.c
++++ b/fs/bcachefs/replicas.c
+@@ -66,9 +66,9 @@ void bch2_replicas_entry_to_text(struct printbuf *out,
+ 	prt_printf(out, "]");
+ }
+ 
+-static int bch2_replicas_entry_validate_locked(struct bch_replicas_entry_v1 *r,
+-					       struct bch_sb *sb,
+-					       struct printbuf *err)
++static int bch2_replicas_entry_sb_validate(struct bch_replicas_entry_v1 *r,
++					   struct bch_sb *sb,
++					   struct printbuf *err)
+ {
+ 	if (!r->nr_devs) {
+ 		prt_printf(err, "no devices in entry ");
+@@ -98,10 +98,28 @@ int bch2_replicas_entry_validate(struct bch_replicas_entry_v1 *r,
+ 				 struct bch_fs *c,
+ 				 struct printbuf *err)
+ {
+-	mutex_lock(&c->sb_lock);
+-	int ret = bch2_replicas_entry_validate_locked(r, c->disk_sb.sb, err);
+-	mutex_unlock(&c->sb_lock);
+-	return ret;
++	if (!r->nr_devs) {
++		prt_printf(err, "no devices in entry ");
++		goto bad;
++	}
++
++	if (r->nr_required > 1 &&
++	    r->nr_required >= r->nr_devs) {
++		prt_printf(err, "bad nr_required in entry ");
++		goto bad;
++	}
++
++	for (unsigned i = 0; i < r->nr_devs; i++)
++		if (r->devs[i] != BCH_SB_MEMBER_INVALID &&
++		    !bch2_dev_exists(c, r->devs[i])) {
++			prt_printf(err, "invalid device %u in entry ", r->devs[i]);
++			goto bad;
++		}
++
++	return 0;
++bad:
++	bch2_replicas_entry_to_text(err, r);
++	return -BCH_ERR_invalid_replicas_entry;
+ }
+ 
+ void bch2_cpu_replicas_to_text(struct printbuf *out,
+@@ -686,7 +704,7 @@ static int bch2_cpu_replicas_validate(struct bch_replicas_cpu *cpu_r,
+ 		struct bch_replicas_entry_v1 *e =
+ 			cpu_replicas_entry(cpu_r, i);
+ 
+-		int ret = bch2_replicas_entry_validate_locked(e, sb, err);
++		int ret = bch2_replicas_entry_sb_validate(e, sb, err);
+ 		if (ret)
+ 			return ret;
+ 
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f07044dd0df0c9d0ad177c3098b62ccddb735a2d ---
+
+From 69d803c40edeaf94089fbc8751c9b746cdc35044 Mon Sep 17 00:00:00 2001
+From: Yang Erkun <yangerkun@huawei.com>
+Date: Mon, 16 Dec 2024 22:21:52 +0800
+Subject: [PATCH 1/3] nfsd: Revert "nfsd: release svc_expkey/svc_export with
+ rcu_work"
+
+This reverts commit f8c989a0c89a75d30f899a7cabdc14d72522bb8d.
+
+Before this commit, svc_export_put or expkey_put will call path_put with
+sync mode. After this commit, path_put will be called with async mode.
+And this can lead the unexpected results show as follow.
+
+mkfs.xfs -f /dev/sda
+echo "/ *(rw,no_root_squash,fsid=0)" > /etc/exports
+echo "/mnt *(rw,no_root_squash,fsid=1)" >> /etc/exports
+exportfs -ra
+service nfs-server start
+mount -t nfs -o vers=4.0 127.0.0.1:/mnt /mnt1
+mount /dev/sda /mnt/sda
+touch /mnt1/sda/file
+exportfs -r
+umount /mnt/sda # failed unexcepted
+
+The touch will finally call nfsd_cross_mnt, add refcount to mount, and
+then add cache_head. Before this commit, exportfs -r will call
+cache_flush to cleanup all cache_head, and path_put in
+svc_export_put/expkey_put will be finished with sync mode. So, the
+latter umount will always success. However, after this commit, path_put
+will be called with async mode, the latter umount may failed, and if
+we add some delay, umount will success too. Personally I think this bug
+and should be fixed. We first revert before bugfix patch, and then fix
+the original bug with a different way.
+
+Fixes: f8c989a0c89a ("nfsd: release svc_expkey/svc_export with rcu_work")
+Signed-off-by: Yang Erkun <yangerkun@huawei.com>
+Signed-off-by: Chuck Lever <chuck.lever@oracle.com>
+---
+ fs/nfsd/export.c | 31 ++++++-------------------------
+ fs/nfsd/export.h |  4 ++--
+ 2 files changed, 8 insertions(+), 27 deletions(-)
+
+diff --git a/fs/nfsd/export.c b/fs/nfsd/export.c
+index eacafe46e3b673..aa4712362b3b3d 100644
+--- a/fs/nfsd/export.c
++++ b/fs/nfsd/export.c
+@@ -40,24 +40,15 @@
+ #define	EXPKEY_HASHMAX		(1 << EXPKEY_HASHBITS)
+ #define	EXPKEY_HASHMASK		(EXPKEY_HASHMAX -1)
+ 
+-static void expkey_put_work(struct work_struct *work)
++static void expkey_put(struct kref *ref)
+ {
+-	struct svc_expkey *key =
+-		container_of(to_rcu_work(work), struct svc_expkey, ek_rcu_work);
++	struct svc_expkey *key = container_of(ref, struct svc_expkey, h.ref);
+ 
+ 	if (test_bit(CACHE_VALID, &key->h.flags) &&
+ 	    !test_bit(CACHE_NEGATIVE, &key->h.flags))
+ 		path_put(&key->ek_path);
+ 	auth_domain_put(key->ek_client);
+-	kfree(key);
+-}
+-
+-static void expkey_put(struct kref *ref)
+-{
+-	struct svc_expkey *key = container_of(ref, struct svc_expkey, h.ref);
+-
+-	INIT_RCU_WORK(&key->ek_rcu_work, expkey_put_work);
+-	queue_rcu_work(system_wq, &key->ek_rcu_work);
++	kfree_rcu(key, ek_rcu);
+ }
+ 
+ static int expkey_upcall(struct cache_detail *cd, struct cache_head *h)
+@@ -364,26 +355,16 @@ static void export_stats_destroy(struct export_stats *stats)
+ 					    EXP_STATS_COUNTERS_NUM);
+ }
+ 
+-static void svc_export_put_work(struct work_struct *work)
++static void svc_export_put(struct kref *ref)
+ {
+-	struct svc_export *exp =
+-		container_of(to_rcu_work(work), struct svc_export, ex_rcu_work);
+-
++	struct svc_export *exp = container_of(ref, struct svc_export, h.ref);
+ 	path_put(&exp->ex_path);
+ 	auth_domain_put(exp->ex_client);
+ 	nfsd4_fslocs_free(&exp->ex_fslocs);
+ 	export_stats_destroy(exp->ex_stats);
+ 	kfree(exp->ex_stats);
+ 	kfree(exp->ex_uuid);
+-	kfree(exp);
+-}
+-
+-static void svc_export_put(struct kref *ref)
+-{
+-	struct svc_export *exp = container_of(ref, struct svc_export, h.ref);
+-
+-	INIT_RCU_WORK(&exp->ex_rcu_work, svc_export_put_work);
+-	queue_rcu_work(system_wq, &exp->ex_rcu_work);
++	kfree_rcu(exp, ex_rcu);
+ }
+ 
+ static int svc_export_upcall(struct cache_detail *cd, struct cache_head *h)
+diff --git a/fs/nfsd/export.h b/fs/nfsd/export.h
+index 6f2fbaae01fa28..4d92b99c1ffdd9 100644
+--- a/fs/nfsd/export.h
++++ b/fs/nfsd/export.h
+@@ -75,7 +75,7 @@ struct svc_export {
+ 	u32			ex_layout_types;
+ 	struct nfsd4_deviceid_map *ex_devid_map;
+ 	struct cache_detail	*cd;
+-	struct rcu_work		ex_rcu_work;
++	struct rcu_head		ex_rcu;
+ 	unsigned long		ex_xprtsec_modes;
+ 	struct export_stats	*ex_stats;
+ };
+@@ -92,7 +92,7 @@ struct svc_expkey {
+ 	u32			ek_fsid[6];
+ 
+ 	struct path		ek_path;
+-	struct rcu_work		ek_rcu_work;
++	struct rcu_head		ek_rcu;
+ };
+ 
+ #define EX_ISSYNC(exp)		(!((exp)->ex_flags & NFSEXP_ASYNC))
+
+From 9048cf05a17a7bc26f0b8e2e53750b1237303970 Mon Sep 17 00:00:00 2001
+From: Olga Kornievskaia <okorniev@redhat.com>
+Date: Tue, 17 Dec 2024 16:18:12 -0500
+Subject: [PATCH 2/3] NFSD: fix management of pending async copies
+
+Currently the pending_async_copies count is decremented just
+before a struct nfsd4_copy is destroyed. After commit aa0ebd21df9c
+("NFSD: Add nfsd4_copy time-to-live") nfsd4_copy structures sticks
+around for 10 lease periods after the COPY itself has completed,
+the pending_async_copies count stays high for a long time. This
+causes NFSD to avoid the use of background copy even though the
+actual background copy workload might no longer be running.
+
+In this patch, decrement pending_async_copies once async copy thread
+is done processing the copy work.
+
+Fixes: aa0ebd21df9c ("NFSD: Add nfsd4_copy time-to-live")
+Signed-off-by: Olga Kornievskaia <okorniev@redhat.com>
+Signed-off-by: Chuck Lever <chuck.lever@oracle.com>
+---
+ fs/nfsd/nfs4proc.c | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/fs/nfsd/nfs4proc.c b/fs/nfsd/nfs4proc.c
+index f8a10f90bc7a4b..ad44ad49274f03 100644
+--- a/fs/nfsd/nfs4proc.c
++++ b/fs/nfsd/nfs4proc.c
+@@ -1347,7 +1347,6 @@ static void nfs4_put_copy(struct nfsd4_copy *copy)
+ {
+ 	if (!refcount_dec_and_test(&copy->refcount))
+ 		return;
+-	atomic_dec(&copy->cp_nn->pending_async_copies);
+ 	kfree(copy->cp_src);
+ 	kfree(copy);
+ }
+@@ -1870,6 +1869,7 @@ static int nfsd4_do_async_copy(void *data)
+ 	set_bit(NFSD4_COPY_F_COMPLETED, &copy->cp_flags);
+ 	trace_nfsd_copy_async_done(copy);
+ 	nfsd4_send_cb_offload(copy);
++	atomic_dec(&copy->cp_nn->pending_async_copies);
+ 	return 0;
+ }
+ 
+@@ -1927,19 +1927,19 @@ nfsd4_copy(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
+ 		/* Arbitrary cap on number of pending async copy operations */
+ 		if (atomic_inc_return(&nn->pending_async_copies) >
+ 				(int)rqstp->rq_pool->sp_nrthreads)
+-			goto out_err;
++			goto out_dec_async_copy_err;
+ 		async_copy->cp_src = kmalloc(sizeof(*async_copy->cp_src), GFP_KERNEL);
+ 		if (!async_copy->cp_src)
+-			goto out_err;
++			goto out_dec_async_copy_err;
+ 		if (!nfs4_init_copy_state(nn, copy))
+-			goto out_err;
++			goto out_dec_async_copy_err;
+ 		memcpy(&result->cb_stateid, &copy->cp_stateid.cs_stid,
+ 			sizeof(result->cb_stateid));
+ 		dup_copy_fields(copy, async_copy);
+ 		async_copy->copy_task = kthread_create(nfsd4_do_async_copy,
+ 				async_copy, "%s", "copy thread");
+ 		if (IS_ERR(async_copy->copy_task))
+-			goto out_err;
++			goto out_dec_async_copy_err;
+ 		spin_lock(&async_copy->cp_clp->async_lock);
+ 		list_add(&async_copy->copies,
+ 				&async_copy->cp_clp->async_copies);
+@@ -1954,6 +1954,9 @@ nfsd4_copy(struct svc_rqst *rqstp, struct nfsd4_compound_state *cstate,
+ 	trace_nfsd_copy_done(copy, status);
+ 	release_copy_files(copy);
+ 	return status;
++out_dec_async_copy_err:
++	if (async_copy)
++		atomic_dec(&nn->pending_async_copies);
+ out_err:
+ 	if (nfsd4_ssc_is_inter(copy)) {
+ 		/*
+
+From 7917f01a286ce01e9c085e24468421f596ee1a0c Mon Sep 17 00:00:00 2001
+From: NeilBrown <neilb@suse.de>
+Date: Fri, 20 Dec 2024 15:28:18 +1100
+Subject: [PATCH 3/3] nfsd: restore callback functionality for NFSv4.0
+
+A recent patch inadvertently broke callbacks for NFSv4.0.
+
+In the 4.0 case we do not expect a session to be found but still need to
+call setup_callback_client() which will not try to dereference it.
+
+This patch moves the check for failure to find a session into the 4.1+
+branch of setup_callback_client()
+
+Fixes: 1e02c641c3a4 ("NFSD: Prevent NULL dereference in nfsd4_process_cb_update()")
+Signed-off-by: NeilBrown <neilb@suse.de>
+Reviewed-by: Jeff Layton <jlayton@kernel.org>
+Signed-off-by: Chuck Lever <chuck.lever@oracle.com>
+---
+ fs/nfsd/nfs4callback.c | 4 +---
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/fs/nfsd/nfs4callback.c b/fs/nfsd/nfs4callback.c
+index 3877b53e429fd8..c083e539e898ba 100644
+--- a/fs/nfsd/nfs4callback.c
++++ b/fs/nfsd/nfs4callback.c
+@@ -1100,7 +1100,7 @@ static int setup_callback_client(struct nfs4_client *clp, struct nfs4_cb_conn *c
+ 		args.authflavor = clp->cl_cred.cr_flavor;
+ 		clp->cl_cb_ident = conn->cb_ident;
+ 	} else {
+-		if (!conn->cb_xprt)
++		if (!conn->cb_xprt || !ses)
+ 			return -EINVAL;
+ 		clp->cl_cb_session = ses;
+ 		args.bc_xprt = conn->cb_xprt;
+@@ -1522,8 +1522,6 @@ static void nfsd4_process_cb_update(struct nfsd4_callback *cb)
+ 		ses = c->cn_session;
+ 	}
+ 	spin_unlock(&clp->cl_lock);
+-	if (!c)
+-		return;
+ 
+ 	err = setup_callback_client(clp, &conn, ses);
+ 	if (err) {
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=21e4543a2e2f8538373d1d19264c4bae6f13e798 ---
+
+From dfd3df31c9db752234d7d2e09bef2aeabb643ce4 Mon Sep 17 00:00:00 2001
+From: "Uladzislau Rezki (Sony)" <urezki@gmail.com>
+Date: Fri, 28 Feb 2025 13:13:56 +0100
+Subject: [PATCH] mm/slab/kvfree_rcu: Switch to WQ_MEM_RECLAIM wq
+
+Currently kvfree_rcu() APIs use a system workqueue which is
+"system_unbound_wq" to driver RCU machinery to reclaim a memory.
+
+Recently, it has been noted that the following kernel warning can
+be observed:
+
+<snip>
+workqueue: WQ_MEM_RECLAIM nvme-wq:nvme_scan_work is flushing !WQ_MEM_RECLAIM events_unbound:kfree_rcu_work
+  WARNING: CPU: 21 PID: 330 at kernel/workqueue.c:3719 check_flush_dependency+0x112/0x120
+  Modules linked in: intel_uncore_frequency(E) intel_uncore_frequency_common(E) skx_edac(E) ...
+  CPU: 21 UID: 0 PID: 330 Comm: kworker/u144:6 Tainted: G            E      6.13.2-0_g925d379822da #1
+  Hardware name: Wiwynn Twin Lakes MP/Twin Lakes Passive MP, BIOS YMM20 02/01/2023
+  Workqueue: nvme-wq nvme_scan_work
+  RIP: 0010:check_flush_dependency+0x112/0x120
+  Code: 05 9a 40 14 02 01 48 81 c6 c0 00 00 00 48 8b 50 18 48 81 c7 c0 00 00 00 48 89 f9 48 ...
+  RSP: 0018:ffffc90000df7bd8 EFLAGS: 00010082
+  RAX: 000000000000006a RBX: ffffffff81622390 RCX: 0000000000000027
+  RDX: 00000000fffeffff RSI: 000000000057ffa8 RDI: ffff88907f960c88
+  RBP: 0000000000000000 R08: ffffffff83068e50 R09: 000000000002fffd
+  R10: 0000000000000004 R11: 0000000000000000 R12: ffff8881001a4400
+  R13: 0000000000000000 R14: ffff88907f420fb8 R15: 0000000000000000
+  FS:  0000000000000000(0000) GS:ffff88907f940000(0000) knlGS:0000000000000000
+  CR2: 00007f60c3001000 CR3: 000000107d010005 CR4: 00000000007726f0
+  PKRU: 55555554
+  Call Trace:
+   <TASK>
+   ? __warn+0xa4/0x140
+   ? check_flush_dependency+0x112/0x120
+   ? report_bug+0xe1/0x140
+   ? check_flush_dependency+0x112/0x120
+   ? handle_bug+0x5e/0x90
+   ? exc_invalid_op+0x16/0x40
+   ? asm_exc_invalid_op+0x16/0x20
+   ? timer_recalc_next_expiry+0x190/0x190
+   ? check_flush_dependency+0x112/0x120
+   ? check_flush_dependency+0x112/0x120
+   __flush_work.llvm.1643880146586177030+0x174/0x2c0
+   flush_rcu_work+0x28/0x30
+   kvfree_rcu_barrier+0x12f/0x160
+   kmem_cache_destroy+0x18/0x120
+   bioset_exit+0x10c/0x150
+   disk_release.llvm.6740012984264378178+0x61/0xd0
+   device_release+0x4f/0x90
+   kobject_put+0x95/0x180
+   nvme_put_ns+0x23/0xc0
+   nvme_remove_invalid_namespaces+0xb3/0xd0
+   nvme_scan_work+0x342/0x490
+   process_scheduled_works+0x1a2/0x370
+   worker_thread+0x2ff/0x390
+   ? pwq_release_workfn+0x1e0/0x1e0
+   kthread+0xb1/0xe0
+   ? __kthread_parkme+0x70/0x70
+   ret_from_fork+0x30/0x40
+   ? __kthread_parkme+0x70/0x70
+   ret_from_fork_asm+0x11/0x20
+   </TASK>
+  ---[ end trace 0000000000000000 ]---
+<snip>
+
+To address this switch to use of independent WQ_MEM_RECLAIM
+workqueue, so the rules are not violated from workqueue framework
+point of view.
+
+Apart of that, since kvfree_rcu() does reclaim memory it is worth
+to go with WQ_MEM_RECLAIM type of wq because it is designed for
+this purpose.
+
+Fixes: 6c6c47b063b5 ("mm, slab: call kvfree_rcu_barrier() from kmem_cache_destroy()"),
+Reported-by: Keith Busch <kbusch@kernel.org>
+Closes: https://lore.kernel.org/all/Z7iqJtCjHKfo8Kho@kbusch-mbp/
+Cc: stable@vger.kernel.org
+Signed-off-by: Uladzislau Rezki (Sony) <urezki@gmail.com>
+Reviewed-by: Joel Fernandes <joelagnelf@nvidia.com>
+Signed-off-by: Vlastimil Babka <vbabka@suse.cz>
+---
+ mm/slab_common.c | 14 ++++++++++----
+ 1 file changed, 10 insertions(+), 4 deletions(-)
+
+diff --git a/mm/slab_common.c b/mm/slab_common.c
+index 4030907b6b7d89..4c9f0a87f733ba 100644
+--- a/mm/slab_common.c
++++ b/mm/slab_common.c
+@@ -1304,6 +1304,8 @@ module_param(rcu_min_cached_objs, int, 0444);
+ static int rcu_delay_page_cache_fill_msec = 5000;
+ module_param(rcu_delay_page_cache_fill_msec, int, 0444);
+ 
++static struct workqueue_struct *rcu_reclaim_wq;
++
+ /* Maximum number of jiffies to wait before draining a batch. */
+ #define KFREE_DRAIN_JIFFIES (5 * HZ)
+ #define KFREE_N_BATCHES 2
+@@ -1632,10 +1634,10 @@ __schedule_delayed_monitor_work(struct kfree_rcu_cpu *krcp)
+ 	if (delayed_work_pending(&krcp->monitor_work)) {
+ 		delay_left = krcp->monitor_work.timer.expires - jiffies;
+ 		if (delay < delay_left)
+-			mod_delayed_work(system_unbound_wq, &krcp->monitor_work, delay);
++			mod_delayed_work(rcu_reclaim_wq, &krcp->monitor_work, delay);
+ 		return;
+ 	}
+-	queue_delayed_work(system_unbound_wq, &krcp->monitor_work, delay);
++	queue_delayed_work(rcu_reclaim_wq, &krcp->monitor_work, delay);
+ }
+ 
+ static void
+@@ -1733,7 +1735,7 @@ kvfree_rcu_queue_batch(struct kfree_rcu_cpu *krcp)
+ 			// "free channels", the batch can handle. Break
+ 			// the loop since it is done with this CPU thus
+ 			// queuing an RCU work is _always_ success here.
+-			queued = queue_rcu_work(system_unbound_wq, &krwp->rcu_work);
++			queued = queue_rcu_work(rcu_reclaim_wq, &krwp->rcu_work);
+ 			WARN_ON_ONCE(!queued);
+ 			break;
+ 		}
+@@ -1883,7 +1885,7 @@ run_page_cache_worker(struct kfree_rcu_cpu *krcp)
+ 	if (rcu_scheduler_active == RCU_SCHEDULER_RUNNING &&
+ 			!atomic_xchg(&krcp->work_in_progress, 1)) {
+ 		if (atomic_read(&krcp->backoff_page_cache_fill)) {
+-			queue_delayed_work(system_unbound_wq,
++			queue_delayed_work(rcu_reclaim_wq,
+ 				&krcp->page_cache_work,
+ 					msecs_to_jiffies(rcu_delay_page_cache_fill_msec));
+ 		} else {
+@@ -2120,6 +2122,10 @@ void __init kvfree_rcu_init(void)
+ 	int i, j;
+ 	struct shrinker *kfree_rcu_shrinker;
+ 
++	rcu_reclaim_wq = alloc_workqueue("kvfree_rcu_reclaim",
++			WQ_UNBOUND | WQ_MEM_RECLAIM, 0);
++	WARN_ON(!rcu_reclaim_wq);
++
+ 	/* Clamp it to [0:100] seconds interval. */
+ 	if (rcu_delay_page_cache_fill_msec < 0 ||
+ 		rcu_delay_page_cache_fill_msec > 100 * MSEC_PER_SEC) {
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=d608703fcdd9e9538f6c7a0fcf98bf79b1375b60 ---
+
+From d934a93bbcccd551c142206b8129903d18126261 Mon Sep 17 00:00:00 2001
+From: Heiko Stuebner <heiko@sntech.de>
+Date: Mon, 10 Feb 2025 23:45:05 +0100
+Subject: [PATCH 1/4] clk: rockchip: rk3576: define clk_otp_phy_g
+
+The phy clock of the OTP block is also present, but was not defined
+so far. Though its clk-id already existed, so just define its location.
+
+Tested-by: Nicolas Frattaroli <nicolas.frattaroli@collabora.com>
+Signed-off-by: Heiko Stuebner <heiko@sntech.de>
+Link: https://lore.kernel.org/r/20250210224510.1194963-2-heiko@sntech.de
+Signed-off-by: Heiko Stuebner <heiko@sntech.de>
+---
+ drivers/clk/rockchip/clk-rk3576.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/drivers/clk/rockchip/clk-rk3576.c b/drivers/clk/rockchip/clk-rk3576.c
+index 595e010341f73a..be703f250197af 100644
+--- a/drivers/clk/rockchip/clk-rk3576.c
++++ b/drivers/clk/rockchip/clk-rk3576.c
+@@ -541,6 +541,8 @@ static struct rockchip_clk_branch rk3576_clk_branches[] __initdata = {
+ 			RK3576_CLKGATE_CON(5), 14, GFLAGS),
+ 	GATE(CLK_OTPC_AUTO_RD_G, "clk_otpc_auto_rd_g", "xin24m", 0,
+ 			RK3576_CLKGATE_CON(5), 15, GFLAGS),
++	GATE(CLK_OTP_PHY_G, "clk_otp_phy_g", "xin24m", 0,
++			RK3576_CLKGATE_CON(6), 0, GFLAGS),
+ 	COMPOSITE(CLK_MIPI_CAMERAOUT_M0, "clk_mipi_cameraout_m0", mux_24m_spll_gpll_cpll_p, 0,
+ 			RK3576_CLKSEL_CON(38), 8, 2, MFLAGS, 0, 8, DFLAGS,
+ 			RK3576_CLKGATE_CON(6), 3, GFLAGS),
+
+From 4a9c3c3215491f25bc66d615faa921c814b1a479 Mon Sep 17 00:00:00 2001
+From: Andre Przywara <andre.przywara@arm.com>
+Date: Wed, 30 Apr 2025 10:53:25 +0100
+Subject: [PATCH 2/4] clk: sunxi-ng: fix order of arguments in clock macro
+
+When introducing the SUNXI_CCU_MP_DATA_WITH_MUX_GATE_FEAT macro, the order
+of the last two arguments was different between the users and the
+definition: features became flags and flags became features.
+
+This just didn't end up in a disaster yet because most users ended up
+passing 0 for both arguments, and other clocks (for the new A523 SoC) are
+not yet used.
+
+Swap the order of the arguments in the definition, so that users stay
+untouched.
+
+Fixes: cdbb9d0d09db ("clk: sunxi-ng: mp: provide wrappers for setting feature flags")
+Signed-off-by: Andre Przywara <andre.przywara@arm.com>
+Reviewed-by: Jernej Skrabec <jernej.skrabec@gmail.com>
+Link: https://patch.msgid.link/20250430095325.477311-1-andre.przywara@arm.com
+[wens@csie.org: fix typo in commit message]
+Signed-off-by: Chen-Yu Tsai <wens@csie.org>
+---
+ drivers/clk/sunxi-ng/ccu_mp.h | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/drivers/clk/sunxi-ng/ccu_mp.h b/drivers/clk/sunxi-ng/ccu_mp.h
+index b35aeec70484d6..8fc7fdb7ef4941 100644
+--- a/drivers/clk/sunxi-ng/ccu_mp.h
++++ b/drivers/clk/sunxi-ng/ccu_mp.h
+@@ -109,8 +109,7 @@ struct ccu_mp {
+ 					     _mshift, _mwidth,		\
+ 					     _pshift, _pwidth,		\
+ 					     _muxshift, _muxwidth,	\
+-					     _gate, _features,		\
+-					     _flags)			\
++					     _gate, _flags, _features)	\
+ 	struct ccu_mp _struct = {					\
+ 		.enable	= _gate,					\
+ 		.m	= _SUNXI_CCU_DIV(_mshift, _mwidth),		\
+
+From 3e14c7207a975eefcda1929b2134a9f4119dde45 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Andr=C3=A9=20Draszik?= <andre.draszik@linaro.org>
+Date: Wed, 26 Mar 2025 12:08:00 +0000
+Subject: [PATCH 3/4] clk: s2mps11: initialise clk_hw_onecell_data::num before
+ accessing ::hws[] in probe()
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+With UBSAN enabled, we're getting the following trace:
+
+    UBSAN: array-index-out-of-bounds in .../drivers/clk/clk-s2mps11.c:186:3
+    index 0 is out of range for type 'struct clk_hw *[] __counted_by(num)' (aka 'struct clk_hw *[]')
+
+This is because commit f316cdff8d67 ("clk: Annotate struct
+clk_hw_onecell_data with __counted_by") annotated the hws member of
+that struct with __counted_by, which informs the bounds sanitizer about
+the number of elements in hws, so that it can warn when hws is accessed
+out of bounds.
+
+As noted in that change, the __counted_by member must be initialised
+with the number of elements before the first array access happens,
+otherwise there will be a warning from each access prior to the
+initialisation because the number of elements is zero. This occurs in
+s2mps11_clk_probe() due to ::num being assigned after ::hws access.
+
+Move the assignment to satisfy the requirement of assign-before-access.
+
+Cc: stable@vger.kernel.org
+Fixes: f316cdff8d67 ("clk: Annotate struct clk_hw_onecell_data with __counted_by")
+Signed-off-by: André Draszik <andre.draszik@linaro.org>
+Link: https://lore.kernel.org/r/20250326-s2mps11-ubsan-v1-1-fcc6fce5c8a9@linaro.org
+Reviewed-by: Krzysztof Kozlowski <krzysztof.kozlowski@linaro.org>
+Signed-off-by: Stephen Boyd <sboyd@kernel.org>
+---
+ drivers/clk/clk-s2mps11.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/clk/clk-s2mps11.c b/drivers/clk/clk-s2mps11.c
+index 014db638662407..8ddf3a9a53dfd5 100644
+--- a/drivers/clk/clk-s2mps11.c
++++ b/drivers/clk/clk-s2mps11.c
+@@ -137,6 +137,8 @@ static int s2mps11_clk_probe(struct platform_device *pdev)
+ 	if (!clk_data)
+ 		return -ENOMEM;
+ 
++	clk_data->num = S2MPS11_CLKS_NUM;
++
+ 	switch (hwid) {
+ 	case S2MPS11X:
+ 		s2mps11_reg = S2MPS11_REG_RTC_CTRL;
+@@ -186,7 +188,6 @@ static int s2mps11_clk_probe(struct platform_device *pdev)
+ 		clk_data->hws[i] = &s2mps11_clks[i].hw;
+ 	}
+ 
+-	clk_data->num = S2MPS11_CLKS_NUM;
+ 	of_clk_add_hw_provider(s2mps11_clks->clk_np, of_clk_hw_onecell_get,
+ 			       clk_data);
+ 
+
+From 98e6da673cc6dd46ca9a599802bd2c8f83606710 Mon Sep 17 00:00:00 2001
+From: Andre Przywara <andre.przywara@arm.com>
+Date: Thu, 1 May 2025 13:06:31 +0100
+Subject: [PATCH 4/4] clk: sunxi-ng: d1: Add missing divider for MMC mod clocks
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The D1/R528/T113 SoCs have a hidden divider of 2 in the MMC mod clocks,
+just as other recent SoCs. So far we did not describe that, which led
+to the resulting MMC clock rate to be only half of its intended value.
+
+Use a macro that allows to describe a fixed post-divider, to compensate
+for that divisor.
+
+This brings the MMC performance on those SoCs to its expected level,
+so about 23 MB/s for SD cards, instead of the 11 MB/s measured so far.
+
+Fixes: 35b97bb94111 ("clk: sunxi-ng: Add support for the D1 SoC clocks")
+Reported-by: Kuba Szczodrzyński <kuba@szczodrzynski.pl>
+Signed-off-by: Andre Przywara <andre.przywara@arm.com>
+Link: https://patch.msgid.link/20250501120631.837186-1-andre.przywara@arm.com
+Signed-off-by: Chen-Yu Tsai <wens@csie.org>
+---
+ drivers/clk/sunxi-ng/ccu-sun20i-d1.c | 44 ++++++++++++++++------------
+ drivers/clk/sunxi-ng/ccu_mp.h        | 22 ++++++++++++++
+ 2 files changed, 47 insertions(+), 19 deletions(-)
+
+diff --git a/drivers/clk/sunxi-ng/ccu-sun20i-d1.c b/drivers/clk/sunxi-ng/ccu-sun20i-d1.c
+index bb66c906ebbb62..e83d4fd40240fa 100644
+--- a/drivers/clk/sunxi-ng/ccu-sun20i-d1.c
++++ b/drivers/clk/sunxi-ng/ccu-sun20i-d1.c
+@@ -412,19 +412,23 @@ static const struct clk_parent_data mmc0_mmc1_parents[] = {
+ 	{ .hw = &pll_periph0_2x_clk.common.hw },
+ 	{ .hw = &pll_audio1_div2_clk.common.hw },
+ };
+-static SUNXI_CCU_MP_DATA_WITH_MUX_GATE(mmc0_clk, "mmc0", mmc0_mmc1_parents, 0x830,
+-				       0, 4,	/* M */
+-				       8, 2,	/* P */
+-				       24, 3,	/* mux */
+-				       BIT(31),	/* gate */
+-				       0);
+-
+-static SUNXI_CCU_MP_DATA_WITH_MUX_GATE(mmc1_clk, "mmc1", mmc0_mmc1_parents, 0x834,
+-				       0, 4,	/* M */
+-				       8, 2,	/* P */
+-				       24, 3,	/* mux */
+-				       BIT(31),	/* gate */
+-				       0);
++static SUNXI_CCU_MP_DATA_WITH_MUX_GATE_POSTDIV(mmc0_clk, "mmc0",
++					       mmc0_mmc1_parents, 0x830,
++					       0, 4,		/* M */
++					       8, 2,		/* P */
++					       24, 3,		/* mux */
++					       BIT(31),		/* gate */
++					       2,		/* post-div */
++					       0);
++
++static SUNXI_CCU_MP_DATA_WITH_MUX_GATE_POSTDIV(mmc1_clk, "mmc1",
++					       mmc0_mmc1_parents, 0x834,
++					       0, 4,		/* M */
++					       8, 2,		/* P */
++					       24, 3,		/* mux */
++					       BIT(31),		/* gate */
++					       2,		/* post-div */
++					       0);
+ 
+ static const struct clk_parent_data mmc2_parents[] = {
+ 	{ .fw_name = "hosc" },
+@@ -433,12 +437,14 @@ static const struct clk_parent_data mmc2_parents[] = {
+ 	{ .hw = &pll_periph0_800M_clk.common.hw },
+ 	{ .hw = &pll_audio1_div2_clk.common.hw },
+ };
+-static SUNXI_CCU_MP_DATA_WITH_MUX_GATE(mmc2_clk, "mmc2", mmc2_parents, 0x838,
+-				       0, 4,	/* M */
+-				       8, 2,	/* P */
+-				       24, 3,	/* mux */
+-				       BIT(31),	/* gate */
+-				       0);
++static SUNXI_CCU_MP_DATA_WITH_MUX_GATE_POSTDIV(mmc2_clk, "mmc2", mmc2_parents,
++					       0x838,
++					       0, 4,		/* M */
++					       8, 2,		/* P */
++					       24, 3,		/* mux */
++					       BIT(31),		/* gate */
++					       2,		/* post-div */
++					       0);
+ 
+ static SUNXI_CCU_GATE_HWS(bus_mmc0_clk, "bus-mmc0", psi_ahb_hws,
+ 			  0x84c, BIT(0), 0);
+diff --git a/drivers/clk/sunxi-ng/ccu_mp.h b/drivers/clk/sunxi-ng/ccu_mp.h
+index 8fc7fdb7ef4941..bb09c649bfa356 100644
+--- a/drivers/clk/sunxi-ng/ccu_mp.h
++++ b/drivers/clk/sunxi-ng/ccu_mp.h
+@@ -52,6 +52,28 @@ struct ccu_mp {
+ 		}							\
+ 	}
+ 
++#define SUNXI_CCU_MP_DATA_WITH_MUX_GATE_POSTDIV(_struct, _name, _parents, \
++						_reg,			\
++						_mshift, _mwidth,	\
++						_pshift, _pwidth,	\
++						_muxshift, _muxwidth,	\
++						_gate, _postdiv, _flags)\
++	struct ccu_mp _struct = {					\
++		.enable	= _gate,					\
++		.m	= _SUNXI_CCU_DIV(_mshift, _mwidth),		\
++		.p	= _SUNXI_CCU_DIV(_pshift, _pwidth),		\
++		.mux	= _SUNXI_CCU_MUX(_muxshift, _muxwidth),		\
++		.fixed_post_div	= _postdiv,				\
++		.common	= {						\
++			.reg		= _reg,				\
++			.features	= CCU_FEATURE_FIXED_POSTDIV,	\
++			.hw.init	= CLK_HW_INIT_PARENTS_DATA(_name, \
++							_parents,	\
++							&ccu_mp_ops,	\
++							_flags),	\
++		}							\
++	}
++
+ #define SUNXI_CCU_MP_WITH_MUX_GATE(_struct, _name, _parents, _reg,	\
+ 				   _mshift, _mwidth,			\
+ 				   _pshift, _pwidth,			\
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=5d40a8577559250029ff571de38ffcbc226a63d7 ---
+
+From 5d40a8577559250029ff571de38ffcbc226a63d7 Mon Sep 17 00:00:00 2001
+From: Xiangrong Li <xiangrongl@nvidia.com>
+Date: Fri, 24 Jan 2025 14:46:55 +0000
+Subject: [PATCH] mlxbf-bootctl: Support sysfs entries for RTC battery status
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+This patch extends the mlxbf-bootctl driver's sysfs entries
+to support read access for the board's RTC battery status.
+A successful read from this attribute returns the status of
+the board's RTC battery. The RTC battery status register is
+also cleared upon successful read operation.
+
+Signed-off-by: Xiangrong Li <xiangrongl@nvidia.com>
+Reviewed-by: David Thompson <davthompson@nvidia.com>
+Reviewed-by: Ilpo Järvinen <ilpo.jarvinen@linux.intel.com>
+Link: https://lore.kernel.org/r/20250124144655.48564-1-xiangrongl@nvidia.com
+Signed-off-by: Ilpo Järvinen <ilpo.jarvinen@linux.intel.com>
+---
+ .../testing/sysfs-platform-mellanox-bootctl   | 10 ++++++++++
+ drivers/platform/mellanox/mlxbf-bootctl.c     | 20 +++++++++++++++++++
+ drivers/platform/mellanox/mlxbf-bootctl.h     |  5 +++++
+ 3 files changed, 35 insertions(+)
+
+diff --git a/Documentation/ABI/testing/sysfs-platform-mellanox-bootctl b/Documentation/ABI/testing/sysfs-platform-mellanox-bootctl
+index 65ed3865da6246..09f783fa0a5350 100644
+--- a/Documentation/ABI/testing/sysfs-platform-mellanox-bootctl
++++ b/Documentation/ABI/testing/sysfs-platform-mellanox-bootctl
+@@ -150,3 +150,13 @@ Description:
+ 		The "mfg_lock" sysfs attribute is write-only.
+                 A successful write to this attribute will latch the
+                 board-level attributes into EEPROM, making them read-only.
++
++What:		/sys/bus/platform/devices/MLNXBF04:00/rtc_battery
++Date:		June 2025
++KernelVersion:	6.15
++Contact:	"Xiangrong Li <xiangrongl@nvidia.com>"
++Description:
++		The "rtc_battery" sysfs attribute is read-only.
++		A successful read from this attribute returns the status of
++		the board's RTC battery. The RTC battery status register is
++		also cleared upon successful read operation.
+diff --git a/drivers/platform/mellanox/mlxbf-bootctl.c b/drivers/platform/mellanox/mlxbf-bootctl.c
+index 9cae07348d5eb4..b95dcb8d483ce4 100644
+--- a/drivers/platform/mellanox/mlxbf-bootctl.c
++++ b/drivers/platform/mellanox/mlxbf-bootctl.c
+@@ -91,6 +91,7 @@ static const char * const mlxbf_rsh_log_level[] = {
+ static DEFINE_MUTEX(icm_ops_lock);
+ static DEFINE_MUTEX(os_up_lock);
+ static DEFINE_MUTEX(mfg_ops_lock);
++static DEFINE_MUTEX(rtc_ops_lock);
+ 
+ /*
+  * Objects are stored within the MFG partition per type.
+@@ -489,6 +490,23 @@ static ssize_t large_icm_store(struct device *dev,
+ 	return res.a0 ? -EPERM : count;
+ }
+ 
++static ssize_t rtc_battery_show(struct device *dev,
++				struct device_attribute *attr,
++				char *buf)
++{
++	struct arm_smccc_res res;
++
++	mutex_lock(&rtc_ops_lock);
++	arm_smccc_smc(MLNX_HANDLE_GET_RTC_LOW_BATT, 0, 0, 0, 0,
++		      0, 0, 0, &res);
++	mutex_unlock(&rtc_ops_lock);
++
++	if (res.a0)
++		return -EPERM;
++
++	return sysfs_emit(buf, "0x%lx\n", res.a1);
++}
++
+ static ssize_t os_up_store(struct device *dev,
+ 			   struct device_attribute *attr,
+ 			   const char *buf, size_t count)
+@@ -906,6 +924,7 @@ static DEVICE_ATTR_RW(sn);
+ static DEVICE_ATTR_RW(uuid);
+ static DEVICE_ATTR_RW(rev);
+ static DEVICE_ATTR_WO(mfg_lock);
++static DEVICE_ATTR_RO(rtc_battery);
+ 
+ static struct attribute *mlxbf_bootctl_attrs[] = {
+ 	&dev_attr_post_reset_wdog.attr,
+@@ -925,6 +944,7 @@ static struct attribute *mlxbf_bootctl_attrs[] = {
+ 	&dev_attr_uuid.attr,
+ 	&dev_attr_rev.attr,
+ 	&dev_attr_mfg_lock.attr,
++	&dev_attr_rtc_battery.attr,
+ 	NULL
+ };
+ 
+diff --git a/drivers/platform/mellanox/mlxbf-bootctl.h b/drivers/platform/mellanox/mlxbf-bootctl.h
+index 1299750a866148..90bbbdc65879d6 100644
+--- a/drivers/platform/mellanox/mlxbf-bootctl.h
++++ b/drivers/platform/mellanox/mlxbf-bootctl.h
+@@ -103,6 +103,11 @@
+  */
+ #define MLNX_HANDLE_OS_UP    0x82000014
+ 
++/*
++ * SMC function ID to get and clear the RTC low voltage bit
++ */
++#define MLNX_HANDLE_GET_RTC_LOW_BATT   0x82000023
++
+ /* SMC function IDs for SiP Service queries */
+ #define MLXBF_BOOTCTL_SIP_SVC_CALL_COUNT	0x8200ff00
+ #define MLXBF_BOOTCTL_SIP_SVC_UID		0x8200ff01

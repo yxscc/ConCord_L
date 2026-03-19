@@ -1,0 +1,117 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "net/ipv4/inet_connection_sock.c",
+          "changed_lines": [
+            "-\tif (mem_cgroup_sockets_enabled) {",
+            "+out:",
+            "+\trelease_sock(sk);",
+            "+\tif (newsk && mem_cgroup_sockets_enabled) {",
+            "-\t\t * sk->sk_memcg.",
+            "+\t\t * newsk->sk_memcg.",
+            "-\t\t/* The sk has not been accepted yet, no need to look at",
+            "-\t\t * sk->sk_wmem_queued.",
+            "+\t\t/* The socket has not been accepted yet, no need to look at",
+            "+\t\t * newsk->sk_wmem_queued.",
+            "-\t\t\t\t   atomic_read(&sk->sk_rmem_alloc));",
+            "+\t\t\t\t   atomic_read(&newsk->sk_rmem_alloc));",
+            "-out:",
+            "-\trelease_sock(sk);"
+          ],
+          "hunks": [
+            {
+              "old_start": 483,
+              "new_start": 483
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] net: memcg: fix lockdep splat in inet_csk_accept()\n\nLocking newsk while still holding the listener lock triggered\na lockdep splat [1]\n\nWe can simply move the memcg code after we release the listener lock,\nas this can also help if multiple threads are sharing a common listener.\n\nAlso fix a typo while reading socket sk_rmem_alloc.\n\n[1]\nWARNING: possible recursive locking detected\n5.6.0-rc3-syzkaller #0 Not tainted\n--------------------------------------------\nsyz-executor598/9524 is trying to acquire lock:\nffff88808b5b8b90 (sk_lock-AF_INET6){+.+.}, at: lock_sock include/net/sock.h:1541 [inline]\nffff88808b5b8b90 (sk_lock-AF_INET6){+.+.}, at: inet_csk_accept+0x69f/0xd30 net/ipv4/inet_connection_sock.c:492\n\nbut task is already holding lock:\nffff88808b5b9590 (sk_lock-AF_INET6){+.+.}, at: lock_sock include/net/sock.h:1541 [inline]\nffff88808b5b9590 (sk_lock-AF_INET6){+.+.}, at: inet_csk_accept+0x8d/0xd30 net/ipv4/inet_connection_sock.c:445\n\nother info that might help us debug this:\n Possible unsafe locking scenario:\n\n       CPU0\n       ----\n  lock(sk_lock-AF_INET6);\n  lock(sk_lock-AF_INET6);\n\n *** DEADLOCK ***\n\n May be due to missing lock nesting notation\n\n1 lock held by syz-executor598/9524:\n #0: ffff88808b5b9590 (sk_lock-AF_INET6){+.+.}, at: lock_sock include/net/sock.h:1541 [inline]\n #0: ffff88808b5b9590 (sk_lock-AF_INET6){+.+.}, at: inet_csk_accept+0x8d/0xd30 net/ipv4/inet_connection_sock.c:445\n\nstack backtrace:\nCPU: 0 PID: 9524 Comm: syz-executor598 Not tainted 5.6.0-rc3-syzkaller #0\nHardware name: Google Google Compute Engine/Google Compute Engine, BIOS Google 01/01/2011\nCall Trace:\n __dump_stack lib/dump_stack.c:77 [inline]\n dump_stack+0x188/0x20d lib/dump_stack.c:118\n print_deadlock_bug kernel/locking/lockdep.c:2370 [inline]\n check_deadlock kernel/locking/lockdep.c:2411 [inline]\n validate_chain kernel/locking/lockdep.c:2954 [inline]\n __lock_acquire.cold+0x114/0x288 kernel/locking/lockdep.c:3954\n lock_acquire+0x197/0x420 kernel/locking/lockdep.c:4484\n lock_soc",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=06669ea346e476a5339033d77ef175566a40efbb"
+    },
+    {
+      "files": [
+        {
+          "path": "mm/memcontrol.c",
+          "changed_lines": [
+            "-\t/*",
+            "-\t * Socket cloning can throw us here with sk_memcg already",
+            "-\t * filled. It won't however, necessarily happen from",
+            "-\t * process context. So the test for root memcg given",
+            "-\t * the current task's memcg won't help us in this case.",
+            "-\t *",
+            "-\t * Respecting the original socket's memcg is a better",
+            "-\t * decision in this case.",
+            "-\t */",
+            "-\tif (sk->sk_memcg) {",
+            "-\t\tcss_get(&sk->sk_memcg->css);",
+            "-\t\treturn;",
+            "-\t}",
+            "-"
+          ],
+          "hunks": [
+            {
+              "old_start": 6682,
+              "new_start": 6682
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/core/sock.c",
+          "changed_lines": [
+            "-\t\tmem_cgroup_sk_alloc(newsk);",
+            "+",
+            "+\t\t/* sk->sk_memcg will be populated at accept() time */",
+            "+\t\tnewsk->sk_memcg = NULL;",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 1830,
+              "new_start": 1830
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/ipv4/inet_connection_sock.c",
+          "changed_lines": [
+            "+",
+            "+\tif (mem_cgroup_sockets_enabled) {",
+            "+\t\tint amt;",
+            "+",
+            "+\t\t/* atomically get the memory usage, set and charge the",
+            "+\t\t * sk->sk_memcg.",
+            "+\t\t */",
+            "+\t\tlock_sock(newsk);",
+            "+",
+            "+\t\t/* The sk has not been accepted yet, no need to look at",
+            "+\t\t * sk->sk_wmem_queued.",
+            "+\t\t */",
+            "+\t\tamt = sk_mem_pages(newsk->sk_forward_alloc +",
+            "+\t\t\t\t   atomic_read(&sk->sk_rmem_alloc));",
+            "+\t\tmem_cgroup_sk_alloc(newsk);",
+            "+\t\tif (newsk->sk_memcg && amt)",
+            "+\t\t\tmem_cgroup_charge_skmem(newsk->sk_memcg, amt);",
+            "+",
+            "+\t\trelease_sock(newsk);",
+            "+\t}"
+          ],
+          "hunks": [
+            {
+              "old_start": 482,
+              "new_start": 482
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] net: memcg: late association of sock to memcg\n\nIf a TCP socket is allocated in IRQ context or cloned from unassociated\n(i.e. not associated to a memcg) in IRQ context then it will remain\nunassociated for its whole life. Almost half of the TCPs created on the\nsystem are created in IRQ context, so, memory used by such sockets will\nnot be accounted by the memcg.\n\nThis issue is more widespread in cgroup v1 where network memory\naccounting is opt-in but it can happen in cgroup v2 if the source socket\nfor the cloning was created in root memcg.\n\nTo fix the issue, just do the association of the sockets at the accept()\ntime in the process context and then force charge the memory buffer\nalready used and reserved by the socket.\n\nSigned-off-by: Shakeel Butt <shakeelb@google.com>\nReviewed-by: Eric Dumazet <edumazet@google.com>\nSigned-off-by: David S. Miller <davem@davemloft.net>\n---\n mm/memcontrol.c                 | 14 --------------\n net/core/sock.c                 |  5 ++++-\n net/ipv4/inet_connection_sock.c | 20 ++++++++++++++++++++\n 3 files changed, 24 insertions(+), 15 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/davem/net.git/commit/?id=d752a4986532cb6305dfd5290a614cde8072769d"
+    }
+  ]
+}

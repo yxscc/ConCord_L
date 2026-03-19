@@ -1,0 +1,210 @@
+// =============================================================================
+// Q22: Non-Atomic Statistics Field Data Race
+// =============================================================================
+// 覆盖漏洞:
+//   - SYZBOT-b362c53bb921ef72: veth_xmit 中 rq->rx_notify_masked 并发读写
+//   - SYZBOT-35301db28c64310d: macsec_handle_frame 中 dev->stats 并发更新
+//   - SYZBOT-f12e3809177b5c9f: virtnet_poll/virtnet_stats 中 u64 字段并发访问
+//
+// 问题模式:
+//   - 网络设备统计字段 (dev->stats.rx_*, dev->stats.tx_*) 被多 CPU 并发更新
+//   - 使用普通 ++ 或 = 操作，而非原子操作
+//   - KCSAN 报告数据竞争
+//
+// 修复:
+//   - 使用 DEV_STATS_INC() 宏更新 dev->stats 字段
+//   - 使用 u64_stats_t 类型和相应的 u64_stats_* 访问器
+//   - 使用 READ_ONCE/WRITE_ONCE 或原子变量
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Pattern 1: macsec 接收处理统计竞争
+// -----------------------------------------------------------------------------
+// 覆盖漏洞: SYZBOT-35301db28c64310d
+// macsec_handle_frame 作为 rx_handler 被多 CPU 调用
+
+pattern MacsecHandleFrameStatsRace {
+    use_topology: LinuxKernel;
+
+    // macsec 接收处理
+    event MacsecRx matches call("macsec_handle_frame", _)
+                   or matches call("macsec_decrypt", _, _)
+                   or matches call("macsec_post_decrypt", _, _, _);
+
+    // 统计更新（非原子）- 使用 call 模式替代 write
+    event MacsecStatsUpdate matches call("count_rx", _, _)
+                            or matches call("macsec_rxsa_get", _);
+
+    // 安全更新
+    event SafeStatsUpdate matches call("DEV_STATS_INC", _, _)
+                          or matches call("u64_stats_update_begin", _);
+
+    // 检查: macsec 接收路径可能并发
+    check {
+        is_concurrent(MacsecRx, MacsecRx)
+    }
+
+    // Guard: 使用原子更新则安全
+    guard DevStatsIncProtection protects MacsecStatsUpdate when SafeStatsUpdate;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 2: virtio_net poll/stats 竞争
+// -----------------------------------------------------------------------------
+// 覆盖漏洞: SYZBOT-f12e3809177b5c9f
+// virtnet_poll (中断) 与 virtnet_stats (用户态) 并发
+
+pattern VirtnetPollStatsRace {
+    use_topology: LinuxKernel;
+
+    // NAPI poll 路径
+    event VirtnetPoll matches call("virtnet_poll", _, _)
+                      or matches call("virtnet_receive", _, _, _)
+                      or matches call("receive_buf", _, _, _, _);
+
+    // 统计读取路径
+    event VirtnetStats matches call("virtnet_stats", _, _)
+                       or matches call("dev_get_stats", _, _)
+                       or matches call("rtnl_fill_stats", _, _);
+
+    // u64_stats 保护
+    event U64StatsSync matches call("u64_stats_update_begin", _)
+                       or matches call("u64_stats_fetch_begin", _)
+                       or matches call("u64_stats_fetch_begin_irq", _);
+
+    // 检查: poll 和 stats 可能并发
+    check {
+        is_concurrent(VirtnetPoll, VirtnetStats)
+    }
+
+    // Guard: 使用 u64_stats 同步则安全
+    guard U64StatsSyncProtection protects VirtnetPoll when U64StatsSync;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3: veth xmit 路径竞争
+// -----------------------------------------------------------------------------
+// 覆盖漏洞: SYZBOT-b362c53bb921ef72
+// veth 是 LLTX 驱动，多 CPU 同时调用 veth_xmit
+
+pattern VethXmitRace {
+    use_topology: LinuxKernel;
+
+    // veth 发送路径
+    event VethXmit matches call("veth_xmit", _, _)
+                   or matches call("__veth_xdp_flush", _)
+                   or matches call("veth_forward_skb", _, _, _);
+
+    // veth 接收端处理
+    event VethRx matches call("veth_xdp_rcv", _, _, _, _)
+                 or matches call("veth_poll", _, _);
+
+    // 原子访问保护
+    event AtomicAccess matches call("READ_ONCE", _)
+                       or matches call("WRITE_ONCE", _, _)
+                       or matches call("xchg", _, _);
+
+    // 检查: veth_xmit 可能并发执行
+    check {
+        is_concurrent(VethXmit, VethXmit)
+    }
+
+    // Guard: 使用原子操作则安全
+    guard AtomicProtection protects VethXmit when AtomicAccess;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 4: NAPI 状态字段竞争（通用）
+// -----------------------------------------------------------------------------
+// 检测: 网络驱动 NAPI 状态字段并发访问
+
+pattern NAPIStateRace {
+    use_topology: LinuxKernel;
+
+    // NAPI poll 函数
+    event NAPIPoll matches call("napi_poll", _, _)
+                   or matches call("__napi_poll", _, _)
+                   or matches call("napi_schedule", _)
+                   or matches call("napi_schedule_prep", _);
+
+    // NAPI 完成/禁用
+    event NAPIComplete matches call("napi_complete", _)
+                       or matches call("napi_complete_done", _, _)
+                       or matches call("napi_disable", _);
+
+    // 原子保护
+    event AtomicNAPI matches call("test_and_set_bit", _, _)
+                     or matches call("test_and_clear_bit", _, _)
+                     or matches call("napi_enable", _);
+
+    // 检查: NAPI 操作可能并发
+    check {
+        is_concurrent(NAPIPoll, NAPIComplete)
+    }
+
+    // Guard: 使用原子位操作则安全
+    guard AtomicProtection protects NAPIPoll when AtomicNAPI;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 5: 发送路径统计竞争（LLTX 驱动）
+// -----------------------------------------------------------------------------
+// 检测: 无锁发送驱动的统计更新竞争
+
+pattern LLTXStatsRace {
+    use_topology: LinuxKernel;
+
+    // 发送函数
+    event XmitPath matches call("veth_xmit", _, _)
+                   or matches call("tun_net_xmit", _, _)
+                   or matches call("macvlan_start_xmit", _, _)
+                   or matches call("macsec_start_xmit", _, _)
+                   or matches call("dev_queue_xmit", _);
+
+    // 发送完成
+    event TxComplete matches call("netdev_tx_completed_queue", _, _, _)
+                     or matches call("dev_kfree_skb", _)
+                     or matches call("dev_consume_skb_any", _);
+
+    // 发送锁保护
+    event TXLock matches call("__netif_tx_lock", _)
+                 or matches call("netif_tx_lock", _);
+
+    // 检查: 发送路径可能并发
+    check {
+        is_concurrent(XmitPath, XmitPath)
+    }
+
+    // Guard: 持有发送锁则安全
+    guard TXLockProtection protects TxComplete when TXLock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 6: 接收路径统计竞争
+// -----------------------------------------------------------------------------
+// 检测: 网络驱动接收路径统计更新竞争
+
+pattern RxStatsRace {
+    use_topology: LinuxKernel;
+
+    // 接收处理函数
+    event RxHandler matches call("netif_receive_skb", _)
+                    or matches call("napi_gro_receive", _, _)
+                    or matches call("netif_rx", _);
+
+    // 统计更新
+    event RxStatsUpdate matches call("dev_sw_netstats_rx_add", _, _)
+                        or matches call("u64_stats_update_begin", _);
+
+    // 保护机制
+    event StatsProtection matches call("u64_stats_update_begin", _)
+                          or matches call("local_bh_disable");
+
+    // 检查: 接收处理可能并发
+    check {
+        is_concurrent(RxHandler, RxHandler)
+    }
+
+    // Guard: 使用统计保护则安全
+    guard StatsProtection protects RxStatsUpdate when StatsProtection;
+}

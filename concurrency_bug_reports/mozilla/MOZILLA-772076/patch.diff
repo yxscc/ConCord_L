@@ -1,0 +1,133 @@
+# --- Patch attachment: Bug-772076---Show-remote-frame-after-loading-Brows.patch (id=640229) ---
+# HG changeset patch
+# User Justin Lebar <justin.lebar@gmail.com>
+
+Bug 772076 - Show() remote frame /after/ loading BrowserElementParent.js, to prevent a race.
+
+diff --git a/content/base/src/nsFrameLoader.cpp b/content/base/src/nsFrameLoader.cpp
+index 2fa4a07..85b1c75 100644
+--- a/content/base/src/nsFrameLoader.cpp
++++ b/content/base/src/nsFrameLoader.cpp
+@@ -902,26 +902,27 @@ nsFrameLoader::ShowRemoteFrame(const nsIntSize& size)
+ 
+     nsRefPtr<layers::LayerManager> layerManager =
+       nsContentUtils::LayerManagerForDocument(mOwnerContent->GetCurrentDoc());
+     if (!layerManager) {
+       // This is just not going to work.
+       return false;
+     }
+ 
+-    mRemoteBrowser->Show(size);
+-    mRemoteBrowserShown = true;
+-
+     EnsureMessageManager();
+ 
+     nsCOMPtr<nsIObserverService> os = services::GetObserverService();
+     if (OwnerIsBrowserFrame() && os) {
+       os->NotifyObservers(NS_ISUPPORTS_CAST(nsIFrameLoader*, this),
+                           "remote-browser-frame-shown", NULL);
+     }
++
++    mRemoteBrowser->Show(size);
++    mRemoteBrowserShown = true;
++
+   } else {
+     nsRect dimensions;
+     NS_ENSURE_SUCCESS(GetWindowDimensions(dimensions), false);
+     mRemoteBrowser->UpdateDimensions(dimensions, size);
+   }
+ 
+   return true;
+ }
+
+
+# --- Patch attachment: Bug-772076---Fix-race-condition-whereby-BrowserEle.patch (id=640231) ---
+# HG changeset patch
+# User Justin Lebar <justin.lebar@gmail.com>
+
+Bug 772076 - Fix race condition whereby BrowserElementParent.js can be loaded /after/ BrowserElementChild.js, for popup windows in <iframe mozbrowser>.
+
+diff --git a/content/base/src/nsFrameLoader.cpp b/content/base/src/nsFrameLoader.cpp
+index 85b1c75..99b57be 100644
+--- a/content/base/src/nsFrameLoader.cpp
++++ b/content/base/src/nsFrameLoader.cpp
+@@ -291,16 +291,17 @@ nsFrameLoader::nsFrameLoader(Element* aOwner, bool aNetworkCreated)
+   , mInShow(false)
+   , mHideCalled(false)
+   , mNetworkCreated(aNetworkCreated)
+   , mDelayRemoteDialogs(false)
+   , mRemoteBrowserShown(false)
+   , mRemoteFrame(false)
+   , mClipSubdocument(true)
+   , mClampScrollPosition(true)
++  , mRemoteBrowserInitialized(false)
+   , mCurrentRemoteFrame(nsnull)
+   , mRemoteBrowser(nsnull)
+   , mRenderMode(RENDER_MODE_DEFAULT)
+   , mEventMode(EVENT_MODE_NORMAL_DISPATCH)
+ {
+ }
+ 
+ nsFrameLoader*
+@@ -905,19 +906,20 @@ nsFrameLoader::ShowRemoteFrame(const nsIntSize& size)
+     if (!layerManager) {
+       // This is just not going to work.
+       return false;
+     }
+ 
+     EnsureMessageManager();
+ 
+     nsCOMPtr<nsIObserverService> os = services::GetObserverService();
+-    if (OwnerIsBrowserFrame() && os) {
++    if (OwnerIsBrowserFrame() && os && !mRemoteBrowserInitialized) {
+       os->NotifyObservers(NS_ISUPPORTS_CAST(nsIFrameLoader*, this),
+                           "remote-browser-frame-shown", NULL);
++      mRemoteBrowserInitialized = true;
+     }
+ 
+     mRemoteBrowser->Show(size);
+     mRemoteBrowserShown = true;
+ 
+   } else {
+     nsRect dimensions;
+     NS_ENSURE_SUCCESS(GetWindowDimensions(dimensions), false);
+@@ -2237,9 +2239,17 @@ nsFrameLoader::GetOwnerElement(nsIDOMElement **aElement)
+ }
+ 
+ void
+ nsFrameLoader::SetRemoteBrowser(nsITabParent* aTabParent)
+ {
+   MOZ_ASSERT(!mRemoteBrowser);
+   MOZ_ASSERT(!mCurrentRemoteFrame);
+   mRemoteBrowser = static_cast<TabParent*>(aTabParent);
++
++  EnsureMessageManager();
++  nsCOMPtr<nsIObserverService> os = services::GetObserverService();
++  if (OwnerIsBrowserFrame() && os) {
++    mRemoteBrowserInitialized = true;
++    os->NotifyObservers(NS_ISUPPORTS_CAST(nsIFrameLoader*, this),
++                        "remote-browser-frame-shown", NULL);
++  }
+ }
+diff --git a/content/base/src/nsFrameLoader.h b/content/base/src/nsFrameLoader.h
+index 50f445f..3b68775 100644
+--- a/content/base/src/nsFrameLoader.h
++++ b/content/base/src/nsFrameLoader.h
+@@ -325,16 +325,17 @@ private:
+   // it may lose the flag.
+   bool mNetworkCreated : 1;
+ 
+   bool mDelayRemoteDialogs : 1;
+   bool mRemoteBrowserShown : 1;
+   bool mRemoteFrame : 1;
+   bool mClipSubdocument : 1;
+   bool mClampScrollPosition : 1;
++  bool mRemoteBrowserInitialized : 1;
+ 
+   // XXX leaking
+   nsCOMPtr<nsIObserver> mChildHost;
+   RenderFrameParent* mCurrentRemoteFrame;
+   TabParent* mRemoteBrowser;
+ 
+   // See nsIFrameLoader.idl.  Short story, if !(mRenderMode &
+   // RENDER_MODE_ASYNC_SCROLL), all the fields below are ignored in

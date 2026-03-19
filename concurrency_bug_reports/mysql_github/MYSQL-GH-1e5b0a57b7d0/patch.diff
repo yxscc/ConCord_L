@@ -1,0 +1,316 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/1e5b0a57b7d058c99295b48b1e9cf7655658fb9e ---
+
+From 1e5b0a57b7d058c99295b48b1e9cf7655658fb9e Mon Sep 17 00:00:00 2001
+From: Vasil Dimov <vasil.dimov@oracle.com>
+Date: Thu, 4 Jun 2015 18:59:15 +0300
+Subject: [PATCH] Use boost::atomic instead of os_atomic_t
+
+And remove the home grown os_atomic_t which was created solely to mimic
+C++11's std::atomic which boost::atomic does better.
+
+WL#7170 InnoDB buffer estimates for tables and indexes
+---
+ storage/innobase/include/os0atomic.h         | 105 -------------------
+ storage/innobase/include/ut0lock_free_hash.h |  51 ++++++---
+ storage/innobase/innodb.cmake                |   5 +-
+ 3 files changed, 36 insertions(+), 125 deletions(-)
+
+diff --git a/storage/innobase/include/os0atomic.h b/storage/innobase/include/os0atomic.h
+index b1f3f7603592..61e1db880cd8 100644
+--- a/storage/innobase/include/os0atomic.h
++++ b/storage/innobase/include/os0atomic.h
+@@ -308,111 +308,6 @@ Returns the old value of *ptr, atomically sets *ptr to new_val */
+ 	"Memory barrier is not used"
+ #endif
+ 
+-/** A class that mimics parts of C++11's std::atomic.
+-This is implemented only for basic integer types and is used to show where
+-in the code we rely on atomic load or store. Also it uses the same methods
+-names as std::atomic, so that replacing it with std::atomic will be trivial
+-once we compile InnoDB in C++11 mode. */
+-template <typename T>
+-class os_atomic_t {
+-public:
+-	/** Constructor.
+-	@param[in]	data	initial value */
+-	explicit
+-	os_atomic_t(
+-		T	data)
+-	:
+-	m_data(data)
+-	{
+-		switch (sizeof(T)) {
+-		case 4:
+-			/* m_data must be aligned on 4-byte boundary, otherwise
+-			plain assignment and read will not be atomic. */
+-			ut_a((reinterpret_cast<uintptr_t>(&m_data) & 3) == 0);
+-			break;
+-		case 8:
+-			/* m_data must be aligned on 8-byte boundary, otherwise
+-			plain assignment and read will not be atomic. */
+-			ut_a((reinterpret_cast<uintptr_t>(&m_data) & 7) == 0);
+-			break;
+-		default:
+-			/* This class does not support arbitrary types. */
+-			ut_error;
+-		}
+-	}
+-
+-	/** Load (read) the value. */
+-	T
+-	load() const
+-	{
+-		/* Assume plain read is atomic for numeric types up to
+-		8 bytes if the variable is aligned on 8-byte boundary even
+-		on 32 bit CPUs and mimic std::memory_order_relaxed. */
+-		return(m_data);
+-	}
+-
+-	/** Store (write) the value.
+-	@param[in]	desired	value to store */
+-	void
+-	store(
+-		T	desired)
+-	{
+-		/* Assume plain assignment is atomic for numeric types up to
+-		8 bytes if the variable is aligned on 8-byte boundary even
+-		on 32 bit CPUs and mimic std::memory_order_relaxed. */
+-		m_data = desired;
+-	}
+-
+-	/** Atomic compare and swap.
+-	This method will not set 'expected' in case of failure. In this aspect
+-	it deviates from std::atomic::compare_exchange_strong().
+-	@param[in]	expected	old expected value
+-	@param[in]	desired		new value to be set if the current
+-	value is 'expected'
+-	@return true if successful */
+-	bool
+-	compare_exchange_strong(
+-		T&	expected,
+-		T	desired)
+-	{
+-		if (sizeof(T) == 8) {
+-			return(os_compare_and_swap_uint64(&m_data,
+-							  expected, desired));
+-		} else {
+-			return(os_compare_and_swap_uint32(&m_data,
+-							  expected, desired));
+-		}
+-	}
+-
+-	/** Atomic prefix increment (++a).
+-	@return the new value after the increment */
+-	T
+-	operator++()
+-	{
+-		if (sizeof(T) == 8) {
+-			return(os_atomic_increment_uint64(&m_data, 1));
+-		} else {
+-			return(os_atomic_increment_uint32(&m_data, 1));
+-		}
+-	}
+-
+-	/** Atomic prefix decrement (--a).
+-	@return the new value after the decrement */
+-	T
+-	operator--()
+-	{
+-		if (sizeof(T) == 8) {
+-			return(os_atomic_increment_uint64(&m_data, -1));
+-		} else {
+-			return(os_atomic_increment_uint32(&m_data, -1));
+-		}
+-	}
+-
+-private:
+-	/** The actual value container. */
+-	T	m_data;
+-};
+-
+ #ifndef UNIV_NONINL
+ #include "os0atomic.ic"
+ #endif /* UNIV_NOINL */
+diff --git a/storage/innobase/include/ut0lock_free_hash.h b/storage/innobase/include/ut0lock_free_hash.h
+index c771360b80a7..4bafb4b82447 100644
+--- a/storage/innobase/include/ut0lock_free_hash.h
++++ b/storage/innobase/include/ut0lock_free_hash.h
+@@ -26,8 +26,12 @@ Created Mar 16, 2015 Vasil Dimov
+ #ifndef ut0lock_free_hash_h
+ #define ut0lock_free_hash_h
+ 
++#define BOOST_ATOMIC_NO_LIB
++
+ #include "univ.i"
+ 
++#include <boost/atomic.hpp>
++
+ #include "os0atomic.h" /* os_atomic_t */
+ #include "ut0new.h" /* UT_NEW*(), UT_DELETE*() */
+ #include "ut0rnd.h" /* ut_fold_ull() */
+@@ -131,7 +135,7 @@ class ut_lock_free_list_node_t {
+ 	void
+ 	grow()
+ 	{
+-		if (m_next.load() != NULL) {
++		if (m_next.load(boost::memory_order_relaxed) != NULL) {
+ 			/* Somebody already appended. */
+ 			return;
+ 		}
+@@ -161,7 +165,7 @@ class ut_lock_free_list_node_t {
+ 
+ 	/** Pointer to the next node if any or NULL. */
+ 	typedef ut_lock_free_list_node_t<T>*	next_t;
+-	os_atomic_t<next_t>			m_next;
++	boost::atomic<next_t>			m_next;
+ };
+ 
+ /** Lock free hash table. It stores (key, value) pairs where both the key
+@@ -239,7 +243,7 @@ class ut_lock_free_hash_t : public ut_hash_interface_t {
+ 		because it is the same as if get() completed before del()
+ 		started. */
+ 
+-		return(tuple->m_val.load());
++		return(tuple->m_val.load(boost::memory_order_relaxed));
+ 	}
+ 
+ 	/** Set the value for a given key, either inserting a new (key, val)
+@@ -264,7 +268,7 @@ class ut_lock_free_hash_t : public ut_hash_interface_t {
+ 
+ 		key_val_t*	tuple = insert_or_get_position(key);
+ 
+-		tuple->m_val.store(val);
++		tuple->m_val.store(val, boost::memory_order_relaxed);
+ 	}
+ 
+ 	/** Delete a (key, val) pair from the hash.
+@@ -303,7 +307,7 @@ class ut_lock_free_hash_t : public ut_hash_interface_t {
+ 		key is not allowed to change to another key. It is only
+ 		allowed to change into DELETED. A concurrent execution of
+ 		to del(same key) is fine. */
+-		tuple->m_key.store(DELETED);
++		tuple->m_key.store(DELETED, boost::memory_order_relaxed);
+ 	}
+ 
+ 	/** Increment the value for a given key with 1 or insert a new tuple
+@@ -337,8 +341,8 @@ class ut_lock_free_hash_t : public ut_hash_interface_t {
+ 		to NOT_FOUND. */
+ 		int64_t	not_found = NOT_FOUND;
+ 		if (!tuple->m_val.compare_exchange_strong(not_found, 1)) {
+-			const int64_t	new_val = ++tuple->m_val;
+-			ut_a(new_val != NOT_FOUND);
++			const int64_t	prev_val = tuple->m_val.fetch_add(1);
++			ut_a(prev_val + 1 != NOT_FOUND);
+ 		}
+ 	}
+ 
+@@ -365,8 +369,8 @@ class ut_lock_free_hash_t : public ut_hash_interface_t {
+ 		to NOT_FOUND. */
+ 		int64_t	not_found = NOT_FOUND;
+ 		if (!tuple->m_val.compare_exchange_strong(not_found, -1)) {
+-			const int64_t	new_val = --tuple->m_val;
+-			ut_a(new_val != NOT_FOUND);
++			const int64_t	prev_val = tuple->m_val.fetch_sub(1);
++			ut_a(prev_val - 1 != NOT_FOUND);
+ 		}
+ 	}
+ 
+@@ -413,10 +417,10 @@ class ut_lock_free_hash_t : public ut_hash_interface_t {
+ 		}
+ 
+ 		/** Key. */
+-		os_atomic_t<uint64_t>	m_key;
++		boost::atomic_uint64_t	m_key;
+ 
+ 		/** Value. */
+-		os_atomic_t<int64_t>	m_val;
++		boost::atomic_int64_t	m_val;
+ 	};
+ 
+ 	/** A hash function used to map a key to its suggested position in the
+@@ -473,8 +477,11 @@ class ut_lock_free_hash_t : public ut_hash_interface_t {
+ 
+ 			/* arr_size is a power of 2. */
+ 			const size_t	cur_pos = i & (arr_size - 1);
++
+ 			key_val_t*	cur_tuple = &arr[cur_pos];
+-			const uint64_t	cur_key = cur_tuple->m_key.load();
++
++			const uint64_t	cur_key = cur_tuple->m_key.load(
++				boost::memory_order_relaxed);
+ 
+ 			if (cur_key == key) {
+ 				/* cur_tuple->m_key could be changed to
+@@ -503,7 +510,8 @@ class ut_lock_free_hash_t : public ut_hash_interface_t {
+ 	{
+ 		for (ut_lock_free_list_node_t<key_val_t>* cur_arr = m_data;
+ 		     cur_arr != NULL;
+-		     cur_arr = cur_arr->m_next.load()) {
++		     cur_arr = cur_arr->m_next.load(
++			     boost::memory_order_relaxed)) {
+ 
+ 			key_val_t*	t;
+ 
+@@ -551,8 +559,11 @@ class ut_lock_free_hash_t : public ut_hash_interface_t {
+ 
+ 			/* arr_size is a power of 2. */
+ 			const size_t	cur_pos = i & (arr_size - 1);
++
+ 			key_val_t*	cur_tuple = &arr[cur_pos];
+-			const uint64_t	cur_key = cur_tuple->m_key.load();
++
++			const uint64_t	cur_key = cur_tuple->m_key.load(
++				boost::memory_order_relaxed);
+ 
+ 			if (cur_key == key) {
+ 				return(cur_tuple);
+@@ -572,7 +583,10 @@ class ut_lock_free_hash_t : public ut_hash_interface_t {
+ 				thread just changed the current key from UNUSED
+ 				to something else. See if the new value is
+ 				'key'. */
+-				if (cur_tuple->m_key.load() == key) {
++				if (cur_tuple->m_key.load(
++						boost::memory_order_relaxed)
++					== key) {
++
+ 					return(cur_tuple);
+ 				}
+ 
+@@ -601,7 +615,8 @@ class ut_lock_free_hash_t : public ut_hash_interface_t {
+ 	{
+ 		for (ut_lock_free_list_node_t<key_val_t>* cur_arr = m_data;
+ 		     ;
+-		     cur_arr = cur_arr->m_next.load()) {
++		     cur_arr = cur_arr->m_next.load(
++			     boost::memory_order_relaxed)) {
+ 
+ 			key_val_t*	t;
+ 
+@@ -614,7 +629,9 @@ class ut_lock_free_hash_t : public ut_hash_interface_t {
+ 				return(t);
+ 			}
+ 
+-			if (cur_arr->m_next.load() == NULL) {
++			if (cur_arr->m_next.load(boost::memory_order_relaxed)
++			    == NULL) {
++
+ 				cur_arr->grow();
+ 			}
+ 		}
+diff --git a/storage/innobase/innodb.cmake b/storage/innobase/innodb.cmake
+index 4e542ac4ea04..84417b6b01ba 100644
+--- a/storage/innobase/innodb.cmake
++++ b/storage/innobase/innodb.cmake
+@@ -255,8 +255,7 @@ ELSE()
+    ADD_DEFINITIONS(-DMUTEX_SYS)
+ ENDIF()
+ 
+-# Include directories under innobase
+ INCLUDE_DIRECTORIES(${CMAKE_SOURCE_DIR}/storage/innobase/include
+ 		    ${CMAKE_SOURCE_DIR}/storage/innobase/handler
+-                    ${CMAKE_SOURCE_DIR}/libbinlogevents/include )
+-
++		    ${CMAKE_SOURCE_DIR}/libbinlogevents/include
++		    ${BOOST_INCLUDE_DIR})

@@ -1,0 +1,100 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "drivers/net/bonding/bond_main.c",
+          "changed_lines": [
+            "+static void bond_netdev_notify_work(struct work_struct *work);",
+            "+\tINIT_DELAYED_WORK(&slave->notify_work, bond_netdev_notify_work);",
+            "+",
+            "+\tcancel_delayed_work_sync(&slave->notify_work);",
+            "-static void bond_netdev_notify(struct net_device *dev,",
+            "-\t\t\t       struct netdev_bonding_info *info)",
+            "-{",
+            "-\trtnl_lock();",
+            "-\tnetdev_bonding_info_change(dev, info);",
+            "-\trtnl_unlock();",
+            "-}",
+            "-",
+            "-\tstruct netdev_notify_work *w =",
+            "-\t\tcontainer_of(_work, struct netdev_notify_work, work.work);",
+            "+\tstruct slave *slave = container_of(_work, struct slave,",
+            "+\t\t\t\t\t   notify_work.work);",
+            "+",
+            "+\tif (rtnl_trylock()) {",
+            "+\t\tstruct netdev_bonding_info binfo;",
+            "-\tbond_netdev_notify(w->dev, &w->bonding_info);",
+            "-\tdev_put(w->dev);",
+            "-\tkfree(w);",
+            "+\t\tbond_fill_ifslave(slave, &binfo.slave);",
+            "+\t\tbond_fill_ifbond(slave->bond, &binfo.master);",
+            "+\t\tnetdev_bonding_info_change(slave->dev, &binfo);",
+            "+\t\trtnl_unlock();",
+            "+\t} else {",
+            "+\t\tqueue_delayed_work(slave->bond->wq, &slave->notify_work, 1);",
+            "+\t}",
+            "-\tstruct bonding *bond = slave->bond;",
+            "-\tstruct netdev_notify_work *nnw = kzalloc(sizeof(*nnw), GFP_ATOMIC);",
+            "-",
+            "-\tif (!nnw)",
+            "-\t\treturn;",
+            "-",
+            "-\tdev_hold(slave->dev);",
+            "-\tnnw->dev = slave->dev;",
+            "-\tbond_fill_ifslave(slave, &nnw->bonding_info.slave);",
+            "-\tbond_fill_ifbond(bond, &nnw->bonding_info.master);",
+            "-\tINIT_DELAYED_WORK(&nnw->work, bond_netdev_notify_work);",
+            "-",
+            "-\tqueue_delayed_work(slave->bond->wq, &nnw->work, 0);",
+            "+\tqueue_delayed_work(slave->bond->wq, &slave->notify_work, 0);"
+          ],
+          "hunks": [
+            {
+              "old_start": 210,
+              "new_start": 210
+            },
+            {
+              "old_start": 1286,
+              "new_start": 1287
+            },
+            {
+              "old_start": 1293,
+              "new_start": 1296
+            },
+            {
+              "old_start": 1314,
+              "new_start": 1318
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "include/net/bonding.h",
+          "changed_lines": [
+            "-struct netdev_notify_work {",
+            "-\tstruct delayed_work\twork;",
+            "-\tstruct net_device\t*dev;",
+            "-\tstruct netdev_bonding_info bonding_info;",
+            "-};",
+            "-",
+            "+\tstruct delayed_work notify_work;"
+          ],
+          "hunks": [
+            {
+              "old_start": 139,
+              "new_start": 139
+            },
+            {
+              "old_start": 172,
+              "new_start": 166
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] bonding: avoid possible dead-lock\n\nSyzkaller reported this on a slightly older kernel but it's still\napplicable to the current kernel -\n\n======================================================\nWARNING: possible circular locking dependency detected\n4.18.0-next-20180823+ #46 Not tainted\n------------------------------------------------------\nsyz-executor4/26841 is trying to acquire lock:\n00000000dd41ef48 ((wq_completion)bond_dev->name){+.+.}, at: flush_workqueue+0x2db/0x1e10 kernel/workqueue.c:2652\n\nbut task is already holding lock:\n00000000768ab431 (rtnl_mutex){+.+.}, at: rtnl_lock net/core/rtnetlink.c:77 [inline]\n00000000768ab431 (rtnl_mutex){+.+.}, at: rtnetlink_rcv_msg+0x412/0xc30 net/core/rtnetlink.c:4708\n\nwhich lock already depends on the new lock.\n\nthe existing dependency chain (in reverse order) is:\n\n-> #2 (rtnl_mutex){+.+.}:\n       __mutex_lock_common kernel/locking/mutex.c:925 [inline]\n       __mutex_lock+0x171/0x1700 kernel/locking/mutex.c:1073\n       mutex_lock_nested+0x16/0x20 kernel/locking/mutex.c:1088\n       rtnl_lock+0x17/0x20 net/core/rtnetlink.c:77\n       bond_netdev_notify drivers/net/bonding/bond_main.c:1310 [inline]\n       bond_netdev_notify_work+0x44/0xd0 drivers/net/bonding/bond_main.c:1320\n       process_one_work+0xc73/0x1aa0 kernel/workqueue.c:2153\n       worker_thread+0x189/0x13c0 kernel/workqueue.c:2296\n       kthread+0x35a/0x420 kernel/kthread.c:246\n       ret_from_fork+0x3a/0x50 arch/x86/entry/entry_64.S:415\n\n-> #1 ((work_completion)(&(&nnw->work)->work)){+.+.}:\n       process_one_work+0xc0b/0x1aa0 kernel/workqueue.c:2129\n       worker_thread+0x189/0x13c0 kernel/workqueue.c:2296\n       kthread+0x35a/0x420 kernel/kthread.c:246\n       ret_from_fork+0x3a/0x50 arch/x86/entry/entry_64.S:415\n\n-> #0 ((wq_completion)bond_dev->name){+.+.}:\n       lock_acquire+0x1e4/0x4f0 kernel/locking/lockdep.c:3901\n       flush_workqueue+0x30a/0x1e10 kernel/workqueue.c:2655\n       drain_workqueue+0x2a9/0x640 kernel/workqueue.c:2820\n       destroy_workqueue",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=d4859d749aa7090ffb743d15648adb962a1baeae"
+    }
+  ]
+}

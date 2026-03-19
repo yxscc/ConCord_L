@@ -1,0 +1,77 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/98b82d0f0614b22031b03435755f5efa63ee37b0 ---
+
+From 98b82d0f0614b22031b03435755f5efa63ee37b0 Mon Sep 17 00:00:00 2001
+From: Jan Kneschke <jan.kneschke@oracle.com>
+Date: Wed, 9 Dec 2020 11:48:42 +0100
+Subject: [PATCH] Bug#32252468 data race on dest_metadata_cache start_pos_
+
+Problem
+=======
+
+ThreadSanitizer reports a data race when running
+routertest_component_routing_connection.
+
+$ cmake -DWITH_TSAN=1
+$ make
+$ ctest -R routertest_component_
+
+Change
+======
+
+protect access to start_pos_ data with a mutex.
+
+RB: 25627
+---
+ router/src/routing/src/dest_metadata_cache.cc | 9 +++++++++
+ router/src/routing/src/dest_metadata_cache.h  | 5 ++++-
+ 2 files changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/router/src/routing/src/dest_metadata_cache.cc b/router/src/routing/src/dest_metadata_cache.cc
+index c31994d617eb..b91b2160e94c 100644
+--- a/router/src/routing/src/dest_metadata_cache.cc
++++ b/router/src/routing/src/dest_metadata_cache.cc
+@@ -29,6 +29,7 @@
+ #include <chrono>
+ #include <iterator>  // advance
+ #include <memory>
++#include <mutex>
+ #include <set>
+ #include <stdexcept>
+ #include <string>
+@@ -447,10 +448,18 @@ stdx::expected<Destinations, void> DestMetadataCacheGroup::refresh_destinations(
+   return stdx::make_unexpected();
+ }
+ 
++void DestMetadataCacheGroup::advance(size_t n) {
++  std::lock_guard<std::mutex> lk(mutex_update_);
++
++  start_pos_ += n;
++}
++
+ Destinations DestMetadataCacheGroup::balance(
+     const AvailableDestinations &available, bool primary_fallback) {
+   Destinations dests;
+ 
++  std::lock_guard<std::mutex> lk(mutex_update_);
++
+   switch (routing_strategy_) {
+     case routing::RoutingStrategy::kFirstAvailable: {
+       for (auto const &dest : available) {
+diff --git a/router/src/routing/src/dest_metadata_cache.h b/router/src/routing/src/dest_metadata_cache.h
+index 53932e57b05e..d07b65d2b02e 100644
+--- a/router/src/routing/src/dest_metadata_cache.h
++++ b/router/src/routing/src/dest_metadata_cache.h
+@@ -103,7 +103,10 @@ class DestMetadataCacheGroup final
+ 
+   Destinations primary_destinations();
+ 
+-  void advance(size_t n) { start_pos_ += n; }
++  /**
++   * advance the current position in the destination by n.
++   */
++  void advance(size_t n);
+ 
+  private:
+   /** @brief The Metadata Cache to use

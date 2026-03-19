@@ -1,0 +1,70 @@
+# SYZBOT-16b6ab88e66b34d0 - Syzbot Bug Report
+
+## Title
+possible deadlock in __mmap_lock_do_trace_released
+
+- **Crash Type**: 
+- **Subsystem**: 
+- **Reproducer**: 4
+- **Bisect**: C
+- **Crash Count**: done
+
+## References
+- Syzbot: https://syzkaller.appspot.com/bug?extid=16b6ab88e66b34d09014
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=7d6be67cfdd4a53cea7147313ca13c531e3a470f (mm: mmap_lock: replace get_memcg_path_buf() with on-stack buffer)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf-next.git/commit/?id=21c38a3bd4ee3fb7337d013a638302fb5e5f9dc2 (cgroup/rstat: add cgroup_rstat_cpu_lock helpers and tracepoints)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf-next.git/commit/?id=7d6be67cfdd4a53cea7147313ca13c531e3a470f (mm: mmap_lock: replace get_memcg_path_buf() with on-stack buffer)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf-next.git/commit/?id=3d650ab5e7d9c4d7306e4c116f8aa9980bf13295 (bpf-next)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/commit/?id=b9e7fc0aeda79031a101610b2fcb12bf031056e9 (bpf)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/linux/local_lock_internal.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n29 (include/linux/local_lock_internal.h:29)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/mm/mmap_lock.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n243 (mm/mmap_lock.c:243)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/linux/local_lock_internal.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n29 (include/linux/local_lock_internal.h:29)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/mm/mmap_lock.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n243 (mm/mmap_lock.c:243)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/linux/mmap_lock.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n144 (include/linux/mmap_lock.h:144)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/acct.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n563 (kernel/acct.c:563)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/linux/local_lock_internal.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n29 (include/linux/local_lock_internal.h:29)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/mm/mmap_lock.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n243 (mm/mmap_lock.c:243)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/linux/rcupdate.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n327 (include/linux/rcupdate.h:327)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/linux/rcupdate.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n839 (include/linux/rcupdate.h:839)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/mm/mmap_lock.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n139 (mm/mmap_lock.c:139)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/mm/mmap_lock.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n209 (mm/mmap_lock.c:209)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/linux/mmap_lock.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n163 (include/linux/mmap_lock.h:163)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/bpf/stackmap.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n141 (kernel/bpf/stackmap.c:141)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/lib/dump_stack.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n88 (lib/dump_stack.c:88)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/lib/dump_stack.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n114 (lib/dump_stack.c:114)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/locking/lockdep.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n3061 (kernel/locking/lockdep.c:3061)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/locking/lockdep.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n3855 (kernel/locking/lockdep.c:3855)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/locking/lockdep.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n5136 (kernel/locking/lockdep.c:5136)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/locking/lockdep.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n5753 (kernel/locking/lockdep.c:5753)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/linux/local_lock_internal.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n29 (include/linux/local_lock_internal.h:29)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/mm/mmap_lock.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n243 (mm/mmap_lock.c:243)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/linux/mmap_lock.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n42 (include/linux/mmap_lock.h:42)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/linux/mmap_lock.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n170 (include/linux/mmap_lock.h:170)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/bpf/mmap_unlock_work.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n52 (kernel/bpf/mmap_unlock_work.h:52)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/bpf/stackmap.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n173 (kernel/bpf/stackmap.c:173)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/bpf/stackmap.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n449 (kernel/bpf/stackmap.c:449)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/linux/bpf.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n1243 (include/linux/bpf.h:1243)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/linux/filter.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n691 (include/linux/filter.h:691)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/linux/filter.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n698 (include/linux/filter.h:698)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/linux/bpf.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n2104 (include/linux/bpf.h:2104)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/trace/bpf_trace.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n147 (kernel/trace/bpf_trace.c:147)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/events/core.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n10304 (kernel/events/core.c:10304)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/trace/events/mmap_lock.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n16 (include/trace/events/mmap_lock.h:16)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/trace/events/mmap_lock.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n50 (include/trace/events/mmap_lock.h:50)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/mm/mmap_lock.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n243 (mm/mmap_lock.c:243)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/linux/mmap_lock.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n42 (include/linux/mmap_lock.h:42)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/include/linux/mmap_lock.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n170 (include/linux/mmap_lock.h:170)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/acct.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n566 (kernel/acct.c:566)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/exit.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n856 (kernel/exit.c:856)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/exit.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n1026 (kernel/exit.c:1026)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/exit.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n1037 (kernel/exit.c:1037)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/exit.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n1035 (kernel/exit.c:1035)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/kernel/exit.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n1035 (kernel/exit.c:1035)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/arch/x86/include/generated/asm/syscalls_64.h?id=6caf9efaa169faea10a369dd6b36806ae6842584#n232 (arch/x86/include/generated/asm/syscalls_64.h:232)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/arch/x86/entry/common.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n52 (arch/x86/entry/common.c:52)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/tree/arch/x86/entry/common.c?id=6caf9efaa169faea10a369dd6b36806ae6842584#n83 (arch/x86/entry/common.c:83)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/log/?id=6caf9efaa169faea10a369dd6b36806ae6842584 (6caf9efaa169)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf-next.git/log/?id=a12978712d9001b060bcc10eaae42ad5102abe2b (a12978712d90)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf-next.git/log/?id=69cf87304dcb08d61e35bcfccdb1a5d52ce2969c (69cf87304dcb)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf-next.git/log/?id=19d3c179a37730caf600a97fed3794feac2b197b (19d3c179a377)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf-next.git/log/?id=a12978712d9001b060bcc10eaae42ad5102abe2b (a12978712d90)

@@ -1,0 +1,72 @@
+# SYZBOT-16e3f2c77e7c5a01 - Syzbot Bug Report
+
+## Title
+linux-next boot error: WARNING: suspicious RCU usage in cpuacct_charge
+
+- **Crash Type**: linux-next boot error
+- **Subsystem**: 
+- **Reproducer**: -1
+- **Bisect**: 
+- **Crash Count**: 
+
+## References
+- Syzbot: https://syzkaller.appspot.com/bug?extid=16e3f2c77e7c5a0113f9
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f2aa197e4794bf4c2c0c9570684f86e6fa103e8b (cgroup: Fix suspicious rcu_dereference_check() usage warning)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/include/linux/cgroup.h?id=a32cd981a6da2373c093d471ee4405a915e217d5#n494 (include/linux/cgroup.h:494)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/core.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n578 (kernel/sched/core.c:578)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/core.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n478 (kernel/sched/core.c:478)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/lib/dump_stack.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n88 (lib/dump_stack.c:88)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/lib/dump_stack.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n106 (lib/dump_stack.c:106)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/include/linux/cgroup.h?id=a32cd981a6da2373c093d471ee4405a915e217d5#n494 (include/linux/cgroup.h:494)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/cpuacct.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n40 (kernel/sched/cpuacct.c:40)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/cpuacct.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n342 (kernel/sched/cpuacct.c:342)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/include/linux/cgroup.h?id=a32cd981a6da2373c093d471ee4405a915e217d5#n792 (include/linux/cgroup.h:792)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/fair.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n907 (kernel/sched/fair.c:907)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/fair.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n4422 (kernel/sched/fair.c:4422)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/fair.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n5771 (kernel/sched/fair.c:5771)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/core.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n2019 (kernel/sched/core.c:2019)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/core.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n2508 (kernel/sched/core.c:2508)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/core.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n2841 (kernel/sched/core.c:2841)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/core.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n2874 (kernel/sched/core.c:2874)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/core.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n2879 (kernel/sched/core.c:2879)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/kthread.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n724 (kernel/kthread.c:724)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/arch/x86/entry/entry_64.S?id=a32cd981a6da2373c093d471ee4405a915e217d5#n298 (arch/x86/entry/entry_64.S:298)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/include/linux/cgroup.h?id=a32cd981a6da2373c093d471ee4405a915e217d5#n481 (include/linux/cgroup.h:481)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/core.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n578 (kernel/sched/core.c:578)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/core.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n478 (kernel/sched/core.c:478)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/lib/dump_stack.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n88 (lib/dump_stack.c:88)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/lib/dump_stack.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n106 (lib/dump_stack.c:106)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/include/linux/cgroup.h?id=a32cd981a6da2373c093d471ee4405a915e217d5#n481 (include/linux/cgroup.h:481)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/include/linux/cgroup.h?id=a32cd981a6da2373c093d471ee4405a915e217d5#n550 (include/linux/cgroup.h:550)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/include/linux/cgroup.h?id=a32cd981a6da2373c093d471ee4405a915e217d5#n794 (include/linux/cgroup.h:794)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/fair.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n907 (kernel/sched/fair.c:907)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/fair.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n4422 (kernel/sched/fair.c:4422)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/fair.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n5771 (kernel/sched/fair.c:5771)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/core.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n2019 (kernel/sched/core.c:2019)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/core.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n2508 (kernel/sched/core.c:2508)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/core.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n2841 (kernel/sched/core.c:2841)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/core.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n2874 (kernel/sched/core.c:2874)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/sched/core.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n2879 (kernel/sched/core.c:2879)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/kthread.c?id=a32cd981a6da2373c093d471ee4405a915e217d5#n724 (kernel/kthread.c:724)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/arch/x86/entry/entry_64.S?id=a32cd981a6da2373c093d471ee4405a915e217d5#n298 (arch/x86/entry/entry_64.S:298)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=a32cd981a6da2373c093d471ee4405a915e217d5 (a32cd981a6da)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=a32cd981a6da2373c093d471ee4405a915e217d5 (a32cd981a6da)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=a32cd981a6da2373c093d471ee4405a915e217d5 (a32cd981a6da)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=71941773e143369a73c9c4a3b62fbb60736a1182 (71941773e143)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=71941773e143369a73c9c4a3b62fbb60736a1182 (71941773e143)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=4e7a74a6856f8613dab9794da4b5cfb8fd54fb8c (4e7a74a6856f)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=4e7a74a6856f8613dab9794da4b5cfb8fd54fb8c (4e7a74a6856f)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=4e7a74a6856f8613dab9794da4b5cfb8fd54fb8c (4e7a74a6856f)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=cb153b68ff91cbc434f3de70ac549e110543e1bb (cb153b68ff91)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=cb153b68ff91cbc434f3de70ac549e110543e1bb (cb153b68ff91)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=cb153b68ff91cbc434f3de70ac549e110543e1bb (cb153b68ff91)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=cb153b68ff91cbc434f3de70ac549e110543e1bb (cb153b68ff91)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=cb153b68ff91cbc434f3de70ac549e110543e1bb (cb153b68ff91)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=519dd6c19986696f59847ff8bf930436ccffd9a1 (519dd6c19986)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=519dd6c19986696f59847ff8bf930436ccffd9a1 (519dd6c19986)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=519dd6c19986696f59847ff8bf930436ccffd9a1 (519dd6c19986)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=6d284ba80c0c485bcaa7bdf67f232d572640edc4 (6d284ba80c0c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=6d284ba80c0c485bcaa7bdf67f232d572640edc4 (6d284ba80c0c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=6d284ba80c0c485bcaa7bdf67f232d572640edc4 (6d284ba80c0c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=6d284ba80c0c485bcaa7bdf67f232d572640edc4 (6d284ba80c0c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=6d284ba80c0c485bcaa7bdf67f232d572640edc4 (6d284ba80c0c)

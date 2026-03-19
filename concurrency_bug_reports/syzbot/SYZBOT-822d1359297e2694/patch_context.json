@@ -1,0 +1,258 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "net/xdp/xsk_diag.c",
+          "changed_lines": [
+            "+\tif (READ_ONCE(xs->state) == XSK_UNBOUND)",
+            "+\t\tgoto out_nlmsg_trim;",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 111,
+              "new_start": 111
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] xsk: Fix xsk_diag use-after-free error during socket cleanup\n\nFix a use-after-free error that is possible if the xsk_diag interface\nis used after the socket has been unbound from the device. This can\nhappen either due to the socket being closed or the device\ndisappearing. In the early days of AF_XDP, the way we tested that a\nsocket was not bound to a device was to simply check if the netdevice\npointer in the xsk socket structure was NULL. Later, a better system\nwas introduced by having an explicit state variable in the xsk socket\nstruct. For example, the state of a socket that is on the way to being\nclosed and has been unbound from the device is XSK_UNBOUND.\n\nThe commit in the Fixes tag below deleted the old way of signalling\nthat a socket is unbound, setting dev to NULL. This in the belief that\nall code using the old way had been exterminated. That was\nunfortunately not true as the xsk diagnostics code was still using the\nold way and thus does not work as intended when a socket is going\ndown. Fix this by introducing a test against the state variable. If\nthe socket is in the state XSK_UNBOUND, simply abort the diagnostic's\nnetlink operation.\n\nFixes: 18b1ab7aa76b (\"xsk: Fix race at socket teardown\")\nReported-by: syzbot+822d1359297e2694f873@syzkaller.appspotmail.com\nSigned-off-by: Magnus Karlsson <magnus.karlsson@intel.com>\nSigned-off-by: Daniel Borkmann <daniel@iogearbox.net>\nTested-by: syzbot+822d1359297e2694f873@syzkaller.appspotmail.com\nTested-by: Maciej Fijalkowski <maciej.fijalkowski@intel.com>\nReviewed-by: Maciej Fijalkowski <maciej.fijalkowski@intel.com>\nLink: https://lore.kernel.org/bpf/20230831100119.17408-1-magnus.karlsson@gmail.com\n---\n net/xdp/xsk_diag.c | 3 +++\n 1 file changed, 3 insertions(+)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=3e019d8a05a38abb5c85d4f1e85fda964610aa14"
+    },
+    {
+      "files": [
+        {
+          "path": "net/xdp/xsk.c",
+          "changed_lines": [
+            "-\tint err;",
+            "-",
+            "-\trcu_read_lock();",
+            "-\terr = dev->netdev_ops->ndo_xsk_wakeup(dev, xs->queue_id, flags);",
+            "-\trcu_read_unlock();",
+            "-",
+            "-\treturn err;",
+            "-}",
+            "-static int xsk_zc_xmit(struct xdp_sock *xs)",
+            "-{",
+            "-\treturn xsk_wakeup(xs, XDP_WAKEUP_TX);",
+            "+\treturn dev->netdev_ops->ndo_xsk_wakeup(dev, xs->queue_id, flags);",
+            "+\t/* Since we dropped the RCU read lock, the socket state might have changed. */",
+            "+\tif (unlikely(!xsk_is_bound(xs))) {",
+            "+\t\terr = -ENXIO;",
+            "+\t\tgoto out;",
+            "+\t}",
+            "+",
+            "-static int __xsk_sendmsg(struct sock *sk)",
+            "+static int xsk_xmit(struct sock *sk)",
+            "+\tint ret;",
+            "-\treturn xs->zc ? xsk_zc_xmit(xs) : xsk_generic_xmit(sk);",
+            "+\tif (xs->zc)",
+            "+\t\treturn xsk_wakeup(xs, XDP_WAKEUP_TX);",
+            "+",
+            "+\t/* Drop the RCU lock since the SKB path might sleep. */",
+            "+\trcu_read_unlock();",
+            "+\tret = xsk_generic_xmit(sk);",
+            "+\t/* Reaquire RCU lock before going into common code. */",
+            "+\trcu_read_lock();",
+            "+",
+            "+\treturn ret;",
+            "-static int xsk_sendmsg(struct socket *sock, struct msghdr *m, size_t total_len)",
+            "+static int __xsk_sendmsg(struct socket *sock, struct msghdr *m, size_t total_len)",
+            "-\t\treturn __xsk_sendmsg(sk);",
+            "+\t\treturn xsk_xmit(sk);",
+            "-static int xsk_recvmsg(struct socket *sock, struct msghdr *m, size_t len, int flags)",
+            "+static int xsk_sendmsg(struct socket *sock, struct msghdr *m, size_t total_len)",
+            "+{",
+            "+\tint ret;",
+            "+",
+            "+\trcu_read_lock();",
+            "+\tret = __xsk_sendmsg(sock, m, total_len);",
+            "+\trcu_read_unlock();",
+            "+",
+            "+\treturn ret;",
+            "+}",
+            "+",
+            "+static int __xsk_recvmsg(struct socket *sock, struct msghdr *m, size_t len, int flags)",
+            "+static int xsk_recvmsg(struct socket *sock, struct msghdr *m, size_t len, int flags)",
+            "+{",
+            "+\tint ret;",
+            "+",
+            "+\trcu_read_lock();",
+            "+\tret = __xsk_recvmsg(sock, m, len, flags);",
+            "+\trcu_read_unlock();",
+            "+",
+            "+\treturn ret;",
+            "+}",
+            "+",
+            "-\tif (unlikely(!xsk_is_bound(xs)))",
+            "+\trcu_read_lock();",
+            "+\tif (unlikely(!xsk_is_bound(xs))) {",
+            "+\t\trcu_read_unlock();",
+            "+\t}",
+            "-\t\t\t__xsk_sendmsg(sk);",
+            "+\t\t\txsk_xmit(sk);",
+            "+\trcu_read_unlock();",
+            "-\txs->dev = NULL;"
+          ],
+          "hunks": [
+            {
+              "old_start": 403,
+              "new_start": 403
+            },
+            {
+              "old_start": 533,
+              "new_start": 523
+            },
+            {
+              "old_start": 596,
+              "new_start": 592
+            },
+            {
+              "old_start": 619,
+              "new_start": 625
+            },
+            {
+              "old_start": 639,
+              "new_start": 645
+            },
+            {
+              "old_start": 669,
+              "new_start": 686
+            },
+            {
+              "old_start": 679,
+              "new_start": 707
+            },
+            {
+              "old_start": 689,
+              "new_start": 720
+            },
+            {
+              "old_start": 697,
+              "new_start": 728
+            },
+            {
+              "old_start": 728,
+              "new_start": 760
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] xsk: Fix race at socket teardown\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n\nFix a race in the xsk socket teardown code that can lead to a NULL pointer\ndereference splat. The current xsk unbind code in xsk_unbind_dev() starts by\nsetting xs->state to XSK_UNBOUND, sets xs->dev to NULL and then waits for any\nNAPI processing to terminate using synchronize_net(). After that, the release\ncode starts to tear down the socket state and free allocated memory.\n\n  BUG: kernel NULL pointer dereference, address: 00000000000000c0\n  PGD 8000000932469067 P4D 8000000932469067 PUD 0\n  Oops: 0000 [#1] PREEMPT SMP PTI\n  CPU: 25 PID: 69132 Comm: grpcpp_sync_ser Tainted: G          I       5.16.0+ #2\n  Hardware name: Dell Inc. PowerEdge R730/0599V5, BIOS 1.2.10 03/09/2015\n  RIP: 0010:__xsk_sendmsg+0x2c/0x690\n  [...]\n  RSP: 0018:ffffa2348bd13d50 EFLAGS: 00010246\n  RAX: 0000000000000000 RBX: 0000000000000040 RCX: ffff8d5fc632d258\n  RDX: 0000000000400000 RSI: ffffa2348bd13e10 RDI: ffff8d5fc5489800\n  RBP: ffffa2348bd13db0 R08: 0000000000000000 R09: 00007ffffffff000\n  R10: 0000000000000000 R11: 0000000000000000 R12: ffff8d5fc5489800\n  R13: ffff8d5fcb0f5140 R14: ffff8d5fcb0f5140 R15: 0000000000000000\n  FS:  00007f991cff9400(0000) GS:ffff8d6f1f700000(0000) knlGS:0000000000000000\n  CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033\n  CR2: 00000000000000c0 CR3: 0000000114888005 CR4: 00000000001706e0\n  Call Trace:\n  <TASK>\n  ? aa_sk_perm+0x43/0x1b0\n  xsk_sendmsg+0xf0/0x110\n  sock_sendmsg+0x65/0x70\n  __sys_sendto+0x113/0x190\n  ? debug_smp_processor_id+0x17/0x20\n  ? fpregs_assert_state_consistent+0x23/0x50\n  ? exit_to_user_mode_prepare+0xa5/0x1d0\n  __x64_sys_sendto+0x29/0x30\n  do_syscall_64+0x3b/0xc0\n  entry_SYSCALL_64_after_hwframe+0x44/0xae\n\nThere are two problems with the current code. First, setting xs->dev to NULL\nbefore waiting for all users to stop using the socket is not correct. The\nentry to the data plane functions xsk_poll(), xsk_sendms",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/davem/net.git/commit/?id=18b1ab7aa76bde181bdb1ab19a87fa9523c32f21"
+    },
+    {
+      "files": [
+        {
+          "path": "net/core/sock_map.c",
+          "changed_lines": [
+            "-\traw_spinlock_t lock;",
+            "+\tspinlock_t lock;",
+            "-\traw_spin_lock_init(&stab->lock);",
+            "+\tspin_lock_init(&stab->lock);",
+            "-\traw_spin_lock_bh(&stab->lock);",
+            "+\tspin_lock_bh(&stab->lock);",
+            "-\traw_spin_unlock_bh(&stab->lock);",
+            "+\tspin_unlock_bh(&stab->lock);",
+            "-\traw_spin_lock_bh(&stab->lock);",
+            "+\tspin_lock_bh(&stab->lock);",
+            "-\traw_spin_unlock_bh(&stab->lock);",
+            "+\tspin_unlock_bh(&stab->lock);",
+            "-\traw_spin_unlock_bh(&stab->lock);",
+            "+\tspin_unlock_bh(&stab->lock);",
+            "-\traw_spinlock_t lock;",
+            "+\tspinlock_t lock;",
+            "-\traw_spin_lock_bh(&bucket->lock);",
+            "+\tspin_lock_bh(&bucket->lock);",
+            "-\traw_spin_unlock_bh(&bucket->lock);",
+            "+\tspin_unlock_bh(&bucket->lock);",
+            "-\traw_spin_lock_bh(&bucket->lock);",
+            "+\tspin_lock_bh(&bucket->lock);",
+            "-\traw_spin_unlock_bh(&bucket->lock);",
+            "+\tspin_unlock_bh(&bucket->lock);",
+            "-\traw_spin_lock_bh(&bucket->lock);",
+            "+\tspin_lock_bh(&bucket->lock);",
+            "-\traw_spin_unlock_bh(&bucket->lock);",
+            "+\tspin_unlock_bh(&bucket->lock);",
+            "-\traw_spin_unlock_bh(&bucket->lock);",
+            "+\tspin_unlock_bh(&bucket->lock);",
+            "-\t\traw_spin_lock_init(&htab->buckets[i].lock);",
+            "+\t\tspin_lock_init(&htab->buckets[i].lock);",
+            "-\t\traw_spin_lock_bh(&bucket->lock);",
+            "+\t\tspin_lock_bh(&bucket->lock);",
+            "-\t\traw_spin_unlock_bh(&bucket->lock);",
+            "+\t\tspin_unlock_bh(&bucket->lock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 18,
+              "new_start": 18
+            },
+            {
+              "old_start": 44,
+              "new_start": 44
+            },
+            {
+              "old_start": 411,
+              "new_start": 411
+            },
+            {
+              "old_start": 421,
+              "new_start": 421
+            },
+            {
+              "old_start": 487,
+              "new_start": 487
+            },
+            {
+              "old_start": 501,
+              "new_start": 501
+            },
+            {
+              "old_start": 835,
+              "new_start": 835
+            },
+            {
+              "old_start": 910,
+              "new_start": 910
+            },
+            {
+              "old_start": 918,
+              "new_start": 918
+            },
+            {
+              "old_start": 932,
+              "new_start": 932
+            },
+            {
+              "old_start": 940,
+              "new_start": 940
+            },
+            {
+              "old_start": 1000,
+              "new_start": 1000
+            },
+            {
+              "old_start": 1026,
+              "new_start": 1026
+            },
+            {
+              "old_start": 1115,
+              "new_start": 1115
+            },
+            {
+              "old_start": 1147,
+              "new_start": 1147
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] bpf, sockmap: Fix preempt_rt splat when using raw_spin_lock_t\n\nSockmap and sockhash maps are a collection of psocks that are\nobjects representing a socket plus a set of metadata needed\nto manage the BPF programs associated with the socket. These\nmaps use the stab->lock to protect from concurrent operations\non the maps, e.g. trying to insert to objects into the array\nat the same time in the same slot. Additionally, a sockhash map\nhas a bucket lock to protect iteration and insert/delete into\nthe hash entry.\n\nEach psock has a psock->link which is a linked list of all the\nmaps that a psock is attached to. This allows a psock (socket)\nto be included in multiple sockmap and sockhash maps. This\nlinked list is protected the psock->link_lock.\n\nThey _must_ be nested correctly to avoid deadlock:\n\n  lock(stab->lock)\n    : do BPF map operations and psock insert/delete\n    lock(psock->link_lock)\n       : add map to psock linked list of maps\n    unlock(psock->link_lock)\n  unlock(stab->lock)\n\nFor non PREEMPT_RT kernels both raw_spin_lock_t and spin_lock_t\nare guaranteed to not sleep. But, with PREEMPT_RT kernels the\nspin_lock_t variants may sleep. In the current code we have\nmany patterns like this:\n\n   rcu_critical_section:\n      raw_spin_lock(stab->lock)\n         spin_lock(psock->link_lock) <- may sleep ouch\n         spin_unlock(psock->link_lock)\n      raw_spin_unlock(stab->lock)\n   rcu_critical_section\n\nNesting spin_lock() inside a raw_spin_lock() violates locking\nrules for PREEMPT_RT kernels. And additionally we do alloc(GFP_ATOMICS)\ninside the stab->lock, but those might sleep on PREEMPT_RT kernels.\nThe result is splats like this:\n\n./test_progs -t sockmap_basic\n[   33.344330] bpf_testmod: loading out-of-tree module taints kernel.\n[   33.441933]\n[   33.442089] =============================\n[   33.442421] [ BUG: Invalid wait context ]\n[   33.442763] 6.5.0-rc5-01731-gec0ded2e0282 #4958 Tainted: G           O\n[   33.443320] -----------------------------\n[   33.443624] test",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/commit/?id=35d2b7ffffc1d9b3dc6c761010aa3338da49165b"
+    }
+  ]
+}

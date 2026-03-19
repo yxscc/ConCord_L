@@ -1,0 +1,271 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e62753e4e2926f249d088cc0517be5ed4efec6d6 ---
+
+From e62753e4e2926f249d088cc0517be5ed4efec6d6 Mon Sep 17 00:00:00 2001
+From: Bijan Mottahedeh <bijan.mottahedeh@oracle.com>
+Date: Fri, 22 May 2020 21:31:18 -0700
+Subject: [PATCH] io_uring: call statx directly
+
+Calling statx directly both simplifies the interface and avoids potential
+incompatibilities between sync and async invokations.
+
+Signed-off-by: Bijan Mottahedeh <bijan.mottahedeh@oracle.com>
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+---
+ fs/io_uring.c | 50 ++++----------------------------------------------
+ 1 file changed, 4 insertions(+), 46 deletions(-)
+
+diff --git a/fs/io_uring.c b/fs/io_uring.c
+index 2d86bd7b27878f..de6547e686266e 100644
+--- a/fs/io_uring.c
++++ b/fs/io_uring.c
+@@ -482,7 +482,7 @@ struct io_statx {
+ 	int				dfd;
+ 	unsigned int			mask;
+ 	unsigned int			flags;
+-	struct filename			*filename;
++	const char __user		*filename;
+ 	struct statx __user		*buffer;
+ };
+ 
+@@ -3376,43 +3376,23 @@ static int io_fadvise(struct io_kiocb *req, bool force_nonblock)
+ 
+ static int io_statx_prep(struct io_kiocb *req, const struct io_uring_sqe *sqe)
+ {
+-	const char __user *fname;
+-	unsigned lookup_flags;
+-	int ret;
+-
+ 	if (sqe->ioprio || sqe->buf_index)
+ 		return -EINVAL;
+ 	if (req->flags & REQ_F_FIXED_FILE)
+ 		return -EBADF;
+-	if (req->flags & REQ_F_NEED_CLEANUP)
+-		return 0;
+ 
+ 	req->statx.dfd = READ_ONCE(sqe->fd);
+ 	req->statx.mask = READ_ONCE(sqe->len);
+-	fname = u64_to_user_ptr(READ_ONCE(sqe->addr));
++	req->statx.filename = u64_to_user_ptr(READ_ONCE(sqe->addr));
+ 	req->statx.buffer = u64_to_user_ptr(READ_ONCE(sqe->addr2));
+ 	req->statx.flags = READ_ONCE(sqe->statx_flags);
+ 
+-	if (vfs_stat_set_lookup_flags(&lookup_flags, req->statx.flags))
+-		return -EINVAL;
+-
+-	req->statx.filename = getname_flags(fname, lookup_flags, NULL);
+-	if (IS_ERR(req->statx.filename)) {
+-		ret = PTR_ERR(req->statx.filename);
+-		req->statx.filename = NULL;
+-		return ret;
+-	}
+-
+-	req->flags |= REQ_F_NEED_CLEANUP;
+ 	return 0;
+ }
+ 
+ static int io_statx(struct io_kiocb *req, bool force_nonblock)
+ {
+ 	struct io_statx *ctx = &req->statx;
+-	unsigned lookup_flags;
+-	struct path path;
+-	struct kstat stat;
+ 	int ret;
+ 
+ 	if (force_nonblock) {
+@@ -3422,29 +3402,9 @@ static int io_statx(struct io_kiocb *req, bool force_nonblock)
+ 		return -EAGAIN;
+ 	}
+ 
+-	if (vfs_stat_set_lookup_flags(&lookup_flags, ctx->flags))
+-		return -EINVAL;
+-
+-retry:
+-	/* filename_lookup() drops it, keep a reference */
+-	ctx->filename->refcnt++;
+-
+-	ret = filename_lookup(ctx->dfd, ctx->filename, lookup_flags, &path,
+-				NULL);
+-	if (ret)
+-		goto err;
++	ret = do_statx(ctx->dfd, ctx->filename, ctx->flags, ctx->mask,
++		       ctx->buffer);
+ 
+-	ret = vfs_getattr(&path, &stat, ctx->mask, ctx->flags);
+-	path_put(&path);
+-	if (retry_estale(ret, lookup_flags)) {
+-		lookup_flags |= LOOKUP_REVAL;
+-		goto retry;
+-	}
+-	if (!ret)
+-		ret = cp_statx(&stat, ctx->buffer);
+-err:
+-	putname(ctx->filename);
+-	req->flags &= ~REQ_F_NEED_CLEANUP;
+ 	if (ret < 0)
+ 		req_set_fail_links(req);
+ 	io_cqring_add_event(req, ret);
+@@ -5196,8 +5156,6 @@ static void io_cleanup_req(struct io_kiocb *req)
+ 		break;
+ 	case IORING_OP_OPENAT:
+ 	case IORING_OP_OPENAT2:
+-	case IORING_OP_STATX:
+-		putname(req->open.filename);
+ 		break;
+ 	case IORING_OP_SPLICE:
+ 	case IORING_OP_TEE:
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=51a4cc112c7a42b62a91bcccdfac42e7c4561729 ---
+
+From 51a4cc112c7a42b62a91bcccdfac42e7c4561729 Mon Sep 17 00:00:00 2001
+From: Jens Axboe <axboe@kernel.dk>
+Date: Mon, 10 Aug 2020 10:55:56 -0600
+Subject: [PATCH] io_uring: defer file table grabbing request cleanup for
+ locked requests
+
+If we're in the error path failing links and we have a link that has
+grabbed a reference to the fs_struct, then we cannot safely drop our
+reference to the table if we already hold the completion lock. This
+adds a hardirq dependency to the fs_struct->lock, which it currently
+doesn't have.
+
+Defer the final cleanup and free of such requests to avoid adding this
+dependency.
+
+Reported-by: syzbot+ef4b654b49ed7ff049bf@syzkaller.appspotmail.com
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+---
+ fs/io_uring.c | 62 ++++++++++++++++++++++++++++++++++++++++++---------
+ 1 file changed, 52 insertions(+), 10 deletions(-)
+
+diff --git a/fs/io_uring.c b/fs/io_uring.c
+index 56115cb4b9faaf..5488698189da8e 100644
+--- a/fs/io_uring.c
++++ b/fs/io_uring.c
+@@ -1108,10 +1108,16 @@ static void __io_commit_cqring(struct io_ring_ctx *ctx)
+ 	}
+ }
+ 
+-static void io_req_clean_work(struct io_kiocb *req)
++/*
++ * Returns true if we need to defer file table putting. This can only happen
++ * from the error path with REQ_F_COMP_LOCKED set.
++ */
++static bool io_req_clean_work(struct io_kiocb *req)
+ {
+ 	if (!(req->flags & REQ_F_WORK_INITIALIZED))
+-		return;
++		return false;
++
++	req->flags &= ~REQ_F_WORK_INITIALIZED;
+ 
+ 	if (req->work.mm) {
+ 		mmdrop(req->work.mm);
+@@ -1124,6 +1130,9 @@ static void io_req_clean_work(struct io_kiocb *req)
+ 	if (req->work.fs) {
+ 		struct fs_struct *fs = req->work.fs;
+ 
++		if (req->flags & REQ_F_COMP_LOCKED)
++			return true;
++
+ 		spin_lock(&req->work.fs->lock);
+ 		if (--fs->users)
+ 			fs = NULL;
+@@ -1132,7 +1141,8 @@ static void io_req_clean_work(struct io_kiocb *req)
+ 			free_fs_struct(fs);
+ 		req->work.fs = NULL;
+ 	}
+-	req->flags &= ~REQ_F_WORK_INITIALIZED;
++
++	return false;
+ }
+ 
+ static void io_prep_async_work(struct io_kiocb *req)
+@@ -1544,7 +1554,7 @@ static inline void io_put_file(struct io_kiocb *req, struct file *file,
+ 		fput(file);
+ }
+ 
+-static void io_dismantle_req(struct io_kiocb *req)
++static bool io_dismantle_req(struct io_kiocb *req)
+ {
+ 	io_clean_op(req);
+ 
+@@ -1552,7 +1562,6 @@ static void io_dismantle_req(struct io_kiocb *req)
+ 		kfree(req->io);
+ 	if (req->file)
+ 		io_put_file(req, req->file, (req->flags & REQ_F_FIXED_FILE));
+-	io_req_clean_work(req);
+ 
+ 	if (req->flags & REQ_F_INFLIGHT) {
+ 		struct io_ring_ctx *ctx = req->ctx;
+@@ -1564,15 +1573,15 @@ static void io_dismantle_req(struct io_kiocb *req)
+ 			wake_up(&ctx->inflight_wait);
+ 		spin_unlock_irqrestore(&ctx->inflight_lock, flags);
+ 	}
++
++	return io_req_clean_work(req);
+ }
+ 
+-static void __io_free_req(struct io_kiocb *req)
++static void __io_free_req_finish(struct io_kiocb *req)
+ {
+-	struct io_ring_ctx *ctx;
++	struct io_ring_ctx *ctx = req->ctx;
+ 
+-	io_dismantle_req(req);
+ 	__io_put_req_task(req);
+-	ctx = req->ctx;
+ 	if (likely(!io_is_fallback_req(req)))
+ 		kmem_cache_free(req_cachep, req);
+ 	else
+@@ -1580,6 +1589,39 @@ static void __io_free_req(struct io_kiocb *req)
+ 	percpu_ref_put(&ctx->refs);
+ }
+ 
++static void io_req_task_file_table_put(struct callback_head *cb)
++{
++	struct io_kiocb *req = container_of(cb, struct io_kiocb, task_work);
++	struct fs_struct *fs = req->work.fs;
++
++	spin_lock(&req->work.fs->lock);
++	if (--fs->users)
++		fs = NULL;
++	spin_unlock(&req->work.fs->lock);
++	if (fs)
++		free_fs_struct(fs);
++	req->work.fs = NULL;
++	__io_free_req_finish(req);
++}
++
++static void __io_free_req(struct io_kiocb *req)
++{
++	if (!io_dismantle_req(req)) {
++		__io_free_req_finish(req);
++	} else {
++		int ret;
++
++		init_task_work(&req->task_work, io_req_task_file_table_put);
++		ret = task_work_add(req->task, &req->task_work, TWA_RESUME);
++		if (unlikely(ret)) {
++			struct task_struct *tsk;
++
++			tsk = io_wq_get_task(req->ctx->io_wq);
++			task_work_add(tsk, &req->task_work, 0);
++		}
++	}
++}
++
+ static bool io_link_cancel_timeout(struct io_kiocb *req)
+ {
+ 	struct io_ring_ctx *ctx = req->ctx;
+@@ -1868,7 +1910,7 @@ static void io_req_free_batch(struct req_batch *rb, struct io_kiocb *req)
+ 		req->flags &= ~REQ_F_TASK_PINNED;
+ 	}
+ 
+-	io_dismantle_req(req);
++	WARN_ON_ONCE(io_dismantle_req(req));
+ 	rb->reqs[rb->to_free++] = req;
+ 	if (unlikely(rb->to_free == ARRAY_SIZE(rb->reqs)))
+ 		__io_req_free_batch_flush(req->ctx, rb);

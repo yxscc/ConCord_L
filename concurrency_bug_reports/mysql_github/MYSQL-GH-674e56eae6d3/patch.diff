@@ -1,0 +1,563 @@
+From 674e56eae6d33b22475417eecd11d82fc3751849 Mon Sep 17 00:00:00 2001
+From: Alfredo Kojima <alfredo.kengi.kojima@oracle.com>
+Date: Mon, 14 Apr 2025 20:01:50 -0700
+Subject: [PATCH] Bug#37885940 Race condition in POST and PUT, MRS
+ Optimizations
+
+- Moved SELECT issued after a POST/PUT update in the same transaction as the
+update itself
+- Replaced SELECT LAST_INSERT_ID() call on insert with
+session->last_insert_id()
+- Use regular transaction type instead of CONSISTENT SNAPSHOT, which was
+overkill, to reduce overhead.
+
+Change-Id: Ibfd56e2ee88909ba375beb75035ddea1319e6545
+---
+ .../database/query_rest_table_single_row.h    |  4 +-
+ .../mrs/database/helper/object_checksum.cc    | 16 +++---
+ .../src/mrs/database/helper/object_checksum.h |  8 +--
+ .../src/mrs/database/json_mapper/insert.cc    |  5 +-
+ .../database/query_rest_table_single_row.cc   | 15 +++---
+ .../mrs/database/query_rest_table_updater.cc  | 47 +++++------------
+ .../handler/handler_db_object_table.cc        | 52 +++++++++++++------
+ .../tests/test_mrs_json_mapper_check.cc       | 33 ++++++++----
+ .../tests/test_object_checksum.cc             |  6 +--
+ .../include/mysqlrouter/mysql_session.h       |  7 +--
+ 10 files changed, 102 insertions(+), 91 deletions(-)
+
+diff --git a/router/src/mysql_rest_service/include/mrs/database/query_rest_table_single_row.h b/router/src/mysql_rest_service/include/mrs/database/query_rest_table_single_row.h
+index 09013d6ce201..0374c180f115 100644
+--- a/router/src/mysql_rest_service/include/mrs/database/query_rest_table_single_row.h
++++ b/router/src/mysql_rest_service/include/mrs/database/query_rest_table_single_row.h
+@@ -60,15 +60,15 @@ class QueryRestTableSingleRow : public QueryRestTable {
+                            const ObjectRowOwnership &row_ownership,
+                            const FilterObjectGenerator &fog = {},
+                            const bool compute_etag = false,
+-                           const std::string &metadata_gtid = {},
++                           std::function<std::string()> commit = {},
+                            const bool fetch_any_owner = false);
+ 
+   bool is_owned() const { return is_owned_; }
+ 
+  private:
+-  std::string metadata_gtid_{};
+   bool is_owned_ = true;
+   RowLockType lock_rows_ = RowLockType::NONE;
++  std::function<std::string()> commit_;
+ 
+   void on_row(const ResultRow &r) override;
+   void build_query(const dv::ObjectFieldFilter &field_filter,
+diff --git a/router/src/mysql_rest_service/src/mrs/database/helper/object_checksum.cc b/router/src/mysql_rest_service/src/mrs/database/helper/object_checksum.cc
+index e645494f795f..6c91889a69ac 100644
+--- a/router/src/mysql_rest_service/src/mrs/database/helper/object_checksum.cc
++++ b/router/src/mysql_rest_service/src/mrs/database/helper/object_checksum.cc
+@@ -923,10 +923,10 @@ std::string compute_checksum(std::shared_ptr<entry::Object> object,
+  * - exclude fields that are disabled
+  * - calculate checksum and embed the etag field
+  */
+-std::string post_process_json(
+-    std::shared_ptr<entry::Object> view, const dv::ObjectFieldFilter &filter,
+-    const std::map<std::string, std::string> &metadata, std::string_view doc,
+-    bool compute_checksum) {
++std::string post_process_json(std::shared_ptr<entry::Object> view,
++                              const dv::ObjectFieldFilter &filter,
++                              const std::string &gtid, std::string_view doc,
++                              bool compute_checksum) {
+   std::string checksum;
+   rapidjson::Document new_doc;
+   auto allocator = new_doc.GetAllocator();
+@@ -947,16 +947,16 @@ std::string post_process_json(
+ 
+   if (!view->needs_etag()) compute_checksum = false;
+ 
+-  if (compute_checksum || !metadata.empty()) {
++  if (compute_checksum || !gtid.empty()) {
+     rapidjson::Value metadata_object(rapidjson::kObjectType);
+ 
+     if (compute_checksum) {
+       metadata_object.AddMember("etag", rapidjson::Value(checksum, allocator),
+                                 allocator);
+     }
+-    for (const auto &[name, field] : metadata) {
+-      metadata_object.AddMember(rapidjson::Value(name, allocator),
+-                                rapidjson::Value(field, allocator), allocator);
++    if (!gtid.empty()) {
++      metadata_object.AddMember("gtid", rapidjson::Value(gtid, allocator),
++                                allocator);
+     }
+     new_doc.AddMember("_metadata", metadata_object, allocator);
+   }
+diff --git a/router/src/mysql_rest_service/src/mrs/database/helper/object_checksum.h b/router/src/mysql_rest_service/src/mrs/database/helper/object_checksum.h
+index 7b8e314ca96b..997818e3e7e2 100644
+--- a/router/src/mysql_rest_service/src/mrs/database/helper/object_checksum.h
++++ b/router/src/mysql_rest_service/src/mrs/database/helper/object_checksum.h
+@@ -41,10 +41,10 @@ void digest_object(std::shared_ptr<entry::Object> object, std::string_view doc,
+ std::string compute_checksum(std::shared_ptr<entry::Object> object,
+                              std::string_view doc);
+ 
+-std::string post_process_json(
+-    std::shared_ptr<entry::Object> view, const dv::ObjectFieldFilter &filter,
+-    const std::map<std::string, std::string> &metadata, std::string_view doc,
+-    bool compute_checksum = true);
++std::string post_process_json(std::shared_ptr<entry::Object> view,
++                              const dv::ObjectFieldFilter &filter,
++                              const std::string &gtid, std::string_view doc,
++                              bool compute_checksum = true);
+ 
+ }  // namespace database
+ }  // namespace mrs
+diff --git a/router/src/mysql_rest_service/src/mrs/database/json_mapper/insert.cc b/router/src/mysql_rest_service/src/mrs/database/json_mapper/insert.cc
+index 713802daf56c..1ceee7cedea4 100644
+--- a/router/src/mysql_rest_service/src/mrs/database/json_mapper/insert.cc
++++ b/router/src/mysql_rest_service/src/mrs/database/json_mapper/insert.cc
+@@ -157,8 +157,9 @@ mysqlrouter::sqlstring RowInsert::insert_sql() const {
+ void AutoIncRowInsert::on_post_insert(MySQLSession *session) {
+   if (auto pk = pk_.find(gen_id_column_->column_name);
+       pk == pk_.end() || pk->second.str() == "NULL") {
+-    auto row = session->query_one("SELECT LAST_INSERT_ID()");
+-    pk_[gen_id_column_->column_name] = (*row)[0];
++    mysqlrouter::sqlstring tmp("?");
++    tmp << session->last_insert_id();
++    pk_[gen_id_column_->column_name] = std::move(tmp);
+ 
+     // propagate PK to FK references
+     for (auto op : after_) {
+diff --git a/router/src/mysql_rest_service/src/mrs/database/query_rest_table_single_row.cc b/router/src/mysql_rest_service/src/mrs/database/query_rest_table_single_row.cc
+index 387ee50613c1..47ef612dcdcb 100644
+--- a/router/src/mysql_rest_service/src/mrs/database/query_rest_table_single_row.cc
++++ b/router/src/mysql_rest_service/src/mrs/database/query_rest_table_single_row.cc
+@@ -46,7 +46,7 @@ void QueryRestTableSingleRow::query_entry(
+     const PrimaryKeyColumnValues &pk, const dv::ObjectFieldFilter &field_filter,
+     const std::string &url_route, const ObjectRowOwnership &row_ownership,
+     const FilterObjectGenerator &fog, const bool compute_etag,
+-    const std::string &metadata_gtid, const bool fetch_any_owner) {
++    std::function<std::string()> commit, const bool fetch_any_owner) {
+   assert(!fog.has_where() && !fog.has_order());
+ 
+   PrimaryKeyColumnValues complete_pk(pk);
+@@ -55,10 +55,10 @@ void QueryRestTableSingleRow::query_entry(
+       *object, fetch_any_owner ? ObjectRowOwnership() : row_ownership,
+       complete_pk);
+ 
++  commit_ = std::move(commit);
+   object_ = object;
+   compute_etag_ = compute_etag;
+   metadata_received_ = false;
+-  metadata_gtid_ = metadata_gtid;
+   items = 0;
+   config_ = {0, 0, false, url_route};
+   field_filter_ = &field_filter;
+@@ -74,13 +74,12 @@ void QueryRestTableSingleRow::on_row(const ResultRow &r) {
+     throw std::runtime_error(
+         "Querying single row, from a table. Received multiple.");
+ 
+-  std::map<std::string, std::string> metadata;
+-  if (!metadata_gtid_.empty()) {
+-    metadata.insert({"gtid", metadata_gtid_});
+-  }
++  std::string gtid;
++  if (commit_) gtid = commit_();
++
+   response = post_process_json(
+-      object_, field_filter_ ? *field_filter_ : ObjectFieldFilter{}, metadata,
+-      r[0], compute_etag_);
++      object_, field_filter_ ? *field_filter_ : ObjectFieldFilter{}, gtid, r[0],
++      compute_etag_);
+ 
+   is_owned_ = r[1] && strcmp(r[1], "1") == 0;
+ 
+diff --git a/router/src/mysql_rest_service/src/mrs/database/query_rest_table_updater.cc b/router/src/mysql_rest_service/src/mrs/database/query_rest_table_updater.cc
+index 93e5e083c9e1..f23aacc37ce8 100644
+--- a/router/src/mysql_rest_service/src/mrs/database/query_rest_table_updater.cc
++++ b/router/src/mysql_rest_service/src/mrs/database/query_rest_table_updater.cc
+@@ -127,29 +127,8 @@ namespace {
+ //   op->on_value(field, tmp);
+ // }
+ 
+-void safe_run(MySQLSession *session,
+-              const std::shared_ptr<JsonMappingUpdater::Operation> &op,
+-              MySQLSession::Transaction *transaction_started = nullptr) {
+-  MySQLSession::Transaction safe_transaction;
+-  if (!transaction_started) {
+-    const bool is_consisten_snapshot = true;
+-    safe_transaction =
+-        MySQLSession::Transaction(session, is_consisten_snapshot);
+-    transaction_started = &safe_transaction;
+-  }
+-
+-  try {
+-    op->run(session);
+-
+-    transaction_started->commit();
+-  } catch (...) {
+-    throw;
+-  }
+-}
+-
+ PrimaryKeyColumnValues JsonMappingUpdater::insert(
+     MySQLSession *session, const rapidjson::Document &doc) {
+-  const bool is_consistent_snapshot = true;
+   if (view_->is_read_only()) throw_read_only();
+ 
+   check(doc);
+@@ -157,9 +136,7 @@ PrimaryKeyColumnValues JsonMappingUpdater::insert(
+ 
+   root_insert->process(JSONInputObject(doc.GetObject()));
+ 
+-  MySQLSession::Transaction transaction{session, is_consistent_snapshot};
+-
+-  safe_run(session, root_insert, &transaction);
++  root_insert->run(session);
+ 
+   m_affected += root_insert->affected();
+ 
+@@ -170,7 +147,6 @@ PrimaryKeyColumnValues JsonMappingUpdater::update(
+     MySQLSession *session, const PrimaryKeyColumnValues &pk_values_a,
+     const rapidjson::Document &doc, bool upsert) {
+   PrimaryKeyColumnValues pk_values = pk_values_a;
+-  const bool is_consistent_snapshot = true;
+ 
+   if (view_->is_read_only()) throw_read_only();
+ 
+@@ -178,8 +154,6 @@ PrimaryKeyColumnValues JsonMappingUpdater::update(
+ 
+   check(doc, true);
+ 
+-  MySQLSession::Transaction transaction{session, is_consistent_snapshot};
+-
+   bool is_owned;
+   std::string current_doc;
+ 
+@@ -199,7 +173,7 @@ PrimaryKeyColumnValues JsonMappingUpdater::update(
+ 
+       root_insert->process(JSONInputObject(doc.GetObject()));
+ 
+-      safe_run(session, root_insert, &transaction);
++      root_insert->run(session);
+ 
+       m_affected += root_insert->affected();
+ 
+@@ -227,19 +201,19 @@ PrimaryKeyColumnValues JsonMappingUpdater::update(
+   }
+ 
+   // On success it commits.
+-  safe_run(session, root_update, &transaction);
++  root_update->run(session);
+ 
+   m_affected += root_update->affected();
+ 
+   return root_update->primary_key();
+-}  // namespace dv
++}
+ 
+ uint64_t JsonMappingUpdater::delete_(
+     MySQLSession *session, const PrimaryKeyColumnValues &pk_values_a) {
+   PrimaryKeyColumnValues pk_values = pk_values_a;
+   if (view_->is_read_only()) throw_read_only();
+ 
+-  const bool is_consistent_snapshot = true;
++  const bool is_consistent_snapshot = false;
+ 
+   validate_primary_key_values(*view_, row_ownership_info(), pk_values);
+ 
+@@ -250,8 +224,9 @@ uint64_t JsonMappingUpdater::delete_(
+ 
+   del->process(JSONInputObject());
+ 
+-  // On success it commits.
+-  safe_run(session, del, &transaction);
++  del->run(session);
++
++  transaction.commit();
+ 
+   m_affected += del->affected();
+ 
+@@ -260,7 +235,7 @@ uint64_t JsonMappingUpdater::delete_(
+ 
+ uint64_t JsonMappingUpdater::delete_(MySQLSession *session,
+                                      const FilterObjectGenerator &filter) {
+-  const bool is_consistent_snapshot = true;
++  const bool is_consistent_snapshot = false;
+ 
+   auto result = filter.get_result();
+   if (result.is_empty())
+@@ -278,7 +253,9 @@ uint64_t JsonMappingUpdater::delete_(MySQLSession *session,
+ 
+   del->process(JSONInputObject());
+ 
+-  safe_run(session, del, &transaction);
++  del->run(session);
++
++  transaction.commit();
+ 
+   return del->affected();
+ }
+diff --git a/router/src/mysql_rest_service/src/mrs/endpoint/handler/handler_db_object_table.cc b/router/src/mysql_rest_service/src/mrs/endpoint/handler/handler_db_object_table.cc
+index 3531f77bebd0..db2f36fec4a6 100644
+--- a/router/src/mysql_rest_service/src/mrs/endpoint/handler/handler_db_object_table.cc
++++ b/router/src/mysql_rest_service/src/mrs/endpoint/handler/handler_db_object_table.cc
+@@ -26,6 +26,7 @@
+ #include "mrs/endpoint/handler/handler_db_object_table.h"
+ 
+ #include <algorithm>
++#include <map>
+ #include <set>
+ #include <string>
+ #include <string_view>
+@@ -46,6 +47,7 @@
+ #include "helper/media_detector.h"
+ #include "helper/mysql_numeric_value.h"
+ #include "mrs/database/filter_object_generator.h"
++#include "mrs/database/helper/object_checksum.h"
+ #include "mrs/database/helper/object_row_ownership.h"
+ #include "mrs/database/helper/query_gtid_executed.h"
+ #include "mrs/database/helper/query_retry_on_ro.h"
+@@ -510,6 +512,7 @@ HttpResult HandlerDbObjectTable::handle_post(
+   database::dv::JsonMappingUpdater updater(object,
+                                            row_ownership_info(ctxt, object));
+ 
++  mysqlrouter::MySQLSession::Transaction transaction{session.get(), false};
+   mrs::database::PrimaryKeyColumnValues pk;
+ 
+   slow_monitor_->execute(
+@@ -520,28 +523,36 @@ HttpResult HandlerDbObjectTable::handle_post(
+ 
+   Counter<kEntityCounterRestAffectedItems>::increment();
+ 
+-  auto gtid = mrs::monitored::get_session_tracked_gtids_for_metadata_response(
+-      session.get(), gtid_manager_);
+-
+   if (!pk.empty()) {
+     database::QueryRestTableSingleRow fetch_one(
+         nullptr, false, true, mrs::database::RowLockType::NONE,
+         get_options().query.timeout > 0 ? get_options().query.timeout
+                                         : slow_monitor_->default_timeout());
+-    std::string response_gtid{get_options().metadata.gtid ? gtid : ""};
+ 
+     execute_and_handle_timeout([&]() {
+       fetch_one.query_entry(
+           session.get(), object, pk,
+           database::dv::ObjectFieldFilter::from_object(*object),
+           endpoint->get_url().join(), row_ownership_info(ctxt, object), {},
+-          true, response_gtid);
++          true, [&]() {
++            // commit needs to happen after reading back the posted row
++            transaction.commit();
++
++            if (get_options().metadata.gtid)
++              return mrs::monitored::
++                  get_session_tracked_gtids_for_metadata_response(
++                      session.get(), gtid_manager_);
++            else
++              return std::string{};
++          });
+     });
+     Counter<kEntityCounterRestReturnedItems>::increment(fetch_one.items);
+ 
+     return std::move(fetch_one.response);
++  } else {
++    transaction.commit();
++    return {};
+   }
+-  return {};
+ }
+ 
+ HttpResult HandlerDbObjectTable::handle_delete(rest::RequestContext *ctxt) {
+@@ -677,27 +688,38 @@ HttpResult HandlerDbObjectTable::handle_put(rest::RequestContext *ctxt) {
+   auto json_obj = json_doc.GetObject();
+   auto session = get_session(ctxt, MySQLConnection::kMySQLConnectionUserdataRW);
+ 
++  mysqlrouter::MySQLSession::Transaction transaction{session.get(), false};
++
+   slow_monitor_->execute(
+       [&]() { pk = updater.update(session.get(), pk, json_doc, true); },
+       session.get(), get_options().query.timeout);
+ 
+   Counter<kEntityCounterRestAffectedItems>::increment(updater.affected());
+ 
+-  auto gtid = mrs::monitored::get_session_tracked_gtids_for_metadata_response(
+-      session.get(), gtid_manager_);
+-
+   database::QueryRestTableSingleRow fetch_one(nullptr, false, true,
+                                               mrs::database::RowLockType::NONE,
+                                               slow_query_timeout());
+-  std::string response_gtid{get_options().metadata.gtid ? gtid : ""};
+ 
+   execute_and_handle_timeout([&]() {
+-    fetch_one.query_entry(session.get(), object, pk,
+-                          database::dv::ObjectFieldFilter::from_object(*object),
+-                          endpoint->get_url().join(),
+-                          row_ownership_info(ctxt, object), {}, true,
+-                          response_gtid);
++    fetch_one.query_entry(
++        session.get(), object, pk,
++        database::dv::ObjectFieldFilter::from_object(*object),
++        endpoint->get_url().join(), row_ownership_info(ctxt, object), {}, true,
++        [&]() {
++          // commit needs to happen after reading back the posted row
++          transaction.commit();
++
++          if (get_options().metadata.gtid)
++            return mrs::monitored::
++                get_session_tracked_gtids_for_metadata_response(session.get(),
++                                                                gtid_manager_);
++          else
++            return std::string{};
++        });
+   });
++
++  transaction.commit();
++
+   Counter<kEntityCounterRestReturnedItems>::increment(fetch_one.items);
+   return std::move(fetch_one.response);
+ }
+diff --git a/router/src/mysql_rest_service/tests/test_mrs_json_mapper_check.cc b/router/src/mysql_rest_service/tests/test_mrs_json_mapper_check.cc
+index 6ecf02147cdb..55adeb4ceef7 100644
+--- a/router/src/mysql_rest_service/tests/test_mrs_json_mapper_check.cc
++++ b/router/src/mysql_rest_service/tests/test_mrs_json_mapper_check.cc
+@@ -1176,7 +1176,8 @@ TEST_F(JsonMappingCheck, checksum) {
+ 
+     SCOPED_TRACE(root->as_graphql());
+ 
+-    std::string out = post_process_json(root, {}, {}, data, true);
++    std::string out =
++        post_process_json(root, {}, {}, std::string(data).data(), true);
+     EXPECT_EQ(
+         get_etag(out),
+         "D01B8369638740D738D9ACD9D7D46A78B505E6630311AAC7C5F7F86804CFE518");
+@@ -1208,7 +1209,8 @@ TEST_F(JsonMappingCheck, checksum) {
+             .resolve(m_.get());
+ 
+     SCOPED_TRACE(root->as_graphql());
+-    std::string out = post_process_json(root, {}, {}, data, true);
++    std::string out =
++        post_process_json(root, {}, {}, std::string(data).data(), true);
+     EXPECT_EQ(
+         get_etag(out),
+         "9EE8E6454D92F02BA9C0B5A390DA162CC3AF557B5D08CB1A898081EA03EBC8C5");
+@@ -1241,7 +1243,8 @@ TEST_F(JsonMappingCheck, checksum) {
+ 
+     SCOPED_TRACE(root->as_graphql());
+ 
+-    std::string out = post_process_json(root, {}, {}, data, true);
++    std::string out =
++        post_process_json(root, {}, {}, std::string(data).data(), true);
+     EXPECT_EQ(
+         get_etag(out),
+         "C68960AE8DE1E422AB8E087944B3D56912C7C9D881295A0D17099BCBF02D9626");
+@@ -1274,7 +1277,8 @@ TEST_F(JsonMappingCheck, checksum) {
+ 
+     SCOPED_TRACE(root->as_graphql());
+ 
+-    std::string out = post_process_json(root, {}, {}, data, true);
++    std::string out =
++        post_process_json(root, {}, {}, std::string(data).data(), true);
+     EXPECT_EQ(
+         get_etag(out),
+         "9EE8E6454D92F02BA9C0B5A390DA162CC3AF557B5D08CB1A898081EA03EBC8C5");
+@@ -1309,7 +1313,8 @@ TEST_F(JsonMappingCheck, checksum) {
+ 
+     SCOPED_TRACE(root->as_graphql());
+ 
+-    std::string out = post_process_json(root, {}, {}, data, true);
++    std::string out =
++        post_process_json(root, {}, {}, std::string(data).data(), true);
+     EXPECT_EQ(
+         get_etag(out),
+         "8B5CCFA86FDD4C17DCE49BCA229B0D26D821738E9B576C5DB2B9AAFC1197D8FF");
+@@ -1357,7 +1362,8 @@ TEST_F(JsonMappingCheck, checksum) {
+ 
+     SCOPED_TRACE(root1->as_graphql());
+ 
+-    std::string out = post_process_json(root1, {}, {}, R"*({
++    std::string out = post_process_json(root1, {}, {},
++                                        std::string(R"*({
+       "id": 1,
+       "language": {
+         "language_id": 1
+@@ -1368,7 +1374,8 @@ TEST_F(JsonMappingCheck, checksum) {
+           "actor_id": 1
+         }
+       ]
+-    })*",
++    })*")
++                                            .data(),
+                                         true);
+     std::string with_check_pk;
+     EXPECT_EQ(
+@@ -1377,7 +1384,8 @@ TEST_F(JsonMappingCheck, checksum) {
+ 
+     SCOPED_TRACE(root2->as_graphql());
+ 
+-    out = post_process_json(root2, {}, {}, R"*({
++    out = post_process_json(root2, {}, {},
++                            std::string(R"*({
+       "id": 1,
+       "language": {
+         "language_id": 1
+@@ -1388,7 +1396,8 @@ TEST_F(JsonMappingCheck, checksum) {
+           "actor_id": 1
+         }
+       ]
+-    })*",
++    })*")
++                                .data(),
+                             true);
+     EXPECT_NE(get_etag(out), with_check_pk);
+   }
+@@ -1418,7 +1427,8 @@ TEST_F(JsonMappingCheck, checksum) {
+ 
+     SCOPED_TRACE(root->as_graphql());
+ 
+-    std::string out = post_process_json(root, {}, {}, R"*({
++    std::string out = post_process_json(root, {}, {},
++                                        std::string(R"*({
+       "id": 1,
+       "language": {
+         "language_id": 1
+@@ -1429,7 +1439,8 @@ TEST_F(JsonMappingCheck, checksum) {
+           "actor_id": 1
+         }
+       ]
+-    })*",
++    })*")
++                                            .data(),
+                                         true);
+     EXPECT_EQ(get_etag(out), "");
+   }
+diff --git a/router/src/mysql_rest_service/tests/test_object_checksum.cc b/router/src/mysql_rest_service/tests/test_object_checksum.cc
+index 79753262d002..a0b934a1017d 100644
+--- a/router/src/mysql_rest_service/tests/test_object_checksum.cc
++++ b/router/src/mysql_rest_service/tests/test_object_checksum.cc
+@@ -87,10 +87,10 @@ TEST(ObjectChecksum, plain) {
+       R"*({"field1":1,"field2":"text","field3":null,"field4":0.3,"field5":true,"field6":{"nested":"json","object":{"another":[{"something":123},{},[]]}},"_metadata":{"etag":"1F4204272C93FD5F5F6BB6E8E3221C6F35C81961E4335C4328E3E916E6614D6A"}})*",
+       tmp1);
+ 
+-  std::string tmp2 = mrs::database::post_process_json(
+-      root, {}, {{"testmd", "testvalue"}}, doc);
++  std::string tmp2 =
++      mrs::database::post_process_json(root, {}, "testvalue", doc);
+   EXPECT_EQ(
+-      R"*({"field1":1,"field2":"text","field3":null,"field4":0.3,"field5":true,"field6":{"nested":"json","object":{"another":[{"something":123},{},[]]}},"_metadata":{"etag":"1F4204272C93FD5F5F6BB6E8E3221C6F35C81961E4335C4328E3E916E6614D6A","testmd":"testvalue"}})*",
++      R"*({"field1":1,"field2":"text","field3":null,"field4":0.3,"field5":true,"field6":{"nested":"json","object":{"another":[{"something":123},{},[]]}},"_metadata":{"etag":"1F4204272C93FD5F5F6BB6E8E3221C6F35C81961E4335C4328E3E916E6614D6A","gtid":"testvalue"}})*",
+       tmp2);
+ 
+   EXPECT_EQ(make_json(tmp1)["_metadata"]["etag"],
+diff --git a/router/src/router/include/mysqlrouter/mysql_session.h b/router/src/router/include/mysqlrouter/mysql_session.h
+index a902f472784a..6afc36149ad8 100644
+--- a/router/src/router/include/mysqlrouter/mysql_session.h
++++ b/router/src/router/include/mysqlrouter/mysql_session.h
+@@ -249,9 +249,10 @@ class ROUTER_MYSQL_EXPORT MySQLSession {
+ 
+     Transaction(MySQLSession *session, const bool consisten_snapshot = false)
+         : session_(session) {
+-      session_->execute(consisten_snapshot
+-                            ? "START TRANSACTION WITH CONSISTENT SNAPSHOT"
+-                            : "START TRANSACTION");
++      if (session_)
++        session_->execute(consisten_snapshot
++                              ? "START TRANSACTION WITH CONSISTENT SNAPSHOT"
++                              : "START TRANSACTION");
+     }
+ 
+     ~Transaction() {

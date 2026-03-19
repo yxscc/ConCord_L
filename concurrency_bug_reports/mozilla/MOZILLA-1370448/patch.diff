@@ -1,0 +1,53 @@
+# --- Patch attachment: Bug-1370448---Start-poll-watchdog-timer-off-of-a-r.patch (id=8874711) ---
+# HG changeset patch
+# User Ehsan Akhgari <ehsan@mozilla.com>
+
+Bug 1370448 - Start poll watchdog timer off of a runnable from the main thread in order to avoid a false positive detected deadlock; r=dragana
+
+diff --git a/netwerk/base/nsSocketTransportService2.cpp b/netwerk/base/nsSocketTransportService2.cpp
+index 7a91b4c4fbbe..d7d8fdabe3f3 100644
+--- a/netwerk/base/nsSocketTransportService2.cpp
++++ b/netwerk/base/nsSocketTransportService2.cpp
+@@ -1606,27 +1606,31 @@ nsSocketTransportService::GetSocketConnections(nsTArray<SocketInfo> *data)
+     for (uint32_t i = 0; i < mIdleCount; i++)
+         AnalyzeConnection(data, &mIdleList[i], false);
+ }
+ 
+ #if defined(XP_WIN)
+ void
+ nsSocketTransportService::StartPollWatchdog()
+ {
+-    MutexAutoLock lock(mLock);
++    // Start off the timer from a runnable off of the main thread in order to
++    // avoid a deadlock, see bug 1370448.
++    NS_DispatchToMainThread(NS_NewRunnableFunction([&] {
++         MutexAutoLock lock(mLock);
+ 
+-    // Poll can hang sometimes. If we are in shutdown, we are going to start a
+-    // watchdog. If we do not exit poll within REPAIR_POLLABLE_EVENT_TIME
+-    // signal a pollable event again.
+-    MOZ_ASSERT(gIOService->IsNetTearingDown());
+-    if (mPolling && !mPollRepairTimer) {
+-        mPollRepairTimer = do_CreateInstance(NS_TIMER_CONTRACTID);
+-        mPollRepairTimer->Init(this, REPAIR_POLLABLE_EVENT_TIME,
+-                               nsITimer::TYPE_REPEATING_SLACK);
+-    }
++         // Poll can hang sometimes. If we are in shutdown, we are going to start a
++         // watchdog. If we do not exit poll within REPAIR_POLLABLE_EVENT_TIME
++         // signal a pollable event again.
++         MOZ_ASSERT(gIOService->IsNetTearingDown());
++         if (mPolling && !mPollRepairTimer) {
++             mPollRepairTimer = do_CreateInstance(NS_TIMER_CONTRACTID);
++             mPollRepairTimer->Init(this, REPAIR_POLLABLE_EVENT_TIME,
++                                    nsITimer::TYPE_REPEATING_SLACK);
++         }
++    }));
+ }
+ 
+ void
+ nsSocketTransportService::DoPollRepair()
+ {
+     MutexAutoLock lock(mLock);
+     if (mPolling && mPollableEvent) {
+         mPollableEvent->Signal();
+

@@ -1,3 +1,4 @@
+# -*- coding: utf-8 -*-
 """
 ConCord: 轻量级并发缺陷检测工具
 
@@ -6,3 +7,5 @@ ConCord: 轻量级并发缺陷检测工具
 
 __version__ = "0.1.0"
 __author__ = "ConCord Team"
+
+

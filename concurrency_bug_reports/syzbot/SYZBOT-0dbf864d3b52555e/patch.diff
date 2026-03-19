@@ -1,0 +1,275 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/commit/?id=b8a51b38e4d4dec3e379d52c0fe1a66827f7cf1e ---
+
+From b8a51b38e4d4dec3e379d52c0fe1a66827f7cf1e Mon Sep 17 00:00:00 2001
+From: Stefano Brivio <sbrivio@redhat.com>
+Date: Thu, 8 Nov 2018 12:19:23 +0100
+Subject: [PATCH] fou, fou6: ICMP error handlers for FoU and GUE
+
+As the destination port in FoU and GUE receiving sockets doesn't
+necessarily match the remote destination port, we can't associate errors
+to the encapsulating tunnels with a socket lookup -- we need to blindly
+try them instead. This means we don't even know if we are handling errors
+for FoU or GUE without digging into the packets.
+
+Hence, implement a single handler for both, one for IPv4 and one for IPv6,
+that will check whether the packet that generated the ICMP error used a
+direct IP encapsulation or if it had a GUE header, and send the error to
+the matching protocol handler, if any.
+
+Signed-off-by: Stefano Brivio <sbrivio@redhat.com>
+Reviewed-by: Sabrina Dubroca <sd@queasysnail.net>
+Signed-off-by: David S. Miller <davem@davemloft.net>
+---
+ net/ipv4/fou.c      | 68 +++++++++++++++++++++++++++++++++++++++++
+ net/ipv4/protocol.c |  1 +
+ net/ipv6/fou6.c     | 74 +++++++++++++++++++++++++++++++++++++++++++++
+ 3 files changed, 143 insertions(+)
+
+diff --git a/net/ipv4/fou.c b/net/ipv4/fou.c
+index 500a59906b8719..0d0ad19ecb8700 100644
+--- a/net/ipv4/fou.c
++++ b/net/ipv4/fou.c
+@@ -3,6 +3,7 @@
+ #include <linux/socket.h>
+ #include <linux/skbuff.h>
+ #include <linux/ip.h>
++#include <linux/icmp.h>
+ #include <linux/udp.h>
+ #include <linux/types.h>
+ #include <linux/kernel.h>
+@@ -1003,15 +1004,82 @@ static int gue_build_header(struct sk_buff *skb, struct ip_tunnel_encap *e,
+ 	return 0;
+ }
+ 
++static int gue_err_proto_handler(int proto, struct sk_buff *skb, u32 info)
++{
++	const struct net_protocol *ipprot = rcu_dereference(inet_protos[proto]);
++
++	if (ipprot && ipprot->err_handler) {
++		if (!ipprot->err_handler(skb, info))
++			return 0;
++	}
++
++	return -ENOENT;
++}
++
++static int gue_err(struct sk_buff *skb, u32 info)
++{
++	int transport_offset = skb_transport_offset(skb);
++	struct guehdr *guehdr;
++	size_t optlen;
++	int ret;
++
++	if (skb->len < sizeof(struct udphdr) + sizeof(struct guehdr))
++		return -EINVAL;
++
++	guehdr = (struct guehdr *)&udp_hdr(skb)[1];
++
++	switch (guehdr->version) {
++	case 0: /* Full GUE header present */
++		break;
++	case 1: {
++		/* Direct encasulation of IPv4 or IPv6 */
++		skb_set_transport_header(skb, -(int)sizeof(struct icmphdr));
++
++		switch (((struct iphdr *)guehdr)->version) {
++		case 4:
++			ret = gue_err_proto_handler(IPPROTO_IPIP, skb, info);
++			goto out;
++#if IS_ENABLED(CONFIG_IPV6)
++		case 6:
++			ret = gue_err_proto_handler(IPPROTO_IPV6, skb, info);
++			goto out;
++#endif
++		default:
++			ret = -EOPNOTSUPP;
++			goto out;
++		}
++	}
++	default: /* Undefined version */
++		return -EOPNOTSUPP;
++	}
++
++	if (guehdr->control)
++		return -ENOENT;
++
++	optlen = guehdr->hlen << 2;
++
++	if (validate_gue_flags(guehdr, optlen))
++		return -EINVAL;
++
++	skb_set_transport_header(skb, -(int)sizeof(struct icmphdr));
++	ret = gue_err_proto_handler(guehdr->proto_ctype, skb, info);
++
++out:
++	skb_set_transport_header(skb, transport_offset);
++	return ret;
++}
++
+ 
+ static const struct ip_tunnel_encap_ops fou_iptun_ops = {
+ 	.encap_hlen = fou_encap_hlen,
+ 	.build_header = fou_build_header,
++	.err_handler = gue_err,
+ };
+ 
+ static const struct ip_tunnel_encap_ops gue_iptun_ops = {
+ 	.encap_hlen = gue_encap_hlen,
+ 	.build_header = gue_build_header,
++	.err_handler = gue_err,
+ };
+ 
+ static int ip_tunnel_encap_add_fou_ops(void)
+diff --git a/net/ipv4/protocol.c b/net/ipv4/protocol.c
+index 32a691b7ce2c7e..92d249e053be67 100644
+--- a/net/ipv4/protocol.c
++++ b/net/ipv4/protocol.c
+@@ -29,6 +29,7 @@
+ #include <net/protocol.h>
+ 
+ struct net_protocol __rcu *inet_protos[MAX_INET_PROTOS] __read_mostly;
++EXPORT_SYMBOL(inet_protos);
+ const struct net_offload __rcu *inet_offloads[MAX_INET_PROTOS] __read_mostly;
+ EXPORT_SYMBOL(inet_offloads);
+ 
+diff --git a/net/ipv6/fou6.c b/net/ipv6/fou6.c
+index 6de3c04b0f30f9..bd675c61deb1fc 100644
+--- a/net/ipv6/fou6.c
++++ b/net/ipv6/fou6.c
+@@ -4,6 +4,7 @@
+ #include <linux/skbuff.h>
+ #include <linux/ip.h>
+ #include <linux/udp.h>
++#include <linux/icmpv6.h>
+ #include <linux/types.h>
+ #include <linux/kernel.h>
+ #include <net/fou.h>
+@@ -69,14 +70,87 @@ static int gue6_build_header(struct sk_buff *skb, struct ip_tunnel_encap *e,
+ 	return 0;
+ }
+ 
++static int gue6_err_proto_handler(int proto, struct sk_buff *skb,
++				  struct inet6_skb_parm *opt,
++				  u8 type, u8 code, int offset, u32 info)
++{
++	const struct inet6_protocol *ipprot;
++
++	ipprot = rcu_dereference(inet6_protos[proto]);
++	if (ipprot && ipprot->err_handler) {
++		if (!ipprot->err_handler(skb, opt, type, code, offset, info))
++			return 0;
++	}
++
++	return -ENOENT;
++}
++
++static int gue6_err(struct sk_buff *skb, struct inet6_skb_parm *opt,
++		    u8 type, u8 code, int offset, __be32 info)
++{
++	int transport_offset = skb_transport_offset(skb);
++	struct guehdr *guehdr;
++	size_t optlen;
++	int ret;
++
++	if (skb->len < sizeof(struct udphdr) + sizeof(struct guehdr))
++		return -EINVAL;
++
++	guehdr = (struct guehdr *)&udp_hdr(skb)[1];
++
++	switch (guehdr->version) {
++	case 0: /* Full GUE header present */
++		break;
++	case 1: {
++		/* Direct encasulation of IPv4 or IPv6 */
++		skb_set_transport_header(skb, -(int)sizeof(struct icmp6hdr));
++
++		switch (((struct iphdr *)guehdr)->version) {
++		case 4:
++			ret = gue6_err_proto_handler(IPPROTO_IPIP, skb, opt,
++						     type, code, offset, info);
++			goto out;
++		case 6:
++			ret = gue6_err_proto_handler(IPPROTO_IPV6, skb, opt,
++						     type, code, offset, info);
++			goto out;
++		default:
++			ret = -EOPNOTSUPP;
++			goto out;
++		}
++	}
++	default: /* Undefined version */
++		return -EOPNOTSUPP;
++	}
++
++	if (guehdr->control)
++		return -ENOENT;
++
++	optlen = guehdr->hlen << 2;
++
++	if (validate_gue_flags(guehdr, optlen))
++		return -EINVAL;
++
++	skb_set_transport_header(skb, -(int)sizeof(struct icmp6hdr));
++	ret = gue6_err_proto_handler(guehdr->proto_ctype, skb,
++				     opt, type, code, offset, info);
++
++out:
++	skb_set_transport_header(skb, transport_offset);
++	return ret;
++}
++
++
+ static const struct ip6_tnl_encap_ops fou_ip6tun_ops = {
+ 	.encap_hlen = fou_encap_hlen,
+ 	.build_header = fou6_build_header,
++	.err_handler = gue6_err,
+ };
+ 
+ static const struct ip6_tnl_encap_ops gue_ip6tun_ops = {
+ 	.encap_hlen = gue_encap_hlen,
+ 	.build_header = gue6_build_header,
++	.err_handler = gue6_err,
+ };
+ 
+ static int ip6_tnl_encap_add_fou_ops(void)
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=bc6e019b6ee65ff4ebf3ca272f774cf6c67db669 ---
+
+From bc6e019b6ee65ff4ebf3ca272f774cf6c67db669 Mon Sep 17 00:00:00 2001
+From: Stefano Brivio <sbrivio@redhat.com>
+Date: Thu, 3 Jan 2019 21:43:34 +0100
+Subject: [PATCH] fou: Prevent unbounded recursion in GUE error handler also
+ with UDP-Lite
+
+In commit 11789039da53 ("fou: Prevent unbounded recursion in GUE error
+handler"), I didn't take care of the case where UDP-Lite is encapsulated
+into UDP or UDP-Lite with GUE. From a syzbot report about a possibly
+similar issue with GUE on IPv6, I just realised the same thing might
+happen with a UDP-Lite inner payload.
+
+Also skip exception handling for inner UDP-Lite protocol.
+
+Fixes: 11789039da53 ("fou: Prevent unbounded recursion in GUE error handler")
+Signed-off-by: Stefano Brivio <sbrivio@redhat.com>
+Signed-off-by: David S. Miller <davem@davemloft.net>
+---
+ net/ipv4/fou.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/net/ipv4/fou.c b/net/ipv4/fou.c
+index 0c9f171fb085e1..63286354108223 100644
+--- a/net/ipv4/fou.c
++++ b/net/ipv4/fou.c
+@@ -1065,7 +1065,8 @@ static int gue_err(struct sk_buff *skb, u32 info)
+ 	 * recursion. Besides, this kind of encapsulation can't even be
+ 	 * configured currently. Discard this.
+ 	 */
+-	if (guehdr->proto_ctype == IPPROTO_UDP)
++	if (guehdr->proto_ctype == IPPROTO_UDP ||
++	    guehdr->proto_ctype == IPPROTO_UDPLITE)
+ 		return -EOPNOTSUPP;
+ 
+ 	skb_set_transport_header(skb, -(int)sizeof(struct icmphdr));

@@ -1,0 +1,127 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=4266f41feaeee2521749ce2cfb52eafd4e2947c5 ---
+
+From 4266f41feaeee2521749ce2cfb52eafd4e2947c5 Mon Sep 17 00:00:00 2001
+From: Daniel Borkmann <daniel@iogearbox.net>
+Date: Fri, 26 May 2023 12:13:56 +0200
+Subject: [PATCH] bpf: Fix bad unlock balance on freeze_mutex
+
+Commit c4c84f6fb2c4 ("bpf: drop unnecessary bpf_capable() check in
+BPF_MAP_FREEZE command") moved the permissions check outside of the
+freeze_mutex in the map_freeze() handler. The error paths still jumps
+to the err_put which tries to unlock the freeze_mutex even though it
+was not locked in the first place. Fix it.
+
+Fixes: c4c84f6fb2c4 ("bpf: drop unnecessary bpf_capable() check in BPF_MAP_FREEZE command")
+Reported-by: syzbot+8982e75c2878b9ffeac5@syzkaller.appspotmail.com
+Signed-off-by: Daniel Borkmann <daniel@iogearbox.net>
+---
+ kernel/bpf/syscall.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/kernel/bpf/syscall.c b/kernel/bpf/syscall.c
+index c9a201e4c4572f..92a57efc77de8b 100644
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -1932,8 +1932,8 @@ static int map_freeze(const union bpf_attr *attr)
+ 	}
+ 
+ 	if (!(map_get_sys_perms(map, f) & FMODE_CAN_WRITE)) {
+-		err = -EPERM;
+-		goto err_put;
++		fdput(f);
++		return -EPERM;
+ 	}
+ 
+ 	mutex_lock(&map->freeze_mutex);
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf-next.git/commit/?id=4266f41feaeee2521749ce2cfb52eafd4e2947c5 ---
+
+From 4266f41feaeee2521749ce2cfb52eafd4e2947c5 Mon Sep 17 00:00:00 2001
+From: Daniel Borkmann <daniel@iogearbox.net>
+Date: Fri, 26 May 2023 12:13:56 +0200
+Subject: [PATCH] bpf: Fix bad unlock balance on freeze_mutex
+
+Commit c4c84f6fb2c4 ("bpf: drop unnecessary bpf_capable() check in
+BPF_MAP_FREEZE command") moved the permissions check outside of the
+freeze_mutex in the map_freeze() handler. The error paths still jumps
+to the err_put which tries to unlock the freeze_mutex even though it
+was not locked in the first place. Fix it.
+
+Fixes: c4c84f6fb2c4 ("bpf: drop unnecessary bpf_capable() check in BPF_MAP_FREEZE command")
+Reported-by: syzbot+8982e75c2878b9ffeac5@syzkaller.appspotmail.com
+Signed-off-by: Daniel Borkmann <daniel@iogearbox.net>
+---
+ kernel/bpf/syscall.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/kernel/bpf/syscall.c b/kernel/bpf/syscall.c
+index c9a201e4c4572f..92a57efc77de8b 100644
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -1932,8 +1932,8 @@ static int map_freeze(const union bpf_attr *attr)
+ 	}
+ 
+ 	if (!(map_get_sys_perms(map, f) & FMODE_CAN_WRITE)) {
+-		err = -EPERM;
+-		goto err_put;
++		fdput(f);
++		return -EPERM;
+ 	}
+ 
+ 	mutex_lock(&map->freeze_mutex);
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf-next.git/commit/?id=c4c84f6fb2c4dc4c0f5fd927b3c3d3fd28b7030e ---
+
+From c4c84f6fb2c4dc4c0f5fd927b3c3d3fd28b7030e Mon Sep 17 00:00:00 2001
+From: Andrii Nakryiko <andrii@kernel.org>
+Date: Wed, 24 May 2023 15:54:19 -0700
+Subject: [PATCH] bpf: drop unnecessary bpf_capable() check in BPF_MAP_FREEZE
+ command
+
+Seems like that extra bpf_capable() check in BPF_MAP_FREEZE handler was
+unintentionally left when we switched to a model that all BPF map
+operations should be allowed regardless of CAP_BPF (or any other
+capabilities), as long as process got BPF map FD somehow.
+
+This patch replaces bpf_capable() check in BPF_MAP_FREEZE handler with
+writeable access check, given conceptually freezing the map is modifying
+it: map becomes unmodifiable for subsequent updates.
+
+Signed-off-by: Andrii Nakryiko <andrii@kernel.org>
+Link: https://lore.kernel.org/r/20230524225421.1587859-2-andrii@kernel.org
+Signed-off-by: Alexei Starovoitov <ast@kernel.org>
+---
+ kernel/bpf/syscall.c | 9 +++++----
+ 1 file changed, 5 insertions(+), 4 deletions(-)
+
+diff --git a/kernel/bpf/syscall.c b/kernel/bpf/syscall.c
+index c7f6807215e605..c9a201e4c4572f 100644
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -1931,6 +1931,11 @@ static int map_freeze(const union bpf_attr *attr)
+ 		return -ENOTSUPP;
+ 	}
+ 
++	if (!(map_get_sys_perms(map, f) & FMODE_CAN_WRITE)) {
++		err = -EPERM;
++		goto err_put;
++	}
++
+ 	mutex_lock(&map->freeze_mutex);
+ 	if (bpf_map_write_active(map)) {
+ 		err = -EBUSY;
+@@ -1940,10 +1945,6 @@ static int map_freeze(const union bpf_attr *attr)
+ 		err = -EBUSY;
+ 		goto err_put;
+ 	}
+-	if (!bpf_capable()) {
+-		err = -EPERM;
+-		goto err_put;
+-	}
+ 
+ 	WRITE_ONCE(map->frozen, true);
+ err_put:

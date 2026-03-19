@@ -1,0 +1,267 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/9b19f2c0bb3933e30c23fe084f263bfe1f85f225 ---
+
+From 9b19f2c0bb3933e30c23fe084f263bfe1f85f225 Mon Sep 17 00:00:00 2001
+From: Arnab Ray <arnab.r.ray@oracle.com>
+Date: Fri, 5 Jul 2019 15:42:48 +0530
+Subject: [PATCH] Bug#29910978 SCHEMA SYNC TAKES TOO LONG WITH VALGRIND
+
+Problem:
+--------
+
+Schema synchronization took a sizable amount of time especially
+on slower hosts. On investigation, it was discovered that fetching
+the list of tables belonging to an engine was the bottleneck. The
+fetch_schema_components() function instantiates each dd::Table
+which caused the issue
+
+Fix:
+----
+
+Use the new DD API functions added as part of the fix for
+Bug#29906844 DD FUNCTION FOR FETCHING TABLES IN ENGINE. These
+functions return the table names directly. Additionally, the
+NdbApi equivalent function of obtaining table names belonging
+to a schema has been tweaked to skip the NDB utility tables
+which are marked as hidden in the DD. The synchronization of
+these utility tables are handled as special cases by the binlog
+thread and thus are of no interest during auto sync and "normal"
+schema synchronization
+
+Change-Id: I99acbea2c89ce0e84b278a48b1a70101885106dc
+---
+ storage/ndb/plugin/ha_ndbcluster_binlog.cc    |  4 +-
+ storage/ndb/plugin/ndb_dd_client.cc           | 80 +++++++++++--------
+ .../ndb/plugin/ndb_metadata_change_monitor.cc |  2 +-
+ storage/ndb/plugin/ndb_ndbapi_util.cc         | 18 ++++-
+ storage/ndb/plugin/ndb_ndbapi_util.h          | 10 ++-
+ 5 files changed, 70 insertions(+), 44 deletions(-)
+
+diff --git a/storage/ndb/plugin/ha_ndbcluster_binlog.cc b/storage/ndb/plugin/ha_ndbcluster_binlog.cc
+index d6cffee63f5d..c55842c418e9 100644
+--- a/storage/ndb/plugin/ha_ndbcluster_binlog.cc
++++ b/storage/ndb/plugin/ha_ndbcluster_binlog.cc
+@@ -1244,7 +1244,7 @@ class Ndb_binlog_setup {
+       std::unordered_set<std::string> ndb_tables_in_NDB;
+       Ndb *ndb = get_thd_ndb(m_thd)->ndb;
+       if (!ndb_get_table_names_in_schema(ndb->getDictionary(), schema_name,
+-                                         ndb_tables_in_NDB)) {
++                                         &ndb_tables_in_NDB)) {
+         log_NDB_error(ndb->getDictionary()->getNdbError());
+         ndb_log_error(
+             "Failed to get list of NDB tables in schema '%s' from "
+@@ -1530,7 +1530,7 @@ class Ndb_binlog_setup {
+     std::unordered_set<std::string> ndb_tables_in_NDB;
+     Ndb *ndb = get_thd_ndb(m_thd)->ndb;
+     NdbDictionary::Dictionary *dict = ndb->getDictionary();
+-    if (!ndb_get_table_names_in_schema(dict, schema_name, ndb_tables_in_NDB)) {
++    if (!ndb_get_table_names_in_schema(dict, schema_name, &ndb_tables_in_NDB)) {
+       log_NDB_error(dict->getNdbError());
+       ndb_log_error("Failed to get list of NDB tables in schema '%s' from NDB",
+                     schema_name);
+diff --git a/storage/ndb/plugin/ndb_dd_client.cc b/storage/ndb/plugin/ndb_dd_client.cc
+index 333bc453b9d3..b35e6e1f38bd 100644
+--- a/storage/ndb/plugin/ndb_dd_client.cc
++++ b/storage/ndb/plugin/ndb_dd_client.cc
+@@ -816,26 +816,21 @@ bool Ndb_dd_client::get_ndb_table_names_in_schema(
+     return false;
+   }
+ 
+-  std::vector<const dd::Table *> tables;
+-  if (m_client->fetch_schema_components(schema, &tables)) {
++  std::vector<dd::String_type> table_names;
++  if (m_client->fetch_schema_table_names_by_engine(schema, "ndbcluster",
++                                                   &table_names)) {
+     return false;
+   }
+ 
+-  for (const dd::Table *table : tables) {
+-    if (table->engine() != "ndbcluster") {
+-      // Skip non NDB tables
+-      continue;
+-    }
+-
+-    // Lock the table in DD
+-    if (!mdl_lock_table(schema_name, table->name().c_str())) {
++  for (const auto &name : table_names) {
++    if (!mdl_lock_table(schema_name, name.c_str())) {
+       // Failed to MDL lock table
+       return false;
+     }
+ 
+     // Convert the table name to lower case on platforms that have
+     // lower_case_table_names set to 2
+-    const std::string table_name = ndb_dd_fs_name_case(table->name());
++    const std::string table_name = ndb_dd_fs_name_case(name);
+     names->insert(table_name);
+   }
+   return true;
+@@ -857,25 +852,44 @@ bool Ndb_dd_client::get_table_names_in_schema(
+     return false;
+   }
+ 
+-  std::vector<const dd::Table *> tables;
+-  if (m_client->fetch_schema_components(schema, &tables)) {
++  // Fetch NDB table names
++  std::vector<dd::String_type> ndb_table_names;
++  if (m_client->fetch_schema_table_names_by_engine(schema, "ndbcluster",
++                                                   &ndb_table_names)) {
+     return false;
+   }
+-
+-  for (const dd::Table *table : tables) {
++  for (const auto &name : ndb_table_names) {
+     // Lock the table in DD
+-    if (!mdl_lock_table(schema_name, table->name().c_str())) {
++    if (!mdl_lock_table(schema_name, name.c_str())) {
+       // Failed to acquire MDL
+       return false;
+     }
+     // Convert the table name to lower case on platforms that have
+     // lower_case_table_names set to 2
+-    const std::string table_name = ndb_dd_fs_name_case(table->name());
+-    if (table->engine() == "ndbcluster") {
+-      ndb_tables->insert(table_name);
+-    } else {
+-      local_tables->insert(table_name);
++    const std::string table_name = ndb_dd_fs_name_case(name);
++    ndb_tables->insert(table_name);
++  }
++
++  // Fetch all table names
++  std::vector<dd::String_type> all_table_names;
++  if (m_client->fetch_schema_table_names_not_hidden_by_se(schema,
++                                                          &all_table_names)) {
++    return false;
++  }
++  for (const auto &name : all_table_names) {
++    // Convert the table name to lower case on platforms that have
++    // lower_case_table_names set to 2
++    const std::string table_name = ndb_dd_fs_name_case(name);
++    if (ndb_tables->find(table_name) != ndb_tables->end()) {
++      // Skip NDB table
++      continue;
++    }
++    // Lock the table in DD
++    if (!mdl_lock_table(schema_name, name.c_str())) {
++      // Failed to acquire MDL
++      return false;
+     }
++    local_tables->insert(table_name);
+   }
+   return true;
+ }
+@@ -907,23 +921,21 @@ bool Ndb_dd_client::have_local_tables_in_schema(const char *schema_name,
+     return true;
+   }
+ 
+-  std::vector<const dd::Table *> tables;
+-  if (m_client->fetch_schema_components(schema, &tables)) {
++  // Fetch all table names
++  std::vector<dd::String_type> all_table_names;
++  if (m_client->fetch_schema_table_names_not_hidden_by_se(schema,
++                                                          &all_table_names)) {
+     return false;
+   }
+-
+-  // Assume no local table will be found, the loop below will
+-  // return on first table not in NDB
+-  *found_local_tables = false;
+-
+-  for (const dd::Table *table : tables) {
+-    if (table->engine() != "ndbcluster") {
+-      // Found local table
+-      *found_local_tables = true;
+-      break;
+-    }
++  // Fetch NDB table names
++  std::vector<dd::String_type> ndb_table_names;
++  if (m_client->fetch_schema_table_names_by_engine(schema, "ndbcluster",
++                                                   &ndb_table_names)) {
++    return false;
+   }
+ 
++  *found_local_tables = all_table_names.size() > ndb_table_names.size();
++
+   return true;
+ }
+ 
+diff --git a/storage/ndb/plugin/ndb_metadata_change_monitor.cc b/storage/ndb/plugin/ndb_metadata_change_monitor.cc
+index abd960dd0ba7..0d915e7615dd 100644
+--- a/storage/ndb/plugin/ndb_metadata_change_monitor.cc
++++ b/storage/ndb/plugin/ndb_metadata_change_monitor.cc
+@@ -192,7 +192,7 @@ bool Ndb_metadata_change_monitor::detect_changes_in_schema(
+   // Fetch list of tables in NDB
+   NdbDictionary::Dictionary *dict = thd_ndb->ndb->getDictionary();
+   std::unordered_set<std::string> ndb_tables_in_NDB;
+-  if (!ndb_get_table_names_in_schema(dict, schema_name, ndb_tables_in_NDB)) {
++  if (!ndb_get_table_names_in_schema(dict, schema_name, &ndb_tables_in_NDB)) {
+     log_NDB_error(dict->getNdbError());
+     log_info("Failed to get list of tables in schema '%s' from NDB",
+              schema_name.c_str());
+diff --git a/storage/ndb/plugin/ndb_ndbapi_util.cc b/storage/ndb/plugin/ndb_ndbapi_util.cc
+index c20780d26932..2e739a9bc4cd 100644
+--- a/storage/ndb/plugin/ndb_ndbapi_util.cc
++++ b/storage/ndb/plugin/ndb_ndbapi_util.cc
+@@ -246,9 +246,10 @@ bool ndb_get_tablespace_names(
+   return true;
+ }
+ 
+-bool ndb_get_table_names_in_schema(
+-    NdbDictionary::Dictionary *dict, const std::string &schema_name,
+-    std::unordered_set<std::string> &table_names) {
++bool ndb_get_table_names_in_schema(const NdbDictionary::Dictionary *dict,
++                                   const std::string &schema_name,
++                                   std::unordered_set<std::string> *table_names,
++                                   bool skip_util_tables) {
+   NdbDictionary::Dictionary::List list;
+   if (dict->listObjects(list, NdbDictionary::Object::UserTable) != 0) {
+     return false;
+@@ -266,13 +267,22 @@ bool ndb_get_table_names_in_schema(
+       continue;
+     }
+ 
++    if (skip_util_tables && schema_name == "mysql" &&
++        (strcmp(elmt.name, "ndb_schema") == 0 ||
++         strcmp(elmt.name, "ndb_schema_result") == 0 ||
++         strcmp(elmt.name, "ndb_sql_metadata") == 0)) {
++      // Skip NDB utility tables. These tables and marked as hidden in the DD
++      // and are handled specifically by the binlog thread
++      continue;
++    }
++
+     if (elmt.state == NdbDictionary::Object::StateOnline ||
+         elmt.state == NdbDictionary::Object::ObsoleteStateBackup ||
+         elmt.state == NdbDictionary::Object::StateBuilding) {
+       // Only return the table if they're already usable i.e. StateOnline or
+       // StateBackup or if they're expected to be usable soon which is denoted
+       // by StateBuilding
+-      table_names.insert(elmt.name);
++      table_names->insert(elmt.name);
+     }
+   }
+   return true;
+diff --git a/storage/ndb/plugin/ndb_ndbapi_util.h b/storage/ndb/plugin/ndb_ndbapi_util.h
+index 489c874219a5..6fff5539a56b 100644
+--- a/storage/ndb/plugin/ndb_ndbapi_util.h
++++ b/storage/ndb/plugin/ndb_ndbapi_util.h
+@@ -179,11 +179,15 @@ bool ndb_get_tablespace_names(
+  * @param dict              NDB Dictionary
+  * @param schema_name       Schema name
+  * @param table_names [out] List of table names
++ * @param skip_util_tables  Controls whether the NDB utility tables i.e.
++ *                          ndb_schema, ndb_schema_result, and ndb_sql_metadata
++ *                          are included in list of table names returned or not
+  * @return true on success, false on failure
+  */
+-bool ndb_get_table_names_in_schema(
+-    NdbDictionary::Dictionary *dict, const std::string &schema_name,
+-    std::unordered_set<std::string> &table_names);
++bool ndb_get_table_names_in_schema(const NdbDictionary::Dictionary *dict,
++                                   const std::string &schema_name,
++                                   std::unordered_set<std::string> *table_names,
++                                   bool skip_util_tables = true);
+ 
+ /**
+  * @brief Retrieves list of undofile names assigned to a logfile group from NDB

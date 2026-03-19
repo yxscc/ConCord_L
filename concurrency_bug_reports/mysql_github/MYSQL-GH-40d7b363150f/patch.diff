@@ -1,0 +1,117 @@
+From 40d7b363150f3197c4c64d30347605a6f7ea2173 Mon Sep 17 00:00:00 2001
+From: Jimmy Yang <jimmy.yang@oracle.com>
+Date: Fri, 19 Oct 2012 01:08:54 +0800
+Subject: [PATCH] This fixes a race condition existed in the Bug #14759163
+ checkin
+
+---
+ storage/innobase/include/row0ftsort.h |  1 +
+ storage/innobase/row/row0ftsort.cc    | 13 +++++------
+ storage/innobase/row/row0merge.cc     | 31 ++++++++++++++++++++++++++-
+ 3 files changed, 38 insertions(+), 7 deletions(-)
+
+diff --git a/storage/innobase/include/row0ftsort.h b/storage/innobase/include/row0ftsort.h
+index dbecd906b006..a7ffa808afdc 100644
+--- a/storage/innobase/include/row0ftsort.h
++++ b/storage/innobase/include/row0ftsort.h
+@@ -124,6 +124,7 @@ typedef struct fts_psort_insert	fts_psort_insert_t;
+ /** status bit used for communication between parent and child thread */
+ #define FTS_PARENT_COMPLETE	1
+ #define FTS_CHILD_COMPLETE	1
++#define FTS_CHILD_EXITING	2
+ 
+ /** Print some debug information */
+ #define	FTSORT_PRINT
+diff --git a/storage/innobase/row/row0ftsort.cc b/storage/innobase/row/row0ftsort.cc
+index 4ef33a682e79..8fb4e9cee41f 100644
+--- a/storage/innobase/row/row0ftsort.cc
++++ b/storage/innobase/row/row0ftsort.cc
+@@ -206,6 +206,12 @@ row_fts_psort_info_init(
+ 	common_info = static_cast<fts_psort_common_t*>(
+ 		mem_alloc(sizeof *common_info));
+ 
++	if (!common_info) {
++		ut_free(dup);
++		mem_free(psort_info);
++		return(FALSE);
++	}
++
+ 	common_info->dup = dup;
+ 	common_info->new_table = (dict_table_t*) new_table;
+ 	common_info->trx = trx;
+@@ -213,12 +219,6 @@ row_fts_psort_info_init(
+ 	common_info->sort_event = os_event_create(NULL);
+ 	common_info->opt_doc_id_size = opt_doc_id_size;
+ 
+-	if (!common_info) {
+-		ut_free(dup);
+-		mem_free(psort_info);
+-		return(FALSE);
+-	}
+-
+ 	/* There will be FTS_NUM_AUX_INDEX number of "sort buckets" for
+ 	each parallel sort thread. Each "sort bucket" holds records for
+ 	a particular "FTS index partition" */
+@@ -879,6 +879,7 @@ fts_parallel_merge(
+ 
+ 	psort_info->child_status = FTS_CHILD_COMPLETE;
+ 	os_event_set(psort_info->psort_common->sort_event);
++	psort_info->child_status = FTS_CHILD_EXITING;
+ 
+ #ifdef __WIN__
+ 	CloseHandle(psort_info->thread_hdl);
+diff --git a/storage/innobase/row/row0merge.cc b/storage/innobase/row/row0merge.cc
+index 12557de05b3d..14aefde3cb1d 100644
+--- a/storage/innobase/row/row0merge.cc
++++ b/storage/innobase/row/row0merge.cc
+@@ -3425,6 +3425,8 @@ row_merge_build_indexes(
+ 
+ 		if (indexes[i]->type & DICT_FTS) {
+ 			os_event_t	fts_parallel_merge_event;
++			bool		all_exit = false;
++			ulint		trial_count = 0;
+ 
+ 			fts_parallel_merge_event
+ 				= merge_info[0].psort_common->sort_event;
+@@ -3439,13 +3441,40 @@ row_merge_build_indexes(
+ 
+ 				for (j = 0; j < FTS_NUM_AUX_INDEX; j++) {
+ 					if (merge_info[j].child_status
+-					    != FTS_CHILD_COMPLETE) {
++					    != FTS_CHILD_COMPLETE
++					    && merge_info[j].child_status
++					    != FTS_CHILD_EXITING) {
+ 						sig_count = os_event_reset(
+ 						fts_parallel_merge_event);
+ 
+ 						goto wait_again;
+ 					}
+ 				}
++
++				/* Now all children should complete, wait
++				a bit until they all finish using event */
++				while (!all_exit && trial_count < 1000) {
++					all_exit = true;
++
++					for (j = 0; j < FTS_NUM_AUX_INDEX;
++					     j++) {
++						if (merge_info[j].child_status
++						    != FTS_CHILD_EXITING) {
++							all_exit = false;
++							os_thread_sleep(1000);
++							break;
++						}
++					}
++					trial_count++;
++				}
++
++				if (!all_exit) {
++					ib_logf(IB_LOG_LEVEL_ERROR,
++						"Not all child threads exited"
++						" when creating FTS index '%s'",
++						indexes[i]->name);
++						
++				}
+ 			} else {
+ 				/* This cannot report duplicates; an
+ 				assertion would fail in that case. */

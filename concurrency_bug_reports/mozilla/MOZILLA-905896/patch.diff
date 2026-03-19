@@ -1,0 +1,638 @@
+# --- Patch attachment: timeouts.patch (id=791083) ---
+# HG changeset patch
+# Parent 1c5af394fc6374fd3dc456f982705d2c9e38f673
+
+diff --git a/dom/ipc/ContentParent.cpp b/dom/ipc/ContentParent.cpp
+--- a/dom/ipc/ContentParent.cpp
++++ b/dom/ipc/ContentParent.cpp
+@@ -931,16 +931,20 @@ ContentParent::OnChannelConnected(int32_
+                 cpus = 1;
+             }
+             if (nice != 0 && cpus == 1) {
+                 setpriority(PRIO_PROCESS, pid, getpriority(PRIO_PROCESS, pid) + nice);
+             }
+         }
+ #endif
+     }
++
++    // Set a reply timeout. The only time the parent process will actually
++    // timeout is through urgent messages (which are used by CPOWs).
++    SetReplyTimeoutMs(Preferences::GetInt("dom.ipc.cpow.timeout", 3000));
+ }
+ 
+ void
+ ContentParent::ProcessingError(Result what)
+ {
+     if (MsgDropped == what) {
+         // Messages sent after crashes etc. are not a big deal.
+         return;
+diff --git a/ipc/glue/RPCChannel.cpp b/ipc/glue/RPCChannel.cpp
+--- a/ipc/glue/RPCChannel.cpp
++++ b/ipc/glue/RPCChannel.cpp
+@@ -634,11 +634,41 @@ RPCChannel::OnChannelErrorFromLink()
+     mMonitor->AssertCurrentThreadOwns();
+ 
+     if (0 < StackDepth())
+         NotifyWorkerThread();
+ 
+     SyncChannel::OnChannelErrorFromLink();
+ }
+ 
++static bool sCheckedForDebuggingChildProcess = false;
++static bool sDebuggingChildProcesses = false;
++
++bool
++RPCChannel::ShouldContinueFromTimeout()
++{
++    AssertWorkerThread();
++    mMonitor->AssertCurrentThreadOwns();
++
++    if (!sCheckedForDebuggingChildProcess) {
++        sDebuggingChildProcesses = !!getenv("MOZ_DEBUG_CHILD_PROCESS");
++        sCheckedForDebuggingChildProcess = true;
++    }
++
++    // If we timed out with only an urgent message on the stack, then we don't
++    // want to kill the ui process, so we return false, but keep the connection
++    // alive. To make debugging possible, we skip this if child process
++    // debugging is enabled.
++    if (!mStack.empty() &&
++        mStack.top().priority() == IPC::Message::PRIORITY_HIGH &&
++        !sDebuggingChildProcesses)
++    {
++        SynchronouslyClose();
++        mChannelState = ChannelTimeout;
++        return false;
++    }
++
++    return SyncChannel::ShouldContinueFromTimeout();
++}
++
+ } // namespace ipc
+ } // namespace mozilla
+ 
+diff --git a/ipc/glue/RPCChannel.h b/ipc/glue/RPCChannel.h
+--- a/ipc/glue/RPCChannel.h
++++ b/ipc/glue/RPCChannel.h
+@@ -104,16 +104,18 @@ public:
+     /**
+      * If there is a pending RPC message, process all pending messages.
+      *
+      * @note This method is used on Windows when we detect that an outbound
+      * OLE RPC call is being made to unblock the parent.
+      */
+     void FlushPendingRPCQueue();
+ 
++    bool ShouldContinueFromTimeout();
++
+ #ifdef OS_WIN
+     void ProcessNativeEventsInRPCCall();
+     static void NotifyGeckoEventDispatch();
+ 
+ protected:
+     bool WaitForNotify();
+     void SpinInternalEventLoop();
+ #endif
+diff --git a/ipc/glue/SyncChannel.h b/ipc/glue/SyncChannel.h
+--- a/ipc/glue/SyncChannel.h
++++ b/ipc/glue/SyncChannel.h
+@@ -127,17 +127,17 @@ protected:
+     // measured elapsed time to exceed the timeout EVEN WHEN we were
+     // notified.
+     //
+     // So in sum: true is a meaningful return value; false isn't,
+     // necessarily.
+     //
+     bool WaitForNotify();
+ 
+-    bool ShouldContinueFromTimeout();
++    virtual bool ShouldContinueFromTimeout();
+ 
+     // Executed on the IO thread.
+     void NotifyWorkerThread();
+ 
+     // On both
+     bool AwaitingSyncReply() const {
+         mMonitor->AssertCurrentThreadOwns();
+         return mPendingReply != 0;
+diff --git a/ipc/ipdl/test/cxx/PTestUrgency.ipdl b/ipc/ipdl/test/cxx/PTestUrgency.ipdl
+--- a/ipc/ipdl/test/cxx/PTestUrgency.ipdl
++++ b/ipc/ipdl/test/cxx/PTestUrgency.ipdl
+@@ -4,18 +4,20 @@ namespace _ipdltest {
+ rpc protocol PTestUrgency
+ {
+ parent:
+     sync Test1() returns (uint32_t result);
+     async Test2();
+     sync Test3() returns (uint32_t result);
+     sync Test4_Begin();
+     sync Test4_NestedSync();
++    sync FinalTest_Begin();
+ 
+ child:
+     async Start();
+     urgent Reply1() returns (uint32_t result);
+     urgent Reply2() returns (uint32_t result);
+     urgent Test4_Reenter();
++    urgent FinalTest_Hang();
+ };
+ 
+ } // namespace _ipdltest
+ } // namespace mozilla
+diff --git a/ipc/ipdl/test/cxx/TestUrgency.cpp b/ipc/ipdl/test/cxx/TestUrgency.cpp
+--- a/ipc/ipdl/test/cxx/TestUrgency.cpp
++++ b/ipc/ipdl/test/cxx/TestUrgency.cpp
+@@ -1,13 +1,20 @@
+ #include "TestUrgency.h"
+ 
+ #include "IPDLUnitTests.h"      // fail etc.
+ #include <unistd.h>
+ 
++template<>
++struct RunnableMethodTraits<mozilla::_ipdltest::TestUrgencyParent>
++{
++    static void RetainCallee(mozilla::_ipdltest::TestUrgencyParent* obj) { }
++    static void ReleaseCallee(mozilla::_ipdltest::TestUrgencyParent* obj) { }
++};
++
+ namespace mozilla {
+ namespace _ipdltest {
+ 
+ //-----------------------------------------------------------------------------
+ // parent
+ 
+ TestUrgencyParent::TestUrgencyParent()
+   : inreply_(false)
+@@ -69,16 +76,31 @@ TestUrgencyParent::RecvTest4_Begin()
+ 
+ bool
+ TestUrgencyParent::RecvTest4_NestedSync()
+ {
+   fail("nested sync not supported");
+   return false;
+ }
+ 
++bool
++TestUrgencyParent::RecvFinalTest_Begin()
++{
++  SetReplyTimeoutMs(2000);
++  if (CallFinalTest_Hang())
++    fail("should have failed due to timeout");
++  if (!GetIPCChannel()->Unsound_IsClosed())
++    fail("channel should have closed");
++
++  MessageLoop::current()->PostTask(
++      FROM_HERE,
++      NewRunnableMethod(this, &TestUrgencyParent::Close));
++  return false;
++}
++
+ //-----------------------------------------------------------------------------
+ // child
+ 
+ enum {
+   kFirstTestBegin = 1,
+   kFirstTestGotReply,
+   kSecondTestBegin,
+   kSecondTestGotReply,
+@@ -110,16 +132,20 @@ TestUrgencyChild::RecvStart()
+   if (test_ != kSecondTestGotReply)
+     fail("never received urgent message #2");
+   if (result != 1000)
+     fail("wrong value from test3");
+ 
+   if (!SendTest4_Begin())
+     fail("calling SendTest4_Begin");
+ 
++  // This must be the last test, since the child process may die.
++  if (SendFinalTest_Begin())
++    fail("Final test should not have succeeded");
++
+   Close();
+ 
+   return true;
+ }
+ 
+ bool
+ TestUrgencyChild::AnswerReply1(uint32_t *reply)
+ {
+@@ -148,16 +174,23 @@ TestUrgencyChild::AnswerReply2(uint32_t 
+ bool
+ TestUrgencyChild::AnswerTest4_Reenter()
+ {
+   if (SendTest4_NestedSync())
+     fail("sending nested sync messages not supported");
+   return true;
+ }
+ 
++bool
++TestUrgencyChild::AnswerFinalTest_Hang()
++{
++  sleep(10);
++  return true;
++}
++
+ TestUrgencyChild::TestUrgencyChild()
+   : test_(0)
+ {
+     MOZ_COUNT_CTOR(TestUrgencyChild);
+ }
+ 
+ TestUrgencyChild::~TestUrgencyChild()
+ {
+diff --git a/ipc/ipdl/test/cxx/TestUrgency.h b/ipc/ipdl/test/cxx/TestUrgency.h
+--- a/ipc/ipdl/test/cxx/TestUrgency.h
++++ b/ipc/ipdl/test/cxx/TestUrgency.h
+@@ -22,44 +22,47 @@ public:
+ 
+     void Main();
+ 
+     bool RecvTest1(uint32_t *value);
+     bool RecvTest2();
+     bool RecvTest3(uint32_t *value);
+     bool RecvTest4_Begin();
+     bool RecvTest4_NestedSync();
++    bool RecvFinalTest_Begin();
+ 
+     virtual void ActorDestroy(ActorDestroyReason why) MOZ_OVERRIDE
+     {
+-        if (NormalShutdown != why)
++        if (AbnormalShutdown != why)
+             fail("unexpected destruction!");  
+         passed("ok");
+         QuitParent();
+     }
++
+ private:
+     bool inreply_;
+ };
+ 
+ 
+ class TestUrgencyChild :
+     public PTestUrgencyChild
+ {
+ public:
+     TestUrgencyChild();
+     virtual ~TestUrgencyChild();
+ 
+     bool RecvStart();
+     bool AnswerReply1(uint32_t *reply);
+     bool AnswerReply2(uint32_t *reply);
+     bool AnswerTest4_Reenter();
++    bool AnswerFinalTest_Hang();
+ 
+     virtual void ActorDestroy(ActorDestroyReason why) MOZ_OVERRIDE
+     {
+-        if (NormalShutdown != why)
++        if (AbnormalShutdown != why)
+             fail("unexpected destruction!");
+         QuitChild();
+     }
+ 
+ private:
+     uint32_t test_;
+ };
+ 
+diff --git a/js/ipc/JavaScriptParent.cpp b/js/ipc/JavaScriptParent.cpp
+--- a/js/ipc/JavaScriptParent.cpp
++++ b/js/ipc/JavaScriptParent.cpp
+@@ -587,17 +587,17 @@ JavaScriptParent::unwrap(JSContext *cx, 
+     SetProxyExtra(obj, 0, PrivateValue(this));
+     SetProxyExtra(obj, 1, DoubleValue(BitwiseCast<double>(objId)));
+     return obj;
+ }
+ 
+ bool
+ JavaScriptParent::ipcfail(JSContext *cx)
+ {
+-    JS_ReportError(cx, "catastrophic IPC failure");
++    JS_ReportError(cx, "child process crashed or timedout");
+     return false;
+ }
+ 
+ bool
+ JavaScriptParent::ok(JSContext *cx, const ReturnStatus &status)
+ {
+     if (status.ok())
+         return true;
+
+
+# --- Patch attachment: attachment.cgi?id=791083 (id=793244) ---
+# HG changeset patch
+# Parent b7f636fada9f786f7e1b8906b3c37fd8ac999ff9
+
+diff --git a/dom/ipc/ContentParent.cpp b/dom/ipc/ContentParent.cpp
+--- a/dom/ipc/ContentParent.cpp
++++ b/dom/ipc/ContentParent.cpp
+@@ -934,16 +934,20 @@ ContentParent::OnChannelConnected(int32_
+                 cpus = 1;
+             }
+             if (nice != 0 && cpus == 1) {
+                 setpriority(PRIO_PROCESS, pid, getpriority(PRIO_PROCESS, pid) + nice);
+             }
+         }
+ #endif
+     }
++
++    // Set a reply timeout. The only time the parent process will actually
++    // timeout is through urgent messages (which are used by CPOWs).
++    SetReplyTimeoutMs(Preferences::GetInt("dom.ipc.cpow.timeout", 3000));
+ }
+ 
+ void
+ ContentParent::ProcessingError(Result what)
+ {
+     if (MsgDropped == what) {
+         // Messages sent after crashes etc. are not a big deal.
+         return;
+@@ -2787,10 +2791,18 @@ ContentParent::RecvKeywordToURI(const ns
+     return true;
+   }
+ 
+   SerializeInputStream(postData, *aPostData);
+   SerializeURI(uri, *aURI);
+   return true;
+ }
+ 
++bool
++ContentParent::ShouldContinueFromReplyTimeout()
++{
++  // The only time ContentParent sends blocking messages is for CPOWs, so
++  // timeouts should only ever occur in electrolysis-enabled sessions.
++  return false;
++}
++
+ } // namespace dom
+ } // namespace mozilla
+diff --git a/dom/ipc/ContentParent.h b/dom/ipc/ContentParent.h
+--- a/dom/ipc/ContentParent.h
++++ b/dom/ipc/ContentParent.h
+@@ -174,16 +174,18 @@ public:
+      * ContentParent based on the value returned here.
+      */
+     void FriendlyName(nsAString& aName);
+ 
+ protected:
+     void OnChannelConnected(int32_t pid) MOZ_OVERRIDE;
+     virtual void ActorDestroy(ActorDestroyReason why);
+ 
++    bool ShouldContinueFromReplyTimeout() MOZ_OVERRIDE;
++
+ private:
+     static nsDataHashtable<nsStringHashKey, ContentParent*> *sAppContentParents;
+     static nsTArray<ContentParent*>* sNonAppContentParents;
+     static nsTArray<ContentParent*>* sPrivateContent;
+     static StaticAutoPtr<LinkedList<ContentParent> > sContentParents;
+ 
+     static void JoinProcessesIOThread(const nsTArray<ContentParent*>* aProcesses,
+                                       Monitor* aMonitor, bool* aDone);
+diff --git a/ipc/glue/SyncChannel.cpp b/ipc/glue/SyncChannel.cpp
+--- a/ipc/glue/SyncChannel.cpp
++++ b/ipc/glue/SyncChannel.cpp
+@@ -317,16 +317,25 @@ SyncChannel::ShouldContinueFromTimeout()
+     mMonitor->AssertCurrentThreadOwns();
+ 
+     bool cont;
+     {
+         MonitorAutoUnlock unlock(*mMonitor);
+         cont = static_cast<SyncListener*>(mListener.get())->OnReplyTimeout();
+     }
+ 
++    static enum { UNKNOWN, NOT_DEBUGGING, DEBUGGING } sDebuggingChildren = UNKNOWN;
++
++    if (sDebuggingChildren == UNKNOWN) {
++        sDebuggingChildren = getenv("MOZ_DEBUG_CHILD_PROCESS") ? DEBUGGING : NOT_DEBUGGING;
++    }
++    if (sDebuggingChildren == DEBUGGING) {
++        return true;
++    }
++
+     if (!cont) {
+         // NB: there's a sublety here.  If parents were allowed to
+         // send sync messages to children, then it would be possible
+         // for this synchronous close-on-timeout to race with async
+         // |OnMessageReceived| tasks arriving from the child, posted
+         // to the worker thread's event loop.  This would complicate
+         // cleanup of the *Channel.  But since IPDL forbids this (and
+         // since it doesn't support children timing out on parents),
+diff --git a/ipc/ipdl/test/cxx/PTestDataStructures.ipdl b/ipc/ipdl/test/cxx/PTestDataStructures.ipdl
+--- a/ipc/ipdl/test/cxx/PTestDataStructures.ipdl
++++ b/ipc/ipdl/test/cxx/PTestDataStructures.ipdl
+@@ -1,11 +1,13 @@
+ include protocol PTestDataStructuresSub;
+ include PTestDataStructuresCommon;
+ 
++include "mozilla/GfxMessageUtils.h";
++
+ namespace mozilla {
+ namespace _ipdltest {
+ 
+ sync protocol PTestDataStructures {
+     manages PTestDataStructuresSub;
+ 
+ child:
+     PTestDataStructuresSub(int i);
+diff --git a/ipc/ipdl/test/cxx/PTestUrgency.ipdl b/ipc/ipdl/test/cxx/PTestUrgency.ipdl
+--- a/ipc/ipdl/test/cxx/PTestUrgency.ipdl
++++ b/ipc/ipdl/test/cxx/PTestUrgency.ipdl
+@@ -4,18 +4,20 @@ namespace _ipdltest {
+ rpc protocol PTestUrgency
+ {
+ parent:
+     sync Test1() returns (uint32_t result);
+     async Test2();
+     sync Test3() returns (uint32_t result);
+     sync Test4_Begin();
+     sync Test4_NestedSync();
++    sync FinalTest_Begin();
+ 
+ child:
+     async Start();
+     urgent Reply1() returns (uint32_t result);
+     urgent Reply2() returns (uint32_t result);
+     urgent Test4_Reenter();
++    urgent FinalTest_Hang();
+ };
+ 
+ } // namespace _ipdltest
+ } // namespace mozilla
+diff --git a/ipc/ipdl/test/cxx/TestUrgency.cpp b/ipc/ipdl/test/cxx/TestUrgency.cpp
+--- a/ipc/ipdl/test/cxx/TestUrgency.cpp
++++ b/ipc/ipdl/test/cxx/TestUrgency.cpp
+@@ -1,13 +1,20 @@
+ #include "TestUrgency.h"
+ 
+ #include "IPDLUnitTests.h"      // fail etc.
+ #include <unistd.h>
+ 
++template<>
++struct RunnableMethodTraits<mozilla::_ipdltest::TestUrgencyParent>
++{
++    static void RetainCallee(mozilla::_ipdltest::TestUrgencyParent* obj) { }
++    static void ReleaseCallee(mozilla::_ipdltest::TestUrgencyParent* obj) { }
++};
++
+ namespace mozilla {
+ namespace _ipdltest {
+ 
+ //-----------------------------------------------------------------------------
+ // parent
+ 
+ TestUrgencyParent::TestUrgencyParent()
+   : inreply_(false)
+@@ -69,16 +76,31 @@ TestUrgencyParent::RecvTest4_Begin()
+ 
+ bool
+ TestUrgencyParent::RecvTest4_NestedSync()
+ {
+   fail("nested sync not supported");
+   return false;
+ }
+ 
++bool
++TestUrgencyParent::RecvFinalTest_Begin()
++{
++  SetReplyTimeoutMs(2000);
++  if (CallFinalTest_Hang())
++    fail("should have failed due to timeout");
++  if (!GetIPCChannel()->Unsound_IsClosed())
++    fail("channel should have closed");
++
++  MessageLoop::current()->PostTask(
++      FROM_HERE,
++      NewRunnableMethod(this, &TestUrgencyParent::Close));
++  return false;
++}
++
+ //-----------------------------------------------------------------------------
+ // child
+ 
+ enum {
+   kFirstTestBegin = 1,
+   kFirstTestGotReply,
+   kSecondTestBegin,
+   kSecondTestGotReply,
+@@ -110,16 +132,20 @@ TestUrgencyChild::RecvStart()
+   if (test_ != kSecondTestGotReply)
+     fail("never received urgent message #2");
+   if (result != 1000)
+     fail("wrong value from test3");
+ 
+   if (!SendTest4_Begin())
+     fail("calling SendTest4_Begin");
+ 
++  // This must be the last test, since the child process may die.
++  if (SendFinalTest_Begin())
++    fail("Final test should not have succeeded");
++
+   Close();
+ 
+   return true;
+ }
+ 
+ bool
+ TestUrgencyChild::AnswerReply1(uint32_t *reply)
+ {
+@@ -148,16 +174,23 @@ TestUrgencyChild::AnswerReply2(uint32_t 
+ bool
+ TestUrgencyChild::AnswerTest4_Reenter()
+ {
+   if (SendTest4_NestedSync())
+     fail("sending nested sync messages not supported");
+   return true;
+ }
+ 
++bool
++TestUrgencyChild::AnswerFinalTest_Hang()
++{
++  sleep(10);
++  return true;
++}
++
+ TestUrgencyChild::TestUrgencyChild()
+   : test_(0)
+ {
+     MOZ_COUNT_CTOR(TestUrgencyChild);
+ }
+ 
+ TestUrgencyChild::~TestUrgencyChild()
+ {
+diff --git a/ipc/ipdl/test/cxx/TestUrgency.h b/ipc/ipdl/test/cxx/TestUrgency.h
+--- a/ipc/ipdl/test/cxx/TestUrgency.h
++++ b/ipc/ipdl/test/cxx/TestUrgency.h
+@@ -22,44 +22,51 @@ public:
+ 
+     void Main();
+ 
+     bool RecvTest1(uint32_t *value);
+     bool RecvTest2();
+     bool RecvTest3(uint32_t *value);
+     bool RecvTest4_Begin();
+     bool RecvTest4_NestedSync();
++    bool RecvFinalTest_Begin();
+ 
++    bool ShouldContinueFromReplyTimeout() MOZ_OVERRIDE
++    {
++      return false;
++    }
+     virtual void ActorDestroy(ActorDestroyReason why) MOZ_OVERRIDE
+     {
+-        if (NormalShutdown != why)
++        if (AbnormalShutdown != why)
+             fail("unexpected destruction!");  
+         passed("ok");
+         QuitParent();
+     }
++
+ private:
+     bool inreply_;
+ };
+ 
+ 
+ class TestUrgencyChild :
+     public PTestUrgencyChild
+ {
+ public:
+     TestUrgencyChild();
+     virtual ~TestUrgencyChild();
+ 
+     bool RecvStart();
+     bool AnswerReply1(uint32_t *reply);
+     bool AnswerReply2(uint32_t *reply);
+     bool AnswerTest4_Reenter();
++    bool AnswerFinalTest_Hang();
+ 
+     virtual void ActorDestroy(ActorDestroyReason why) MOZ_OVERRIDE
+     {
+-        if (NormalShutdown != why)
++        if (AbnormalShutdown != why)
+             fail("unexpected destruction!");
+         QuitChild();
+     }
+ 
+ private:
+     uint32_t test_;
+ };
+ 
+diff --git a/js/ipc/JavaScriptParent.cpp b/js/ipc/JavaScriptParent.cpp
+--- a/js/ipc/JavaScriptParent.cpp
++++ b/js/ipc/JavaScriptParent.cpp
+@@ -587,17 +587,17 @@ JavaScriptParent::unwrap(JSContext *cx, 
+     SetProxyExtra(obj, 0, PrivateValue(this));
+     SetProxyExtra(obj, 1, DoubleValue(BitwiseCast<double>(objId)));
+     return obj;
+ }
+ 
+ bool
+ JavaScriptParent::ipcfail(JSContext *cx)
+ {
+-    JS_ReportError(cx, "catastrophic IPC failure");
++    JS_ReportError(cx, "child process crashed or timedout");
+     return false;
+ }
+ 
+ bool
+ JavaScriptParent::ok(JSContext *cx, const ReturnStatus &status)
+ {
+     if (status.ok())
+         return true;

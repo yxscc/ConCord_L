@@ -1,0 +1,185 @@
+# --- Patch attachment: lock.diff (id=516435) ---
+# HG changeset patch
+# Parent 54a3038f2ca0a11f95b01432114af28dfcd88aab
+# User Taras Glek <tglek@mozilla.com>
+bug 637461: add locking. try: -b do -p linux,linux64,macosx,macosx64,win32 -u all -t none
+
+diff --git a/startupcache/StartupCache.cpp b/startupcache/StartupCache.cpp
+--- a/startupcache/StartupCache.cpp
++++ b/startupcache/StartupCache.cpp
+@@ -65,7 +65,7 @@
+ #include "mozilla/Omnijar.h"
+ #include "prenv.h"
+ #include "mozilla/FunctionTimer.h"
+- 
++
+ #ifdef IS_BIG_ENDIAN
+ #define SC_ENDIAN "big"
+ #else
+@@ -117,7 +117,7 @@ StartupCache* StartupCache::gStartupCach
+ PRBool StartupCache::gShutdownInitiated;
+ 
+ StartupCache::StartupCache() 
+-  : mArchive(NULL), mStartupWriteInitiated(PR_FALSE), mWriteThread(NULL) {}
++  : mArchive(NULL), mStartupWriteInitiated(PR_FALSE), mWriteThread(NULL), mMutex("startup-cache-io") {}
+ 
+ StartupCache::~StartupCache() 
+ {
+@@ -382,13 +382,16 @@ StartupCache::InvalidateCache()
+ void
+ StartupCache::WaitOnWriteThread()
+ {
++  MutexAutoLock autoLock(mMutex);
+   PRThread* writeThread = mWriteThread;
+   if (!writeThread || writeThread == PR_GetCurrentThread())
+     return;
+-
++  
+   NS_TIME_FUNCTION_MIN(30);
+-  //NS_WARNING("Waiting on startupcache write");
+-  PR_JoinThread(writeThread);
++  {
++    MutexAutoUnlock autoUnlock(mMutex);
++    PR_JoinThread(writeThread);
++  }
+   mWriteThread = NULL;
+ }
+ 
+@@ -406,6 +409,7 @@ StartupCache::ThreadedWrite(void *aClosu
+ void
+ StartupCache::WriteTimeout(nsITimer *aTimer, void *aClosure)
+ {
++  MutexAutoLock autoLock(gStartupCache->mMutex);
+   gStartupCache->mWriteThread = PR_CreateThread(PR_USER_THREAD,
+                                                 StartupCache::ThreadedWrite,
+                                                 NULL,
+diff --git a/startupcache/StartupCache.h b/startupcache/StartupCache.h
+--- a/startupcache/StartupCache.h
++++ b/startupcache/StartupCache.h
+@@ -54,6 +54,7 @@
+ #include "nsIObserver.h"
+ #include "nsIOutputStream.h"
+ #include "nsIFile.h"
++#include "mozilla/Mutex.h"
+ 
+ /**
+  * The StartupCache is a persistent cache of simple key-value pairs,
+@@ -175,6 +176,7 @@ private:
+   static StartupCache *gStartupCache;
+   static PRBool gShutdownInitiated;
+   PRThread *mWriteThread;
++  mozilla::Mutex mMutex;
+ #ifdef DEBUG
+   nsTHashtable<nsISupportsHashKey> mWriteObjectMap;
+ #endif
+
+
+# --- Patch attachment: thread.diff (id=516986) ---
+# HG changeset patch
+# Parent 54a3038f2ca0a11f95b01432114af28dfcd88aab
+# User Taras Glek <tglek@mozilla.com>
+
+diff --git a/startupcache/StartupCache.cpp b/startupcache/StartupCache.cpp
+--- a/startupcache/StartupCache.cpp
++++ b/startupcache/StartupCache.cpp
+@@ -65,7 +65,9 @@
+ #include "mozilla/Omnijar.h"
+ #include "prenv.h"
+ #include "mozilla/FunctionTimer.h"
+- 
++#include "nsThreadUtils.h"
++#include "nsXULAppAPI.h"
++
+ #ifdef IS_BIG_ENDIAN
+ #define SC_ENDIAN "big"
+ #else
+@@ -126,11 +128,9 @@ StartupCache::~StartupCache()
+   }
+ 
+   // Generally, the in-memory table should be empty here,
+-  // but in special cases (like Talos Ts tests) we
+-  // could shut down before we write.
+-  // This mechanism will change when IO is moved off-thread
+-  // (bug 586859) or when Talos first-run is changed to allow
+-  // our timer to work (bug 591471).
++  // but an early shutdown means either mTimer didn't run 
++  // or the write thread is still running.
++  WaitOnWriteThread();
+   WriteToDisk();
+   gStartupCache = nsnull;
+ }
+@@ -138,6 +138,11 @@ StartupCache::~StartupCache()
+ nsresult
+ StartupCache::Init() 
+ {
++  if (XRE_GetProcessType() != GeckoProcessType_Default) {
++    NS_WARNING("Startup cache is only available in the chrome process");
++    return NS_ERROR_NOT_AVAILABLE;
++  }
++
+   nsresult rv;
+   mTable.Init();
+ #ifdef DEBUG
+@@ -201,10 +206,12 @@ StartupCache::Init()
+   return NS_OK;
+ }
+ 
++/** 
++ * LoadArchive can be called from the main thread or while reloading cache on write thread.
++ */
+ nsresult
+ StartupCache::LoadArchive() 
+ {
+-  WaitOnWriteThread();
+   PRBool exists;
+   mArchive = NULL;
+   nsresult rv = mFile->Exists(&exists);
+@@ -220,6 +227,7 @@ StartupCache::LoadArchive()
+ nsresult
+ StartupCache::GetBuffer(const char* id, char** outbuf, PRUint32* length) 
+ {
++  NS_ASSERTION(NS_IsMainThread(), "Startup cache only available on main thread");
+   WaitOnWriteThread();
+   if (!mStartupWriteInitiated) {
+     CacheEntry* entry; 
+@@ -260,6 +268,7 @@ StartupCache::GetBuffer(const char* id, 
+ nsresult
+ StartupCache::PutBuffer(const char* id, const char* inbuf, PRUint32 len) 
+ {
++  NS_ASSERTION(NS_IsMainThread(), "Startup cache only available on main thread");
+   WaitOnWriteThread();
+   if (StartupCache::gShutdownInitiated) {
+     return NS_ERROR_NOT_AVAILABLE;
+@@ -320,10 +329,14 @@ CacheCloseHelper(const nsACString& key, 
+   return PL_DHASH_REMOVE;
+ }
+ 
++
++/** 
++ * WriteToDisk writes the cache out to disk. Callers of WriteToDisk need to call WaitOnWriteThread
++ * to make sure there isn't a write happening on another thread
++ */
+ void
+ StartupCache::WriteToDisk() 
+ {
+-  WaitOnWriteThread();
+   nsresult rv;
+   mStartupWriteInitiated = PR_TRUE;
+ 
+@@ -382,13 +395,12 @@ StartupCache::InvalidateCache()
+ void
+ StartupCache::WaitOnWriteThread()
+ {
+-  PRThread* writeThread = mWriteThread;
+-  if (!writeThread || writeThread == PR_GetCurrentThread())
++  NS_ASSERTION(NS_IsMainThread(), "Startup cache should only wait for io thread on main thread");
++  if (!mWriteThread || mWriteThread == PR_GetCurrentThread())
+     return;
+ 
+   NS_TIME_FUNCTION_MIN(30);
+-  //NS_WARNING("Waiting on startupcache write");
+-  PR_JoinThread(writeThread);
++  PR_JoinThread(mWriteThread);
+   mWriteThread = NULL;
+ }
+ 

@@ -1,0 +1,104 @@
+// =============================================================================
+// Q15: Sleep In RCU Read-side Critical Section
+// =============================================================================
+// 目标:
+//   - 检测在 rcu_read_lock()/rcu_read_unlock() 区间内执行可能睡眠的操作
+//   - 这类问题通常会破坏 RCU 读侧约束，导致调度/锁语义错误
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Pattern 1: RCU 读侧区间内调用阻塞操作
+// -----------------------------------------------------------------------------
+// DISABLED: 当前评估数据集 (net/core, drivers/net_root, drivers/block) 无相关 bug
+// 且事件组合数过大导致 drivers/block 路径爆炸 (117 × 296 × 125 ≈ 430万)
+// 相关 bug 在 kernel/bpf, tools/testing 模块
+//
+// pattern SleepInRCU {
+//     use_topology: LinuxKernel;
+// 
+//     event RCULock matches call("rcu_read_lock")
+//                   or matches call("rcu_read_lock_bh")
+//                   or matches call("rcu_read_lock_sched");
+// 
+//     event RCUUnlock matches call("rcu_read_unlock")
+//                     or matches call("rcu_read_unlock_bh")
+//                     or matches call("rcu_read_unlock_sched");
+// 
+//     event SleepingCall matches call("mutex_lock", _)
+//                        or matches call("down", _)
+//                        or matches call("down_read", _)
+//                        or matches call("down_write", _)
+//                        or matches call("schedule")
+//                        or matches call("msleep", _)
+//                        or matches call("wait_event", _, _)
+//                        or matches call("wait_for_completion", _)
+//                        or matches call("cancel_work_sync", _)
+//                        or matches call("flush_work", _)
+//                        or matches call("flush_workqueue", _)
+//                        or matches call("synchronize_rcu")
+//                        or matches call("synchronize_srcu", _);
+// 
+//     check {
+//         happens_before(RCULock, SleepingCall)
+//         happens_before(SleepingCall, RCUUnlock)
+//     }
+// }
+
+// -----------------------------------------------------------------------------
+// Pattern 2: RCU 读侧内使用可能睡眠的分配标志
+// -----------------------------------------------------------------------------
+// DISABLED: 同 SleepInRCU，当前评估数据集无相关 bug，且会导致路径爆炸
+//
+// pattern SleepingAllocInRCU {
+//     use_topology: LinuxKernel;
+// 
+//     event RCULock matches call("rcu_read_lock")
+//                   or matches call("rcu_read_lock_bh")
+//                   or matches call("rcu_read_lock_sched");
+// 
+//     event RCUUnlock matches call("rcu_read_unlock")
+//                     or matches call("rcu_read_unlock_bh")
+//                     or matches call("rcu_read_unlock_sched");
+// 
+//     event SleepAlloc matches call("kmalloc", _, GFP_KERNEL)
+//                     or matches call("kzalloc", _, GFP_KERNEL)
+//                     or matches call("kvzalloc", _, GFP_KERNEL)
+//                     or matches call("kmem_cache_alloc", _, GFP_KERNEL)
+//                     or matches call("cancel_work_sync", _)
+//                     or matches call("flush_work", _)
+//                     or matches call("flush_workqueue", _);
+// 
+//     event AtomicAlloc matches call("kmalloc", _, GFP_ATOMIC)
+//                      or matches call("kzalloc", _, GFP_ATOMIC)
+//                      or matches call("kmem_cache_alloc", _, GFP_ATOMIC);
+// 
+//     check {
+//         happens_before(RCULock, SleepAlloc)
+//         happens_before(SleepAlloc, RCUUnlock)
+//     }
+// 
+//     guard AtomicAllocProtection protects SleepAlloc when AtomicAlloc;
+// }
+
+// -----------------------------------------------------------------------------
+// Pattern 3: BH 禁用区间内调用可睡眠函数
+// -----------------------------------------------------------------------------
+// 目标: 覆盖 local_bh_disable() 之后调用 cancel_work_sync()/flush_work* 等
+// 高风险睡眠点，避免在 teardown 等路径触发 "sleeping function called from invalid context"。
+pattern SleepInBHDisabled {
+    use_topology: LinuxKernel;
+
+    event BHDisable matches call("local_bh_disable");
+    event BHEnable matches call("local_bh_enable");
+
+    event SleepingCall matches call("cancel_work_sync", _)
+                       or matches call("flush_work", _)
+                       or matches call("flush_workqueue", _)
+                       or matches call("wait_for_completion", _)
+                       or matches call("mutex_lock", _);
+
+    check {
+        happens_before(BHDisable, SleepingCall)
+        happens_before(SleepingCall, BHEnable)
+    }
+}

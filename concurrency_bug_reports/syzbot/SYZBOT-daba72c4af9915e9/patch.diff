@@ -1,0 +1,198 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=6921d1e07cb5eddec830801087b419194fde0803 ---
+
+From 6921d1e07cb5eddec830801087b419194fde0803 Mon Sep 17 00:00:00 2001
+From: Edward Adam Davis <eadavis@qq.com>
+Date: Tue, 24 Jun 2025 14:38:46 +0800
+Subject: [PATCH] tracing: Fix filter logic error
+
+If the processing of the tr->events loop fails, the filter that has been
+added to filter_head will be released twice in free_filter_list(&head->rcu)
+and __free_filter(filter).
+
+After adding the filter of tr->events, add the filter to the filter_head
+process to avoid triggering uaf.
+
+Link: https://lore.kernel.org/tencent_4EF87A626D702F816CD0951CE956EC32CD0A@qq.com
+Fixes: a9d0aab5eb33 ("tracing: Fix regression of filter waiting a long time on RCU synchronization")
+Reported-by: syzbot+daba72c4af9915e9c894@syzkaller.appspotmail.com
+Closes: https://syzkaller.appspot.com/bug?extid=daba72c4af9915e9c894
+Tested-by: syzbot+daba72c4af9915e9c894@syzkaller.appspotmail.com
+Acked-by: Masami Hiramatsu (Google) <mhiramat@kernel.org>
+Signed-off-by: Edward Adam Davis <eadavis@qq.com>
+Signed-off-by: Steven Rostedt (Google) <rostedt@goodmis.org>
+---
+ kernel/trace/trace_events_filter.c | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+diff --git a/kernel/trace/trace_events_filter.c b/kernel/trace/trace_events_filter.c
+index 08141f105c9547..3885aadc434d93 100644
+--- a/kernel/trace/trace_events_filter.c
++++ b/kernel/trace/trace_events_filter.c
+@@ -1436,13 +1436,6 @@ static void filter_free_subsystem_filters(struct trace_subsystem_dir *dir,
+ 
+ 	INIT_LIST_HEAD(&head->list);
+ 
+-	item = kmalloc(sizeof(*item), GFP_KERNEL);
+-	if (!item)
+-		goto free_now;
+-
+-	item->filter = filter;
+-	list_add_tail(&item->list, &head->list);
+-
+ 	list_for_each_entry(file, &tr->events, list) {
+ 		if (file->system != dir)
+ 			continue;
+@@ -1454,6 +1447,13 @@ static void filter_free_subsystem_filters(struct trace_subsystem_dir *dir,
+ 		event_clear_filter(file);
+ 	}
+ 
++	item = kmalloc(sizeof(*item), GFP_KERNEL);
++	if (!item)
++		goto free_now;
++
++	item->filter = filter;
++	list_add_tail(&item->list, &head->list);
++
+ 	delay_free_filter(head);
+ 	return;
+  free_now:
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=78f4e737a53e1163ded2687a922fce138aee73f5 ---
+
+From b872f562c8cef59743993b48eb458c2d87c1651e Mon Sep 17 00:00:00 2001
+From: Herbert Xu <herbert@gondor.apana.org.au>
+Date: Mon, 23 Jun 2025 19:11:50 +0800
+Subject: [PATCH 1/2] dm-crypt: Extend state buffer size in crypt_iv_lmk_one
+
+Add a macro CRYPTO_MD5_STATESIZE for the Crypto API export state
+size of md5 and use that in dm-crypt instead of relying on the
+size of struct md5_state (the latter is currently undergoing a
+transition and may shrink).
+
+This commit fixes a crash on 32-bit machines:
+Oops: Oops: 0000 [#1] SMP
+CPU: 1 UID: 0 PID: 12 Comm: kworker/u16:0 Not tainted 6.16.0-rc2+ #993 PREEMPT(full)
+Hardware name: VMware, Inc. VMware Virtual Platform/440BX Desktop Reference Platform, BIOS 6.00 11/12/2020
+Workqueue: kcryptd-254:0-1 kcryptd_crypt [dm_crypt]
+EIP: __crypto_shash_export+0xf/0x90
+Code: 4a c1 c7 40 20 a0 b4 4a c1 81 cf 0e 00 04 08 89 78 50 e9 2b ff ff ff 8d 74 26 00 55 89 e5 57 56 53 89 c3 89 d6 8b 00 8b 40 14 <8b> 50 fc f6 40 13 01 74 04 4a 2b 50 14 85 c9 74 10 89 f2 89 d8 ff
+EAX: 303a3435 EBX: c3007c90 ECX: 00000000 EDX: c3007c38
+ESI: c3007c38 EDI: c3007c90 EBP: c3007bfc ESP: c3007bf0
+DS: 007b ES: 007b FS: 00d8 GS: 0000 SS: 0068 EFLAGS: 00010216
+CR0: 80050033 CR2: 303a3431 CR3: 04fbe000 CR4: 00350e90
+Call Trace:
+ crypto_shash_export+0x65/0xc0
+ crypt_iv_lmk_one+0x106/0x1a0 [dm_crypt]
+
+Fixes: efd62c85525e ("crypto: md5-generic - Use API partial block handling")
+Reported-by: Milan Broz <gmazyland@gmail.com>
+Signed-off-by: Herbert Xu <herbert@gondor.apana.org.au>
+Tested-by: Milan Broz <gmazyland@gmail.com>
+Closes: https://lore.kernel.org/linux-crypto/f1625ddc-e82e-4b77-80c2-dc8e45b54848@gmail.com/T/
+Signed-off-by: Mikulas Patocka <mpatocka@redhat.com>
+---
+ drivers/md/dm-crypt.c | 11 +++++++----
+ include/crypto/hash.h |  2 ++
+ include/crypto/md5.h  |  4 ++++
+ 3 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/md/dm-crypt.c b/drivers/md/dm-crypt.c
+index 9dfdb63220d746..17157c4216a5b5 100644
+--- a/drivers/md/dm-crypt.c
++++ b/drivers/md/dm-crypt.c
+@@ -517,7 +517,10 @@ static int crypt_iv_lmk_one(struct crypt_config *cc, u8 *iv,
+ {
+ 	struct iv_lmk_private *lmk = &cc->iv_gen_private.lmk;
+ 	SHASH_DESC_ON_STACK(desc, lmk->hash_tfm);
+-	struct md5_state md5state;
++	union {
++		struct md5_state md5state;
++		u8 state[CRYPTO_MD5_STATESIZE];
++	} u;
+ 	__le32 buf[4];
+ 	int i, r;
+ 
+@@ -548,13 +551,13 @@ static int crypt_iv_lmk_one(struct crypt_config *cc, u8 *iv,
+ 		return r;
+ 
+ 	/* No MD5 padding here */
+-	r = crypto_shash_export(desc, &md5state);
++	r = crypto_shash_export(desc, &u.md5state);
+ 	if (r)
+ 		return r;
+ 
+ 	for (i = 0; i < MD5_HASH_WORDS; i++)
+-		__cpu_to_le32s(&md5state.hash[i]);
+-	memcpy(iv, &md5state.hash, cc->iv_size);
++		__cpu_to_le32s(&u.md5state.hash[i]);
++	memcpy(iv, &u.md5state.hash, cc->iv_size);
+ 
+ 	return 0;
+ }
+diff --git a/include/crypto/hash.h b/include/crypto/hash.h
+index 6f6b9de12cd323..db294d452e8cd9 100644
+--- a/include/crypto/hash.h
++++ b/include/crypto/hash.h
+@@ -202,6 +202,8 @@ struct shash_desc {
+ #define HASH_REQUEST_CLONE(name, gfp) \
+ 	hash_request_clone(name, sizeof(__##name##_req), gfp)
+ 
++#define CRYPTO_HASH_STATESIZE(coresize, blocksize) (coresize + blocksize + 1)
++
+ /**
+  * struct shash_alg - synchronous message digest definition
+  * @init: see struct ahash_alg
+diff --git a/include/crypto/md5.h b/include/crypto/md5.h
+index 198b5d69b92fe6..28ee533a0507a7 100644
+--- a/include/crypto/md5.h
++++ b/include/crypto/md5.h
+@@ -2,6 +2,7 @@
+ #ifndef _CRYPTO_MD5_H
+ #define _CRYPTO_MD5_H
+ 
++#include <crypto/hash.h>
+ #include <linux/types.h>
+ 
+ #define MD5_DIGEST_SIZE		16
+@@ -15,6 +16,9 @@
+ #define MD5_H2	0x98badcfeUL
+ #define MD5_H3	0x10325476UL
+ 
++#define CRYPTO_MD5_STATESIZE \
++	CRYPTO_HASH_STATESIZE(MD5_STATE_SIZE, MD5_HMAC_BLOCK_SIZE)
++
+ extern const u8 md5_zero_message_hash[MD5_DIGEST_SIZE];
+ 
+ struct md5_state {
+
+From db53805156f1e0aa6d059c0d3f9ac660d4ef3eb4 Mon Sep 17 00:00:00 2001
+From: Heinz Mauelshagen <heinzm@redhat.com>
+Date: Tue, 10 Jun 2025 20:53:30 +0200
+Subject: [PATCH 2/2] dm-raid: fix variable in journal device check
+
+Replace "rdev" with correct loop variable name "r".
+
+Signed-off-by: Heinz Mauelshagen <heinzm@redhat.com>
+Cc: stable@vger.kernel.org
+Fixes: 63c32ed4afc2 ("dm raid: add raid4/5/6 journaling support")
+Signed-off-by: Mikulas Patocka <mpatocka@redhat.com>
+---
+ drivers/md/dm-raid.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/md/dm-raid.c b/drivers/md/dm-raid.c
+index d296770478b299..e8c0a8c6fb5117 100644
+--- a/drivers/md/dm-raid.c
++++ b/drivers/md/dm-raid.c
+@@ -2407,7 +2407,7 @@ static int super_init_validation(struct raid_set *rs, struct md_rdev *rdev)
+ 	 */
+ 	sb_retrieve_failed_devices(sb, failed_devices);
+ 	rdev_for_each(r, mddev) {
+-		if (test_bit(Journal, &rdev->flags) ||
++		if (test_bit(Journal, &r->flags) ||
+ 		    !r->sb_page)
+ 			continue;
+ 		sb2 = page_address(r->sb_page);

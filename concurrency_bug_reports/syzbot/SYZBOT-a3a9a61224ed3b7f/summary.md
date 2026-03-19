@@ -1,0 +1,70 @@
+# SYZBOT-a3a9a61224ed3b7f - Syzbot Bug Report
+
+## Title
+WARNING: suspicious RCU usage in bch2_fs_quota_read
+
+- **Crash Type**: WARNING
+- **Subsystem**: 
+- **Reproducer**: 4
+- **Bisect**: C
+- **Crash Count**: done
+
+## References
+- Syzbot: https://syzkaller.appspot.com/bug?extid=a3a9a61224ed3b7f0010
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=8060bf1d83f7d404bacb0e5a38f2d4d8f4c9dfb7 (bcachefs: Fix snapshot_t() usage in bch2_fs_quota_read_inode())
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=03ef80b469d5d83530ce1ce15be78a40e5300f9b (bcachefs: Ignore unknown mount options)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/snapshot.h?id=7367539ad4b0f8f9b396baf02110962333719a48#n45 (fs/bcachefs/snapshot.h:45)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/super.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n1013 (fs/bcachefs/super.c:1013)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/srcu.h?id=7367539ad4b0f8f9b396baf02110962333719a48#n116 (include/linux/srcu.h:116)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/srcu.h?id=7367539ad4b0f8f9b396baf02110962333719a48#n215 (include/linux/srcu.h:215)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/btree_iter.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n3069 (fs/bcachefs/btree_iter.c:3069)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/six.h?id=7367539ad4b0f8f9b396baf02110962333719a48#n207 (fs/bcachefs/six.h:207)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/btree_locking.h?id=7367539ad4b0f8f9b396baf02110962333719a48#n266 (fs/bcachefs/btree_locking.h:266)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/btree_iter.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n760 (fs/bcachefs/btree_iter.c:760)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/btree_iter.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n1178 (fs/bcachefs/btree_iter.c:1178)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/six.h?id=7367539ad4b0f8f9b396baf02110962333719a48#n207 (fs/bcachefs/six.h:207)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/btree_locking.h?id=7367539ad4b0f8f9b396baf02110962333719a48#n266 (fs/bcachefs/btree_locking.h:266)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/btree_iter.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n760 (fs/bcachefs/btree_iter.c:760)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/btree_iter.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n1178 (fs/bcachefs/btree_iter.c:1178)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/dump_stack.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n88 (lib/dump_stack.c:88)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/dump_stack.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n114 (lib/dump_stack.c:114)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n6712 (kernel/locking/lockdep.c:6712)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/snapshot.h?id=7367539ad4b0f8f9b396baf02110962333719a48#n45 (fs/bcachefs/snapshot.h:45)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/quota.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n567 (fs/bcachefs/quota.c:567)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/quota.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n613 (fs/bcachefs/quota.c:613)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/recovery.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n828 (fs/bcachefs/recovery.c:828)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/super.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n1043 (fs/bcachefs/super.c:1043)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/super.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n2102 (fs/bcachefs/super.c:2102)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/bcachefs/fs.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n1903 (fs/bcachefs/fs.c:1903)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/fs_context.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n662 (fs/fs_context.c:662)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/super.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n1779 (fs/super.c:1779)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/namespace.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n3352 (fs/namespace.c:3352)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/namespace.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n3692 (fs/namespace.c:3692)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/namespace.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n3898 (fs/namespace.c:3898)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/namespace.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n3875 (fs/namespace.c:3875)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n52 (arch/x86/entry/common.c:52)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=7367539ad4b0f8f9b396baf02110962333719a48#n83 (arch/x86/entry/common.c:83)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=7367539ad4b0f8f9b396baf02110962333719a48 (7367539ad4b0)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=78186bd77b478c474e719409c0569ce48eb73a57 (78186bd77b47)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=dccb07f2914cdab2ac3a5b6c98406f765acab803 (dccb07f2914c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=7367539ad4b0f8f9b396baf02110962333719a48 (7367539ad4b0)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=fda5695d692cf6a82fceb174583923fda049799f (fda5695d692c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=fda5695d692cf6a82fceb174583923fda049799f (fda5695d692c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=fda5695d692cf6a82fceb174583923fda049799f (fda5695d692c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=fda5695d692cf6a82fceb174583923fda049799f (fda5695d692c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=fda5695d692cf6a82fceb174583923fda049799f (fda5695d692c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=fda5695d692cf6a82fceb174583923fda049799f (fda5695d692c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=fda5695d692cf6a82fceb174583923fda049799f (fda5695d692c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=fda5695d692cf6a82fceb174583923fda049799f (fda5695d692c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=fda5695d692cf6a82fceb174583923fda049799f (fda5695d692c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=fda5695d692cf6a82fceb174583923fda049799f (fda5695d692c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=fda5695d692cf6a82fceb174583923fda049799f (fda5695d692c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=fda5695d692cf6a82fceb174583923fda049799f (fda5695d692c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=fda5695d692cf6a82fceb174583923fda049799f (fda5695d692c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=fda5695d692cf6a82fceb174583923fda049799f (fda5695d692c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=fda5695d692cf6a82fceb174583923fda049799f (fda5695d692c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=fda5695d692cf6a82fceb174583923fda049799f (fda5695d692c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=1c9135d29e9ec681b8c6abadf80a7f3721c20f7c (1c9135d29e9e)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=78186bd77b478c474e719409c0569ce48eb73a57 (78186bd77b47)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=78186bd77b478c474e719409c0569ce48eb73a57 (78186bd77b47)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=78186bd77b478c474e719409c0569ce48eb73a57 (78186bd77b47)

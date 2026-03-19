@@ -1,0 +1,403 @@
+[
+  {
+    "tags": [],
+    "count": 0,
+    "creation_time": "2017-06-22T23:50:06Z",
+    "creator": "dkeeler@mozilla.com",
+    "time": "2017-06-22T23:50:06Z",
+    "author": "dkeeler@mozilla.com",
+    "reactions": {},
+    "is_private": false,
+    "raw_text": "Consider the following:\n\n* The main thread is in nsNSSComponent::ShutdownNSS and calls nsNSSShutDownList::evaporateAllNSSResourcesAndShutDown(), which:\n  a). restricts activity to the main thread and\n  b). then attempts to (re-)acquire sListLock\n\n* Meanwhile, another thread creates an nsNSSShutDownPreventionLock, which:\n  c). runs nsNSSShutDownList::enterActivityState(), which acquires sListLock, and\n  d). calls singleton->mActivityState.enter(), which will block if there's a thread activity restriction\n\nIf the order of execution is a, c, d, b, (or b then d) we have a deadlock.",
+    "id": 12423537,
+    "text": "Consider the following:\n\n* The main thread is in nsNSSComponent::ShutdownNSS and calls nsNSSShutDownList::evaporateAllNSSResourcesAndShutDown(), which:\n  a). restricts activity to the main thread and\n  b). then attempts to (re-)acquire sListLock\n\n* Meanwhile, another thread creates an nsNSSShutDownPreventionLock, which:\n  c). runs nsNSSShutDownList::enterActivityState(), which acquires sListLock, and\n  d). calls singleton->mActivityState.enter(), which will block if there's a thread activity restriction\n\nIf the order of execution is a, c, d, b, (or b then d) we have a deadlock.",
+    "bug_id": 1375709,
+    "attachment_id": null
+  },
+  {
+    "creator": "dkeeler@mozilla.com",
+    "creation_time": "2017-06-23T17:44:27Z",
+    "tags": [],
+    "count": 1,
+    "raw_text": "",
+    "reactions": {},
+    "is_private": false,
+    "author": "dkeeler@mozilla.com",
+    "time": "2017-06-23T17:44:27Z",
+    "text": "*** Bug 1375391 has been marked as a duplicate of this bug. ***",
+    "id": 12425718,
+    "attachment_id": null,
+    "bug_id": 1375709
+  },
+  {
+    "author": "dkeeler@mozilla.com",
+    "time": "2017-06-23T18:07:49Z",
+    "raw_text": "Looks like bug 1273475 wasn't a sufficient fix.",
+    "reactions": {},
+    "is_private": false,
+    "tags": [],
+    "count": 2,
+    "creator": "dkeeler@mozilla.com",
+    "creation_time": "2017-06-23T18:07:49Z",
+    "bug_id": 1375709,
+    "attachment_id": null,
+    "id": 12425798,
+    "text": "Looks like bug 1273475 wasn't a sufficient fix."
+  },
+  {
+    "count": 3,
+    "tags": [
+      "mozreview-request"
+    ],
+    "creator": "dkeeler@mozilla.com",
+    "creation_time": "2017-06-23T19:44:42Z",
+    "author": "dkeeler@mozilla.com",
+    "time": "2017-06-23T19:44:42Z",
+    "raw_text": "The deadlock fix attempted in bug 1273475 was incomplete. This should prevent\nthe deadlock by making it so we really never attempt to acquire the\nnsNSSShutDownList mutex (sListLock) while NSS activity is restricted to the main\nthread, which is what was causing the deadlock. Unfortunately this involves\nadding another mutex to protect the list's tables, since that still needs\nprotection against concurrent access.\n\nReview commit: https://reviewboard.mozilla.org/r/152284/diff/#index_header\nSee other reviews: https://reviewboard.mozilla.org/r/152284/",
+    "is_private": false,
+    "reactions": {},
+    "id": 12426082,
+    "text": "Created attachment 8880917\nbug 1375709 - avoid deadlock when shutting down NSS\n\nThe deadlock fix attempted in bug 1273475 was incomplete. This should prevent\nthe deadlock by making it so we really never attempt to acquire the\nnsNSSShutDownList mutex (sListLock) while NSS activity is restricted to the main\nthread, which is what was causing the deadlock. Unfortunately this involves\nadding another mutex to protect the list's tables, since that still needs\nprotection against concurrent access.\n\nReview commit: https://reviewboard.mozilla.org/r/152284/diff/#index_header\nSee other reviews: https://reviewboard.mozilla.org/r/152284/",
+    "bug_id": 1375709,
+    "attachment_id": 8880917
+  },
+  {
+    "raw_text": "https://reviewboard.mozilla.org/r/152284/#review159116\n\n::: security/manager/ssl/nsNSSShutDown.cpp:190\n(Diff revision 1)\n> +  {\n> +    StaticMutexAutoLock lock(sListLock);\n> +    delete singleton; // ~nsNSSShutDownList sets singleton to nullptr\n> +  }\n\nBetween here and the `while (true)` part above, another thread could create a new `nsNSSShutDownObject` and thus add it to `mObjects` before we acquire `sListLock`. In that case we would leak the object, right?\n\nWe could guard against that by not only checking `sInShutdown` in `nsNSSShutDownList::construct()` before creating the singleton, but by just returning `nullptr` at the top if `sInShutdown == true`. Like:\n\n```\nbool nsNSSShutDownList::construct(const StaticMutexAutoLock& /*proofOfLock*/)\n{\n  if (sInShutdown) {\n    return nullptr;\n  }\n\n  if (!singleton && XRE_IsParentProcess()) {\n    singleton = new nsNSSShutDownList();\n  }\n\n  return !!singleton;\n}\n```\n\nWouldn't that also fix the deadlock you're describing here? It would turn `nsNSSShutDownList::enterActivityState()` into a no-op after `nullptr` was returned instead of the singleton.",
+    "is_private": false,
+    "reactions": {},
+    "author": "ttaubert@mozilla.com",
+    "time": "2017-07-03T13:22:27Z",
+    "creator": "ttaubert@mozilla.com",
+    "creation_time": "2017-07-03T13:22:27Z",
+    "count": 4,
+    "tags": [
+      "mozreview-review"
+    ],
+    "attachment_id": 8880917,
+    "bug_id": 1375709,
+    "text": "Comment on attachment 8880917\nbug 1375709 - avoid deadlock when shutting down NSS\n\nhttps://reviewboard.mozilla.org/r/152284/#review159116\n\n::: security/manager/ssl/nsNSSShutDown.cpp:190\n(Diff revision 1)\n> +  {\n> +    StaticMutexAutoLock lock(sListLock);\n> +    delete singleton; // ~nsNSSShutDownList sets singleton to nullptr\n> +  }\n\nBetween here and the `while (true)` part above, another thread could create a new `nsNSSShutDownObject` and thus add it to `mObjects` before we acquire `sListLock`. In that case we would leak the object, right?\n\nWe could guard against that by not only checking `sInShutdown` in `nsNSSShutDownList::construct()` before creating the singleton, but by just returning `nullptr` at the top if `sInShutdown == true`. Like:\n\n```\nbool nsNSSShutDownList::construct(const StaticMutexAutoLock& /*proofOfLock*/)\n{\n  if (sInShutdown) {\n    return nullptr;\n  }\n\n  if (!singleton && XRE_IsParentProcess()) {\n    singleton = new nsNSSShutDownList();\n  }\n\n  return !!singleton;\n}\n```\n\nWouldn't that also fix the deadlock you're describing here? It would turn `nsNSSShutDownList::enterActivityState()` into a no-op after `nullptr` was returned instead of the singleton.",
+    "id": 12444205
+  },
+  {
+    "raw_text": "https://reviewboard.mozilla.org/r/152284/#review159974\n\nApologies for the long delay - I've been busy and paging this stuff back into my brain has taken a while.\n\nAnyways, I think what ttaubert suggested makes sense - although AFAICT just doing that isn't sufficient to protect both hash tables.\nSo I guess my suggestion is to make the construct() change in addition to what you already have, and see if that works.",
+    "is_private": false,
+    "reactions": {},
+    "author": "cykesiopka.bmo+mozbz@gmail.com",
+    "time": "2017-07-06T16:57:25Z",
+    "creator": "cykesiopka.bmo+mozbz@gmail.com",
+    "creation_time": "2017-07-06T16:57:25Z",
+    "count": 5,
+    "tags": [
+      "mozreview-review"
+    ],
+    "attachment_id": 8880917,
+    "bug_id": 1375709,
+    "text": "Comment on attachment 8880917\nbug 1375709 - avoid deadlock when shutting down NSS\n\nhttps://reviewboard.mozilla.org/r/152284/#review159974\n\nApologies for the long delay - I've been busy and paging this stuff back into my brain has taken a while.\n\nAnyways, I think what ttaubert suggested makes sense - although AFAICT just doing that isn't sufficient to protect both hash tables.\nSo I guess my suggestion is to make the construct() change in addition to what you already have, and see if that works.",
+    "id": 12452059
+  },
+  {
+    "bug_id": 1375709,
+    "attachment_id": null,
+    "id": 12460596,
+    "text": "Thanks for the reviews. Unfortunately I found another issue in this shutdown machinery that I don't think will be fixed by this (and it's not even clear how to fix it), so I'm thinking it might be time to redesign this mechanism rather than just spot-fixing it.",
+    "author": "dkeeler@mozilla.com",
+    "time": "2017-07-10T17:19:43Z",
+    "raw_text": "Thanks for the reviews. Unfortunately I found another issue in this shutdown machinery that I don't think will be fixed by this (and it's not even clear how to fix it), so I'm thinking it might be time to redesign this mechanism rather than just spot-fixing it.",
+    "reactions": {},
+    "is_private": false,
+    "tags": [],
+    "count": 6,
+    "creator": "dkeeler@mozilla.com",
+    "creation_time": "2017-07-10T17:19:43Z"
+  },
+  {
+    "tags": [],
+    "count": 7,
+    "creation_time": "2017-07-10T23:45:16Z",
+    "creator": "dkeeler@mozilla.com",
+    "time": "2017-07-10T23:45:16Z",
+    "author": "dkeeler@mozilla.com",
+    "reactions": {},
+    "is_private": false,
+    "raw_text": "Well, good news/bad news: I figured out how to reliably reproduce this, so I'm fairly confident the approach in comment 4 works (the bad news is that I figured out how to reliably reproduce this, so users are probably encountering this frustratingly often).\n\n(In reply to :Cykesiopka from comment #5)\n...\n> Anyways, I think what ttaubert suggested makes sense - although AFAICT just\n> doing that isn't sufficient to protect both hash tables.\n> So I guess my suggestion is to make the construct() change in addition to\n> what you already have, and see if that works.\n\nFrom what I can tell, with the new patch (coming shortly), all operations on the tables will be protected by sListLock, although please do double-check my reasoning.",
+    "id": 12461818,
+    "text": "Well, good news/bad news: I figured out how to reliably reproduce this, so I'm fairly confident the approach in comment 4 works (the bad news is that I figured out how to reliably reproduce this, so users are probably encountering this frustratingly often).\n\n(In reply to :Cykesiopka from comment #5)\n...\n> Anyways, I think what ttaubert suggested makes sense - although AFAICT just\n> doing that isn't sufficient to protect both hash tables.\n> So I guess my suggestion is to make the construct() change in addition to\n> what you already have, and see if that works.\n\nFrom what I can tell, with the new patch (coming shortly), all operations on the tables will be protected by sListLock, although please do double-check my reasoning.",
+    "bug_id": 1375709,
+    "attachment_id": null
+  },
+  {
+    "count": 8,
+    "tags": [
+      "mozreview-request"
+    ],
+    "creation_time": "2017-07-10T23:45:32Z",
+    "creator": "dkeeler@mozilla.com",
+    "time": "2017-07-10T23:45:32Z",
+    "author": "dkeeler@mozilla.com",
+    "is_private": false,
+    "reactions": {},
+    "raw_text": "Review request updated; see interdiff: https://reviewboard.mozilla.org/r/152284/diff/1-2/",
+    "id": 12461820,
+    "text": "Comment on attachment 8880917\nbug 1375709 - avoid deadlock when shutting down NSS\n\nReview request updated; see interdiff: https://reviewboard.mozilla.org/r/152284/diff/1-2/",
+    "bug_id": 1375709,
+    "attachment_id": 8880917
+  },
+  {
+    "attachment_id": 8880917,
+    "bug_id": 1375709,
+    "text": "Comment on attachment 8880917\nbug 1375709 - avoid deadlock when shutting down NSS\n\nReview request updated; see interdiff: https://reviewboard.mozilla.org/r/152284/diff/2-3/",
+    "id": 12468388,
+    "raw_text": "Review request updated; see interdiff: https://reviewboard.mozilla.org/r/152284/diff/2-3/",
+    "is_private": false,
+    "reactions": {},
+    "author": "dkeeler@mozilla.com",
+    "time": "2017-07-12T20:42:26Z",
+    "creator": "dkeeler@mozilla.com",
+    "creation_time": "2017-07-12T20:42:26Z",
+    "count": 9,
+    "tags": [
+      "mozreview-request"
+    ]
+  },
+  {
+    "creation_time": "2017-07-13T17:05:55Z",
+    "creator": "dkeeler@mozilla.com",
+    "count": 10,
+    "tags": [],
+    "is_private": false,
+    "reactions": {},
+    "raw_text": "Found an issue with the initial implementation of the new approach: if acquiring an nsNSSShutDownPreventionLock turns into a no-op during shutdown, when that lock is destructed, it attempts to leave the NSS activity state. Since it never entered it, the activity counter is decremented when it shouldn't be, and NSS can be shut down while other threads are still using it. This was a fairly easy fix - just have nsNSSShutDownPreventionLock keep track of if it successfully entered the activity state. If y'all could have another look, that would be great!",
+    "time": "2017-07-13T17:05:55Z",
+    "author": "dkeeler@mozilla.com",
+    "text": "Found an issue with the initial implementation of the new approach: if acquiring an nsNSSShutDownPreventionLock turns into a no-op during shutdown, when that lock is destructed, it attempts to leave the NSS activity state. Since it never entered it, the activity counter is decremented when it shouldn't be, and NSS can be shut down while other threads are still using it. This was a fairly easy fix - just have nsNSSShutDownPreventionLock keep track of if it successfully entered the activity state. If y'all could have another look, that would be great!",
+    "id": 12471163,
+    "attachment_id": null,
+    "bug_id": 1375709
+  },
+  {
+    "creation_time": "2017-07-13T20:05:49Z",
+    "creator": "ttaubert@mozilla.com",
+    "count": 11,
+    "tags": [
+      "mozreview-review"
+    ],
+    "is_private": false,
+    "reactions": {},
+    "raw_text": "https://reviewboard.mozilla.org/r/152284/#review162220\n\nLGTM, and good catch with the activity state counter. I'm only confused by the removal of the `StateMutexAutoUnlock`.\n\n::: security/manager/ssl/nsNSSShutDown.cpp\n(Diff revision 3)\n> -    {\n> -      StaticMutexAutoUnlock unlock(sListLock);\n> -      entry->obj->shutdown(nsNSSShutDownObject::ShutdownCalledFrom::List);\n> +    entry->obj->shutdown(nsNSSShutDownObject::ShutdownCalledFrom::List);\n> -    }\n>      iter.Remove();\n\nIs this change intentional? I *think* we can do this because with `ShutdownCalledFrom::List` we always end up calling `virtualDestroyNSSReference()`... Except if we deadlock if some code ends up somehow trying to acquire `sListLock`? Not sure what the expectations here exactly are. Also the whole comment above the block seems obsolete, no code should be able to change `singleton->mObjects` if they can't get `sListLock`, because we never release it while looping, right?",
+    "time": "2017-07-13T20:05:49Z",
+    "author": "ttaubert@mozilla.com",
+    "text": "Comment on attachment 8880917\nbug 1375709 - avoid deadlock when shutting down NSS\n\nhttps://reviewboard.mozilla.org/r/152284/#review162220\n\nLGTM, and good catch with the activity state counter. I'm only confused by the removal of the `StateMutexAutoUnlock`.\n\n::: security/manager/ssl/nsNSSShutDown.cpp\n(Diff revision 3)\n> -    {\n> -      StaticMutexAutoUnlock unlock(sListLock);\n> -      entry->obj->shutdown(nsNSSShutDownObject::ShutdownCalledFrom::List);\n> +    entry->obj->shutdown(nsNSSShutDownObject::ShutdownCalledFrom::List);\n> -    }\n>      iter.Remove();\n\nIs this change intentional? I *think* we can do this because with `ShutdownCalledFrom::List` we always end up calling `virtualDestroyNSSReference()`... Except if we deadlock if some code ends up somehow trying to acquire `sListLock`? Not sure what the expectations here exactly are. Also the whole comment above the block seems obsolete, no code should be able to change `singleton->mObjects` if they can't get `sListLock`, because we never release it while looping, right?",
+    "id": 12471768,
+    "attachment_id": 8880917,
+    "bug_id": 1375709
+  },
+  {
+    "time": "2017-07-13T23:26:36Z",
+    "author": "dkeeler@mozilla.com",
+    "reactions": {},
+    "is_private": false,
+    "raw_text": "Review request updated; see interdiff: https://reviewboard.mozilla.org/r/152284/diff/3-4/",
+    "tags": [
+      "mozreview-request"
+    ],
+    "count": 12,
+    "creation_time": "2017-07-13T23:26:36Z",
+    "creator": "dkeeler@mozilla.com",
+    "bug_id": 1375709,
+    "attachment_id": 8880917,
+    "id": 12472319,
+    "text": "Comment on attachment 8880917\nbug 1375709 - avoid deadlock when shutting down NSS\n\nReview request updated; see interdiff: https://reviewboard.mozilla.org/r/152284/diff/3-4/"
+  },
+  {
+    "bug_id": 1375709,
+    "attachment_id": 8880917,
+    "id": 12472328,
+    "text": "Comment on attachment 8880917\nbug 1375709 - avoid deadlock when shutting down NSS\n\nhttps://reviewboard.mozilla.org/r/152284/#review162220\n\n> Is this change intentional? I *think* we can do this because with `ShutdownCalledFrom::List` we always end up calling `virtualDestroyNSSReference()`... Except if we deadlock if some code ends up somehow trying to acquire `sListLock`? Not sure what the expectations here exactly are. Also the whole comment above the block seems obsolete, no code should be able to change `singleton->mObjects` if they can't get `sListLock`, because we never release it while looping, right?\n\nYes - that was intentional. `virtualDestroyNSSReference()` should only release NSS resources and never cause new nsNSSShutDownObjects to be created. I double-checked this against the current codebase. Unfortunately we don't really have a way of enforcing this going forward, but if we successfully migrate to not shutting down NSS at all, this whole issue becomes moot.\nI forgot to update the comment, though, and in any case since we're not concurrently modifying the list we can do the simple, obvious thing and just iterate once.",
+    "time": "2017-07-13T23:30:16Z",
+    "author": "dkeeler@mozilla.com",
+    "is_private": false,
+    "reactions": {},
+    "raw_text": "https://reviewboard.mozilla.org/r/152284/#review162220\n\n> Is this change intentional? I *think* we can do this because with `ShutdownCalledFrom::List` we always end up calling `virtualDestroyNSSReference()`... Except if we deadlock if some code ends up somehow trying to acquire `sListLock`? Not sure what the expectations here exactly are. Also the whole comment above the block seems obsolete, no code should be able to change `singleton->mObjects` if they can't get `sListLock`, because we never release it while looping, right?\n\nYes - that was intentional. `virtualDestroyNSSReference()` should only release NSS resources and never cause new nsNSSShutDownObjects to be created. I double-checked this against the current codebase. Unfortunately we don't really have a way of enforcing this going forward, but if we successfully migrate to not shutting down NSS at all, this whole issue becomes moot.\nI forgot to update the comment, though, and in any case since we're not concurrently modifying the list we can do the simple, obvious thing and just iterate once.",
+    "count": 13,
+    "tags": [
+      "mozreview-review-reply"
+    ],
+    "creation_time": "2017-07-13T23:30:16Z",
+    "creator": "dkeeler@mozilla.com"
+  },
+  {
+    "bug_id": 1375709,
+    "attachment_id": 8880917,
+    "id": 12472841,
+    "text": "Comment on attachment 8880917\nbug 1375709 - avoid deadlock when shutting down NSS\n\nhttps://reviewboard.mozilla.org/r/152284/#review162406\n\n::: security/manager/ssl/nsNSSShutDown.cpp:172\n(Diff revisions 3 - 4)\n>        return NS_ERROR_FAILURE;\n>      }\n>    }\n>  \n>    MOZ_LOG(gPIPNSSLog, LogLevel::Debug, (\"now evaporating NSS resources\"));\n> -\n> +  for (auto iter = singleton->mObjects.Iter(); !iter.Done(); iter.Next()) {\n\nIs it possible that in the block above where we unlock `sListLock`, someone calls `ShutdownNSS()` and thus might delete `singleton`?\n\nI don't think so because we require `evaporateAllNSSResourcesAndShutDown()` to be called on the main thread, just wanted to double-check and make sure you thought about this :)",
+    "time": "2017-07-14T05:37:26Z",
+    "author": "ttaubert@mozilla.com",
+    "is_private": false,
+    "reactions": {},
+    "raw_text": "https://reviewboard.mozilla.org/r/152284/#review162406\n\n::: security/manager/ssl/nsNSSShutDown.cpp:172\n(Diff revisions 3 - 4)\n>        return NS_ERROR_FAILURE;\n>      }\n>    }\n>  \n>    MOZ_LOG(gPIPNSSLog, LogLevel::Debug, (\"now evaporating NSS resources\"));\n> -\n> +  for (auto iter = singleton->mObjects.Iter(); !iter.Done(); iter.Next()) {\n\nIs it possible that in the block above where we unlock `sListLock`, someone calls `ShutdownNSS()` and thus might delete `singleton`?\n\nI don't think so because we require `evaporateAllNSSResourcesAndShutDown()` to be called on the main thread, just wanted to double-check and make sure you thought about this :)",
+    "count": 14,
+    "tags": [
+      "mozreview-review"
+    ],
+    "creation_time": "2017-07-14T05:37:26Z",
+    "creator": "ttaubert@mozilla.com"
+  },
+  {
+    "creator": "dkeeler@mozilla.com",
+    "creation_time": "2017-07-14T16:51:54Z",
+    "tags": [
+      "mozreview-review-reply"
+    ],
+    "count": 15,
+    "raw_text": "https://reviewboard.mozilla.org/r/152284/#review162406\n\n> Is it possible that in the block above where we unlock `sListLock`, someone calls `ShutdownNSS()` and thus might delete `singleton`?\n> \n> I don't think so because we require `evaporateAllNSSResourcesAndShutDown()` to be called on the main thread, just wanted to double-check and make sure you thought about this :)\n\nWell, it's safe right now because of the main thread enforcement and again no `virtualDestroyNSSReference()` implementation can re-enter `ShutdownNSS()` due to just calling NSS resource deallocation functions, but I could probably add a check to `sInShutdown` near the beginning to prevent that.",
+    "reactions": {},
+    "is_private": false,
+    "author": "dkeeler@mozilla.com",
+    "time": "2017-07-14T16:51:54Z",
+    "text": "Comment on attachment 8880917\nbug 1375709 - avoid deadlock when shutting down NSS\n\nhttps://reviewboard.mozilla.org/r/152284/#review162406\n\n> Is it possible that in the block above where we unlock `sListLock`, someone calls `ShutdownNSS()` and thus might delete `singleton`?\n> \n> I don't think so because we require `evaporateAllNSSResourcesAndShutDown()` to be called on the main thread, just wanted to double-check and make sure you thought about this :)\n\nWell, it's safe right now because of the main thread enforcement and again no `virtualDestroyNSSReference()` implementation can re-enter `ShutdownNSS()` due to just calling NSS resource deallocation functions, but I could probably add a check to `sInShutdown` near the beginning to prevent that.",
+    "id": 12474170,
+    "attachment_id": 8880917,
+    "bug_id": 1375709
+  },
+  {
+    "id": 12474265,
+    "text": "(In reply to David Keeler [:keeler] (use needinfo?) from comment #15)\n> > Is it possible that in the block above where we unlock `sListLock`, someone calls `ShutdownNSS()` and thus might delete `singleton`?\n> > \n> > I don't think so because we require `evaporateAllNSSResourcesAndShutDown()` to be called on the main thread, just wanted to double-check and make sure you thought about this :)\n> \n> Well, it's safe right now because of the main thread enforcement and again\n> no `virtualDestroyNSSReference()` implementation can re-enter\n> `ShutdownNSS()` due to just calling NSS resource deallocation functions, but\n> I could probably add a check to `sInShutdown` near the beginning to prevent\n> that.\n\nAhh, right. Nevermind then and thanks for reiterating :)",
+    "bug_id": 1375709,
+    "attachment_id": null,
+    "count": 16,
+    "tags": [],
+    "creation_time": "2017-07-14T17:23:52Z",
+    "creator": "ttaubert@mozilla.com",
+    "time": "2017-07-14T17:23:52Z",
+    "author": "ttaubert@mozilla.com",
+    "is_private": false,
+    "reactions": {},
+    "raw_text": "(In reply to David Keeler [:keeler] (use needinfo?) from comment #15)\n> > Is it possible that in the block above where we unlock `sListLock`, someone calls `ShutdownNSS()` and thus might delete `singleton`?\n> > \n> > I don't think so because we require `evaporateAllNSSResourcesAndShutDown()` to be called on the main thread, just wanted to double-check and make sure you thought about this :)\n> \n> Well, it's safe right now because of the main thread enforcement and again\n> no `virtualDestroyNSSReference()` implementation can re-enter\n> `ShutdownNSS()` due to just calling NSS resource deallocation functions, but\n> I could probably add a check to `sInShutdown` near the beginning to prevent\n> that.\n\nAhh, right. Nevermind then and thanks for reiterating :)"
+  },
+  {
+    "id": 12474341,
+    "tags": [
+      "mozreview-review"
+    ],
+    "count": 17,
+    "creation_time": "2017-07-14T17:59:55Z",
+    "creator": "cykesiopka.bmo+mozbz@gmail.com",
+    "text": "Comment on attachment 8880917\nbug 1375709 - avoid deadlock when shutting down NSS\n\nhttps://reviewboard.mozilla.org/r/152284/#review162590\n\nYup, seems reasonable to me.\nNice work - I imagine this was a pain to get right.",
+    "time": "2017-07-14T17:59:55Z",
+    "bug_id": 1375709,
+    "author": "cykesiopka.bmo+mozbz@gmail.com",
+    "reactions": {},
+    "is_private": false,
+    "attachment_id": 8880917,
+    "raw_text": "https://reviewboard.mozilla.org/r/152284/#review162590\n\nYup, seems reasonable to me.\nNice work - I imagine this was a pain to get right."
+  },
+  {
+    "text": "Comment on attachment 8880917\nbug 1375709 - avoid deadlock when shutting down NSS\n\nReview request updated; see interdiff: https://reviewboard.mozilla.org/r/152284/diff/4-5/",
+    "id": 12474767,
+    "attachment_id": 8880917,
+    "bug_id": 1375709,
+    "creator": "dkeeler@mozilla.com",
+    "creation_time": "2017-07-14T21:01:29Z",
+    "tags": [
+      "mozreview-request"
+    ],
+    "count": 18,
+    "raw_text": "Review request updated; see interdiff: https://reviewboard.mozilla.org/r/152284/diff/4-5/",
+    "reactions": {},
+    "is_private": false,
+    "author": "dkeeler@mozilla.com",
+    "time": "2017-07-14T21:01:29Z"
+  },
+  {
+    "text": "Thanks! Here's try: https://treeherder.mozilla.org/#/jobs?repo=try&revision=aa0788ff5687",
+    "id": 12474768,
+    "attachment_id": null,
+    "bug_id": 1375709,
+    "creator": "dkeeler@mozilla.com",
+    "creation_time": "2017-07-14T21:02:10Z",
+    "tags": [],
+    "count": 19,
+    "raw_text": "Thanks! Here's try: https://treeherder.mozilla.org/#/jobs?repo=try&revision=aa0788ff5687",
+    "reactions": {},
+    "is_private": false,
+    "author": "dkeeler@mozilla.com",
+    "time": "2017-07-14T21:02:10Z"
+  },
+  {
+    "id": 12474776,
+    "text": "Pushed by dkeeler@mozilla.com:\nhttps://hg.mozilla.org/integration/autoland/rev/0bb5555fa027\navoid deadlock when shutting down NSS r=Cykesiopka,ttaubert",
+    "bug_id": 1375709,
+    "attachment_id": null,
+    "tags": [],
+    "count": 20,
+    "creator": "pulsebot@bmo.tld",
+    "creation_time": "2017-07-14T21:03:58Z",
+    "author": "pulsebot@bmo.tld",
+    "time": "2017-07-14T21:03:58Z",
+    "raw_text": "Pushed by dkeeler@mozilla.com:\nhttps://hg.mozilla.org/integration/autoland/rev/0bb5555fa027\navoid deadlock when shutting down NSS r=Cykesiopka,ttaubert",
+    "reactions": {},
+    "is_private": false
+  },
+  {
+    "id": 12475584,
+    "text": "https://hg.mozilla.org/mozilla-central/rev/0bb5555fa027",
+    "bug_id": 1375709,
+    "attachment_id": null,
+    "count": 21,
+    "tags": [
+      "bugherder"
+    ],
+    "creator": "aryx.bugmail@gmx-topmail.de",
+    "creation_time": "2017-07-15T14:39:46Z",
+    "author": "aryx.bugmail@gmx-topmail.de",
+    "time": "2017-07-15T14:39:46Z",
+    "raw_text": "https://hg.mozilla.org/mozilla-central/rev/0bb5555fa027",
+    "is_private": false,
+    "reactions": {}
+  },
+  {
+    "bug_id": 1375709,
+    "attachment_id": 8880917,
+    "id": 12508935,
+    "text": "Comment on attachment 8880917\nbug 1375709 - avoid deadlock when shutting down NSS\n\nApproval Request Comment\n[Feature/Bug causing the regression]: probably bug 1235634, but also long-standing issue in this area of code\n[User impact if declined]: shutdown hangs\n[Is this code covered by automated tests?]: yes\n[Has the fix been verified in Nightly?]: yes - crash-stats seem to indicate this has fixed a frequent shutdown hang\n[Needs manual test from QE? If yes, steps to reproduce]: no\n[List of other uplifts needed for the feature/fix]: none\n[Is the change risky?]: low to medium\n[Why is the change risky/not risky?]: this is in a complicated and hard-to-reason-about area of code, but this is a fairly self-contained fix, and it has baked a bit on Nightly with no apparent issues\n[String changes made/needed]: none\n\nI realize this is a bit late in the cycle, but I think this will address the shutdown hangs in bug 1375726.",
+    "time": "2017-07-26T17:33:57Z",
+    "author": "dkeeler@mozilla.com",
+    "reactions": {},
+    "is_private": false,
+    "raw_text": "Approval Request Comment\n[Feature/Bug causing the regression]: probably bug 1235634, but also long-standing issue in this area of code\n[User impact if declined]: shutdown hangs\n[Is this code covered by automated tests?]: yes\n[Has the fix been verified in Nightly?]: yes - crash-stats seem to indicate this has fixed a frequent shutdown hang\n[Needs manual test from QE? If yes, steps to reproduce]: no\n[List of other uplifts needed for the feature/fix]: none\n[Is the change risky?]: low to medium\n[Why is the change risky/not risky?]: this is in a complicated and hard-to-reason-about area of code, but this is a fairly self-contained fix, and it has baked a bit on Nightly with no apparent issues\n[String changes made/needed]: none\n\nI realize this is a bit late in the cycle, but I think this will address the shutdown hangs in bug 1375726.",
+    "tags": [],
+    "count": 22,
+    "creation_time": "2017-07-26T17:33:57Z",
+    "creator": "dkeeler@mozilla.com"
+  },
+  {
+    "tags": [],
+    "count": 23,
+    "creator": "jcristau@mozilla.com",
+    "creation_time": "2017-07-27T13:19:00Z",
+    "author": "jcristau@mozilla.com",
+    "time": "2017-07-27T13:19:00Z",
+    "raw_text": "With a single beta build before release candidates I think I'll sit this one out for 55.",
+    "reactions": {},
+    "is_private": false,
+    "id": 12511823,
+    "text": "Comment on attachment 8880917\nbug 1375709 - avoid deadlock when shutting down NSS\n\nWith a single beta build before release candidates I think I'll sit this one out for 55.",
+    "bug_id": 1375709,
+    "attachment_id": 8880917
+  },
+  {
+    "time": "2017-09-21T17:15:30Z",
+    "author": "dkeeler@mozilla.com",
+    "is_private": false,
+    "reactions": {},
+    "raw_text": "",
+    "count": 24,
+    "tags": [],
+    "creation_time": "2017-09-21T17:15:30Z",
+    "creator": "dkeeler@mozilla.com",
+    "bug_id": 1375709,
+    "attachment_id": null,
+    "id": 12690320,
+    "text": "*** Bug 1400997 has been marked as a duplicate of this bug. ***"
+  }
+]

@@ -1,0 +1,82 @@
+From d34935a0be42adedbfe80f91c67abdc551a62999 Mon Sep 17 00:00:00 2001
+From: Jonas Oreland <jonas@mysql.com>
+Date: Mon, 2 May 2011 15:36:19 +0200
+Subject: [PATCH] ndb - bug#61025 - fix race condition between CONNECT_REP and
+ CM_REGREQ in QMGR (ndbmtd)
+
+---
+ storage/ndb/src/kernel/blocks/cmvmi/Cmvmi.cpp |  9 ++++++-
+ .../ndb/src/kernel/blocks/qmgr/QmgrMain.cpp   | 26 +++++++++++++++++--
+ 2 files changed, 32 insertions(+), 3 deletions(-)
+
+diff --git a/storage/ndb/src/kernel/blocks/cmvmi/Cmvmi.cpp b/storage/ndb/src/kernel/blocks/cmvmi/Cmvmi.cpp
+index 49166aaed421..cea8e5493b3f 100644
+--- a/storage/ndb/src/kernel/blocks/cmvmi/Cmvmi.cpp
++++ b/storage/ndb/src/kernel/blocks/cmvmi/Cmvmi.cpp
+@@ -1043,7 +1043,14 @@ void Cmvmi::execCONNECT_REP(Signal *signal){
+    * Inform QMGR that client has connected
+    */
+   signal->theData[0] = hostId;
+-  sendSignal(QMGR_REF, GSN_CONNECT_REP, signal, 1, JBA);
++  if (ERROR_INSERTED(9005))
++  {
++    sendSignalWithDelay(QMGR_REF, GSN_CONNECT_REP, signal, 50, 1);
++  }
++  else
++  {
++    sendSignal(QMGR_REF, GSN_CONNECT_REP, signal, 1, JBA);
++  }
+ 
+   /* Automatically subscribe events for MGM nodes.
+    */
+diff --git a/storage/ndb/src/kernel/blocks/qmgr/QmgrMain.cpp b/storage/ndb/src/kernel/blocks/qmgr/QmgrMain.cpp
+index 494d85e49b36..5a42832010d4 100644
+--- a/storage/ndb/src/kernel/blocks/qmgr/QmgrMain.cpp
++++ b/storage/ndb/src/kernel/blocks/qmgr/QmgrMain.cpp
+@@ -42,6 +42,9 @@
+ #include <signaldata/DihRestart.hpp>
+ #include <ndb_version.h>
+ 
++#include <EventLogger.hpp>
++extern EventLogger * g_eventLogger;
++
+ //#define DEBUG_QMGR_START
+ #ifdef DEBUG_QMGR_START
+ #include <DebuggerNames.hpp>
+@@ -745,6 +748,27 @@ void Qmgr::execCM_REGREQ(Signal* signal)
+   Uint32 start_type = ~0;
+   NdbNodeBitmask skip_nodes;
+ 
++  if (!c_connectedNodes.get(cmRegReq->nodeId))
++  {
++    jam();
++
++    /**
++     * With ndbmtd, there is a race condition such that
++     *   CM_REGREQ can arrive prior to CONNECT_REP
++     *   since CONNECT_REP is sent from CMVMI
++     *
++     * In such cases, ignore the CM_REGREQ which is safe
++     *   as it will anyway be resent by starting node
++     */
++    g_eventLogger->info("discarding CM_REGREQ from %u "
++                        "as we're not yet connected (isNdbMt: %u)",
++                        cmRegReq->nodeId,
++                        (unsigned)isNdbMt());
++
++    ndbrequire(isNdbMt());
++    return;
++  }
++
+   if (signal->getLength() == CmRegReq::SignalLength)
+   {
+     jam();
+@@ -2351,8 +2375,6 @@ void Qmgr::execCM_ACKADD(Signal* signal)
+  * WE HAVE BEEN INCLUDED INTO THE CLUSTER. IT IS NOW TIME TO CALCULATE WHICH 
+  * ARE OUR LEFT AND RIGHT NEIGHBOURS FOR THE HEARTBEAT PROTOCOL. 
+  *--------------------------------------------------------------------------*/
+-#include <EventLogger.hpp>
+-extern EventLogger * g_eventLogger;
+ void Qmgr::findNeighbours(Signal* signal, Uint32 from) 
+ {
+   UintR toldLeftNeighbour;

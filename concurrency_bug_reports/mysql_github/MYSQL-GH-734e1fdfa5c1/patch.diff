@@ -1,0 +1,95 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/734e1fdfa5c1a5e1aacb561abd624fbd49c59d99 ---
+
+From 734e1fdfa5c1a5e1aacb561abd624fbd49c59d99 Mon Sep 17 00:00:00 2001
+From: Mikael Ronstrom <mikael.ronstrom@oracle.com>
+Date: Wed, 27 Mar 2013 11:35:17 +0100
+Subject: [PATCH] Avoid deadlock in Cluster Manager
+
+---
+ storage/ndb/src/ndbapi/TransporterFacade.cpp | 34 ++++++++++++--------
+ 1 file changed, 20 insertions(+), 14 deletions(-)
+
+diff --git a/storage/ndb/src/ndbapi/TransporterFacade.cpp b/storage/ndb/src/ndbapi/TransporterFacade.cpp
+index 413977f1c7bc..64a5c6c9593c 100644
+--- a/storage/ndb/src/ndbapi/TransporterFacade.cpp
++++ b/storage/ndb/src/ndbapi/TransporterFacade.cpp
+@@ -628,19 +628,13 @@ ReceiveThreadClient::trp_deliver_signal(const NdbApiSignal *signal,
+ }
+ 
+ void
+-TransporterFacade::checkClusterMgr(NDB_TICKS currTime, 
+-                                   NDB_TICKS & lastTime)
++TransporterFacade::checkClusterMgr(NDB_TICKS & lastTime)
+ {
+-  if (currTime <= (lastTime + ((NDB_TICKS)100)))
+-    return; /* 100 milliseconds haven't passed yet */
+   lastTime = NdbTick_CurrentMillisecond();
+-  if (!theClusterMgr->is_stopped())
+-  {
+-    theClusterMgr->lock();
+-    theTransporterRegistry->update_connections();
+-    theClusterMgr->flush_send_buffers();
+-    theClusterMgr->unlock();
+-  }
++  theClusterMgr->lock();
++  theTransporterRegistry->update_connections();
++  theClusterMgr->flush_send_buffers();
++  theClusterMgr->unlock();
+ }
+ 
+ bool
+@@ -743,6 +737,7 @@ static const int DEFAULT_MIN_ACTIVE_CLIENTS_RECV_THREAD = 8;
+ void TransporterFacade::threadMainReceive(void)
+ {
+   bool poll_owner = false;
++  bool check_cluster_mgr = false;
+   NDB_TICKS currTime = NdbTick_CurrentMillisecond();
+   NDB_TICKS lastTime = currTime;
+   theTransporterRegistry->startReceiving();
+@@ -754,7 +749,9 @@ void TransporterFacade::threadMainReceive(void)
+   while(!theStopReceive)
+   {
+     currTime = NdbTick_CurrentMillisecond();
+-    checkClusterMgr(currTime, lastTime);
++    check_cluster_mgr = false;
++    if (currTime > (lastTime + ((NDB_TICKS)100)))
++      check_cluster_mgr = true; /* 100 milliseconds haven't passed yet */
+     if (!poll_owner)
+     {
+       /*
+@@ -774,7 +771,7 @@ void TransporterFacade::threadMainReceive(void)
+     }
+     if (poll_owner)
+     {
+-      bool stay_poll_owner = true;
++      bool stay_poll_owner = !check_cluster_mgr;
+       if ((currTime - m_receive_activation_time) > (NDB_TICKS)1000)
+       {
+         /* Reset timer for next activation check time */
+@@ -784,7 +781,6 @@ void TransporterFacade::threadMainReceive(void)
+         {
+           /* Go back to not have an active receive thread */
+           stay_poll_owner = false;
+-          poll_owner = false;
+         }
+         m_num_active_clients = 0; /* Reset active clients for next timeslot */
+         unlock_poll_mutex();
+@@ -792,6 +788,16 @@ void TransporterFacade::threadMainReceive(void)
+       recv_client->start_poll();
+       do_poll(recv_client, 10, true, stay_poll_owner);
+       recv_client->complete_poll();
++      poll_owner = stay_poll_owner;
++    }
++    if (check_cluster_mgr)
++    {
++      /**
++        We need to ensure that we're not poll owner before calling
++        checkClusterMgr to avoid ending up in a deadlock when
++        acquiring locks on Cluster Manager mutexes.
++      */
++      checkClusterMgr(lastTime);
+     }
+   }//while
+   if (poll_owner)

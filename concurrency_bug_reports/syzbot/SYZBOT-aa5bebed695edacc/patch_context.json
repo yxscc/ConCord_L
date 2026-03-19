@@ -1,0 +1,87 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "include/linux/mm_types.h",
+          "changed_lines": [
+            "-\t\tbool tlb_flush_batched;",
+            "+\t\tatomic_t tlb_flush_batched;"
+          ],
+          "hunks": [
+            {
+              "old_start": 647,
+              "new_start": 647
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "mm/rmap.c",
+          "changed_lines": [
+            "+/*",
+            "+ * Bits 0-14 of mm->tlb_flush_batched record pending generations.",
+            "+ * Bits 16-30 of mm->tlb_flush_batched bit record flushed generations.",
+            "+ */",
+            "+#define TLB_FLUSH_BATCH_FLUSHED_SHIFT\t16",
+            "+#define TLB_FLUSH_BATCH_PENDING_MASK\t\t\t\\",
+            "+\t((1 << (TLB_FLUSH_BATCH_FLUSHED_SHIFT - 1)) - 1)",
+            "+#define TLB_FLUSH_BATCH_PENDING_LARGE\t\t\t\\",
+            "+\t(TLB_FLUSH_BATCH_PENDING_MASK / 2)",
+            "+",
+            "+\tint batch, nbatch;",
+            "-\tmm->tlb_flush_batched = true;",
+            "+\tbatch = atomic_read(&mm->tlb_flush_batched);",
+            "+retry:",
+            "+\tif ((batch & TLB_FLUSH_BATCH_PENDING_MASK) > TLB_FLUSH_BATCH_PENDING_LARGE) {",
+            "+\t\t/*",
+            "+\t\t * Prevent `pending' from catching up with `flushed' because of",
+            "+\t\t * overflow.  Reset `pending' and `flushed' to be 1 and 0 if",
+            "+\t\t * `pending' becomes large.",
+            "+\t\t */",
+            "+\t\tnbatch = atomic_cmpxchg(&mm->tlb_flush_batched, batch, 1);",
+            "+\t\tif (nbatch != batch) {",
+            "+\t\t\tbatch = nbatch;",
+            "+\t\t\tgoto retry;",
+            "+\t\t}",
+            "+\t} else {",
+            "+\t\tatomic_inc(&mm->tlb_flush_batched);",
+            "+\t}",
+            "-\tif (data_race(mm->tlb_flush_batched)) {",
+            "-\t\tflush_tlb_mm(mm);",
+            "+\tint batch = atomic_read(&mm->tlb_flush_batched);",
+            "+\tint pending = batch & TLB_FLUSH_BATCH_PENDING_MASK;",
+            "+\tint flushed = batch >> TLB_FLUSH_BATCH_FLUSHED_SHIFT;",
+            "+\tif (pending != flushed) {",
+            "+\t\tflush_tlb_mm(mm);",
+            "-\t\t * Do not allow the compiler to re-order the clearing of",
+            "-\t\t * tlb_flush_batched before the tlb is flushed.",
+            "+\t\t * If the new TLB flushing is pending during flushing, leave",
+            "+\t\t * mm->tlb_flush_batched as is, to avoid losing flushing.",
+            "-\t\tbarrier();",
+            "-\t\tmm->tlb_flush_batched = false;",
+            "+\t\tatomic_cmpxchg(&mm->tlb_flush_batched, batch,",
+            "+\t\t\t       pending | (pending << TLB_FLUSH_BATCH_FLUSHED_SHIFT));"
+          ],
+          "hunks": [
+            {
+              "old_start": 621,
+              "new_start": 621
+            },
+            {
+              "old_start": 633,
+              "new_start": 644
+            },
+            {
+              "old_start": 680,
+              "new_start": 706
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] mm/rmap: fix potential batched TLB flush race\n\nIn theory, the following race is possible for batched TLB flushing.\n\n  CPU0                               CPU1\n  ----                               ----\n  shrink_page_list()\n                                     unmap\n                                       zap_pte_range()\n                                         flush_tlb_batched_pending()\n                                           flush_tlb_mm()\n    try_to_unmap()\n      set_tlb_ubc_flush_pending()\n        mm->tlb_flush_batched = true\n                                           mm->tlb_flush_batched = false\n\nAfter the TLB is flushed on CPU1 via flush_tlb_mm() and before\nmm->tlb_flush_batched is set to false, some PTE is unmapped on CPU0 and\nthe TLB flushing is pended.  Then the pended TLB flushing will be lost.\nAlthough both set_tlb_ubc_flush_pending() and\nflush_tlb_batched_pending() are called with PTL locked, different PTL\ninstances may be used.\n\nBecause the race window is really small, and the lost TLB flushing will\ncause problem only if a TLB entry is inserted before the unmapping in\nthe race window, the race is only theoretical.  But the fix is simple\nand cheap too.\n\nSyzbot has reported this too as follows:\n\n    ==================================================================\n    BUG: KCSAN: data-race in flush_tlb_batched_pending / try_to_unmap_one\n\n    write to 0xffff8881072cfbbc of 1 bytes by task 17406 on cpu 1:\n     flush_tlb_batched_pending+0x5f/0x80 mm/rmap.c:691\n     madvise_free_pte_range+0xee/0x7d0 mm/madvise.c:594\n     walk_pmd_range mm/pagewalk.c:128 [inline]\n     walk_pud_range mm/pagewalk.c:205 [inline]\n     walk_p4d_range mm/pagewalk.c:240 [inline]\n     walk_pgd_range mm/pagewalk.c:277 [inline]\n     __walk_page_range+0x981/0x1160 mm/pagewalk.c:379\n     walk_page_range+0x131/0x300 mm/pagewalk.c:475\n     madvise_free_single_vma mm/madvise.c:734 [inline]\n     madvise_dontneed_free mm/madvise.c:822 [inline]\n     madvise_vma mm/madvise.c:996 [inlin",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=5ee2fa2f063649570c702164f47a558a3432dd9e"
+    }
+  ]
+}

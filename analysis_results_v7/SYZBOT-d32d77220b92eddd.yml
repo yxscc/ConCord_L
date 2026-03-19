@@ -1,0 +1,52 @@
+bug_id: SYZBOT-d32d77220b92eddd
+concurrent_entities:
+- hdev->workqueue RX work (hci_acldata_packet/hci_scodata_packet/hci_isodata_packet)
+- Task running hci_disconnect_all_sync -> hci_abort_conn_sync -> hci_conn_del
+fix_detail: Moved the hci_conn lookup and protocol-specific connection reference acquisition
+  (e.g., l2cap_conn_hold_unless_zero) into a single critical section under hdev lock,
+  eliminating the gap where the connection could be freed between lookup and use.
+fix_strategy: Refactor
+fix_year: '2025'
+interleaving_scenario: '# Thread A (hdev->workqueue): l2cap_recv_acldata called
+
+  # Thread A: hci_dev_lock(hdev)
+
+  # Thread A: conn = hci_conn_hash_lookup_handle(hdev, handle)  -- finds hcon
+
+  # Thread A: hci_dev_unlock(hdev)
+
+  # Thread B: hci_disconnect_all_sync -> hci_conn_get(hcon)
+
+  # Thread B: hci_abort_conn_sync(hcon)
+
+  # Thread B: hci_dev_lock(hdev)
+
+  # Thread B: hci_conn_del(hcon)  -- removes and frees hcon
+
+  # Thread B: hci_dev_unlock(hdev)
+
+  # Thread B: hci_conn_put(hcon)  -- final put, hcon freed
+
+  # Thread A: conn = hcon->l2cap_data  -- USE-AFTER-FREE'
+label_confidence: high
+primitive_category: Explicit_Lock
+publish_year: '2025'
+severity:
+  cvss_base_score: Unknown
+  cvss_severity: Unknown
+shared_resource: struct hci_conn and its protocol-specific data (hcon->l2cap_data,
+  hcon->sco_data, hcon->iso_data)
+source: syzbot
+sync_error: Atomicity_Gap
+sync_error_detail: The hdev lock was acquired to look up hci_conn, then released before
+  accessing hcon->l2cap_data/sco_data/iso_data, creating a TOCTOU gap where a concurrent
+  task could free the hci_conn between the unlock and the dereference.
+sync_primitives_involved:
+- hci_dev_lock
+- hci_dev_unlock
+- l2cap_conn_hold_unless_zero
+- iso_conn_hold_unless_zero
+- sco_conn_lock
+system: Linux
+violation_form: AtomicityViolation
+vulnerability_type: Use-After-Free

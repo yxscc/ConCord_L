@@ -1,0 +1,58 @@
+# --- Patch attachment: 0001-Bug-1300974-Work-around-race-condition-leading-to-de.patch (id=8788752) ---
+From 933f832cc607cb87f8889f5079745c13f174e634 Mon Sep 17 00:00:00 2001
+From: Mike Hommey <mh+mozilla@glandium.org>
+Date: Wed, 7 Sep 2016 13:51:34 +0900
+Subject: [PATCH] Bug 1300974 - Work around race condition leading to dead lock
+ on fork when enabling LogAlloc. r?njn
+
+---
+ memory/replace/logalloc/LogAlloc.cpp | 23 ++++++++++++++++++++++-
+ 1 file changed, 22 insertions(+), 1 deletion(-)
+
+diff --git a/memory/replace/logalloc/LogAlloc.cpp b/memory/replace/logalloc/LogAlloc.cpp
+index 913c4a5..0728e46 100644
+--- a/memory/replace/logalloc/LogAlloc.cpp
++++ b/memory/replace/logalloc/LogAlloc.cpp
+@@ -75,17 +75,38 @@ replace_init(const malloc_table_t* aTable)
+ #ifndef _WIN32
+   /* When another thread has acquired a lock before forking, the child
+    * process will inherit the lock state but the thread, being nonexistent
+    * in the child process, will never release it, leading to a dead-lock
+    * whenever the child process gets the lock. We thus need to ensure no
+    * other thread is holding the lock before forking, by acquiring it
+    * ourselves, and releasing it after forking, both in the parent and child
+    * processes.
+-   * Windows doesn't have this problem since there is no fork(). */
++   * Windows doesn't have this problem since there is no fork().
++   * The real allocator, however, might be doing the same thing (jemalloc
++   * does). But pthread_atfork `prepare` handlers (first argument) are
++   * processed in reverse order they were established. But replace_init
++   * runs before the real allocator has had any chance to initialize and
++   * call pthread_atfork itself. This leads to its prefork running before
++   * ours. This leads to a race condition that can lead to a dead lock like
++   * the following:
++   *   - thread A forks
++   *   - libc calls real allocator's prefork, so thread A holds the real
++   *     allocator lock
++   *   - thread B calls malloc, which calls our replace_malloc
++   *   - consequently, thread B holds our lock
++   *   - thread B then proceeds to call the real allocator's malloc, and
++   *     waits for the real allocator's lock, which thread A holds.
++   *   - libc calls our prefork, so thread A waits for our lock, which
++   *     thread B holds.
++   * To avoid this race condition, the real allocator's prefork must be
++   * called after ours, which means it needs to be registered before ours.
++   * So trick the real allocator into initializing itself without more side
++   * effects by calling malloc with a size it can't possibly allocate. */
++  sFuncs->malloc(-1);
+   pthread_atfork(prefork, postfork, postfork);
+ #endif
+ 
+   /* Initialize output file descriptor from the MALLOC_LOG environment
+    * variable. Numbers up to 9999 are considered as a preopened file
+    * descriptor number. Other values are considered as a file name. */
+   char* log = getenv("MALLOC_LOG");
+   if (log && *log) {
+-- 
+2.10.0
+

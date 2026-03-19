@@ -1,0 +1,53 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "kernel/futex.c",
+          "changed_lines": [
+            "-",
+            "+",
+            "+\t\t/*",
+            "+\t\t * We can race against put_pi_state() removing itself from the",
+            "+\t\t * list (a waiter going away). put_pi_state() will first",
+            "+\t\t * decrement the reference count and then modify the list, so",
+            "+\t\t * its possible to see the list entry but fail this reference",
+            "+\t\t * acquire.",
+            "+\t\t *",
+            "+\t\t * In that case; drop the locks to let put_pi_state() make",
+            "+\t\t * progress and retry the loop.",
+            "+\t\t */",
+            "+\t\tif (!atomic_inc_not_zero(&pi_state->refcount)) {",
+            "+\t\t\traw_spin_unlock_irq(&curr->pi_lock);",
+            "+\t\t\tcpu_relax();",
+            "+\t\t\traw_spin_lock_irq(&curr->pi_lock);",
+            "+\t\t\tcontinue;",
+            "+\t\t}",
+            "+\t\t\t/* retain curr->pi_lock for the loop invariant */",
+            "+\t\t\tput_pi_state(pi_state);",
+            "-\t\traw_spin_unlock(&curr->pi_lock);",
+            "-\t\tget_pi_state(pi_state);",
+            "+\t\traw_spin_unlock(&curr->pi_lock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 903,
+              "new_start": 903
+            },
+            {
+              "old_start": 918,
+              "new_start": 934
+            },
+            {
+              "old_start": 927,
+              "new_start": 945
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] futex: Fix more put_pi_state() vs. exit_pi_state_list() races\n\nDmitry (through syzbot) reported being able to trigger the WARN in\nget_pi_state() and a use-after-free on:\n\n\traw_spin_lock_irq(&pi_state->pi_mutex.wait_lock);\n\nBoth are due to this race:\n\n  exit_pi_state_list()\t\t\t\tput_pi_state()\n\n  lock(&curr->pi_lock)\n  while() {\n\tpi_state = list_first_entry(head);\n\thb = hash_futex(&pi_state->key);\n\tunlock(&curr->pi_lock);\n\n\t\t\t\t\t\tdec_and_test(&pi_state->refcount);\n\n\tlock(&hb->lock)\n\tlock(&pi_state->pi_mutex.wait_lock)\t// uaf if pi_state free'd\n\tlock(&curr->pi_lock);\n\n\t....\n\n\tunlock(&curr->pi_lock);\n\tget_pi_state();\t\t\t\t// WARN; refcount==0\n\nThe problem is we take the reference count too late, and don't allow it\nbeing 0. Fix it by using inc_not_zero() and simply retrying the loop\nwhen we fail to get a refcount. In that case put_pi_state() should\nremove the entry from the list.\n\nReported-by: Dmitry Vyukov <dvyukov@google.com>\nSigned-off-by: Peter Zijlstra (Intel) <peterz@infradead.org>\nReviewed-by: Thomas Gleixner <tglx@linutronix.de>\nCc: Gratian Crisan <gratian.crisan@ni.com>\nCc: Linus Torvalds <torvalds@linux-foundation.org>\nCc: Peter Zijlstra <peterz@infradead.org>\nCc: dvhart@infradead.org\nCc: syzbot <bot+2af19c9e1ffe4d4ee1d16c56ae7580feaee75765@syzkaller.appspotmail.com>\nCc: syzkaller-bugs@googlegroups.com\nCc: <stable@vger.kernel.org>\nFixes: c74aef2d06a9 (\"futex: Fix pi_state->owner serialization\")\nLink: http://lkml.kernel.org/r/20171031101853.xpfh72y643kdfhjs@hirez.programming.kicks-ass.net\nSigned-off-by: Ingo Molnar <mingo@kernel.org>\n---\n kernel/futex.c | 23 ++++++++++++++++++++---\n 1 file changed, 20 insertions(+), 3 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=153fbd1226fb30b8630802aa5047b8af5ef53c9f"
+    }
+  ]
+}

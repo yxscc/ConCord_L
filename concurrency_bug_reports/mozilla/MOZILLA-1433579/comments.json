@@ -1,0 +1,143 @@
+[
+  {
+    "attachment_id": 8945910,
+    "id": 12998455,
+    "time": "2018-01-26T21:59:45Z",
+    "author": "kats@bugmash.staktrace.com",
+    "reactions": {},
+    "is_private": false,
+    "count": 0,
+    "text": "Created attachment 8945910\nStack trace\n\nFrom https://treeherder.mozilla.org/logviewer.html#?job_id=158718499&repo=try&lineNumber=5235\n\nWe acquire the APZ tree lock at [1] and then while holding we try to acquire it again at [2]. The second acquistion is not a re-entrant one so it's a deadlock. Full stack is attached.\n\n[1] https://searchfox.org/mozilla-central/rev/38bddf549db0f26d4d7575cf695958ff703a3ed7/gfx/layers/apz/src/APZCTreeManager.cpp#505\n[2] https://searchfox.org/mozilla-central/rev/38bddf549db0f26d4d7575cf695958ff703a3ed7/gfx/layers/apz/src/APZCTreeManager.cpp#2388",
+    "raw_text": "From https://treeherder.mozilla.org/logviewer.html#?job_id=158718499&repo=try&lineNumber=5235\n\nWe acquire the APZ tree lock at [1] and then while holding we try to acquire it again at [2]. The second acquistion is not a re-entrant one so it's a deadlock. Full stack is attached.\n\n[1] https://searchfox.org/mozilla-central/rev/38bddf549db0f26d4d7575cf695958ff703a3ed7/gfx/layers/apz/src/APZCTreeManager.cpp#505\n[2] https://searchfox.org/mozilla-central/rev/38bddf549db0f26d4d7575cf695958ff703a3ed7/gfx/layers/apz/src/APZCTreeManager.cpp#2388",
+    "bug_id": 1433579,
+    "creation_time": "2018-01-26T21:59:45Z",
+    "creator": "kats@bugmash.staktrace.com",
+    "tags": []
+  },
+  {
+    "author": "botond@mozilla.com",
+    "reactions": {},
+    "count": 1,
+    "text": "I think the root of the problem here is that the non-WR codepath calls AdvanceAnimations in a loop over the Layer(Metrics) tree, while the WR codepath calls AdvanceAnimations in a loop over the hit testing tree; the former does not involve holding the tree lock but the latter does.\n\nCurrently, AdvanceAnimations assumes the tree lock is not held when it's called, thus running into a problem with the WR codepath.\n\nSince the Layer tree is going away in the long term, perhaps one approach to fixing this would be to have the non-WR codepath (AsyncCompositionManager) call a method like APZCTreeManager::AdvanceAnimations(), which loops over the hit testing tree (like the WR codepath) to call AsyncPanZoomController::AdvanceAnimations(). AsyncPanZoomController::AdvanceAnimations() can then assume the tree lock is held when it's called, and not try to acquire it itself.\n\nAnother approach would be to just make the tree lock recursive.",
+    "is_private": false,
+    "attachment_id": null,
+    "id": 12998765,
+    "time": "2018-01-26T23:30:02Z",
+    "creator": "botond@mozilla.com",
+    "bug_id": 1433579,
+    "creation_time": "2018-01-26T23:30:02Z",
+    "tags": [],
+    "raw_text": "I think the root of the problem here is that the non-WR codepath calls AdvanceAnimations in a loop over the Layer(Metrics) tree, while the WR codepath calls AdvanceAnimations in a loop over the hit testing tree; the former does not involve holding the tree lock but the latter does.\n\nCurrently, AdvanceAnimations assumes the tree lock is not held when it's called, thus running into a problem with the WR codepath.\n\nSince the Layer tree is going away in the long term, perhaps one approach to fixing this would be to have the non-WR codepath (AsyncCompositionManager) call a method like APZCTreeManager::AdvanceAnimations(), which loops over the hit testing tree (like the WR codepath) to call AsyncPanZoomController::AdvanceAnimations(). AsyncPanZoomController::AdvanceAnimations() can then assume the tree lock is held when it's called, and not try to acquire it itself.\n\nAnother approach would be to just make the tree lock recursive."
+  },
+  {
+    "bug_id": 1433579,
+    "author": "kats@bugmash.staktrace.com",
+    "creation_time": "2018-01-31T15:57:50Z",
+    "creator": "kats@bugmash.staktrace.com",
+    "reactions": {},
+    "is_private": false,
+    "tags": [],
+    "text": "(In reply to Botond Ballo [:botond] from comment #1)\n> Since the Layer tree is going away in the long term, perhaps one approach to\n> fixing this would be to have the non-WR codepath (AsyncCompositionManager)\n> call a method like APZCTreeManager::AdvanceAnimations(), which loops over\n> the hit testing tree (like the WR codepath) to call\n> AsyncPanZoomController::AdvanceAnimations().\n> AsyncPanZoomController::AdvanceAnimations() can then assume the tree lock is\n> held when it's called, and not try to acquire it itself.\n\nI tried doing it this way, but BuildOverscrollHandoffChain() (which is where the nested lock acquisition happens, that we would want to remove) is called from a bunch of different places. So all of those places would then have to acquire the tree lock as well. I got halfway through implementing it and realized that it just makes the code more convoluted.\n\n> Another approach would be to just make the tree lock recursive.\n\nI'll try this",
+    "count": 2,
+    "attachment_id": null,
+    "id": 13008581,
+    "time": "2018-01-31T15:57:50Z",
+    "raw_text": "(In reply to Botond Ballo [:botond] from comment #1)\n> Since the Layer tree is going away in the long term, perhaps one approach to\n> fixing this would be to have the non-WR codepath (AsyncCompositionManager)\n> call a method like APZCTreeManager::AdvanceAnimations(), which loops over\n> the hit testing tree (like the WR codepath) to call\n> AsyncPanZoomController::AdvanceAnimations().\n> AsyncPanZoomController::AdvanceAnimations() can then assume the tree lock is\n> held when it's called, and not try to acquire it itself.\n\nI tried doing it this way, but BuildOverscrollHandoffChain() (which is where the nested lock acquisition happens, that we would want to remove) is called from a bunch of different places. So all of those places would then have to acquire the tree lock as well. I got halfway through implementing it and realized that it just makes the code more convoluted.\n\n> Another approach would be to just make the tree lock recursive.\n\nI'll try this"
+  },
+  {
+    "attachment_id": null,
+    "id": 13009048,
+    "time": "2018-01-31T18:25:47Z",
+    "author": "kats@bugmash.staktrace.com",
+    "reactions": {},
+    "count": 3,
+    "text": "https://treeherder.mozilla.org/#/jobs?repo=try&revision=049d4ac261b583a5110e84a2d44038a81b975c82\n\nLooking good",
+    "is_private": false,
+    "raw_text": "https://treeherder.mozilla.org/#/jobs?repo=try&revision=049d4ac261b583a5110e84a2d44038a81b975c82\n\nLooking good",
+    "creator": "kats@bugmash.staktrace.com",
+    "bug_id": 1433579,
+    "creation_time": "2018-01-31T18:25:47Z",
+    "tags": []
+  },
+  {
+    "text": "Created attachment 8947172\nBug 1433579 - Allow recursively holding the APZ tree lock.\n\nReview commit: https://reviewboard.mozilla.org/r/216946/diff/#index_header\nSee other reviews: https://reviewboard.mozilla.org/r/216946/",
+    "count": 4,
+    "tags": [
+      "mozreview-request"
+    ],
+    "is_private": false,
+    "reactions": {},
+    "creator": "kats@bugmash.staktrace.com",
+    "author": "kats@bugmash.staktrace.com",
+    "creation_time": "2018-01-31T18:26:27Z",
+    "bug_id": 1433579,
+    "raw_text": "Review commit: https://reviewboard.mozilla.org/r/216946/diff/#index_header\nSee other reviews: https://reviewboard.mozilla.org/r/216946/",
+    "time": "2018-01-31T18:26:27Z",
+    "id": 13009050,
+    "attachment_id": 8947172
+  },
+  {
+    "attachment_id": 8947172,
+    "id": 13009244,
+    "time": "2018-01-31T19:31:37Z",
+    "author": "botond@mozilla.com",
+    "reactions": {},
+    "text": "Comment on attachment 8947172\nBug 1433579 - Allow recursively holding the APZ tree lock.\n\nhttps://reviewboard.mozilla.org/r/216946/#review222812",
+    "count": 5,
+    "is_private": false,
+    "raw_text": "https://reviewboard.mozilla.org/r/216946/#review222812",
+    "creator": "botond@mozilla.com",
+    "bug_id": 1433579,
+    "creation_time": "2018-01-31T19:31:37Z",
+    "tags": [
+      "mozreview-review"
+    ]
+  },
+  {
+    "time": "2018-01-31T19:36:57Z",
+    "id": 13009265,
+    "attachment_id": null,
+    "count": 6,
+    "text": "Pushed by kgupta@mozilla.com:\nhttps://hg.mozilla.org/integration/autoland/rev/cd7ae44342ff\nAllow recursively holding the APZ tree lock. r=botond",
+    "is_private": false,
+    "reactions": {},
+    "author": "pulsebot@bmo.tld",
+    "raw_text": "Pushed by kgupta@mozilla.com:\nhttps://hg.mozilla.org/integration/autoland/rev/cd7ae44342ff\nAllow recursively holding the APZ tree lock. r=botond",
+    "tags": [],
+    "creator": "pulsebot@bmo.tld",
+    "creation_time": "2018-01-31T19:36:57Z",
+    "bug_id": 1433579
+  },
+  {
+    "raw_text": "https://hg.mozilla.org/mozilla-central/rev/cd7ae44342ff",
+    "tags": [
+      "bugherder"
+    ],
+    "creator": "shindli@mozilla.com",
+    "bug_id": 1433579,
+    "creation_time": "2018-01-31T22:36:10Z",
+    "time": "2018-01-31T22:36:10Z",
+    "id": 13009846,
+    "attachment_id": null,
+    "text": "https://hg.mozilla.org/mozilla-central/rev/cd7ae44342ff",
+    "count": 7,
+    "is_private": false,
+    "reactions": {},
+    "author": "shindli@mozilla.com"
+  },
+  {
+    "raw_text": "",
+    "creator": "jan@ikenmeyer.eu",
+    "bug_id": 1433579,
+    "creation_time": "2018-02-01T19:30:05Z",
+    "tags": [],
+    "id": 13012147,
+    "attachment_id": null,
+    "time": "2018-02-01T19:30:05Z",
+    "reactions": {},
+    "author": "jan@ikenmeyer.eu",
+    "text": "*** Bug 1434593 has been marked as a duplicate of this bug. ***",
+    "count": 8,
+    "is_private": false
+  }
+]

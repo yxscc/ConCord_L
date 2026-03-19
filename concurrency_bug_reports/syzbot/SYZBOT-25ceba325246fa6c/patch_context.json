@@ -1,0 +1,84 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "net/ipv6/af_inet6.c",
+          "changed_lines": [
+            "+\tconst struct proto *prot;",
+            "+\t/* IPV6_ADDRFORM can change sk->sk_prot under us. */",
+            "+\tprot = READ_ONCE(sk->sk_prot);",
+            "-\tif (sk->sk_prot->bind)",
+            "-\t\treturn sk->sk_prot->bind(sk, uaddr, addr_len);",
+            "+\tif (prot->bind)",
+            "+\t\treturn prot->bind(sk, uaddr, addr_len);",
+            "+\tconst struct proto *prot;",
+            "-\t\tif (!sk->sk_prot->ioctl)",
+            "+\t\t/* IPV6_ADDRFORM can change sk->sk_prot under us. */",
+            "+\t\tprot = READ_ONCE(sk->sk_prot);",
+            "+\t\tif (!prot->ioctl)",
+            "-\t\treturn sk->sk_prot->ioctl(sk, cmd, arg);",
+            "+\t\treturn prot->ioctl(sk, cmd, arg);",
+            "+\tconst struct proto *prot;",
+            "-\treturn INDIRECT_CALL_2(sk->sk_prot->sendmsg, tcp_sendmsg, udpv6_sendmsg,",
+            "+\t/* IPV6_ADDRFORM can change sk->sk_prot under us. */",
+            "+\tprot = READ_ONCE(sk->sk_prot);",
+            "+\treturn INDIRECT_CALL_2(prot->sendmsg, tcp_sendmsg, udpv6_sendmsg,",
+            "+\tconst struct proto *prot;",
+            "-\terr = INDIRECT_CALL_2(sk->sk_prot->recvmsg, tcp_recvmsg, udpv6_recvmsg,",
+            "+\t/* IPV6_ADDRFORM can change sk->sk_prot under us. */",
+            "+\tprot = READ_ONCE(sk->sk_prot);",
+            "+\terr = INDIRECT_CALL_2(prot->recvmsg, tcp_recvmsg, udpv6_recvmsg,"
+          ],
+          "hunks": [
+            {
+              "old_start": 441,
+              "new_start": 441
+            },
+            {
+              "old_start": 555,
+              "new_start": 558
+            },
+            {
+              "old_start": 572,
+              "new_start": 576
+            },
+            {
+              "old_start": 636,
+              "new_start": 642
+            },
+            {
+              "old_start": 650,
+              "new_start": 659
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/ipv6/ipv6_sockglue.c",
+          "changed_lines": [
+            "-\t\t\t\tsk->sk_prot = &tcp_prot;",
+            "+\t\t\t\t/* Paired with READ_ONCE(sk->sk_prot) in net/ipv6/af_inet6.c */",
+            "+\t\t\t\tWRITE_ONCE(sk->sk_prot, &tcp_prot);",
+            "-\t\t\t\tsk->sk_prot = prot;",
+            "+\t\t\t\t/* Paired with READ_ONCE(sk->sk_prot) in net/ipv6/af_inet6.c */",
+            "+\t\t\t\tWRITE_ONCE(sk->sk_prot, prot);"
+          ],
+          "hunks": [
+            {
+              "old_start": 475,
+              "new_start": 475
+            },
+            {
+              "old_start": 489,
+              "new_start": 490
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] ipv6: annotate some data-races around sk->sk_prot\n\nIPv6 has this hack changing sk->sk_prot when an IPv6 socket\nis 'converted' to an IPv4 one with IPV6_ADDRFORM option.\n\nThis operation is only performed for TCP and UDP, knowing\ntheir 'struct proto' for the two network families are populated\nin the same way, and can not disappear while a reader\nmight use and dereference sk->sk_prot.\n\nIf we think about it all reads of sk->sk_prot while\neither socket lock or RTNL is not acquired should be using READ_ONCE().\n\nAlso note that other layers like MPTCP, XFRM, CHELSIO_TLS also\nwrite over sk->sk_prot.\n\nBUG: KCSAN: data-race in inet6_recvmsg / ipv6_setsockopt\n\nwrite to 0xffff8881386f7aa8 of 8 bytes by task 26932 on cpu 0:\n do_ipv6_setsockopt net/ipv6/ipv6_sockglue.c:492 [inline]\n ipv6_setsockopt+0x3758/0x3910 net/ipv6/ipv6_sockglue.c:1019\n udpv6_setsockopt+0x85/0x90 net/ipv6/udp.c:1649\n sock_common_setsockopt+0x5d/0x70 net/core/sock.c:3489\n __sys_setsockopt+0x209/0x2a0 net/socket.c:2180\n __do_sys_setsockopt net/socket.c:2191 [inline]\n __se_sys_setsockopt net/socket.c:2188 [inline]\n __x64_sys_setsockopt+0x62/0x70 net/socket.c:2188\n do_syscall_x64 arch/x86/entry/common.c:50 [inline]\n do_syscall_64+0x44/0xd0 arch/x86/entry/common.c:80\n entry_SYSCALL_64_after_hwframe+0x44/0xae\n\nread to 0xffff8881386f7aa8 of 8 bytes by task 26911 on cpu 1:\n inet6_recvmsg+0x7a/0x210 net/ipv6/af_inet6.c:659\n ____sys_recvmsg+0x16c/0x320\n ___sys_recvmsg net/socket.c:2674 [inline]\n do_recvmmsg+0x3f5/0xae0 net/socket.c:2768\n __sys_recvmmsg net/socket.c:2847 [inline]\n __do_sys_recvmmsg net/socket.c:2870 [inline]\n __se_sys_recvmmsg net/socket.c:2863 [inline]\n __x64_sys_recvmmsg+0xde/0x160 net/socket.c:2863\n do_syscall_x64 arch/x86/entry/common.c:50 [inline]\n do_syscall_64+0x44/0xd0 arch/x86/entry/common.c:80\n entry_SYSCALL_64_after_hwframe+0x44/0xae\n\nvalue changed: 0xffffffff85e0e980 -> 0xffffffff85e01580\n\nReported by Kernel Concurrency Sanitizer on:\nCPU: 1 PID: 26911 Comm: syz-executor.3 Not tainted",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=086d49058cd8471046ae9927524708820f5fd1c7"
+    }
+  ]
+}

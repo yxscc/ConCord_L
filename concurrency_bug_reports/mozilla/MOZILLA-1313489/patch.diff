@@ -1,0 +1,554 @@
+# --- Patch attachment: bug_1313489_pt1 (id=8807380) ---
+# HG changeset patch
+# User Eric Rahm <erahm@mozilla.com>
+# Date 1478215205 25200
+#      Thu Nov 03 16:20:05 2016 -0700
+# Node ID c67e41765e6e5ec4c8429a7cfee49e60a9b72657
+# Parent  003e2a4426070509a063db2eb437e81221ec48ea
+Bug 1313489 - Part 1: Remove dead code. r=froydnj
+
+MozReview-Commit-ID: HSS4Sf7O1I6
+
+diff --git a/xpcom/tests/TestDeadlockDetectorScalability.cpp b/xpcom/tests/TestDeadlockDetectorScalability.cpp
+--- a/xpcom/tests/TestDeadlockDetectorScalability.cpp
++++ b/xpcom/tests/TestDeadlockDetectorScalability.cpp
+@@ -5,43 +5,30 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ // Avoid DMD-specific parts of MOZ_DEFINE_MALLOC_SIZE_OF
+ #undef MOZ_DMD
+ 
+ #include "TestHarness.h"
+ #include "nsIMemoryReporter.h"
+ 
+-//#define OLD_API
++#include "mozilla/Mutex.h"
+ 
+ #define PASS()                                  \
+     do {                                        \
+         passed(__FUNCTION__);                   \
+         return NS_OK;                           \
+     } while (0)
+ 
+ #define FAIL(why)                               \
+     do {                                        \
+         fail("%s | %s - %s", __FILE__, __FUNCTION__, why); \
+         return NS_ERROR_FAILURE;                \
+     } while (0)
+ 
+-#ifdef OLD_API
+-#  include "nsAutoLock.h"
+-   typedef PRLock* moz_lock_t;
+-#  define NEWLOCK(n) nsAutoLock::NewLock(n)
+-#  define DELETELOCK(v) nsAutoLock::DestroyLock(v)
+-#  define AUTOLOCK(v, l) nsAutoLock v(l)
+-#else
+-#  include "mozilla/Mutex.h"
+-   typedef mozilla::Mutex* moz_lock_t;
+-#  define NEWLOCK(n) new mozilla::Mutex(n)
+-#  define DELETELOCK(v) delete (v)
+-#  define AUTOLOCK(v, l) mozilla::MutexAutoLock v(*l)
+-#endif
+ 
+ // def/undef these to run particular tests.
+ #undef DD_TEST1
+ #undef DD_TEST2
+ #undef DD_TEST3
+ #undef DD_TEST4
+ 
+ //-----------------------------------------------------------------------------
+@@ -49,22 +36,22 @@
+ #ifdef DD_TEST1
+ 
+ static void
+ AllocLockRecurseUnlockFree(int i)
+ {
+     if (0 == i)
+         return;
+ 
+-    moz_lock_t lock = NEWLOCK("deadlockDetector.scalability.t1");
++    mozilla::Mutex* lock = new mozilla::Mutex("deadlockDetector.scalability.t1");
+     {
+-        AUTOLOCK(_, lock);
++        mozilla::MutexAutoLock _(*lock);
+         AllocLockRecurseUnlockFree(i - 1);
+     }
+-    DELETELOCK(lock);
++    delete lock;
+ }
+ 
+ // This test creates a resource dependency chain N elements long, then
+ // frees all the resources in the chain.
+ static nsresult
+ LengthNDepChain(int N)
+ {
+     AllocLockRecurseUnlockFree(N);
+@@ -77,40 +64,40 @@ LengthNDepChain(int N)
+ 
+ #ifdef DD_TEST2
+ 
+ // This test creates a single lock that is ordered < N resources, then
+ // repeatedly exercises this order k times.
+ static nsresult
+ OneLockNDeps(const int N, const int K)
+ {
+-    moz_lock_t lock = NEWLOCK("deadlockDetector.scalability.t2.master");
+-    moz_lock_t* locks = new moz_lock_t[N];
++    mozilla::Mutex* lock = new mozilla::Mutex("deadlockDetector.scalability.t2.master");
++    mozilla::Mutex** locks = new mozilla::Mutex*[N];
+     if (!locks)
+         NS_RUNTIMEABORT("couldn't allocate lock array");
+ 
+     for (int i = 0; i < N; ++i)
+         locks[i] =
+-            NEWLOCK("deadlockDetector.scalability.t2.dep");
++            new mozilla::Mutex("deadlockDetector.scalability.t2.dep");
+ 
+     // establish orders
+-    {AUTOLOCK(m, lock);
++    {mozilla::MutexAutoLock m(*lock);
+         for (int i = 0; i < N; ++i)
+-            AUTOLOCK(s, locks[i]);
++            mozilla::MutexAutoLock s(*locks[i]);
+     }
+ 
+     // exercise order check
+-    {AUTOLOCK(m, lock);
++    {mozilla::MutexAutoLock m(*lock);
+         for (int i = 0; i < K; ++i)
+             for (int j = 0; j < N; ++j)
+-                AUTOLOCK(s, locks[i]);
++                mozilla::MutexAutoLock s(*locks[i]);
+     }
+ 
+     for (int i = 0; i < N; ++i)
+-        DELETELOCK(locks[i]);
++        delete locks[i];
+     delete[] locks;
+ 
+     PASS();
+ }
+ 
+ #endif
+ 
+ //-----------------------------------------------------------------------------
+@@ -122,39 +109,39 @@ OneLockNDeps(const int N, const int K)
+ // acquisitions k times.  Finally, all resources are freed.
+ //
+ // It's very difficult to perform well on this test.  It's put forth as a
+ // challenge problem.
+ 
+ static nsresult
+ MaxDepsNsq(const int N, const int K)
+ {
+-    moz_lock_t* locks = new moz_lock_t[N];
++    mozilla::Mutex** locks = new mozilla::Mutex*[N];
+     if (!locks)
+         NS_RUNTIMEABORT("couldn't allocate lock array");
+ 
+     for (int i = 0; i < N; ++i)
+-        locks[i] = NEWLOCK("deadlockDetector.scalability.t3");
++        locks[i] = new mozilla::Mutex("deadlockDetector.scalability.t3");
+ 
+     for (int i = 0; i < N; ++i) {
+-        AUTOLOCK(al1, locks[i]);
++        mozilla::MutexAutoLock al1(*locks[i]);
+         for (int j = i+1; j < N; ++j)
+-            AUTOLOCK(al2, locks[j]);
++            mozilla::MutexAutoLock al2(*locks[j]);
+     }
+ 
+     for (int i = 0; i < K; ++i) {
+         for (int j = 0; j < N; ++j) {
+-            AUTOLOCK(al1, locks[j]);
++            mozilla::MutexAutoLock al1(*locks[j]);
+             for (int k = j+1; k < N; ++k)
+-                AUTOLOCK(al2, locks[k]);
++                mozilla::MutexAutoLock al2(*locks[k]);
+         }
+     }
+ 
+     for (int i = 0; i < N; ++i)
+-        DELETELOCK(locks[i]);
++        delete locks[i];
+     delete[] locks;
+ 
+     PASS();
+ }
+ 
+ #endif
+ 
+ //-----------------------------------------------------------------------------
+@@ -164,35 +151,35 @@ MaxDepsNsq(const int N, const int K)
+ // This test creates a single lock that is ordered < N resources. The
+ // resources are allocated, exercised K times, and deallocated one at
+ // a time.
+ 
+ static nsresult
+ OneLockNDepsUsedSeveralTimes(const size_t N, const size_t K)
+ {
+     // Create master lock.
+-    moz_lock_t lock_1 = NEWLOCK("deadlockDetector.scalability.t4.master");
++    mozilla::Mutex* lock_1 = new mozilla::Mutex("deadlockDetector.scalability.t4.master");
+     for (size_t n = 0; n < N; n++) {
+         // Create child lock.
+-        moz_lock_t lock_2 = NEWLOCK("deadlockDetector.scalability.t4.child");
++        mozilla::Mutex* lock_2 = new mozilla::Mutex("deadlockDetector.scalability.t4.child");
+ 
+         // First lock the master.
+-        AUTOLOCK(m, lock_1);
++        mozilla::MutexAutoLock m(*lock_1);
+ 
+         // Now lock and unlock the child a few times.
+         for (size_t k = 0; k < K; k++) {
+-            AUTOLOCK(c, lock_2);
++            mozilla::MutexAutoLock c(*lock_2);
+         }
+ 
+         // Destroy the child lock.
+-        DELETELOCK(lock_2);
++        delete lock_2;
+     }
+ 
+     // Cleanup the master lock.
+-    DELETELOCK(lock_1);
++    delete lock_1;
+ 
+     PASS();
+ }
+ 
+ #endif
+ 
+ //-----------------------------------------------------------------------------
+ 
+
+
+# --- Patch attachment: bug_1313489_pt2 (id=8807381) ---
+# HG changeset patch
+# User Eric Rahm <erahm@mozilla.com>
+# Date 1478217064 25200
+#      Thu Nov 03 16:51:04 2016 -0700
+# Node ID cd31ed5e84495a69c09f3ddddfa1fe18a785a59e
+# Parent  c67e41765e6e5ec4c8429a7cfee49e60a9b72657
+Bug 1313489 - Part 2: Convert DeadlockDetectorScalability to a gtest. r=froydnj
+
+This converts the tests to gtests. Most of them are just runtime tests and just
+hava dummy assertion that everything ran. One test remains disabled, although
+it's still built-in. You can run the disabled test with the following command:
+
+> GTEST_ALSO_RUN_DISABLED_TESTS=1 ./mach gtest DeadlockDetectorScalability.*
+
+MozReview-Commit-ID: 57rxjiZKjQ6
+
+diff --git a/testing/cppunittest.ini b/testing/cppunittest.ini
+--- a/testing/cppunittest.ini
++++ b/testing/cppunittest.ini
+@@ -16,17 +16,16 @@ skip-if = os != 'win'
+ skip-if = os == 'b2g' || (os == 'android' && debug) # Bug 1054246
+ [TestCasting]
+ [TestCeilingFloor]
+ [TestCertDB]
+ [TestCheckedInt]
+ [TestCookie]
+ [TestCountPopulation]
+ [TestCountZeroes]
+-[TestDeadlockDetectorScalability]
+ [TestDllInterceptor]
+ skip-if = os != 'win'
+ [TestEndian]
+ [TestEnumeratedArray]
+ [TestEnumSet]
+ [TestEnumTypeTraits]
+ [TestFastBernoulliTrial]
+ [TestFloatingPoint]
+diff --git a/xpcom/tests/TestDeadlockDetectorScalability.cpp b/xpcom/tests/gtest/TestDeadlockDetectorScalability.cpp
+rename from xpcom/tests/TestDeadlockDetectorScalability.cpp
+rename to xpcom/tests/gtest/TestDeadlockDetectorScalability.cpp
+--- a/xpcom/tests/TestDeadlockDetectorScalability.cpp
++++ b/xpcom/tests/gtest/TestDeadlockDetectorScalability.cpp
+@@ -2,78 +2,58 @@
+  * vim: sw=4 ts=4 et :
+  * This Source Code Form is subject to the terms of the Mozilla Public
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ // Avoid DMD-specific parts of MOZ_DEFINE_MALLOC_SIZE_OF
+ #undef MOZ_DMD
+ 
+-#include "TestHarness.h"
+ #include "nsIMemoryReporter.h"
+-
+ #include "mozilla/Mutex.h"
+ 
+-#define PASS()                                  \
+-    do {                                        \
+-        passed(__FUNCTION__);                   \
+-        return NS_OK;                           \
+-    } while (0)
+-
+-#define FAIL(why)                               \
+-    do {                                        \
+-        fail("%s | %s - %s", __FILE__, __FUNCTION__, why); \
+-        return NS_ERROR_FAILURE;                \
+-    } while (0)
+-
+-
+-// def/undef these to run particular tests.
+-#undef DD_TEST1
+-#undef DD_TEST2
+-#undef DD_TEST3
+-#undef DD_TEST4
++#include "gtest/gtest.h"
+ 
+ //-----------------------------------------------------------------------------
+ 
+-#ifdef DD_TEST1
+-
+ static void
+ AllocLockRecurseUnlockFree(int i)
+ {
+     if (0 == i)
+         return;
+ 
+     mozilla::Mutex* lock = new mozilla::Mutex("deadlockDetector.scalability.t1");
+     {
+         mozilla::MutexAutoLock _(*lock);
+         AllocLockRecurseUnlockFree(i - 1);
+     }
+     delete lock;
+ }
+ 
+ // This test creates a resource dependency chain N elements long, then
+ // frees all the resources in the chain.
+-static nsresult
+-LengthNDepChain(int N)
++TEST(DeadlockDetectorScalability, LengthNDepChain)
+ {
++    const int N = 1 << 14; // 16K
+     AllocLockRecurseUnlockFree(N);
+-    PASS();
++    ASSERT_TRUE(true);
+ }
+ 
+-#endif
+-
+ //-----------------------------------------------------------------------------
+ 
+-#ifdef DD_TEST2
+-
+ // This test creates a single lock that is ordered < N resources, then
+ // repeatedly exercises this order k times.
+-static nsresult
+-OneLockNDeps(const int N, const int K)
++//
++// NB: It takes a minute or two to run so it is disabled by default.
++TEST(DeadlockDetectorScalability, DISABLED_OneLockNDeps)
+ {
++    // NB: Using a larger test size to stress our traversal logic.
++    const int N = 1 << 17; // 131k
++    const int K = 100;
++
+     mozilla::Mutex* lock = new mozilla::Mutex("deadlockDetector.scalability.t2.master");
+     mozilla::Mutex** locks = new mozilla::Mutex*[N];
+     if (!locks)
+         NS_RUNTIMEABORT("couldn't allocate lock array");
+ 
+     for (int i = 0; i < N; ++i)
+         locks[i] =
+             new mozilla::Mutex("deadlockDetector.scalability.t2.dep");
+@@ -90,35 +70,33 @@ OneLockNDeps(const int N, const int K)
+             for (int j = 0; j < N; ++j)
+                 mozilla::MutexAutoLock s(*locks[i]);
+     }
+ 
+     for (int i = 0; i < N; ++i)
+         delete locks[i];
+     delete[] locks;
+ 
+-    PASS();
++    ASSERT_TRUE(true);
+ }
+ 
+-#endif
+-
+ //-----------------------------------------------------------------------------
+ 
+-#ifdef DD_TEST3
+-
+ // This test creates N resources and adds the theoretical maximum number
+ // of dependencies, O(N^2).  It then repeats that sequence of
+ // acquisitions k times.  Finally, all resources are freed.
+ //
+ // It's very difficult to perform well on this test.  It's put forth as a
+ // challenge problem.
+ 
+-static nsresult
+-MaxDepsNsq(const int N, const int K)
++TEST(DeadlockDetectorScalability, MaxDepsNsq)
+ {
++    const int N = 1 << 10; // 1k
++    const int K = 10;
++
+     mozilla::Mutex** locks = new mozilla::Mutex*[N];
+     if (!locks)
+         NS_RUNTIMEABORT("couldn't allocate lock array");
+ 
+     for (int i = 0; i < N; ++i)
+         locks[i] = new mozilla::Mutex("deadlockDetector.scalability.t3");
+ 
+     for (int i = 0; i < N; ++i) {
+@@ -134,32 +112,30 @@ MaxDepsNsq(const int N, const int K)
+                 mozilla::MutexAutoLock al2(*locks[k]);
+         }
+     }
+ 
+     for (int i = 0; i < N; ++i)
+         delete locks[i];
+     delete[] locks;
+ 
+-    PASS();
++    ASSERT_TRUE(true);
+ }
+ 
+-#endif
+-
+ //-----------------------------------------------------------------------------
+ 
+-#ifdef DD_TEST4
+-
+ // This test creates a single lock that is ordered < N resources. The
+ // resources are allocated, exercised K times, and deallocated one at
+ // a time.
+ 
+-static nsresult
+-OneLockNDepsUsedSeveralTimes(const size_t N, const size_t K)
++TEST(DeadlockDetectorScalability, OneLockNDepsUsedSeveralTimes)
+ {
++    const size_t N = 1 << 17; // 131k
++    const size_t K = 3;
++
+     // Create master lock.
+     mozilla::Mutex* lock_1 = new mozilla::Mutex("deadlockDetector.scalability.t4.master");
+     for (size_t n = 0; n < N; n++) {
+         // Create child lock.
+         mozilla::Mutex* lock_2 = new mozilla::Mutex("deadlockDetector.scalability.t4.child");
+ 
+         // First lock the master.
+         mozilla::MutexAutoLock m(*lock_1);
+@@ -171,63 +147,24 @@ OneLockNDepsUsedSeveralTimes(const size_
+ 
+         // Destroy the child lock.
+         delete lock_2;
+     }
+ 
+     // Cleanup the master lock.
+     delete lock_1;
+ 
+-    PASS();
++    ASSERT_TRUE(true);
+ }
+ 
+-#endif
+-
+ //-----------------------------------------------------------------------------
+ 
+ MOZ_DEFINE_MALLOC_SIZE_OF(DeadlockDetectorMallocSizeOf)
+ 
+-int
+-main(int argc, char** argv)
++// This is a simple test that exercises the deadlock detector memory reporting
++// functionality.
++TEST(DeadlockDetectorScalability, SizeOf)
+ {
+-    ScopedXPCOM xpcom("Deadlock detector scalability (" __FILE__ ")");
+-    if (xpcom.failed())
+-        return 1;
+-
+-    int rv = 0;
+-
+-    // Uncomment these tests to run them.  Not expected to be common.
+-
+-#ifndef DD_TEST1
+-    puts("Skipping not-requested LengthNDepChain() test");
+-#else
+-    if (NS_FAILED(LengthNDepChain(1 << 14))) // 16K
+-        rv = 1;
+-#endif
+-
+-#ifndef DD_TEST2
+-    puts("Skipping not-requested OneLockNDeps() test");
+-#else
+-    // NB: Using a larger test size to stress our traversal logic.
+-    if (NS_FAILED(OneLockNDeps(1 << 17, 100))) // 131k
+-        rv = 1;
+-#endif
+-
+-#ifndef DD_TEST3
+-    puts("Skipping not-requested MaxDepsNsq() test");
+-#else
+-    if (NS_FAILED(MaxDepsNsq(1 << 10, 10))) // 1k
+-        rv = 1;
+-#endif
+-
+-#ifndef DD_TEST4
+-    puts("Skipping not-requested OneLockNDepsUsedSeveralTimes() test");
+-#else
+-    if (NS_FAILED(OneLockNDepsUsedSeveralTimes(1 << 17, 3))) // 131k
+-        rv = 1;
+-#endif
+-
+     size_t memory_used = mozilla::BlockingResourceBase::SizeOfDeadlockDetector(
+         DeadlockDetectorMallocSizeOf);
+-    printf_stderr("Used %d bytes\n", (int)memory_used);
+ 
+-    return rv;
++    ASSERT_GT(memory_used, size_t(0));
+ }
+diff --git a/xpcom/tests/gtest/moz.build b/xpcom/tests/gtest/moz.build
+--- a/xpcom/tests/gtest/moz.build
++++ b/xpcom/tests/gtest/moz.build
+@@ -45,16 +45,17 @@ UNIFIED_SOURCES += [
+ ]
+ 
+ if CONFIG['MOZ_DEBUG'] and CONFIG['OS_TARGET'] != 'Android':
+ #if CONFIG['MOZ_DEBUG'] and CONFIG['OS_ARCH'] not in ('WINNT') and CONFIG['OS_TARGET'] != 'Android':
+     # FIXME bug 523392: TestDeadlockDetector doesn't like Windows
+     # Bug 1054249: Doesn't work on Android
+     UNIFIED_SOURCES += [
+         'TestDeadlockDetector.cpp',
++        'TestDeadlockDetectorScalability.cpp',
+     ]
+ 
+ # Compile TestAllocReplacement separately so Windows headers don't pollute
+ # the global namespace for other files.
+ SOURCES += [
+     'TestAllocReplacement.cpp',
+     'TestCOMPtr.cpp', # Redefines IFoo and IBar
+     'TestHashtables.cpp', # Redefines IFoo
+diff --git a/xpcom/tests/moz.build b/xpcom/tests/moz.build
+--- a/xpcom/tests/moz.build
++++ b/xpcom/tests/moz.build
+@@ -45,23 +45,16 @@ if CONFIG['WRAP_STL_INCLUDES'] and not C
+ 
+ XPCSHELL_TESTS_MANIFESTS += ['unit/xpcshell.ini']
+ 
+ # FIXME: bug 577500 TestStaticAtoms fails when run in dist/bin
+ #CPP_UNIT_TESTS += [
+ #    'TestStaticAtoms',
+ #]
+ 
+-if CONFIG['MOZ_DEBUG'] and CONFIG['OS_ARCH'] not in ('WINNT'):
+-    # FIXME bug 523392: TestDeadlockDetector doesn't like Windows
+-    # FIXME bug 523378: also fails on OS X
+-    GeckoCppUnitTests([
+-        'TestDeadlockDetectorScalability',
+-    ])
+-
+ if CONFIG['COMPILE_ENVIRONMENT']:
+     TEST_HARNESS_FILES.xpcshell.xpcom.tests.unit += [
+         '!/dist/bin/components/xpcomtest.xpt',
+     ]
+ 
+ XPIDL_MODULE = 'xpcomtest'
+ XPIDL_SOURCES += [
+     'NotXPCOMTest.idl',

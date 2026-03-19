@@ -1,0 +1,114 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/b76c277a8f46f7e1047099df4686cb06c26a08fa ---
+
+From b76c277a8f46f7e1047099df4686cb06c26a08fa Mon Sep 17 00:00:00 2001
+From: Sven Sandberg <sven.sandberg@oracle.com>
+Date: Thu, 26 May 2011 12:50:43 +0200
+Subject: [PATCH] BUG#12574820: binlog.binlog_tmp_table timing out in daily and
+ weekly trunk run Problem: MYSQL_BIN_LOG::reset_logs acquires mutexes in wrong
+ order. The correct order is first LOCK_thread_count and then LOCK_log. This
+ function does it the other way around. This leads to deadlock when run in
+ parallel with a thread that takes the two locks in correct order. For
+ example, a thread that disconnects will take the locks in the correct order.
+ Fix: change order of the locks in MYSQL_BIN_LOG::reset_logs: first
+ LOCK_thread_count and then LOCK_log.
+
+---
+ .../suite/binlog/r/binlog_reset_master.result |  1 +
+ .../suite/binlog/t/binlog_reset_master.test   | 26 +++++++++++++++++++
+ sql/log.cc                                    | 15 ++++++-----
+ sql/mysqld.cc                                 |  6 +++++
+ 4 files changed, 41 insertions(+), 7 deletions(-)
+ create mode 100644 mysql-test/suite/binlog/r/binlog_reset_master.result
+ create mode 100644 mysql-test/suite/binlog/t/binlog_reset_master.test
+
+diff --git a/mysql-test/suite/binlog/r/binlog_reset_master.result b/mysql-test/suite/binlog/r/binlog_reset_master.result
+new file mode 100644
+index 000000000000..b3d605560ffe
+--- /dev/null
++++ b/mysql-test/suite/binlog/r/binlog_reset_master.result
+@@ -0,0 +1 @@
++RESET MASTER;
+diff --git a/mysql-test/suite/binlog/t/binlog_reset_master.test b/mysql-test/suite/binlog/t/binlog_reset_master.test
+new file mode 100644
+index 000000000000..b7ad69da3ea2
+--- /dev/null
++++ b/mysql-test/suite/binlog/t/binlog_reset_master.test
+@@ -0,0 +1,26 @@
++# ==== Purpose ====
++#
++# Test bugs in RESET MASTER.
++
++--source include/have_debug.inc
++--source include/have_log_bin.inc
++
++#######################################################################
++# BUG#12574820: binlog.binlog_tmp_table timing out in daily and weekly trunk run
++# Problem: MYSQL_BIN_LOG::reset_logs acquired LOCK_thread_count and
++# LOCK_log in the wrong order. This could cause a deadlock when
++# RESET MASTER was run concurrently with a disconnecting thread.
++#######################################################################
++
++# We use sleep, not debug_sync, because the sync point needs to be in
++# the thread shut down code after the debug sync facility has been
++# shut down.
++--let $write_var= SET DEBUG="+d,sleep_after_lock_thread_count_before_delete_thd"; CREATE TEMPORARY TABLE test.t1 (a INT);
++--let $write_to_file= GENERATE
++--disable_query_log
++--source include/write_var_to_file.inc
++--enable_query_log
++
++--exec $MYSQL < $write_to_file
++RESET MASTER;
++--remove_file $write_to_file
+diff --git a/sql/log.cc b/sql/log.cc
+index 17642696e7d8..77d126414428 100644
+--- a/sql/log.cc
++++ b/sql/log.cc
+@@ -2989,12 +2989,6 @@ bool MYSQL_BIN_LOG::reset_logs(THD* thd)
+   DBUG_ENTER("reset_logs");
+ 
+   ha_reset_logs(thd);
+-  /*
+-    We need to get both locks to be sure that no one is trying to
+-    write to the index log file.
+-  */
+-  pthread_mutex_lock(&LOCK_log);
+-  pthread_mutex_lock(&LOCK_index);
+ 
+   /*
+     The following mutex is needed to ensure that no threads call
+@@ -3002,7 +2996,14 @@ bool MYSQL_BIN_LOG::reset_logs(THD* thd)
+     thread. If the transaction involved MyISAM tables, it should go
+     into binlog even on rollback.
+   */
+-  VOID(pthread_mutex_lock(&LOCK_thread_count));
++  pthread_mutex_lock(&LOCK_thread_count);
++
++  /*
++    We need to get both locks to be sure that no one is trying to
++    write to the index log file.
++  */
++  pthread_mutex_lock(&LOCK_log);
++  pthread_mutex_lock(&LOCK_index);
+ 
+   /* Save variables so that we can reopen the log */
+   save_name=name;
+diff --git a/sql/mysqld.cc b/sql/mysqld.cc
+index 54850f36d106..2d1290bf88a4 100644
+--- a/sql/mysqld.cc
++++ b/sql/mysqld.cc
+@@ -1903,6 +1903,12 @@ void unlink_thd(THD *thd)
+   pthread_mutex_unlock(&LOCK_connection_count);
+ 
+   (void) pthread_mutex_lock(&LOCK_thread_count);
++  /*
++    Used by binlog_reset_master.  It would be cleaner to use
++    DEBUG_SYNC here, but that's not possible because the THD's debug
++    sync feature has been shut down at this point.
++  */
++  DBUG_EXECUTE_IF("sleep_after_lock_thread_count_before_delete_thd", sleep(5););
+   thread_count--;
+   delete thd;
+   DBUG_VOID_RETURN;

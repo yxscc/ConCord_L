@@ -1,0 +1,72 @@
+# SYZBOT-509238e523e03244 - Syzbot Bug Report
+
+## Title
+possible deadlock in rfkill_send_events
+
+- **Crash Type**: 
+- **Subsystem**: 
+- **Reproducer**: 4
+- **Bisect**: C
+- **Crash Count**: done
+
+## References
+- Syzbot: https://syzkaller.appspot.com/bug?extid=509238e523e032442b80
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f2ac54ebf85615a6d78f5eb213a8bbeeb17ebe5d (net: rfkill: reduce data->mtx scope in rfkill_fop_open)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=2c3dfba4cf84ac4f306cc6653b37b6dd6859ae9d (rfkill: sync before userspace visibility/changes)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f291209eca5eba0b4704fa0832af57b12dbc1a02 (https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git f291209eca5e)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/rfkill/core.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n286 (net/rfkill/core.c:286)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/rfkill/core.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n1183 (net/rfkill/core.c:1183)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/char/misc.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n129 (drivers/char/misc.c:129)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/rfkill/core.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n1182 (net/rfkill/core.c:1182)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/rfkill/core.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n1183 (net/rfkill/core.c:1183)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/dump_stack.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n88 (lib/dump_stack.c:88)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/dump_stack.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n106 (lib/dump_stack.c:106)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n3062 (kernel/locking/lockdep.c:3062)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n3855 (kernel/locking/lockdep.c:3855)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n5136 (kernel/locking/lockdep.c:5136)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n5753 (kernel/locking/lockdep.c:5753)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/lockdep.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n5718 (kernel/locking/lockdep.c:5718)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/mutex.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n603 (kernel/locking/mutex.c:603)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/locking/mutex.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n747 (kernel/locking/mutex.c:747)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/rfkill/core.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n286 (net/rfkill/core.c:286)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/rfkill/core.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n301 (net/rfkill/core.c:301)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/rfkill/core.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n293 (net/rfkill/core.c:293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/rfkill/core.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n369 (net/rfkill/core.c:369)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/rfkill/core.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n379 (net/rfkill/core.c:379)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/rfkill/core.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n372 (net/rfkill/core.c:372)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/rfkill/core.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n1193 (net/rfkill/core.c:1193)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/char/misc.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n165 (drivers/char/misc.c:165)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/char_dev.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n414 (fs/char_dev.c:414)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/open.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n929 (fs/open.c:929)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/namei.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n3639 (fs/namei.c:3639)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/namei.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n3796 (fs/namei.c:3796)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/namei.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n3823 (fs/namei.c:3823)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/open.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n1422 (fs/open.c:1422)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/open.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n1437 (fs/open.c:1437)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/open.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n1453 (fs/open.c:1453)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/open.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n1448 (fs/open.c:1448)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/open.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n1448 (fs/open.c:1448)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n50 (arch/x86/entry/common.c:50)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=f291209eca5eba0b4704fa0832af57b12dbc1a02#n80 (arch/x86/entry/common.c:80)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=f291209eca5eba0b4704fa0832af57b12dbc1a02 (f291209eca5e)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=70f8c6f8f8800d970b10676cceae42bba51a4899 (70f8c6f8f880)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=58720809f52779dc0f08e53e54b014209d13eebb (58720809f527)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=58720809f52779dc0f08e53e54b014209d13eebb (58720809f527)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=58720809f52779dc0f08e53e54b014209d13eebb (58720809f527)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=9a3dad63edbe9a2ab2be1e7361a2133f519f855b (9a3dad63edbe)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=401644852d0b2a278811de38081be23f74b5bb04 (401644852d0b)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=1c8b86a3799f7e5be903c3f49fcdaee29fd385b5 (1c8b86a3799f)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=94f6f0550c625fab1f373bb86a6669b45e9748b3 (94f6f0550c62)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=b9ddbb0cde2adcedda26045cc58f31316a492215 (b9ddbb0cde2a)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=b9ddbb0cde2adcedda26045cc58f31316a492215 (b9ddbb0cde2a)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=82714078aee4ccbd6ee7579d5a21f8a72155d0fb (82714078aee4)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=82714078aee4ccbd6ee7579d5a21f8a72155d0fb (82714078aee4)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=82714078aee4ccbd6ee7579d5a21f8a72155d0fb (82714078aee4)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=f291209eca5eba0b4704fa0832af57b12dbc1a02 (f291209eca5e)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=213f891525c222e8ed145ce1ce7ae1f47921cb9c (213f891525c2)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=94f6f0550c625fab1f373bb86a6669b45e9748b3 (94f6f0550c62)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=f291209eca5eba0b4704fa0832af57b12dbc1a02 (f291209eca5e)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=dd72f9c7e512da377074d47d990564959b772643 (dd72f9c7e512)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=dd72f9c7e512da377074d47d990564959b772643 (dd72f9c7e512)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=78124b0c1d109fd68046313cf4be1f790637b458 (78124b0c1d10)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux.git/log/?id=c295ba49917ae7173312710f80f7e0f5bffc59d9 (c295ba49917a)

@@ -1,0 +1,531 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net.git/commit/?id=ee042be16cb455116d0fe99b77c6bc8baf87c8c6 ---
+
+From ee042be16cb455116d0fe99b77c6bc8baf87c8c6 Mon Sep 17 00:00:00 2001
+From: Namhyung Kim <namhyung@kernel.org>
+Date: Tue, 22 Mar 2022 11:57:09 -0700
+Subject: [PATCH] locking: Apply contention tracepoints in the slow path
+
+Adding the lock contention tracepoints in various lock function slow
+paths.  Note that each arch can define spinlock differently, I only
+added it only to the generic qspinlock for now.
+
+Signed-off-by: Namhyung Kim <namhyung@kernel.org>
+Signed-off-by: Peter Zijlstra (Intel) <peterz@infradead.org>
+Tested-by: Hyeonggon Yoo <42.hyeyoo@gmail.com>
+Link: https://lkml.kernel.org/r/20220322185709.141236-3-namhyung@kernel.org
+---
+ kernel/locking/mutex.c        |  3 +++
+ kernel/locking/percpu-rwsem.c |  5 +++++
+ kernel/locking/qrwlock.c      |  9 +++++++++
+ kernel/locking/qspinlock.c    |  5 +++++
+ kernel/locking/rtmutex.c      | 11 +++++++++++
+ kernel/locking/rwbase_rt.c    |  7 +++++++
+ kernel/locking/rwsem.c        |  9 +++++++++
+ kernel/locking/semaphore.c    | 15 ++++++++++++++-
+ 8 files changed, 63 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/locking/mutex.c b/kernel/locking/mutex.c
+index ee2fd7614a9352..c88deda77cf2f6 100644
+--- a/kernel/locking/mutex.c
++++ b/kernel/locking/mutex.c
+@@ -644,6 +644,7 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
+ 	}
+ 
+ 	set_current_state(state);
++	trace_contention_begin(lock, 0);
+ 	for (;;) {
+ 		bool first;
+ 
+@@ -710,6 +711,7 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
+ skip_wait:
+ 	/* got the lock - cleanup and rejoice! */
+ 	lock_acquired(&lock->dep_map, ip);
++	trace_contention_end(lock, 0);
+ 
+ 	if (ww_ctx)
+ 		ww_mutex_lock_acquired(ww, ww_ctx);
+@@ -721,6 +723,7 @@ __mutex_lock_common(struct mutex *lock, unsigned int state, unsigned int subclas
+ err:
+ 	__set_current_state(TASK_RUNNING);
+ 	__mutex_remove_waiter(lock, &waiter);
++	trace_contention_end(lock, ret);
+ err_early_kill:
+ 	raw_spin_unlock(&lock->wait_lock);
+ 	debug_mutex_free_waiter(&waiter);
+diff --git a/kernel/locking/percpu-rwsem.c b/kernel/locking/percpu-rwsem.c
+index c9fdae94e098eb..5fe4c5495ba3c8 100644
+--- a/kernel/locking/percpu-rwsem.c
++++ b/kernel/locking/percpu-rwsem.c
+@@ -9,6 +9,7 @@
+ #include <linux/sched/task.h>
+ #include <linux/sched/debug.h>
+ #include <linux/errno.h>
++#include <trace/events/lock.h>
+ 
+ int __percpu_init_rwsem(struct percpu_rw_semaphore *sem,
+ 			const char *name, struct lock_class_key *key)
+@@ -171,9 +172,11 @@ bool __sched __percpu_down_read(struct percpu_rw_semaphore *sem, bool try)
+ 	if (try)
+ 		return false;
+ 
++	trace_contention_begin(sem, LCB_F_PERCPU | LCB_F_READ);
+ 	preempt_enable();
+ 	percpu_rwsem_wait(sem, /* .reader = */ true);
+ 	preempt_disable();
++	trace_contention_end(sem, 0);
+ 
+ 	return true;
+ }
+@@ -216,6 +219,7 @@ void __sched percpu_down_write(struct percpu_rw_semaphore *sem)
+ {
+ 	might_sleep();
+ 	rwsem_acquire(&sem->dep_map, 0, 0, _RET_IP_);
++	trace_contention_begin(sem, LCB_F_PERCPU | LCB_F_WRITE);
+ 
+ 	/* Notify readers to take the slow path. */
+ 	rcu_sync_enter(&sem->rss);
+@@ -237,6 +241,7 @@ void __sched percpu_down_write(struct percpu_rw_semaphore *sem)
+ 
+ 	/* Wait for all active readers to complete. */
+ 	rcuwait_wait_event(&sem->writer, readers_active_check(sem), TASK_UNINTERRUPTIBLE);
++	trace_contention_end(sem, 0);
+ }
+ EXPORT_SYMBOL_GPL(percpu_down_write);
+ 
+diff --git a/kernel/locking/qrwlock.c b/kernel/locking/qrwlock.c
+index ec36b73f4733b1..7f42e52a648f43 100644
+--- a/kernel/locking/qrwlock.c
++++ b/kernel/locking/qrwlock.c
+@@ -12,6 +12,7 @@
+ #include <linux/percpu.h>
+ #include <linux/hardirq.h>
+ #include <linux/spinlock.h>
++#include <trace/events/lock.h>
+ 
+ /**
+  * queued_read_lock_slowpath - acquire read lock of a queue rwlock
+@@ -34,6 +35,8 @@ void queued_read_lock_slowpath(struct qrwlock *lock)
+ 	}
+ 	atomic_sub(_QR_BIAS, &lock->cnts);
+ 
++	trace_contention_begin(lock, LCB_F_SPIN | LCB_F_READ);
++
+ 	/*
+ 	 * Put the reader into the wait queue
+ 	 */
+@@ -51,6 +54,8 @@ void queued_read_lock_slowpath(struct qrwlock *lock)
+ 	 * Signal the next one in queue to become queue head
+ 	 */
+ 	arch_spin_unlock(&lock->wait_lock);
++
++	trace_contention_end(lock, 0);
+ }
+ EXPORT_SYMBOL(queued_read_lock_slowpath);
+ 
+@@ -62,6 +67,8 @@ void queued_write_lock_slowpath(struct qrwlock *lock)
+ {
+ 	int cnts;
+ 
++	trace_contention_begin(lock, LCB_F_SPIN | LCB_F_WRITE);
++
+ 	/* Put the writer into the wait queue */
+ 	arch_spin_lock(&lock->wait_lock);
+ 
+@@ -79,5 +86,7 @@ void queued_write_lock_slowpath(struct qrwlock *lock)
+ 	} while (!atomic_try_cmpxchg_acquire(&lock->cnts, &cnts, _QW_LOCKED));
+ unlock:
+ 	arch_spin_unlock(&lock->wait_lock);
++
++	trace_contention_end(lock, 0);
+ }
+ EXPORT_SYMBOL(queued_write_lock_slowpath);
+diff --git a/kernel/locking/qspinlock.c b/kernel/locking/qspinlock.c
+index cbff6ba53d5636..65a9a10caa6f50 100644
+--- a/kernel/locking/qspinlock.c
++++ b/kernel/locking/qspinlock.c
+@@ -22,6 +22,7 @@
+ #include <linux/prefetch.h>
+ #include <asm/byteorder.h>
+ #include <asm/qspinlock.h>
++#include <trace/events/lock.h>
+ 
+ /*
+  * Include queued spinlock statistics code
+@@ -401,6 +402,8 @@ void queued_spin_lock_slowpath(struct qspinlock *lock, u32 val)
+ 	idx = node->count++;
+ 	tail = encode_tail(smp_processor_id(), idx);
+ 
++	trace_contention_begin(lock, LCB_F_SPIN);
++
+ 	/*
+ 	 * 4 nodes are allocated based on the assumption that there will
+ 	 * not be nested NMIs taking spinlocks. That may not be true in
+@@ -554,6 +557,8 @@ void queued_spin_lock_slowpath(struct qspinlock *lock, u32 val)
+ 	pv_kick_node(lock, next);
+ 
+ release:
++	trace_contention_end(lock, 0);
++
+ 	/*
+ 	 * release the node
+ 	 */
+diff --git a/kernel/locking/rtmutex.c b/kernel/locking/rtmutex.c
+index 8555c4efe97c47..7779ee8abc2a08 100644
+--- a/kernel/locking/rtmutex.c
++++ b/kernel/locking/rtmutex.c
+@@ -24,6 +24,8 @@
+ #include <linux/sched/wake_q.h>
+ #include <linux/ww_mutex.h>
+ 
++#include <trace/events/lock.h>
++
+ #include "rtmutex_common.h"
+ 
+ #ifndef WW_RT
+@@ -1579,6 +1581,8 @@ static int __sched __rt_mutex_slowlock(struct rt_mutex_base *lock,
+ 
+ 	set_current_state(state);
+ 
++	trace_contention_begin(lock, LCB_F_RT);
++
+ 	ret = task_blocks_on_rt_mutex(lock, waiter, current, ww_ctx, chwalk);
+ 	if (likely(!ret))
+ 		ret = rt_mutex_slowlock_block(lock, ww_ctx, state, NULL, waiter);
+@@ -1601,6 +1605,9 @@ static int __sched __rt_mutex_slowlock(struct rt_mutex_base *lock,
+ 	 * unconditionally. We might have to fix that up.
+ 	 */
+ 	fixup_rt_mutex_waiters(lock);
++
++	trace_contention_end(lock, ret);
++
+ 	return ret;
+ }
+ 
+@@ -1683,6 +1690,8 @@ static void __sched rtlock_slowlock_locked(struct rt_mutex_base *lock)
+ 	/* Save current state and set state to TASK_RTLOCK_WAIT */
+ 	current_save_and_set_rtlock_wait_state();
+ 
++	trace_contention_begin(lock, LCB_F_RT);
++
+ 	task_blocks_on_rt_mutex(lock, &waiter, current, NULL, RT_MUTEX_MIN_CHAINWALK);
+ 
+ 	for (;;) {
+@@ -1712,6 +1721,8 @@ static void __sched rtlock_slowlock_locked(struct rt_mutex_base *lock)
+ 	 */
+ 	fixup_rt_mutex_waiters(lock);
+ 	debug_rt_mutex_free_waiter(&waiter);
++
++	trace_contention_end(lock, 0);
+ }
+ 
+ static __always_inline void __sched rtlock_slowlock(struct rt_mutex_base *lock)
+diff --git a/kernel/locking/rwbase_rt.c b/kernel/locking/rwbase_rt.c
+index 6fd3162e4098ff..c201aadb930172 100644
+--- a/kernel/locking/rwbase_rt.c
++++ b/kernel/locking/rwbase_rt.c
+@@ -112,6 +112,8 @@ static int __sched __rwbase_read_lock(struct rwbase_rt *rwb,
+ 	 * Reader2 to call up_read(), which might be unbound.
+ 	 */
+ 
++	trace_contention_begin(rwb, LCB_F_RT | LCB_F_READ);
++
+ 	/*
+ 	 * For rwlocks this returns 0 unconditionally, so the below
+ 	 * !ret conditionals are optimized out.
+@@ -130,6 +132,8 @@ static int __sched __rwbase_read_lock(struct rwbase_rt *rwb,
+ 	raw_spin_unlock_irq(&rtm->wait_lock);
+ 	if (!ret)
+ 		rwbase_rtmutex_unlock(rtm);
++
++	trace_contention_end(rwb, ret);
+ 	return ret;
+ }
+ 
+@@ -247,11 +251,13 @@ static int __sched rwbase_write_lock(struct rwbase_rt *rwb,
+ 		goto out_unlock;
+ 
+ 	rwbase_set_and_save_current_state(state);
++	trace_contention_begin(rwb, LCB_F_RT | LCB_F_WRITE);
+ 	for (;;) {
+ 		/* Optimized out for rwlocks */
+ 		if (rwbase_signal_pending_state(state, current)) {
+ 			rwbase_restore_current_state();
+ 			__rwbase_write_unlock(rwb, 0, flags);
++			trace_contention_end(rwb, -EINTR);
+ 			return -EINTR;
+ 		}
+ 
+@@ -265,6 +271,7 @@ static int __sched rwbase_write_lock(struct rwbase_rt *rwb,
+ 		set_current_state(state);
+ 	}
+ 	rwbase_restore_current_state();
++	trace_contention_end(rwb, 0);
+ 
+ out_unlock:
+ 	raw_spin_unlock_irqrestore(&rtm->wait_lock, flags);
+diff --git a/kernel/locking/rwsem.c b/kernel/locking/rwsem.c
+index 16b532bb5b921c..9d1db4a54d34e9 100644
+--- a/kernel/locking/rwsem.c
++++ b/kernel/locking/rwsem.c
+@@ -27,6 +27,7 @@
+ #include <linux/export.h>
+ #include <linux/rwsem.h>
+ #include <linux/atomic.h>
++#include <trace/events/lock.h>
+ 
+ #ifndef CONFIG_PREEMPT_RT
+ #include "lock_events.h"
+@@ -1056,6 +1057,8 @@ rwsem_down_read_slowpath(struct rw_semaphore *sem, long count, unsigned int stat
+ 	if (!wake_q_empty(&wake_q))
+ 		wake_up_q(&wake_q);
+ 
++	trace_contention_begin(sem, LCB_F_READ);
++
+ 	/* wait to be given the lock */
+ 	for (;;) {
+ 		set_current_state(state);
+@@ -1077,12 +1080,14 @@ rwsem_down_read_slowpath(struct rw_semaphore *sem, long count, unsigned int stat
+ 
+ 	__set_current_state(TASK_RUNNING);
+ 	lockevent_inc(rwsem_rlock);
++	trace_contention_end(sem, 0);
+ 	return sem;
+ 
+ out_nolock:
+ 	rwsem_del_wake_waiter(sem, &waiter, &wake_q);
+ 	__set_current_state(TASK_RUNNING);
+ 	lockevent_inc(rwsem_rlock_fail);
++	trace_contention_end(sem, -EINTR);
+ 	return ERR_PTR(-EINTR);
+ }
+ 
+@@ -1132,6 +1137,8 @@ rwsem_down_write_slowpath(struct rw_semaphore *sem, int state)
+ 
+ 	/* wait until we successfully acquire the lock */
+ 	set_current_state(state);
++	trace_contention_begin(sem, LCB_F_WRITE);
++
+ 	for (;;) {
+ 		if (rwsem_try_write_lock(sem, &waiter)) {
+ 			/* rwsem_try_write_lock() implies ACQUIRE on success */
+@@ -1171,6 +1178,7 @@ rwsem_down_write_slowpath(struct rw_semaphore *sem, int state)
+ 	__set_current_state(TASK_RUNNING);
+ 	raw_spin_unlock_irq(&sem->wait_lock);
+ 	lockevent_inc(rwsem_wlock);
++	trace_contention_end(sem, 0);
+ 	return sem;
+ 
+ out_nolock:
+@@ -1178,6 +1186,7 @@ rwsem_down_write_slowpath(struct rw_semaphore *sem, int state)
+ 	raw_spin_lock_irq(&sem->wait_lock);
+ 	rwsem_del_wake_waiter(sem, &waiter, &wake_q);
+ 	lockevent_inc(rwsem_wlock_fail);
++	trace_contention_end(sem, -EINTR);
+ 	return ERR_PTR(-EINTR);
+ }
+ 
+diff --git a/kernel/locking/semaphore.c b/kernel/locking/semaphore.c
+index 9ee381e4d2a4d0..f2654d2fe43aa1 100644
+--- a/kernel/locking/semaphore.c
++++ b/kernel/locking/semaphore.c
+@@ -32,6 +32,7 @@
+ #include <linux/semaphore.h>
+ #include <linux/spinlock.h>
+ #include <linux/ftrace.h>
++#include <trace/events/lock.h>
+ 
+ static noinline void __down(struct semaphore *sem);
+ static noinline int __down_interruptible(struct semaphore *sem);
+@@ -205,7 +206,7 @@ struct semaphore_waiter {
+  * constant, and thus optimised away by the compiler.  Likewise the
+  * 'timeout' parameter for the cases without timeouts.
+  */
+-static inline int __sched __down_common(struct semaphore *sem, long state,
++static inline int __sched ___down_common(struct semaphore *sem, long state,
+ 								long timeout)
+ {
+ 	struct semaphore_waiter waiter;
+@@ -236,6 +237,18 @@ static inline int __sched __down_common(struct semaphore *sem, long state,
+ 	return -EINTR;
+ }
+ 
++static inline int __sched __down_common(struct semaphore *sem, long state,
++					long timeout)
++{
++	int ret;
++
++	trace_contention_begin(sem, 0);
++	ret = ___down_common(sem, state, timeout);
++	trace_contention_end(sem, ret);
++
++	return ret;
++}
++
+ static noinline void __sched __down(struct semaphore *sem)
+ {
+ 	__down_common(sem, TASK_UNINTERRUPTIBLE, MAX_SCHEDULE_TIMEOUT);
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=ff91059932401894e6c86341915615c5eb0eca48 ---
+
+From ff91059932401894e6c86341915615c5eb0eca48 Mon Sep 17 00:00:00 2001
+From: Jakub Sitnicki <jakub@cloudflare.com>
+Date: Tue, 2 Apr 2024 12:46:21 +0200
+Subject: [PATCH] bpf, sockmap: Prevent lock inversion deadlock in map delete
+ elem
+
+syzkaller started using corpuses where a BPF tracing program deletes
+elements from a sockmap/sockhash map. Because BPF tracing programs can be
+invoked from any interrupt context, locks taken during a map_delete_elem
+operation must be hardirq-safe. Otherwise a deadlock due to lock inversion
+is possible, as reported by lockdep:
+
+       CPU0                    CPU1
+       ----                    ----
+  lock(&htab->buckets[i].lock);
+                               local_irq_disable();
+                               lock(&host->lock);
+                               lock(&htab->buckets[i].lock);
+  <Interrupt>
+    lock(&host->lock);
+
+Locks in sockmap are hardirq-unsafe by design. We expects elements to be
+deleted from sockmap/sockhash only in task (normal) context with interrupts
+enabled, or in softirq context.
+
+Detect when map_delete_elem operation is invoked from a context which is
+_not_ hardirq-unsafe, that is interrupts are disabled, and bail out with an
+error.
+
+Note that map updates are not affected by this issue. BPF verifier does not
+allow updating sockmap/sockhash from a BPF tracing program today.
+
+Fixes: 604326b41a6f ("bpf, sockmap: convert to generic sk_msg interface")
+Reported-by: xingwei lee <xrivendell7@gmail.com>
+Reported-by: yue sun <samsun1006219@gmail.com>
+Reported-by: syzbot+bc922f476bd65abbd466@syzkaller.appspotmail.com
+Reported-by: syzbot+d4066896495db380182e@syzkaller.appspotmail.com
+Signed-off-by: Jakub Sitnicki <jakub@cloudflare.com>
+Signed-off-by: Daniel Borkmann <daniel@iogearbox.net>
+Tested-by: syzbot+d4066896495db380182e@syzkaller.appspotmail.com
+Acked-by: John Fastabend <john.fastabend@gmail.com>
+Closes: https://syzkaller.appspot.com/bug?extid=d4066896495db380182e
+Closes: https://syzkaller.appspot.com/bug?extid=bc922f476bd65abbd466
+Link: https://lore.kernel.org/bpf/20240402104621.1050319-1-jakub@cloudflare.com
+---
+ net/core/sock_map.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/net/core/sock_map.c b/net/core/sock_map.c
+index 27d733c0f65e16..8598466a380578 100644
+--- a/net/core/sock_map.c
++++ b/net/core/sock_map.c
+@@ -411,6 +411,9 @@ static int __sock_map_delete(struct bpf_stab *stab, struct sock *sk_test,
+ 	struct sock *sk;
+ 	int err = 0;
+ 
++	if (irqs_disabled())
++		return -EOPNOTSUPP; /* locks here are hardirq-unsafe */
++
+ 	spin_lock_bh(&stab->lock);
+ 	sk = *psk;
+ 	if (!sk_test || sk_test == sk)
+@@ -933,6 +936,9 @@ static long sock_hash_delete_elem(struct bpf_map *map, void *key)
+ 	struct bpf_shtab_elem *elem;
+ 	int ret = -ENOENT;
+ 
++	if (irqs_disabled())
++		return -EOPNOTSUPP; /* locks here are hardirq-unsafe */
++
+ 	hash = sock_hash_bucket_hash(key, key_size);
+ 	bucket = sock_hash_select_bucket(htab, hash);
+ 
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/commit/?id=ddb2ffdc474a3000887dc776b971d04bde29decc ---
+
+From ddb2ffdc474a3000887dc776b971d04bde29decc Mon Sep 17 00:00:00 2001
+From: Arnaldo Carvalho de Melo <acme@kernel.org>
+Date: Thu, 21 Mar 2024 13:01:58 -0300
+Subject: [PATCH] libbpf: Define MFD_CLOEXEC if not available
+
+Since its going directly to the syscall to avoid not having
+memfd_create() available in some systems, do the same for its
+MFD_CLOEXEC flags, defining it if not available.
+
+This fixes the build in those systems, noticed while building perf on a
+set of build containers.
+
+Fixes: 9fa5e1a180aa639f ("libbpf: Call memfd_create() syscall directly")
+Signed-off-by: Arnaldo Carvalho de Melo <acme@redhat.com>
+Signed-off-by: Andrii Nakryiko <andrii@kernel.org>
+Link: https://lore.kernel.org/bpf/ZfxZ9nCyKvwmpKkE@x1
+---
+ tools/lib/bpf/libbpf.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/tools/lib/bpf/libbpf.c b/tools/lib/bpf/libbpf.c
+index 1e3e697b98bcaf..a2061fcd612d7f 100644
+--- a/tools/lib/bpf/libbpf.c
++++ b/tools/lib/bpf/libbpf.c
+@@ -1650,6 +1650,10 @@ static int sys_memfd_create(const char *name, unsigned flags)
+ 	return syscall(__NR_memfd_create, name, flags);
+ }
+ 
++#ifndef MFD_CLOEXEC
++#define MFD_CLOEXEC 0x0001U
++#endif
++
+ static int create_placeholder_fd(void)
+ {
+ 	int fd;
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/commit/?id=a51cd6bf8e10793103c5870ff9e4db295a843604 ---
+
+From a51cd6bf8e10793103c5870ff9e4db295a843604 Mon Sep 17 00:00:00 2001
+From: Artem Savkov <asavkov@redhat.com>
+Date: Thu, 21 Mar 2024 09:18:09 +0100
+Subject: [PATCH] arm64: bpf: fix 32bit unconditional bswap
+
+In case when is64 == 1 in emit(A64_REV32(is64, dst, dst), ctx) the
+generated insn reverses byte order for both high and low 32-bit words,
+resuling in an incorrect swap as indicated by the jit test:
+
+[ 9757.262607] test_bpf: #312 BSWAP 16: 0x0123456789abcdef -> 0xefcd jited:1 8 PASS
+[ 9757.264435] test_bpf: #313 BSWAP 32: 0x0123456789abcdef -> 0xefcdab89 jited:1 ret 1460850314 != -271733879 (0x5712ce8a != 0xefcdab89)FAIL (1 times)
+[ 9757.266260] test_bpf: #314 BSWAP 64: 0x0123456789abcdef -> 0x67452301 jited:1 8 PASS
+[ 9757.268000] test_bpf: #315 BSWAP 64: 0x0123456789abcdef >> 32 -> 0xefcdab89 jited:1 8 PASS
+[ 9757.269686] test_bpf: #316 BSWAP 16: 0xfedcba9876543210 -> 0x1032 jited:1 8 PASS
+[ 9757.271380] test_bpf: #317 BSWAP 32: 0xfedcba9876543210 -> 0x10325476 jited:1 ret -1460850316 != 271733878 (0xa8ed3174 != 0x10325476)FAIL (1 times)
+[ 9757.273022] test_bpf: #318 BSWAP 64: 0xfedcba9876543210 -> 0x98badcfe jited:1 7 PASS
+[ 9757.274721] test_bpf: #319 BSWAP 64: 0xfedcba9876543210 >> 32 -> 0x10325476 jited:1 9 PASS
+
+Fix this by forcing 32bit variant of rev32.
+
+Fixes: 1104247f3f979 ("bpf, arm64: Support unconditional bswap")
+Signed-off-by: Artem Savkov <asavkov@redhat.com>
+Tested-by: Puranjay Mohan <puranjay12@gmail.com>
+Acked-by: Puranjay Mohan <puranjay12@gmail.com>
+Acked-by: Xu Kuohai <xukuohai@huawei.com>
+Message-ID: <20240321081809.158803-1-asavkov@redhat.com>
+Signed-off-by: Alexei Starovoitov <ast@kernel.org>
+---
+ arch/arm64/net/bpf_jit_comp.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/net/bpf_jit_comp.c b/arch/arm64/net/bpf_jit_comp.c
+index 48b19a233299b9..122021f9bdfc87 100644
+--- a/arch/arm64/net/bpf_jit_comp.c
++++ b/arch/arm64/net/bpf_jit_comp.c
+@@ -943,7 +943,7 @@ static int build_insn(const struct bpf_insn *insn, struct jit_ctx *ctx,
+ 			emit(A64_UXTH(is64, dst, dst), ctx);
+ 			break;
+ 		case 32:
+-			emit(A64_REV32(is64, dst, dst), ctx);
++			emit(A64_REV32(0, dst, dst), ctx);
+ 			/* upper 32 bits already cleared */
+ 			break;
+ 		case 64:

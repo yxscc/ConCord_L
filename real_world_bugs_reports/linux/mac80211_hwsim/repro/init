@@ -1,0 +1,54 @@
+#!/bin/busybox sh
+set -eu
+
+BB=/bin/busybox
+
+$BB mount -t proc proc /proc
+$BB mount -t sysfs sys /sys
+$BB mount -t devtmpfs dev /dev 2>/dev/null || true
+
+$BB echo "[init] booted"
+$BB echo "[init] uname: $($BB uname -a)"
+
+# Bring up loopback and any wlan interfaces to get mac80211_hwsim into "started" state.
+$BB ip link set lo up 2>/dev/null || true
+$BB echo "[init] netdevs:"
+$BB ls /sys/class/net 2>/dev/null || true
+for d in /sys/class/net/*; do
+  [ -e "$d" ] || continue
+  dev="$($BB basename "$d")"
+  case "$dev" in
+    wlan*|hwsim*|wlan_hwsim* )
+      # Set to monitor mode and channel 1 to pass kernel checks for FRAME injection
+      $BB echo "Configuring $dev..."
+      /bin/iw dev "$dev" set type monitor 2>/dev/null || true
+      $BB ip link set "$dev" up 2>/dev/null || true
+      /bin/iw dev "$dev" set channel 1 2>/dev/null || true
+      ;;
+  esac
+done
+
+$BB echo "[init] ieee80211 phys:"
+$BB ls /sys/class/ieee80211 2>/dev/null || true
+$BB echo "[init] wlan link state:"
+for d in /sys/class/net/wlan*; do
+  [ -e "$d" ] || continue
+  dev="$($BB basename "$d")"
+  state="$($BB cat \"$d/operstate\" 2>/dev/null || echo '?')"
+  $BB echo "  $dev operstate=$state"
+done
+
+# Try to load module if built as module; ignore failure if built-in.
+if [ -e /lib/modules ] || [ -d /lib/modules ]; then
+  modprobe mac80211_hwsim 2>/dev/null || true
+fi
+
+echo "[init] starting repro..."
+/hwsim_race_repro 120 || true
+
+echo "[init] repro finished; powering off"
+/bin/busybox poweroff -f || /bin/busybox reboot -f || true
+
+$BB sleep 2
+
+

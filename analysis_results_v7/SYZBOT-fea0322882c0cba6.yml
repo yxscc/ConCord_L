@@ -1,0 +1,47 @@
+bug_id: SYZBOT-fea0322882c0cba6
+concurrent_entities:
+- 'Process context: netlink_release() / deferred work (netlink_sock_destruct_work)'
+- 'BH context: socket reference release triggering sk_free'
+fix_detail: Removed the deferred workqueue-based cleanup path and moved dump termination
+  (calling .done, module_put, kfree_skb) directly into netlink_release(), which always
+  runs in process context before the socket can be freed, eliminating the race between
+  deferred cleanup and BH-context socket freeing.
+fix_strategy: Refactor
+fix_year: '2024'
+interleaving_scenario: '# Thread A (process context): Closes netlink socket, enters
+  deferred_put_nlk_sk()
+
+  #   - Detects cb_running && cb.done, schedules netlink_sock_destruct_work
+
+  #   - Work is queued but not yet executed
+
+  # Thread B (BH context): Holds another reference to the socket
+
+  #   - Releases its reference via sock_put(), triggering sk_free()
+
+  #   - sk_destruct is called, but cb cleanup was supposed to happen in deferred work
+
+  #   - Socket memory is freed
+
+  # Thread A (workqueue): netlink_sock_destruct_work runs
+
+  #   - Calls sk_free() on already-freed socket → use-after-free'
+label_confidence: high
+primitive_category: Implicit_API
+publish_year: '2024'
+severity:
+  cvss_base_score: Unknown
+  cvss_severity: Unknown
+shared_resource: struct netlink_sock (and its embedded struct sock and dump callback
+  state)
+source: syzbot
+sync_error: Missing_Wait_Drain
+sync_error_detail: Dump cleanup (.done callback, module_put, kfree_skb) was deferred
+  to a workqueue that only released a socket reference without guaranteeing it held
+  the last reference. A concurrent BH context could free the socket before the deferred
+  work completed, causing use-after-free.
+sync_primitives_involved:
+- schedule_work
+system: Linux
+violation_form: AtomicityViolation
+vulnerability_type: Use-After-Free

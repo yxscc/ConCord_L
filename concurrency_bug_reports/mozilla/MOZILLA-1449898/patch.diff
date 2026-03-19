@@ -1,0 +1,1286 @@
+# --- Patch attachment: Bug-1449898---Ensure-chrome-PDFjs-messages-are-onl.patch (id=8963831) ---
+# HG changeset patch
+# User Brendan Dahl <brendan.dahl@gmail.com>
+
+Bug 1449898 - Ensure chrome PDF.js messages are only sent to the PDF viewer. r=mossop
+
+MozReview-Commit-ID: 6l8ZJKjierS
+
+diff --git a/browser/extensions/pdfjs/content/PdfStreamConverter.jsm b/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
+index 8067f16675e6..33a4284eccf1 100644
+--- a/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
++++ b/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
+@@ -14,17 +14,18 @@
+  */
+ 
+ "use strict";
+ 
+ var EXPORTED_SYMBOLS = ["PdfStreamConverter"];
+ 
+ const PDFJS_EVENT_ID = "pdf.js.message";
+ const PREF_PREFIX = "pdfjs";
+-const PDF_VIEWER_WEB_PAGE = "resource://pdf.js/web/viewer.html";
++const PDF_VIEWER_ORIGIN = "resource://pdf.js";
++const PDF_VIEWER_WEB_PAGE =  `${PDF_VIEWER_ORIGIN}/web/viewer.html`;
+ const MAX_NUMBER_OF_PREFS = 50;
+ const MAX_STRING_PREF_LENGTH = 128;
+ 
+ ChromeUtils.import("resource://gre/modules/XPCOMUtils.jsm");
+ ChromeUtils.import("resource://gre/modules/Services.jsm");
+ 
+ ChromeUtils.defineModuleGetter(this, "NetUtil",
+   "resource://gre/modules/NetUtil.jsm");
+@@ -76,21 +77,25 @@ function log(aMsg) {
+   if (!getBoolPref(PREF_PREFIX + ".pdfBugEnabled", false)) {
+     return;
+   }
+   var msg = "PdfStreamConverter.js: " + (aMsg.join ? aMsg.join("") : aMsg);
+   Services.console.logStringMessage(msg);
+   dump(msg + "\n");
+ }
+ 
+-function getDOMWindow(aChannel) {
++function getDOMWindow(aChannel, aPrincipal) {
+   var requestor = aChannel.notificationCallbacks ?
+                   aChannel.notificationCallbacks :
+                   aChannel.loadGroup.notificationCallbacks;
+   var win = requestor.getInterface(Ci.nsIDOMWindow);
++  // Ensure the window wasn't navigated to something that is not PDF.js.
++  if (!win.document.nodePrincipal.equals(aPrincipal)) {
++    return null;
++  }
+   return win;
+ }
+ 
+ function getLocalizedStrings(path) {
+   var stringBundle =
+     Services.strings.createBundle("chrome://pdf.js/locale/" + path);
+ 
+   var map = {};
+@@ -590,31 +595,31 @@ class RangedChromeActions extends ChromeActions {
+       data = this.dataListener.readData();
+ 
+       this.dataListener.onprogress = (loaded, total) => {
+         this.domWindow.postMessage({
+           pdfjsLoadAction: "progressiveRead",
+           loaded,
+           total,
+           chunk: this.dataListener.readData(),
+-        }, "*");
++        }, PDF_VIEWER_ORIGIN);
+       };
+       this.dataListener.oncomplete = () => {
+         this.dataListener = null;
+       };
+     }
+ 
+     this.domWindow.postMessage({
+       pdfjsLoadAction: "supportsRangedLoading",
+       rangeEnabled: this.rangeEnabled,
+       streamingEnabled: this.streamingEnabled,
+       pdfUrl: this.pdfUrl,
+       length: this.contentLength,
+       data,
+-    }, "*");
++    }, PDF_VIEWER_ORIGIN);
+ 
+     return true;
+   }
+ 
+   requestDataRange(args) {
+     if (!this.rangeEnabled) {
+       return;
+     }
+@@ -626,23 +631,23 @@ class RangedChromeActions extends ChromeActions {
+     // errors from chrome code for non-range requests, so this doesn't
+     // seem high-pri
+     this.networkManager.requestRange(begin, end, {
+       onDone: function RangedChromeActions_onDone(aArgs) {
+         domWindow.postMessage({
+           pdfjsLoadAction: "range",
+           begin: aArgs.begin,
+           chunk: aArgs.chunk,
+-        }, "*");
++        }, PDF_VIEWER_ORIGIN);
+       },
+       onProgress: function RangedChromeActions_onProgress(evt) {
+         domWindow.postMessage({
+           pdfjsLoadAction: "rangeProgress",
+           loaded: evt.loaded,
+-        }, "*");
++        }, PDF_VIEWER_ORIGIN);
+       },
+     });
+   }
+ 
+   abortLoading() {
+     this.networkManager.abortAllRequests();
+     if (this.originalRequest) {
+       this.originalRequest.cancel(Cr.NS_BINDING_ABORTED);
+@@ -668,25 +673,25 @@ class StandardChromeActions extends ChromeActions {
+       return false;
+     }
+ 
+     this.dataListener.onprogress = (loaded, total) => {
+       this.domWindow.postMessage({
+         pdfjsLoadAction: "progress",
+         loaded,
+         total,
+-      }, "*");
++      }, PDF_VIEWER_ORIGIN);
+     };
+ 
+     this.dataListener.oncomplete = (data, errorCode) => {
+       this.domWindow.postMessage({
+         pdfjsLoadAction: "complete",
+         data,
+         errorCode,
+-      }, "*");
++      }, PDF_VIEWER_ORIGIN);
+ 
+       this.dataListener = null;
+       this.originalRequest = null;
+     };
+ 
+     return true;
+   }
+ 
+@@ -936,17 +941,23 @@ PdfStreamConverter.prototype = {
+       },
+       onDataAvailable(request, context, inputStream, offset, count) {
+         listener.onDataAvailable(aRequest, aContext, inputStream,
+                                  offset, count);
+       },
+       onStopRequest(request, context, statusCode) {
+         // We get the DOM window here instead of before the request since it
+         // may have changed during a redirect.
+-        var domWindow = getDOMWindow(channel);
++        var domWindow = getDOMWindow(channel, resourcePrincipal);
++        if (!domWindow) {
++          // The document may have been replaced with something that is not
++          // PDF.js, abort attaching.
++          listener.onStopRequest(aRequest, context, statusCode);
++          return;
++        }
+         var actions;
+         if (rangeRequest || streamRequest) {
+           actions = new RangedChromeActions(
+             domWindow, contentDispositionFilename, aRequest,
+             rangeRequest, streamRequest, dataListener);
+         } else {
+           actions = new StandardChromeActions(
+             domWindow, contentDispositionFilename, aRequest, dataListener);
+
+
+
+# --- Patch attachment: Bug-1449898---Ensure-chrome-PDFjs-messages-are-onl.patch (id=8964082) ---
+# HG changeset patch
+# User Brendan Dahl <brendan.dahl@gmail.com>
+
+Bug 1449898 - Ensure chrome PDF.js messages are only sent to the PDF viewer. r=
+
+MozReview-Commit-ID: 6l8ZJKjierS
+
+diff --git a/browser/extensions/pdfjs/content/PdfStreamConverter.jsm b/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
+index 8067f16675e6..1cadf725269f 100644
+--- a/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
++++ b/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
+@@ -14,17 +14,18 @@
+  */
+ 
+ "use strict";
+ 
+ var EXPORTED_SYMBOLS = ["PdfStreamConverter"];
+ 
+ const PDFJS_EVENT_ID = "pdf.js.message";
+ const PREF_PREFIX = "pdfjs";
+-const PDF_VIEWER_WEB_PAGE = "resource://pdf.js/web/viewer.html";
++const PDF_VIEWER_ORIGIN = "resource://pdf.js";
++const PDF_VIEWER_WEB_PAGE =  `${PDF_VIEWER_ORIGIN}/web/viewer.html`;
+ const MAX_NUMBER_OF_PREFS = 50;
+ const MAX_STRING_PREF_LENGTH = 128;
+ 
+ ChromeUtils.import("resource://gre/modules/XPCOMUtils.jsm");
+ ChromeUtils.import("resource://gre/modules/Services.jsm");
+ 
+ ChromeUtils.defineModuleGetter(this, "NetUtil",
+   "resource://gre/modules/NetUtil.jsm");
+@@ -76,21 +77,25 @@ function log(aMsg) {
+   if (!getBoolPref(PREF_PREFIX + ".pdfBugEnabled", false)) {
+     return;
+   }
+   var msg = "PdfStreamConverter.js: " + (aMsg.join ? aMsg.join("") : aMsg);
+   Services.console.logStringMessage(msg);
+   dump(msg + "\n");
+ }
+ 
+-function getDOMWindow(aChannel) {
++function getDOMWindow(aChannel, aPrincipal) {
+   var requestor = aChannel.notificationCallbacks ?
+                   aChannel.notificationCallbacks :
+                   aChannel.loadGroup.notificationCallbacks;
+   var win = requestor.getInterface(Ci.nsIDOMWindow);
++  // Ensure the window wasn't navigated to something that is not PDF.js.
++  if (!win.document.nodePrincipal.equals(aPrincipal)) {
++    return null;
++  }
+   return win;
+ }
+ 
+ function getLocalizedStrings(path) {
+   var stringBundle =
+     Services.strings.createBundle("chrome://pdf.js/locale/" + path);
+ 
+   var map = {};
+@@ -590,31 +595,31 @@ class RangedChromeActions extends ChromeActions {
+       data = this.dataListener.readData();
+ 
+       this.dataListener.onprogress = (loaded, total) => {
+         this.domWindow.postMessage({
+           pdfjsLoadAction: "progressiveRead",
+           loaded,
+           total,
+           chunk: this.dataListener.readData(),
+-        }, "*");
++        }, PDF_VIEWER_ORIGIN);
+       };
+       this.dataListener.oncomplete = () => {
+         this.dataListener = null;
+       };
+     }
+ 
+     this.domWindow.postMessage({
+       pdfjsLoadAction: "supportsRangedLoading",
+       rangeEnabled: this.rangeEnabled,
+       streamingEnabled: this.streamingEnabled,
+       pdfUrl: this.pdfUrl,
+       length: this.contentLength,
+       data,
+-    }, "*");
++    }, PDF_VIEWER_ORIGIN);
+ 
+     return true;
+   }
+ 
+   requestDataRange(args) {
+     if (!this.rangeEnabled) {
+       return;
+     }
+@@ -626,23 +631,23 @@ class RangedChromeActions extends ChromeActions {
+     // errors from chrome code for non-range requests, so this doesn't
+     // seem high-pri
+     this.networkManager.requestRange(begin, end, {
+       onDone: function RangedChromeActions_onDone(aArgs) {
+         domWindow.postMessage({
+           pdfjsLoadAction: "range",
+           begin: aArgs.begin,
+           chunk: aArgs.chunk,
+-        }, "*");
++        }, PDF_VIEWER_ORIGIN);
+       },
+       onProgress: function RangedChromeActions_onProgress(evt) {
+         domWindow.postMessage({
+           pdfjsLoadAction: "rangeProgress",
+           loaded: evt.loaded,
+-        }, "*");
++        }, PDF_VIEWER_ORIGIN);
+       },
+     });
+   }
+ 
+   abortLoading() {
+     this.networkManager.abortAllRequests();
+     if (this.originalRequest) {
+       this.originalRequest.cancel(Cr.NS_BINDING_ABORTED);
+@@ -668,25 +673,25 @@ class StandardChromeActions extends ChromeActions {
+       return false;
+     }
+ 
+     this.dataListener.onprogress = (loaded, total) => {
+       this.domWindow.postMessage({
+         pdfjsLoadAction: "progress",
+         loaded,
+         total,
+-      }, "*");
++      }, PDF_VIEWER_ORIGIN);
+     };
+ 
+     this.dataListener.oncomplete = (data, errorCode) => {
+       this.domWindow.postMessage({
+         pdfjsLoadAction: "complete",
+         data,
+         errorCode,
+-      }, "*");
++      }, PDF_VIEWER_ORIGIN);
+ 
+       this.dataListener = null;
+       this.originalRequest = null;
+     };
+ 
+     return true;
+   }
+ 
+@@ -934,19 +939,23 @@ PdfStreamConverter.prototype = {
+       onStartRequest(request, context) {
+         listener.onStartRequest(aRequest, aContext);
+       },
+       onDataAvailable(request, context, inputStream, offset, count) {
+         listener.onDataAvailable(aRequest, aContext, inputStream,
+                                  offset, count);
+       },
+       onStopRequest(request, context, statusCode) {
+-        // We get the DOM window here instead of before the request since it
+-        // may have changed during a redirect.
+-        var domWindow = getDOMWindow(channel);
++        var domWindow = getDOMWindow(channel, resourcePrincipal);
++        if (!Components.isSuccessCode(statusCode) || !domWindow) {
++          // The request may have been aborted and the document may have been
++          // replaced with something that is not PDF.js, abort attaching.
++          listener.onStopRequest(aRequest, context, statusCode);
++          return;
++        }
+         var actions;
+         if (rangeRequest || streamRequest) {
+           actions = new RangedChromeActions(
+             domWindow, contentDispositionFilename, aRequest,
+             rangeRequest, streamRequest, dataListener);
+         } else {
+           actions = new StandardChromeActions(
+             domWindow, contentDispositionFilename, aRequest, dataListener);
+
+
+
+# --- Patch attachment: Bug-1449898---Ensure-chrome-PDFjs-messages-are-onl.patch (id=8964367) ---
+# HG changeset patch
+# User Brendan Dahl <brendan.dahl@gmail.com>
+
+Bug 1449898 - Ensure chrome PDF.js messages are only sent to the PDF viewer. r=mattn
+
+MozReview-Commit-ID: 6l8ZJKjierS
+
+diff --git a/browser/extensions/pdfjs/content/PdfStreamConverter.jsm b/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
+index 8067f16675e6..1eb70dfefcda 100644
+--- a/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
++++ b/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
+@@ -14,17 +14,18 @@
+  */
+ 
+ "use strict";
+ 
+ var EXPORTED_SYMBOLS = ["PdfStreamConverter"];
+ 
+ const PDFJS_EVENT_ID = "pdf.js.message";
+ const PREF_PREFIX = "pdfjs";
+-const PDF_VIEWER_WEB_PAGE = "resource://pdf.js/web/viewer.html";
++const PDF_VIEWER_ORIGIN = "resource://pdf.js";
++const PDF_VIEWER_WEB_PAGE = `${PDF_VIEWER_ORIGIN}/web/viewer.html`;
+ const MAX_NUMBER_OF_PREFS = 50;
+ const MAX_STRING_PREF_LENGTH = 128;
+ 
+ ChromeUtils.import("resource://gre/modules/XPCOMUtils.jsm");
+ ChromeUtils.import("resource://gre/modules/Services.jsm");
+ 
+ ChromeUtils.defineModuleGetter(this, "NetUtil",
+   "resource://gre/modules/NetUtil.jsm");
+@@ -76,21 +77,25 @@ function log(aMsg) {
+   if (!getBoolPref(PREF_PREFIX + ".pdfBugEnabled", false)) {
+     return;
+   }
+   var msg = "PdfStreamConverter.js: " + (aMsg.join ? aMsg.join("") : aMsg);
+   Services.console.logStringMessage(msg);
+   dump(msg + "\n");
+ }
+ 
+-function getDOMWindow(aChannel) {
++function getDOMWindow(aChannel, aPrincipal) {
+   var requestor = aChannel.notificationCallbacks ?
+                   aChannel.notificationCallbacks :
+                   aChannel.loadGroup.notificationCallbacks;
+   var win = requestor.getInterface(Ci.nsIDOMWindow);
++  // Ensure the window wasn't navigated to something that is not PDF.js.
++  if (!win.document.nodePrincipal.equals(aPrincipal)) {
++    return null;
++  }
+   return win;
+ }
+ 
+ function getLocalizedStrings(path) {
+   var stringBundle =
+     Services.strings.createBundle("chrome://pdf.js/locale/" + path);
+ 
+   var map = {};
+@@ -590,31 +595,31 @@ class RangedChromeActions extends ChromeActions {
+       data = this.dataListener.readData();
+ 
+       this.dataListener.onprogress = (loaded, total) => {
+         this.domWindow.postMessage({
+           pdfjsLoadAction: "progressiveRead",
+           loaded,
+           total,
+           chunk: this.dataListener.readData(),
+-        }, "*");
++        }, PDF_VIEWER_ORIGIN);
+       };
+       this.dataListener.oncomplete = () => {
+         this.dataListener = null;
+       };
+     }
+ 
+     this.domWindow.postMessage({
+       pdfjsLoadAction: "supportsRangedLoading",
+       rangeEnabled: this.rangeEnabled,
+       streamingEnabled: this.streamingEnabled,
+       pdfUrl: this.pdfUrl,
+       length: this.contentLength,
+       data,
+-    }, "*");
++    }, PDF_VIEWER_ORIGIN);
+ 
+     return true;
+   }
+ 
+   requestDataRange(args) {
+     if (!this.rangeEnabled) {
+       return;
+     }
+@@ -626,23 +631,23 @@ class RangedChromeActions extends ChromeActions {
+     // errors from chrome code for non-range requests, so this doesn't
+     // seem high-pri
+     this.networkManager.requestRange(begin, end, {
+       onDone: function RangedChromeActions_onDone(aArgs) {
+         domWindow.postMessage({
+           pdfjsLoadAction: "range",
+           begin: aArgs.begin,
+           chunk: aArgs.chunk,
+-        }, "*");
++        }, PDF_VIEWER_ORIGIN);
+       },
+       onProgress: function RangedChromeActions_onProgress(evt) {
+         domWindow.postMessage({
+           pdfjsLoadAction: "rangeProgress",
+           loaded: evt.loaded,
+-        }, "*");
++        }, PDF_VIEWER_ORIGIN);
+       },
+     });
+   }
+ 
+   abortLoading() {
+     this.networkManager.abortAllRequests();
+     if (this.originalRequest) {
+       this.originalRequest.cancel(Cr.NS_BINDING_ABORTED);
+@@ -668,25 +673,25 @@ class StandardChromeActions extends ChromeActions {
+       return false;
+     }
+ 
+     this.dataListener.onprogress = (loaded, total) => {
+       this.domWindow.postMessage({
+         pdfjsLoadAction: "progress",
+         loaded,
+         total,
+-      }, "*");
++      }, PDF_VIEWER_ORIGIN);
+     };
+ 
+     this.dataListener.oncomplete = (data, errorCode) => {
+       this.domWindow.postMessage({
+         pdfjsLoadAction: "complete",
+         data,
+         errorCode,
+-      }, "*");
++      }, PDF_VIEWER_ORIGIN);
+ 
+       this.dataListener = null;
+       this.originalRequest = null;
+     };
+ 
+     return true;
+   }
+ 
+@@ -934,19 +939,23 @@ PdfStreamConverter.prototype = {
+       onStartRequest(request, context) {
+         listener.onStartRequest(aRequest, aContext);
+       },
+       onDataAvailable(request, context, inputStream, offset, count) {
+         listener.onDataAvailable(aRequest, aContext, inputStream,
+                                  offset, count);
+       },
+       onStopRequest(request, context, statusCode) {
+-        // We get the DOM window here instead of before the request since it
+-        // may have changed during a redirect.
+-        var domWindow = getDOMWindow(channel);
++        var domWindow = getDOMWindow(channel, resourcePrincipal);
++        if (!Components.isSuccessCode(statusCode) || !domWindow) {
++          // The request may have been aborted and the document may have been
++          // replaced with something that is not PDF.js, abort attaching.
++          listener.onStopRequest(aRequest, context, statusCode);
++          return;
++        }
+         var actions;
+         if (rangeRequest || streamRequest) {
+           actions = new RangedChromeActions(
+             domWindow, contentDispositionFilename, aRequest,
+             rangeRequest, streamRequest, dataListener);
+         } else {
+           actions = new StandardChromeActions(
+             domWindow, contentDispositionFilename, aRequest, dataListener);
+
+
+
+# --- Patch attachment: Bug-1449898---Ensure-chrome-PDFjs-messages-are-onl.patch (id=8965424) ---
+# HG changeset patch
+# User Brendan Dahl <brendan.dahl@gmail.com>
+
+Bug 1449898 - Ensure chrome PDF.js messages are only sent to the PDF viewer. r=mattn,gijs
+
+MozReview-Commit-ID: 6l8ZJKjierS
+
+diff --git a/browser/extensions/pdfjs/content/PdfStreamConverter.jsm b/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
+index 8067f16675e6..be48d9bd489e 100644
+--- a/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
++++ b/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
+@@ -14,17 +14,18 @@
+  */
+ 
+ "use strict";
+ 
+ var EXPORTED_SYMBOLS = ["PdfStreamConverter"];
+ 
+ const PDFJS_EVENT_ID = "pdf.js.message";
+ const PREF_PREFIX = "pdfjs";
+-const PDF_VIEWER_WEB_PAGE = "resource://pdf.js/web/viewer.html";
++const PDF_VIEWER_ORIGIN = "resource://pdf.js";
++const PDF_VIEWER_WEB_PAGE = `${PDF_VIEWER_ORIGIN}/web/viewer.html`;
+ const MAX_NUMBER_OF_PREFS = 50;
+ const MAX_STRING_PREF_LENGTH = 128;
+ 
+ ChromeUtils.import("resource://gre/modules/XPCOMUtils.jsm");
+ ChromeUtils.import("resource://gre/modules/Services.jsm");
+ 
+ ChromeUtils.defineModuleGetter(this, "NetUtil",
+   "resource://gre/modules/NetUtil.jsm");
+@@ -76,21 +77,25 @@ function log(aMsg) {
+   if (!getBoolPref(PREF_PREFIX + ".pdfBugEnabled", false)) {
+     return;
+   }
+   var msg = "PdfStreamConverter.js: " + (aMsg.join ? aMsg.join("") : aMsg);
+   Services.console.logStringMessage(msg);
+   dump(msg + "\n");
+ }
+ 
+-function getDOMWindow(aChannel) {
++function getDOMWindow(aChannel, aPrincipal) {
+   var requestor = aChannel.notificationCallbacks ?
+                   aChannel.notificationCallbacks :
+                   aChannel.loadGroup.notificationCallbacks;
+   var win = requestor.getInterface(Ci.nsIDOMWindow);
++  // Ensure the window wasn't navigated to something that is not PDF.js.
++  if (!win.document.nodePrincipal.equals(aPrincipal)) {
++    return null;
++  }
+   return win;
+ }
+ 
+ function getLocalizedStrings(path) {
+   var stringBundle =
+     Services.strings.createBundle("chrome://pdf.js/locale/" + path);
+ 
+   var map = {};
+@@ -590,31 +595,31 @@ class RangedChromeActions extends ChromeActions {
+       data = this.dataListener.readData();
+ 
+       this.dataListener.onprogress = (loaded, total) => {
+         this.domWindow.postMessage({
+           pdfjsLoadAction: "progressiveRead",
+           loaded,
+           total,
+           chunk: this.dataListener.readData(),
+-        }, "*");
++        }, PDF_VIEWER_ORIGIN);
+       };
+       this.dataListener.oncomplete = () => {
+         this.dataListener = null;
+       };
+     }
+ 
+     this.domWindow.postMessage({
+       pdfjsLoadAction: "supportsRangedLoading",
+       rangeEnabled: this.rangeEnabled,
+       streamingEnabled: this.streamingEnabled,
+       pdfUrl: this.pdfUrl,
+       length: this.contentLength,
+       data,
+-    }, "*");
++    }, PDF_VIEWER_ORIGIN);
+ 
+     return true;
+   }
+ 
+   requestDataRange(args) {
+     if (!this.rangeEnabled) {
+       return;
+     }
+@@ -626,23 +631,23 @@ class RangedChromeActions extends ChromeActions {
+     // errors from chrome code for non-range requests, so this doesn't
+     // seem high-pri
+     this.networkManager.requestRange(begin, end, {
+       onDone: function RangedChromeActions_onDone(aArgs) {
+         domWindow.postMessage({
+           pdfjsLoadAction: "range",
+           begin: aArgs.begin,
+           chunk: aArgs.chunk,
+-        }, "*");
++        }, PDF_VIEWER_ORIGIN);
+       },
+       onProgress: function RangedChromeActions_onProgress(evt) {
+         domWindow.postMessage({
+           pdfjsLoadAction: "rangeProgress",
+           loaded: evt.loaded,
+-        }, "*");
++        }, PDF_VIEWER_ORIGIN);
+       },
+     });
+   }
+ 
+   abortLoading() {
+     this.networkManager.abortAllRequests();
+     if (this.originalRequest) {
+       this.originalRequest.cancel(Cr.NS_BINDING_ABORTED);
+@@ -668,25 +673,25 @@ class StandardChromeActions extends ChromeActions {
+       return false;
+     }
+ 
+     this.dataListener.onprogress = (loaded, total) => {
+       this.domWindow.postMessage({
+         pdfjsLoadAction: "progress",
+         loaded,
+         total,
+-      }, "*");
++      }, PDF_VIEWER_ORIGIN);
+     };
+ 
+     this.dataListener.oncomplete = (data, errorCode) => {
+       this.domWindow.postMessage({
+         pdfjsLoadAction: "complete",
+         data,
+         errorCode,
+-      }, "*");
++      }, PDF_VIEWER_ORIGIN);
+ 
+       this.dataListener = null;
+       this.originalRequest = null;
+     };
+ 
+     return true;
+   }
+ 
+@@ -934,30 +939,34 @@ PdfStreamConverter.prototype = {
+       onStartRequest(request, context) {
+         listener.onStartRequest(aRequest, aContext);
+       },
+       onDataAvailable(request, context, inputStream, offset, count) {
+         listener.onDataAvailable(aRequest, aContext, inputStream,
+                                  offset, count);
+       },
+       onStopRequest(request, context, statusCode) {
+-        // We get the DOM window here instead of before the request since it
+-        // may have changed during a redirect.
+-        var domWindow = getDOMWindow(channel);
++        var domWindow = getDOMWindow(channel, resourcePrincipal);
++        if (!Components.isSuccessCode(statusCode) || !domWindow) {
++          // The request may have been aborted and the document may have been
++          // replaced with something that is not PDF.js, abort attaching.
++          listener.onStopRequest(aRequest, context, statusCode);
++          return;
++        }
+         var actions;
+         if (rangeRequest || streamRequest) {
+           actions = new RangedChromeActions(
+             domWindow, contentDispositionFilename, aRequest,
+             rangeRequest, streamRequest, dataListener);
+         } else {
+           actions = new StandardChromeActions(
+             domWindow, contentDispositionFilename, aRequest, dataListener);
+         }
+         var requestListener = new RequestListener(actions);
+-        domWindow.addEventListener(PDFJS_EVENT_ID, function(event) {
++        domWindow.document.addEventListener(PDFJS_EVENT_ID, function(event) {
+           requestListener.receive(event);
+         }, false, true);
+         if (actions.supportsIntegratedFind()) {
+           var findEventManager = new FindEventManager(domWindow);
+           findEventManager.bind();
+         }
+         listener.onStopRequest(aRequest, aContext, statusCode);
+
+
+
+# --- Patch attachment: Bug-1449898---Ensure-chrome-PDFjs-messages-are-onl.patch (id=8966404) ---
+# HG changeset patch
+# User Brendan Dahl <brendan.dahl@gmail.com>
+
+Bug 1449898 - Ensure chrome PDF.js messages are only sent to the PDF viewer. r=mattn
+
+MozReview-Commit-ID: 6l8ZJKjierS
+
+# Conflicts:
+#	browser/extensions/pdfjs/content/PdfStreamConverter.jsm
+
+diff --git a/browser/extensions/pdfjs/content/PdfStreamConverter.jsm b/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
+index 3b9f9de26788..349c931d0bc1 100644
+--- a/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
++++ b/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
+@@ -24,17 +24,18 @@ const Cc = Components.classes;
+ const Ci = Components.interfaces;
+ const Cr = Components.results;
+ const Cu = Components.utils;
+ // True only if this is the version of pdf.js that is included with firefox.
+ const MOZ_CENTRAL = JSON.parse('true');
+ const PDFJS_EVENT_ID = 'pdf.js.message';
+ const PDF_CONTENT_TYPE = 'application/pdf';
+ const PREF_PREFIX = 'pdfjs';
+-const PDF_VIEWER_WEB_PAGE = 'resource://pdf.js/web/viewer.html';
++const PDF_VIEWER_ORIGIN = "resource://pdf.js";
++const PDF_VIEWER_WEB_PAGE = `${PDF_VIEWER_ORIGIN}/web/viewer.html`;
+ const MAX_NUMBER_OF_PREFS = 50;
+ const MAX_STRING_PREF_LENGTH = 128;
+ 
+ Cu.import('resource://gre/modules/XPCOMUtils.jsm');
+ Cu.import('resource://gre/modules/Services.jsm');
+ Cu.import('resource://gre/modules/NetUtil.jsm');
+ 
+ XPCOMUtils.defineLazyModuleGetter(this, 'NetworkManager',
+@@ -105,21 +106,25 @@ function log(aMsg) {
+   if (!getBoolPref(PREF_PREFIX + '.pdfBugEnabled', false)) {
+     return;
+   }
+   var msg = 'PdfStreamConverter.js: ' + (aMsg.join ? aMsg.join('') : aMsg);
+   Services.console.logStringMessage(msg);
+   dump(msg + '\n');
+ }
+ 
+-function getDOMWindow(aChannel) {
++function getDOMWindow(aChannel, aPrincipal) {
+   var requestor = aChannel.notificationCallbacks ?
+                   aChannel.notificationCallbacks :
+                   aChannel.loadGroup.notificationCallbacks;
+   var win = requestor.getInterface(Components.interfaces.nsIDOMWindow);
++  // Ensure the window wasn't navigated to something that is not PDF.js.
++  if (!win.document.nodePrincipal.equals(aPrincipal)) {
++    return null;
++  }
+   return win;
+ }
+ 
+ function getLocalizedStrings(path) {
+   var stringBundle = Cc['@mozilla.org/intl/stringbundle;1'].
+       getService(Ci.nsIStringBundleService).
+       createBundle('chrome://pdf.js/locale/' + path);
+ 
+@@ -627,31 +632,31 @@ var RangedChromeActions = (function RangedChromeActionsClosure() {
+       data = this.dataListener.readData();
+ 
+       this.dataListener.onprogress = function (loaded, total) {
+         self.domWindow.postMessage({
+           pdfjsLoadAction: 'progressiveRead',
+           loaded: loaded,
+           total: total,
+           chunk: self.dataListener.readData()
+-        }, '*');
++        }, PDF_VIEWER_ORIGIN);
+       };
+       this.dataListener.oncomplete = function () {
+         self.dataListener = null;
+       };
+     }
+ 
+     this.domWindow.postMessage({
+       pdfjsLoadAction: 'supportsRangedLoading',
+       rangeEnabled: this.rangeEnabled,
+       streamingEnabled: this.streamingEnabled,
+       pdfUrl: this.pdfUrl,
+       length: this.contentLength,
+       data: data
+-    }, '*');
++    }, PDF_VIEWER_ORIGIN);
+ 
+     return true;
+   };
+ 
+   proto.requestDataRange = function RangedChromeActions_requestDataRange(args) {
+     if (!this.rangeEnabled) {
+       return;
+     }
+@@ -663,23 +668,23 @@ var RangedChromeActions = (function RangedChromeActionsClosure() {
+     // errors from chrome code for non-range requests, so this doesn't
+     // seem high-pri
+     this.networkManager.requestRange(begin, end, {
+       onDone: function RangedChromeActions_onDone(args) {
+         domWindow.postMessage({
+           pdfjsLoadAction: 'range',
+           begin: args.begin,
+           chunk: args.chunk
+-        }, '*');
++        }, PDF_VIEWER_ORIGIN);
+       },
+       onProgress: function RangedChromeActions_onProgress(evt) {
+         domWindow.postMessage({
+           pdfjsLoadAction: 'rangeProgress',
+           loaded: evt.loaded,
+-        }, '*');
++        }, PDF_VIEWER_ORIGIN);
+       }
+     });
+   };
+ 
+   proto.abortLoading = function RangedChromeActions_abortLoading() {
+     this.networkManager.abortAllRequests();
+     if (this.originalRequest) {
+       this.originalRequest.cancel(Cr.NS_BINDING_ABORTED);
+@@ -718,26 +723,26 @@ var StandardChromeActions = (function StandardChromeActionsClosure() {
+     var self = this;
+ 
+     this.dataListener.onprogress = function ChromeActions_dataListenerProgress(
+                                       loaded, total) {
+       self.domWindow.postMessage({
+         pdfjsLoadAction: 'progress',
+         loaded: loaded,
+         total: total
+-      }, '*');
++      }, PDF_VIEWER_ORIGIN);
+     };
+ 
+     this.dataListener.oncomplete =
+         function StandardChromeActions_dataListenerComplete(data, errorCode) {
+       self.domWindow.postMessage({
+         pdfjsLoadAction: 'complete',
+         data: data,
+         errorCode: errorCode
+-      }, '*');
++      }, PDF_VIEWER_ORIGIN);
+ 
+       self.dataListener = null;
+       self.originalRequest = null;
+     };
+ 
+     return true;
+   };
+ 
+@@ -972,31 +977,35 @@ PdfStreamConverter.prototype = {
+     var proxy = {
+       onStartRequest: function(request, context) {
+         listener.onStartRequest(aRequest, aContext);
+       },
+       onDataAvailable: function(request, context, inputStream, offset, count) {
+         listener.onDataAvailable(aRequest, aContext, inputStream,
+                                  offset, count);
+       },
+-      onStopRequest: function(request, context, statusCode) {
+-        // We get the DOM window here instead of before the request since it
+-        // may have changed during a redirect.
+-        var domWindow = getDOMWindow(channel);
++      onStopRequest(request, context, statusCode) {
++        var domWindow = getDOMWindow(channel, resourcePrincipal);
++        if (!Components.isSuccessCode(statusCode) || !domWindow) {
++          // The request may have been aborted and the document may have been
++          // replaced with something that is not PDF.js, abort attaching.
++          listener.onStopRequest(aRequest, context, statusCode);
++          return;
++        }
+         var actions;
+         if (rangeRequest || streamRequest) {
+           actions = new RangedChromeActions(
+             domWindow, contentDispositionFilename, aRequest,
+             rangeRequest, streamRequest, dataListener);
+         } else {
+           actions = new StandardChromeActions(
+             domWindow, contentDispositionFilename, aRequest, dataListener);
+         }
+         var requestListener = new RequestListener(actions);
+-        domWindow.addEventListener(PDFJS_EVENT_ID, function(event) {
++        domWindow.document.addEventListener(PDFJS_EVENT_ID, function(event) {
+           requestListener.receive(event);
+         }, false, true);
+         if (actions.supportsIntegratedFind()) {
+           var findEventManager = new FindEventManager(domWindow);
+           findEventManager.bind();
+         }
+         listener.onStopRequest(aRequest, aContext, statusCode);
+
+
+
+# --- Patch attachment: Bug-1449898---Ensure-chrome-PDFjs-messages-are-onl.patch (id=8967633) ---
+# HG changeset patch
+# User Brendan Dahl <brendan.dahl@gmail.com>
+
+Bug 1449898 - Ensure chrome PDF.js messages are only sent to the PDF viewer. r=mattn
+
+MozReview-Commit-ID: 6l8ZJKjierS
+
+diff --git a/browser/extensions/pdfjs/content/PdfStreamConverter.jsm b/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
+index 8067f16675e6..d4c50f431bb6 100644
+--- a/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
++++ b/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
+@@ -14,16 +14,17 @@
+  */
+ 
+ "use strict";
+ 
+ var EXPORTED_SYMBOLS = ["PdfStreamConverter"];
+ 
+ const PDFJS_EVENT_ID = "pdf.js.message";
+ const PREF_PREFIX = "pdfjs";
++const PDF_VIEWER_ORIGIN = "resource://pdf.js";
+ const PDF_VIEWER_WEB_PAGE = "resource://pdf.js/web/viewer.html";
+ const MAX_NUMBER_OF_PREFS = 50;
+ const MAX_STRING_PREF_LENGTH = 128;
+ 
+ ChromeUtils.import("resource://gre/modules/XPCOMUtils.jsm");
+ ChromeUtils.import("resource://gre/modules/Services.jsm");
+ 
+ ChromeUtils.defineModuleGetter(this, "NetUtil",
+@@ -76,21 +77,25 @@ function log(aMsg) {
+   if (!getBoolPref(PREF_PREFIX + ".pdfBugEnabled", false)) {
+     return;
+   }
+   var msg = "PdfStreamConverter.js: " + (aMsg.join ? aMsg.join("") : aMsg);
+   Services.console.logStringMessage(msg);
+   dump(msg + "\n");
+ }
+ 
+-function getDOMWindow(aChannel) {
++function getDOMWindow(aChannel, aPrincipal) {
+   var requestor = aChannel.notificationCallbacks ?
+                   aChannel.notificationCallbacks :
+                   aChannel.loadGroup.notificationCallbacks;
+   var win = requestor.getInterface(Ci.nsIDOMWindow);
++  // Ensure the window wasn't navigated to something that is not PDF.js.
++  if (!win.document.nodePrincipal.equals(aPrincipal)) {
++    return null;
++  }
+   return win;
+ }
+ 
+ function getLocalizedStrings(path) {
+   var stringBundle =
+     Services.strings.createBundle("chrome://pdf.js/locale/" + path);
+ 
+   var map = {};
+@@ -590,31 +595,31 @@ class RangedChromeActions extends ChromeActions {
+       data = this.dataListener.readData();
+ 
+       this.dataListener.onprogress = (loaded, total) => {
+         this.domWindow.postMessage({
+           pdfjsLoadAction: "progressiveRead",
+           loaded,
+           total,
+           chunk: this.dataListener.readData(),
+-        }, "*");
++        }, PDF_VIEWER_ORIGIN);
+       };
+       this.dataListener.oncomplete = () => {
+         this.dataListener = null;
+       };
+     }
+ 
+     this.domWindow.postMessage({
+       pdfjsLoadAction: "supportsRangedLoading",
+       rangeEnabled: this.rangeEnabled,
+       streamingEnabled: this.streamingEnabled,
+       pdfUrl: this.pdfUrl,
+       length: this.contentLength,
+       data,
+-    }, "*");
++    }, PDF_VIEWER_ORIGIN);
+ 
+     return true;
+   }
+ 
+   requestDataRange(args) {
+     if (!this.rangeEnabled) {
+       return;
+     }
+@@ -626,23 +631,23 @@ class RangedChromeActions extends ChromeActions {
+     // errors from chrome code for non-range requests, so this doesn't
+     // seem high-pri
+     this.networkManager.requestRange(begin, end, {
+       onDone: function RangedChromeActions_onDone(aArgs) {
+         domWindow.postMessage({
+           pdfjsLoadAction: "range",
+           begin: aArgs.begin,
+           chunk: aArgs.chunk,
+-        }, "*");
++        }, PDF_VIEWER_ORIGIN);
+       },
+       onProgress: function RangedChromeActions_onProgress(evt) {
+         domWindow.postMessage({
+           pdfjsLoadAction: "rangeProgress",
+           loaded: evt.loaded,
+-        }, "*");
++        }, PDF_VIEWER_ORIGIN);
+       },
+     });
+   }
+ 
+   abortLoading() {
+     this.networkManager.abortAllRequests();
+     if (this.originalRequest) {
+       this.originalRequest.cancel(Cr.NS_BINDING_ABORTED);
+@@ -668,25 +673,25 @@ class StandardChromeActions extends ChromeActions {
+       return false;
+     }
+ 
+     this.dataListener.onprogress = (loaded, total) => {
+       this.domWindow.postMessage({
+         pdfjsLoadAction: "progress",
+         loaded,
+         total,
+-      }, "*");
++      }, PDF_VIEWER_ORIGIN);
+     };
+ 
+     this.dataListener.oncomplete = (data, errorCode) => {
+       this.domWindow.postMessage({
+         pdfjsLoadAction: "complete",
+         data,
+         errorCode,
+-      }, "*");
++      }, PDF_VIEWER_ORIGIN);
+ 
+       this.dataListener = null;
+       this.originalRequest = null;
+     };
+ 
+     return true;
+   }
+ 
+@@ -934,30 +939,34 @@ PdfStreamConverter.prototype = {
+       onStartRequest(request, context) {
+         listener.onStartRequest(aRequest, aContext);
+       },
+       onDataAvailable(request, context, inputStream, offset, count) {
+         listener.onDataAvailable(aRequest, aContext, inputStream,
+                                  offset, count);
+       },
+       onStopRequest(request, context, statusCode) {
+-        // We get the DOM window here instead of before the request since it
+-        // may have changed during a redirect.
+-        var domWindow = getDOMWindow(channel);
++        var domWindow = getDOMWindow(channel, resourcePrincipal);
++        if (!Components.isSuccessCode(statusCode) || !domWindow) {
++          // The request may have been aborted and the document may have been
++          // replaced with something that is not PDF.js, abort attaching.
++          listener.onStopRequest(aRequest, context, statusCode);
++          return;
++        }
+         var actions;
+         if (rangeRequest || streamRequest) {
+           actions = new RangedChromeActions(
+             domWindow, contentDispositionFilename, aRequest,
+             rangeRequest, streamRequest, dataListener);
+         } else {
+           actions = new StandardChromeActions(
+             domWindow, contentDispositionFilename, aRequest, dataListener);
+         }
+         var requestListener = new RequestListener(actions);
+-        domWindow.addEventListener(PDFJS_EVENT_ID, function(event) {
++        domWindow.document.addEventListener(PDFJS_EVENT_ID, function(event) {
+           requestListener.receive(event);
+         }, false, true);
+         if (actions.supportsIntegratedFind()) {
+           var findEventManager = new FindEventManager(domWindow);
+           findEventManager.bind();
+         }
+         listener.onStopRequest(aRequest, aContext, statusCode);
+
+
+
+# --- Patch attachment: Bug-1449898---Ensure-chrome-PDFjs-messages-are-onl.patch (id=8967636) ---
+# HG changeset patch
+# User Brendan Dahl <brendan.dahl@gmail.com>
+
+Bug 1449898 - Ensure chrome PDF.js messages are only sent to the PDF viewer. r=mattn
+
+MozReview-Commit-ID: 6l8ZJKjierS
+
+diff --git a/browser/extensions/pdfjs/content/PdfStreamConverter.jsm b/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
+index 3b9f9de26788..5e337bbc5a47 100644
+--- a/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
++++ b/browser/extensions/pdfjs/content/PdfStreamConverter.jsm
+@@ -24,17 +24,18 @@ const Cc = Components.classes;
+ const Ci = Components.interfaces;
+ const Cr = Components.results;
+ const Cu = Components.utils;
+ // True only if this is the version of pdf.js that is included with firefox.
+ const MOZ_CENTRAL = JSON.parse('true');
+ const PDFJS_EVENT_ID = 'pdf.js.message';
+ const PDF_CONTENT_TYPE = 'application/pdf';
+ const PREF_PREFIX = 'pdfjs';
+-const PDF_VIEWER_WEB_PAGE = 'resource://pdf.js/web/viewer.html';
++const PDF_VIEWER_ORIGIN = "resource://pdf.js";
++const PDF_VIEWER_WEB_PAGE = "resource://pdf.js/web/viewer.html";
+ const MAX_NUMBER_OF_PREFS = 50;
+ const MAX_STRING_PREF_LENGTH = 128;
+ 
+ Cu.import('resource://gre/modules/XPCOMUtils.jsm');
+ Cu.import('resource://gre/modules/Services.jsm');
+ Cu.import('resource://gre/modules/NetUtil.jsm');
+ 
+ XPCOMUtils.defineLazyModuleGetter(this, 'NetworkManager',
+@@ -105,21 +106,25 @@ function log(aMsg) {
+   if (!getBoolPref(PREF_PREFIX + '.pdfBugEnabled', false)) {
+     return;
+   }
+   var msg = 'PdfStreamConverter.js: ' + (aMsg.join ? aMsg.join('') : aMsg);
+   Services.console.logStringMessage(msg);
+   dump(msg + '\n');
+ }
+ 
+-function getDOMWindow(aChannel) {
++function getDOMWindow(aChannel, aPrincipal) {
+   var requestor = aChannel.notificationCallbacks ?
+                   aChannel.notificationCallbacks :
+                   aChannel.loadGroup.notificationCallbacks;
+   var win = requestor.getInterface(Components.interfaces.nsIDOMWindow);
++  // Ensure the window wasn't navigated to something that is not PDF.js.
++  if (!win.document.nodePrincipal.equals(aPrincipal)) {
++    return null;
++  }
+   return win;
+ }
+ 
+ function getLocalizedStrings(path) {
+   var stringBundle = Cc['@mozilla.org/intl/stringbundle;1'].
+       getService(Ci.nsIStringBundleService).
+       createBundle('chrome://pdf.js/locale/' + path);
+ 
+@@ -627,31 +632,31 @@ var RangedChromeActions = (function RangedChromeActionsClosure() {
+       data = this.dataListener.readData();
+ 
+       this.dataListener.onprogress = function (loaded, total) {
+         self.domWindow.postMessage({
+           pdfjsLoadAction: 'progressiveRead',
+           loaded: loaded,
+           total: total,
+           chunk: self.dataListener.readData()
+-        }, '*');
++        }, PDF_VIEWER_ORIGIN);
+       };
+       this.dataListener.oncomplete = function () {
+         self.dataListener = null;
+       };
+     }
+ 
+     this.domWindow.postMessage({
+       pdfjsLoadAction: 'supportsRangedLoading',
+       rangeEnabled: this.rangeEnabled,
+       streamingEnabled: this.streamingEnabled,
+       pdfUrl: this.pdfUrl,
+       length: this.contentLength,
+       data: data
+-    }, '*');
++    }, PDF_VIEWER_ORIGIN);
+ 
+     return true;
+   };
+ 
+   proto.requestDataRange = function RangedChromeActions_requestDataRange(args) {
+     if (!this.rangeEnabled) {
+       return;
+     }
+@@ -663,23 +668,23 @@ var RangedChromeActions = (function RangedChromeActionsClosure() {
+     // errors from chrome code for non-range requests, so this doesn't
+     // seem high-pri
+     this.networkManager.requestRange(begin, end, {
+       onDone: function RangedChromeActions_onDone(args) {
+         domWindow.postMessage({
+           pdfjsLoadAction: 'range',
+           begin: args.begin,
+           chunk: args.chunk
+-        }, '*');
++        }, PDF_VIEWER_ORIGIN);
+       },
+       onProgress: function RangedChromeActions_onProgress(evt) {
+         domWindow.postMessage({
+           pdfjsLoadAction: 'rangeProgress',
+           loaded: evt.loaded,
+-        }, '*');
++        }, PDF_VIEWER_ORIGIN);
+       }
+     });
+   };
+ 
+   proto.abortLoading = function RangedChromeActions_abortLoading() {
+     this.networkManager.abortAllRequests();
+     if (this.originalRequest) {
+       this.originalRequest.cancel(Cr.NS_BINDING_ABORTED);
+@@ -718,26 +723,26 @@ var StandardChromeActions = (function StandardChromeActionsClosure() {
+     var self = this;
+ 
+     this.dataListener.onprogress = function ChromeActions_dataListenerProgress(
+                                       loaded, total) {
+       self.domWindow.postMessage({
+         pdfjsLoadAction: 'progress',
+         loaded: loaded,
+         total: total
+-      }, '*');
++      }, PDF_VIEWER_ORIGIN);
+     };
+ 
+     this.dataListener.oncomplete =
+         function StandardChromeActions_dataListenerComplete(data, errorCode) {
+       self.domWindow.postMessage({
+         pdfjsLoadAction: 'complete',
+         data: data,
+         errorCode: errorCode
+-      }, '*');
++      }, PDF_VIEWER_ORIGIN);
+ 
+       self.dataListener = null;
+       self.originalRequest = null;
+     };
+ 
+     return true;
+   };
+ 
+@@ -972,31 +977,35 @@ PdfStreamConverter.prototype = {
+     var proxy = {
+       onStartRequest: function(request, context) {
+         listener.onStartRequest(aRequest, aContext);
+       },
+       onDataAvailable: function(request, context, inputStream, offset, count) {
+         listener.onDataAvailable(aRequest, aContext, inputStream,
+                                  offset, count);
+       },
+-      onStopRequest: function(request, context, statusCode) {
+-        // We get the DOM window here instead of before the request since it
+-        // may have changed during a redirect.
+-        var domWindow = getDOMWindow(channel);
++      onStopRequest(request, context, statusCode) {
++        var domWindow = getDOMWindow(channel, resourcePrincipal);
++        if (!Components.isSuccessCode(statusCode) || !domWindow) {
++          // The request may have been aborted and the document may have been
++          // replaced with something that is not PDF.js, abort attaching.
++          listener.onStopRequest(aRequest, context, statusCode);
++          return;
++        }
+         var actions;
+         if (rangeRequest || streamRequest) {
+           actions = new RangedChromeActions(
+             domWindow, contentDispositionFilename, aRequest,
+             rangeRequest, streamRequest, dataListener);
+         } else {
+           actions = new StandardChromeActions(
+             domWindow, contentDispositionFilename, aRequest, dataListener);
+         }
+         var requestListener = new RequestListener(actions);
+-        domWindow.addEventListener(PDFJS_EVENT_ID, function(event) {
++        domWindow.document.addEventListener(PDFJS_EVENT_ID, function(event) {
+           requestListener.receive(event);
+         }, false, true);
+         if (actions.supportsIntegratedFind()) {
+           var findEventManager = new FindEventManager(domWindow);
+           findEventManager.bind();
+         }
+         listener.onStopRequest(aRequest, aContext, statusCode);
+

@@ -1,0 +1,303 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "drivers/infiniband/core/ucma.c",
+          "changed_lines": [
+            "-static void ucma_lock_files(struct ucma_file *file1, struct ucma_file *file2)",
+            "-{",
+            "-\t/* Acquire mutex's based on pointer comparison to prevent deadlock. */",
+            "-\tif (file1 < file2) {",
+            "-\t\tmutex_lock(&file1->mut);",
+            "-\t\tmutex_lock_nested(&file2->mut, SINGLE_DEPTH_NESTING);",
+            "-\t} else {",
+            "-\t\tmutex_lock(&file2->mut);",
+            "-\t\tmutex_lock_nested(&file1->mut, SINGLE_DEPTH_NESTING);",
+            "-\t}",
+            "-}",
+            "-",
+            "-static void ucma_unlock_files(struct ucma_file *file1, struct ucma_file *file2)",
+            "-{",
+            "-\tif (file1 < file2) {",
+            "-\t\tmutex_unlock(&file2->mut);",
+            "-\t\tmutex_unlock(&file1->mut);",
+            "-\t} else {",
+            "-\t\tmutex_unlock(&file1->mut);",
+            "-\t\tmutex_unlock(&file2->mut);",
+            "-\t}",
+            "-}",
+            "-",
+            "-static void ucma_move_events(struct ucma_context *ctx, struct ucma_file *file)",
+            "-{",
+            "-\tstruct ucma_event *uevent, *tmp;",
+            "-",
+            "-\tlist_for_each_entry_safe(uevent, tmp, &ctx->file->event_list, list)",
+            "-\t\tif (uevent->ctx == ctx)",
+            "-\t\t\tlist_move_tail(&uevent->list, &file->event_list);",
+            "-}",
+            "-",
+            "+\tstruct ucma_event *uevent, *tmp;",
+            "+\tLIST_HEAD(event_list);",
+            "+\tcur_file = f.file->private_data;",
+            "-\tctx = ucma_get_ctx(f.file->private_data, cmd.id);",
+            "+\tctx = ucma_get_ctx(cur_file, cmd.id);",
+            "-\tcur_file = ctx->file;",
+            "-\tif (cur_file == new_file) {",
+            "-\t\tmutex_lock(&cur_file->mut);",
+            "-\t\tresp.events_reported = ctx->events_reported;",
+            "-\t\tmutex_unlock(&cur_file->mut);",
+            "-\t\tgoto response;",
+            "-\t}",
+            "-",
+            "-\t * Migrate events between fd's, maintaining order, and avoiding new",
+            "-\t * events being added before existing events.",
+            "+\t * ctx->file can only be changed under the handler & xa_lock. xa_load()",
+            "+\t * must be checked again to ensure the ctx hasn't begun destruction",
+            "+\t * since the ucma_get_ctx().",
+            "-\tucma_lock_files(cur_file, new_file);",
+            "-",
+            "-\tlist_move_tail(&ctx->list, &new_file->ctx_list);",
+            "-\tucma_move_events(ctx, new_file);",
+            "+\tif (_ucma_find_context(cmd.id, cur_file) != ctx) {",
+            "+\t\txa_unlock(&ctx_table);",
+            "+\t\tret = -ENOENT;",
+            "+\t\tgoto err_unlock;",
+            "+\t}",
+            "+\txa_unlock(&ctx_table);",
+            "+",
+            "+\tmutex_lock(&cur_file->mut);",
+            "+\tlist_del(&ctx->list);",
+            "+\t/*",
+            "+\t * At this point lock_handler() prevents addition of new uevents for",
+            "+\t * this ctx.",
+            "+\t */",
+            "+\tlist_for_each_entry_safe(uevent, tmp, &cur_file->event_list, list)",
+            "+\t\tif (uevent->ctx == ctx)",
+            "+\t\t\tlist_move_tail(&uevent->list, &event_list);",
+            "+\tmutex_unlock(&cur_file->mut);",
+            "-\txa_unlock(&ctx_table);",
+            "-\tucma_unlock_files(cur_file, new_file);",
+            "+\tmutex_lock(&new_file->mut);",
+            "+\tlist_add_tail(&ctx->list, &new_file->ctx_list);",
+            "+\tlist_splice_tail(&event_list, &new_file->event_list);",
+            "+\tmutex_unlock(&new_file->mut);",
+            "-response:",
+            "+err_unlock:"
+          ],
+          "hunks": [
+            {
+              "old_start": 1587,
+              "new_start": 1587
+            },
+            {
+              "old_start": 1641,
+              "new_start": 1611
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] RDMA/ucma: Rework ucma_migrate_id() to avoid races with\n destroy\n\nucma_destroy_id() assumes that all things accessing the ctx will do so via\nthe xarray. This assumption violated only in the case the FD is being\nclosed, then the ctx is reached via the ctx_list. Normally this is OK\nsince ucma_destroy_id() cannot run concurrenty with release(), however\nwith ucma_migrate_id() is involved this can violated as the close of the\n2nd FD can run concurrently with destroy on the first:\n\n                CPU0                      CPU1\n        ucma_destroy_id(fda)\n                                  ucma_migrate_id(fda -> fdb)\n                                       ucma_get_ctx()\n        xa_lock()\n         _ucma_find_context()\n         xa_erase()\n        xa_unlock()\n                                       xa_lock()\n                                        ctx->file = new_file\n                                        list_move()\n                                       xa_unlock()\n                                      ucma_put_ctx()\n\n                                   ucma_close(fdb)\n                                      _destroy_id()\n                                      kfree(ctx)\n\n        _destroy_id()\n          wait_for_completion()\n          // boom, ctx was freed\n\nThe ctx->file must be modified under the handler and xa_lock, and prior to\nmodification the ID must be rechecked that it is still reachable from\ncur_file, ie there is no parallel destroy or migrate.\n\nTo make this work remove the double locking and streamline the control\nflow. The double locking was obsoleted by the handler lock now directly\npreventing new uevents from being created, and the ctx_list cannot be read\nwhile holding fgets on both files. Removing the double locking also\nremoves the need to check for the same file.\n\nFixes: 88314e4dda1e (\"RDMA/cma: add support for rdma_migrate_id()\")\nLink: https://lore.kernel.org/r/0-v1-05c5a4090305+3a872-ucma_syz_migrate_jgg@nvidia.com\nReported-and-tested-by: syzbot+cc6f",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f5449e74802c1112dea984aec8af7a33c4516af1"
+    },
+    {
+      "files": [
+        {
+          "path": "drivers/infiniband/core/ucma.c",
+          "changed_lines": [
+            "-\tmutex_lock(&ctx->file->mut);",
+            "-\tctx->destroying = 1;",
+            "-\tmutex_unlock(&ctx->file->mut);",
+            "+\t/*",
+            "+\t * If the refcount is already 0 then ucma_close_id() has already",
+            "+\t * destroyed the cm_id, otherwise holding the refcount keeps cm_id",
+            "+\t * valid. Prevent queue_work() from being called.",
+            "+\t */",
+            "+\tif (refcount_inc_not_zero(&ctx->ref)) {",
+            "+\t\trdma_lock_handler(ctx->cm_id);",
+            "+\t\tctx->destroying = 1;",
+            "+\t\trdma_unlock_handler(ctx->cm_id);",
+            "+\t\tucma_put_ctx(ctx);",
+            "+\t}"
+          ],
+          "hunks": [
+            {
+              "old_start": 602,
+              "new_start": 602
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] RDMA/ucma: Do not use file->mut to lock destroying\n\nThe only reader of destroying is inside a handler under the handler_mutex,\nso directly use the handler_mutex when setting it instead of the larger\nfile->mut.\n\nAs the refcount could be zero here, and the cm_id already freed, and\nadditional refcount grab around the locking is required to touch the\ncm_id.\n\nLink: https://lore.kernel.org/r/20200818120526.702120-8-leon@kernel.org\nSigned-off-by: Leon Romanovsky <leonro@mellanox.com>\nSigned-off-by: Jason Gunthorpe <jgg@nvidia.com>\n---\n drivers/infiniband/core/ucma.c | 14 +++++++++++---\n 1 file changed, 11 insertions(+), 3 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/rdma/rdma.git/commit/?id=308571debccd7004acf02ea1b7163a96ad772292"
+    },
+    {
+      "files": [
+        {
+          "path": "drivers/infiniband/core/ucma.c",
+          "changed_lines": [
+            "-static void ucma_lock_files(struct ucma_file *file1, struct ucma_file *file2)",
+            "-{",
+            "-\t/* Acquire mutex's based on pointer comparison to prevent deadlock. */",
+            "-\tif (file1 < file2) {",
+            "-\t\tmutex_lock(&file1->mut);",
+            "-\t\tmutex_lock_nested(&file2->mut, SINGLE_DEPTH_NESTING);",
+            "-\t} else {",
+            "-\t\tmutex_lock(&file2->mut);",
+            "-\t\tmutex_lock_nested(&file1->mut, SINGLE_DEPTH_NESTING);",
+            "-\t}",
+            "-}",
+            "-",
+            "-static void ucma_unlock_files(struct ucma_file *file1, struct ucma_file *file2)",
+            "-{",
+            "-\tif (file1 < file2) {",
+            "-\t\tmutex_unlock(&file2->mut);",
+            "-\t\tmutex_unlock(&file1->mut);",
+            "-\t} else {",
+            "-\t\tmutex_unlock(&file1->mut);",
+            "-\t\tmutex_unlock(&file2->mut);",
+            "-\t}",
+            "-}",
+            "-",
+            "-static void ucma_move_events(struct ucma_context *ctx, struct ucma_file *file)",
+            "-{",
+            "-\tstruct ucma_event *uevent, *tmp;",
+            "-",
+            "-\tlist_for_each_entry_safe(uevent, tmp, &ctx->file->event_list, list)",
+            "-\t\tif (uevent->ctx == ctx)",
+            "-\t\t\tlist_move_tail(&uevent->list, &file->event_list);",
+            "-}",
+            "-",
+            "+\tstruct ucma_event *uevent, *tmp;",
+            "+\tLIST_HEAD(event_list);",
+            "+\tcur_file = f.file->private_data;",
+            "-\tctx = ucma_get_ctx(f.file->private_data, cmd.id);",
+            "+\tctx = ucma_get_ctx(cur_file, cmd.id);",
+            "-\tcur_file = ctx->file;",
+            "-\tif (cur_file == new_file) {",
+            "-\t\tmutex_lock(&cur_file->mut);",
+            "-\t\tresp.events_reported = ctx->events_reported;",
+            "-\t\tmutex_unlock(&cur_file->mut);",
+            "-\t\tgoto response;",
+            "-\t}",
+            "-",
+            "-\t * Migrate events between fd's, maintaining order, and avoiding new",
+            "-\t * events being added before existing events.",
+            "+\t * ctx->file can only be changed under the handler & xa_lock. xa_load()",
+            "+\t * must be checked again to ensure the ctx hasn't begun destruction",
+            "+\t * since the ucma_get_ctx().",
+            "-\tucma_lock_files(cur_file, new_file);",
+            "-",
+            "-\tlist_move_tail(&ctx->list, &new_file->ctx_list);",
+            "-\tucma_move_events(ctx, new_file);",
+            "+\tif (_ucma_find_context(cmd.id, cur_file) != ctx) {",
+            "+\t\txa_unlock(&ctx_table);",
+            "+\t\tret = -ENOENT;",
+            "+\t\tgoto err_unlock;",
+            "+\t}",
+            "+\txa_unlock(&ctx_table);",
+            "+",
+            "+\tmutex_lock(&cur_file->mut);",
+            "+\tlist_del(&ctx->list);",
+            "+\t/*",
+            "+\t * At this point lock_handler() prevents addition of new uevents for",
+            "+\t * this ctx.",
+            "+\t */",
+            "+\tlist_for_each_entry_safe(uevent, tmp, &cur_file->event_list, list)",
+            "+\t\tif (uevent->ctx == ctx)",
+            "+\t\t\tlist_move_tail(&uevent->list, &event_list);",
+            "+\tmutex_unlock(&cur_file->mut);",
+            "-\txa_unlock(&ctx_table);",
+            "-\tucma_unlock_files(cur_file, new_file);",
+            "+\tmutex_lock(&new_file->mut);",
+            "+\tlist_add_tail(&ctx->list, &new_file->ctx_list);",
+            "+\tlist_splice_tail(&event_list, &new_file->event_list);",
+            "+\tmutex_unlock(&new_file->mut);",
+            "-response:",
+            "+err_unlock:"
+          ],
+          "hunks": [
+            {
+              "old_start": 1587,
+              "new_start": 1587
+            },
+            {
+              "old_start": 1641,
+              "new_start": 1611
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] RDMA/ucma: Rework ucma_migrate_id() to avoid races with\n destroy\n\nucma_destroy_id() has an assumption that all things accessing the ctx will do\nso via the xarray. This assumption violated in the case the FD is being\nclosed, then the ctx is reached via the ctx_list. Normally this is OK\nsince ucma_destroy_id() cannot run concurrenty with release(), however\nwith ucma_migrate_id() is involved this can be broken too:\n\n                CPU0                      CPU1\n        ucma_destroy_id()\n                                  ucma_migrate_id()\n                                       ucma_get_ctx()\n        xa_lock()\n         _ucma_find_context()\n         xa_erase()\n        xa_unlock()\n                                       xa_lock()\n                                        ctx->file = new_file\n                                        list_move()\n                                       xa_unlock()\n                                      ucma_put_ctx()\n\n                                   ucma_close()\n                                      _destroy_id()\n                                      kfree(ctx)\n\n        _destroy_id()\n          wait_for_completion()\n          // boom, ctx was freed\n\nThe ctx->file must be modified under the handler and xa_lock, and prior to\nmodification the ID must be rechecked that it is still reachable from\ncur_file, ie there is no parallel destroy or migrate.\n\nTo make this workably remove the double locking and streamline the control\nflow. The double locking was obsoleted by the handler lock now directly\npreventing new uevents from being created, and the ctx_list cannot be read\nwhile holding fgets on both files. Removing the double locking also\nremoves the need to check for the same file.\n\nReported-by: syzbot+cc6fc752b3819e082d0c@syzkaller.appspotmail.com\nSigned-off-by: Jason Gunthorpe <jgg@nvidia.com>\n---\n drivers/infiniband/core/ucma.c | 79 +++++++++++++---------------------\n 1 file changed, 29 insertions(+), 50 deletions(-)",
+      "source_url": "https://github.com/jgunthorpe/linux/commit/7c003f9ac371ee59afadaa31d4e84817a2ee92bb"
+    },
+    {
+      "files": [
+        {
+          "path": "fs/f2fs/segment.c",
+          "changed_lines": [
+            "-\t\t\tunsigned short valid_blocks =",
+            "+\t\t\tblock_t valid_blocks =",
+            "-\tunsigned short valid_blocks;",
+            "+\tblock_t valid_blocks;",
+            "-\tunsigned short valid_blocks;",
+            "-\tunsigned short blks_per_sec = BLKS_PER_SEC(sbi);",
+            "+\tblock_t valid_blocks;",
+            "+\tblock_t blks_per_sec = BLKS_PER_SEC(sbi);"
+          ],
+          "hunks": [
+            {
+              "old_start": 799,
+              "new_start": 799
+            },
+            {
+              "old_start": 815,
+              "new_start": 815
+            },
+            {
+              "old_start": 4316,
+              "new_start": 4316
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "fs/f2fs/node.c",
+          "changed_lines": [
+            "+\tif (unlikely(nid % NAT_ENTRY_PER_BLOCK))",
+            "+\t\tnid = NAT_BLOCK_OFFSET(nid) * NAT_ENTRY_PER_BLOCK;",
+            "+",
+            "-EINVAL, but since iomap filesystems support it, and so does the"
+          ],
+          "hunks": [
+            {
+              "old_start": 2373,
+              "new_start": 2373
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "fs/f2fs/data.c",
+          "changed_lines": [
+            "+\tif (iov_iter_rw(iter) == READ && offset >= i_size_read(inode))",
+            "+\t\treturn 1;",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 3550,
+              "new_start": 3550
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH 1/3] f2fs: Fix type of section block count variables\n\nCommit da52f8ade40b (\"f2fs: get the right gc victim section when section\nhas several segments\") added code to count blocks of each section using\nvariables with type 'unsigned short', which has 2 bytes size in many\nsystems. However, the counts can be larger than the 2 bytes range and\ntype conversion results in wrong values. Especially when the f2fs\nsections have blocks as many as USHRT_MAX + 1, the count is handled as 0.\nThis triggers eternal loop in init_dirty_segmap() at mount system call.\nFix this by changing the type of the variables to block_t.\n\nFixes: da52f8ade40b (\"f2fs: get the right gc victim section when section has several segments\")\nSigned-off-by: Shin'ichiro Kawasaki <shinichiro.kawasaki@wdc.com>\nReviewed-by: Chao Yu <yuchao0@huawei.com>\nSigned-off-by: Jaegeuk Kim <jaegeuk@kernel.org>\n---\n fs/f2fs/segment.c | 8 ++++----\n 1 file changed, 4 insertions(+), 4 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=581cb3a26baf846ee9636214afaa5333919875b1"
+    }
+  ]
+}

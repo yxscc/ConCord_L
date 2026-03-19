@@ -1,0 +1,193 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/87f8195b899c2d1d2658c252d4904d02e5de0c22 ---
+
+From 87f8195b899c2d1d2658c252d4904d02e5de0c22 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Marko=20M=C3=A4kel=C3=A4?= <marko.makela@oracle.com>
+Date: Wed, 21 Mar 2012 12:45:12 +0200
+Subject: [PATCH] Add a feature test HAVE_IB_GCC_ATOMIC_BUILTINS_64 for
+ GCC-supported 64-bit built-in atomic memory access. GCC 4.3 does not support
+ 64-bit atomics on 32-bit x86. 4.4 and later do. The 64-bit atomics are needed
+ in MONITOR_ATOMIC_INC, MONITOR_ATOMIC_DEC.
+
+---
+ storage/innobase/CMakeLists.txt       | 24 ++++++++++++++++++++++++
+ storage/innobase/handler/ha_innodb.cc |  4 +++-
+ storage/innobase/include/os0sync.h    | 17 +++++++++++++----
+ storage/innobase/include/srv0mon.h    |  6 +++---
+ storage/innobase/include/sync0sync.h  |  4 +++-
+ storage/innobase/srv/srv0mon.cc       |  4 ++--
+ 6 files changed, 48 insertions(+), 11 deletions(-)
+
+diff --git a/storage/innobase/CMakeLists.txt b/storage/innobase/CMakeLists.txt
+index 70f6d0327a66..c328bccc5ad6 100644
+--- a/storage/innobase/CMakeLists.txt
++++ b/storage/innobase/CMakeLists.txt
+@@ -95,12 +95,36 @@ IF(NOT CMAKE_CROSSCOMPILING)
+   }"
+   HAVE_IB_GCC_ATOMIC_BUILTINS
+   )
++  CHECK_C_SOURCE_RUNS(
++  "#include<stdint.h>
++  int main()
++  {
++    int64_t	x,y,res;
++
++    x = 10;
++    y = 123;
++    res = __sync_sub_and_fetch(&y, x);
++    if (res != y || y != 113) {
++      return(1);
++    }
++    res = __sync_add_and_fetch(&y, x);
++    if (res != y || y != 123) {
++      return(1);
++    }
++    return(0);
++  }"
++  HAVE_IB_GCC_ATOMIC_BUILTINS_64
++  )
+ ENDIF()
+ 
+ IF(HAVE_IB_GCC_ATOMIC_BUILTINS)
+  ADD_DEFINITIONS(-DHAVE_IB_GCC_ATOMIC_BUILTINS=1)
+ ENDIF()
+ 
++IF(HAVE_IB_GCC_ATOMIC_BUILTINS_64)
++ ADD_DEFINITIONS(-DHAVE_IB_GCC_ATOMIC_BUILTINS_64=1)
++ENDIF()
++
+  # either define HAVE_IB_ATOMIC_PTHREAD_T_GCC or not
+ IF(NOT CMAKE_CROSSCOMPILING)
+   CHECK_C_SOURCE_RUNS(
+diff --git a/storage/innobase/handler/ha_innodb.cc b/storage/innobase/handler/ha_innodb.cc
+index 77b0c7cabb4b..3006a849cad5 100644
+--- a/storage/innobase/handler/ha_innodb.cc
++++ b/storage/innobase/handler/ha_innodb.cc
+@@ -325,8 +325,10 @@ static PSI_mutex_info all_innodb_mutexes[] = {
+ 	{&os_mutex_key, "os_mutex", 0},
+ #ifndef HAVE_ATOMIC_BUILTINS
+ 	{&srv_conc_mutex_key, "srv_conc_mutex", 0},
+-	{&monitor_mutex_key, "monitor_mutex", 0},
+ #endif /* !HAVE_ATOMIC_BUILTINS */
++#ifndef HAVE_ATOMIC_BUILTINS_64
++	{&monitor_mutex_key, "monitor_mutex", 0},
++#endif /* !HAVE_ATOMIC_BUILTINS_64 */
+ 	{&ut_list_mutex_key, "ut_list_mutex", 0},
+ 	{&trx_sys_mutex_key, "trx_sys_mutex", 0},
+ };
+diff --git a/storage/innobase/include/os0sync.h b/storage/innobase/include/os0sync.h
+index 0a718d114da5..892dddebf22a 100644
+--- a/storage/innobase/include/os0sync.h
++++ b/storage/innobase/include/os0sync.h
+@@ -365,7 +365,11 @@ Atomic compare-and-swap and increment for InnoDB. */
+ 
+ #if defined(HAVE_IB_GCC_ATOMIC_BUILTINS)
+ 
+-#define HAVE_ATOMIC_BUILTINS
++# define HAVE_ATOMIC_BUILTINS
++
++# ifdef HAVE_IB_GCC_ATOMIC_BUILTINS_64
++#  define HAVE_ATOMIC_BUILTINS_64
++# endif
+ 
+ /**********************************************************//**
+ Returns true if swapped, ptr is pointer to target, old_val is value to
+@@ -433,12 +437,13 @@ Returns the old value of *ptr, atomically sets *ptr to new_val */
+ 
+ #elif defined(HAVE_IB_SOLARIS_ATOMICS)
+ 
+-#define HAVE_ATOMIC_BUILTINS
++# define HAVE_ATOMIC_BUILTINS
++# define HAVE_ATOMIC_BUILTINS_64
+ 
+ /* If not compiling with GCC or GCC doesn't support the atomic
+ intrinsics and running on Solaris >= 10 use Solaris atomics */
+ 
+-#include <atomic.h>
++# include <atomic.h>
+ 
+ /**********************************************************//**
+ Returns true if swapped, ptr is pointer to target, old_val is value to
+@@ -504,7 +509,11 @@ Returns the old value of *ptr, atomically sets *ptr to new_val */
+ 
+ #elif defined(HAVE_WINDOWS_ATOMICS)
+ 
+-#define HAVE_ATOMIC_BUILTINS
++# define HAVE_ATOMIC_BUILTINS
++
++# ifndef _WIN32
++#  define HAVE_ATOMIC_BUILTINS_64
++# endif
+ 
+ /**********************************************************//**
+ Atomic compare and exchange of signed integers (both 32 and 64 bit).
+diff --git a/storage/innobase/include/srv0mon.h b/storage/innobase/include/srv0mon.h
+index 9db98754e1bb..aca1dc714874 100644
+--- a/storage/innobase/include/srv0mon.h
++++ b/storage/innobase/include/srv0mon.h
+@@ -563,7 +563,7 @@ Use MONITOR_DEC if appropriate mutex protection already exists.
+ 		mutex_exit(mutex);					\
+ 	}
+ 
+-#if defined HAVE_ATOMIC_BUILTINS && !defined _WIN32
++#if defined HAVE_ATOMIC_BUILTINS_64
+ /** Atomically increment a monitor counter.
+ Use MONITOR_INC if appropriate mutex protection exists.
+ @param monitor	monitor to be incremented by 1 */
+@@ -595,7 +595,7 @@ Use MONITOR_DEC if appropriate mutex protection exists.
+ 	}
+ # define srv_mon_create() ((void) 0)
+ # define srv_mon_free() ((void) 0)
+-#else /* HAVE_ATOMIC_BUILTINS && !_WIN32 */
++#else /* HAVE_ATOMIC_BUILTINS_64 */
+ /** Mutex protecting atomic operations on platforms that lack
+ built-in operations for atomic memory access */
+ extern mutex_t	monitor_mutex;
+@@ -620,7 +620,7 @@ Use MONITOR_INC if appropriate mutex protection exists.
+ Use MONITOR_DEC if appropriate mutex protection exists.
+ @param monitor	monitor to be decremented by 1 */
+ # define MONITOR_ATOMIC_DEC(monitor) MONITOR_MUTEX_DEC(&monitor_mutex, monitor)
+-#endif /* HAVE_ATOMIC_BUILTINS && !_WIN32 */
++#endif /* HAVE_ATOMIC_BUILTINS_64 */
+ 
+ #define	MONITOR_DEC(monitor)						\
+ 	if (MONITOR_IS_ON(monitor)) {					\
+diff --git a/storage/innobase/include/sync0sync.h b/storage/innobase/include/sync0sync.h
+index 3de1abfe5006..079e6125ea2f 100644
+--- a/storage/innobase/include/sync0sync.h
++++ b/storage/innobase/include/sync0sync.h
+@@ -119,8 +119,10 @@ extern mysql_pfs_key_t	srv_sys_mutex_key;
+ extern mysql_pfs_key_t	srv_sys_tasks_mutex_key;
+ #ifndef HAVE_ATOMIC_BUILTINS
+ extern mysql_pfs_key_t	srv_conc_mutex_key;
+-extern mysql_pfs_key_t	monitor_mutex_key;
+ #endif /* !HAVE_ATOMIC_BUILTINS */
++#ifndef HAVE_ATOMIC_BUILTINS_64
++extern mysql_pfs_key_t	monitor_mutex_key;
++#endif /* !HAVE_ATOMIC_BUILTINS_64 */
+ extern mysql_pfs_key_t	event_os_mutex_key;
+ extern mysql_pfs_key_t	ut_list_mutex_key;
+ extern mysql_pfs_key_t	os_mutex_key;
+diff --git a/storage/innobase/srv/srv0mon.cc b/storage/innobase/srv/srv0mon.cc
+index 42213540982f..44e3c98ac94a 100644
+--- a/storage/innobase/srv/srv0mon.cc
++++ b/storage/innobase/srv/srv0mon.cc
+@@ -1185,7 +1185,7 @@ has been turned on/off. */
+ UNIV_INTERN ulint		monitor_set_tbl[(NUM_MONITOR + NUM_BITS_ULINT
+ 						- 1) / NUM_BITS_ULINT];
+ 
+-#if !defined HAVE_ATOMIC_BUILTINS || defined _WIN32
++#ifndef HAVE_ATOMIC_BUILTINS_64
+ /** Mutex protecting atomic operations on platforms that lack
+ built-in operations for atomic memory access */
+ mutex_t	monitor_mutex;
+@@ -1211,7 +1211,7 @@ srv_mon_free(void)
+ {
+ 	mutex_free(&monitor_mutex);
+ }
+-#endif /* !HAVE_ATOMIC_BUILTINS || _WIN32 */
++#endif /* !HAVE_ATOMIC_BUILTINS_64 */
+ 
+ /****************************************************************//**
+ Get a monitor's "monitor_info" by its monitor id (index into the

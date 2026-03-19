@@ -1,0 +1,62 @@
+From 39b81840d5973b4f4bcaa6c742d86bbca0b3b75c Mon Sep 17 00:00:00 2001
+From: Georgi Kodinov <georgi.kodinov@oracle.com>
+Date: Thu, 21 Nov 2024 14:32:00 +0100
+Subject: [PATCH] Bug #35981769: heap-use-after-free in Acl_cache due to a
+ possible race condition
+
+When ACL statements are executed the the ACL map cache is
+flushed to make sure that the role flattenings are current with
+the new data introduced by the ACL statement.
+
+There was a race condition after the map is found and before it being
+removed from the cache lock-free hash. If, during that time, another
+thread finds the map in the lock-free hash it is going to get used
+by that thread. However, the flush thread is going to delete the map
+and go on since the map is not any more on the lock free hash.
+
+Fixed by waiting for the reference count of the map to drop down to
+0 before proceeding with the delete.
+This is safe, since at that point the map is not already on the acl
+cache hash and the reference count can only go down at this point.
+
+Change-Id: I556973bf8a948b270ca0f6e9b25e616607ad128d
+---
+ sql/auth/sql_auth_cache.cc | 11 +++++++++++
+ 1 file changed, 11 insertions(+)
+
+diff --git a/sql/auth/sql_auth_cache.cc b/sql/auth/sql_auth_cache.cc
+index fc4a635616d4..b35fa34feb35 100644
+--- a/sql/auth/sql_auth_cache.cc
++++ b/sql/auth/sql_auth_cache.cc
+@@ -25,6 +25,7 @@
+ 
+ #include <stdarg.h>
+ #include <boost/graph/properties.hpp>
++#include <chrono>
+ #include <memory>
+ #include <new>
+ 
+@@ -100,6 +101,7 @@ using std::make_unique;
+ using std::min;
+ using std::string;
+ using std::unique_ptr;
++using namespace std::chrono_literals;
+ 
+ PSI_mutex_key key_LOCK_acl_cache_flush;
+ PSI_mutex_info all_acl_cache_mutexes[] = {
+@@ -3565,6 +3567,15 @@ void Acl_cache::flush_cache() {
+         lf_hash_random_match(&m_cache, pins, &cache_flusher, 0, nullptr));
+     if (entry &&
+         !lf_hash_delete(&m_cache, pins, entry->key, entry->key_length)) {
++      /*
++        Now that the entry is out of the cache, wait for the reference count to
++        go down to 0 if another thread is still using it.
++      */
++      while (entry->map->reference_count() != 0) {
++        DBUG_PRINT("info",
++                   ("Entry %p with reference count > 0. Waiting.", entry));
++        std::this_thread::sleep_for(100ms);
++      }
+       // Hash element is removed from cache; safe to delete
+       my_free(entry->key);
+       delete entry->map;

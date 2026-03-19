@@ -1,0 +1,1526 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=cd8ae32e4e4652db55bce6b9c79267d8946765a9 ---
+
+From cd8ae32e4e4652db55bce6b9c79267d8946765a9 Mon Sep 17 00:00:00 2001
+From: Sabrina Dubroca <sd@queasysnail.net>
+Date: Fri, 29 Aug 2025 10:54:15 +0200
+Subject: [PATCH] xfrm: xfrm_alloc_spi shouldn't use 0 as SPI
+
+x->id.spi == 0 means "no SPI assigned", but since commit
+94f39804d891 ("xfrm: Duplicate SPI Handling"), we now create states
+and add them to the byspi list with this value.
+
+__xfrm_state_delete doesn't remove those states from the byspi list,
+since they shouldn't be there, and this shows up as a UAF the next
+time we go through the byspi list.
+
+Reported-by: syzbot+a25ee9d20d31e483ba7b@syzkaller.appspotmail.com
+Closes: https://syzkaller.appspot.com/bug?extid=a25ee9d20d31e483ba7b
+Fixes: 94f39804d891 ("xfrm: Duplicate SPI Handling")
+Signed-off-by: Sabrina Dubroca <sd@queasysnail.net>
+Reviewed-by: Simon Horman <horms@kernel.org>
+Signed-off-by: Steffen Klassert <steffen.klassert@secunet.com>
+---
+ net/xfrm/xfrm_state.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/net/xfrm/xfrm_state.c b/net/xfrm/xfrm_state.c
+index 78fcbb89cf3256..d213ca3653a8f2 100644
+--- a/net/xfrm/xfrm_state.c
++++ b/net/xfrm/xfrm_state.c
+@@ -2583,6 +2583,8 @@ int xfrm_alloc_spi(struct xfrm_state *x, u32 low, u32 high,
+ 
+ 	for (h = 0; h < range; h++) {
+ 		u32 spi = (low == high) ? low : get_random_u32_inclusive(low, high);
++		if (spi == 0)
++			goto next;
+ 		newspi = htonl(spi);
+ 
+ 		spin_lock_bh(&net->xfrm.xfrm_state_lock);
+@@ -2598,6 +2600,7 @@ int xfrm_alloc_spi(struct xfrm_state *x, u32 low, u32 high,
+ 		xfrm_state_put(x0);
+ 		spin_unlock_bh(&net->xfrm.xfrm_state_lock);
+ 
++next:
+ 		if (signal_pending(current)) {
+ 			err = -ERESTARTSYS;
+ 			goto unlock;
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/commit/?id=94f39804d891cffe4ce17737d295f3b195bc7299 ---
+
+From 94f39804d891cffe4ce17737d295f3b195bc7299 Mon Sep 17 00:00:00 2001
+From: Aakash Kumar S <saakashkumar@marvell.com>
+Date: Mon, 30 Jun 2025 18:08:56 +0530
+Subject: [PATCH] xfrm: Duplicate SPI Handling
+
+The issue originates when Strongswan initiates an XFRM_MSG_ALLOCSPI
+Netlink message, which triggers the kernel function xfrm_alloc_spi().
+This function is expected to ensure uniqueness of the Security Parameter
+Index (SPI) for inbound Security Associations (SAs). However, it can
+return success even when the requested SPI is already in use, leading
+to duplicate SPIs assigned to multiple inbound SAs, differentiated
+only by their destination addresses.
+
+This behavior causes inconsistencies during SPI lookups for inbound packets.
+Since the lookup may return an arbitrary SA among those with the same SPI,
+packet processing can fail, resulting in packet drops.
+
+According to RFC 4301 section 4.4.2 , for inbound processing a unicast SA
+is uniquely identified by the SPI and optionally protocol.
+
+Reproducing the Issue Reliably:
+To consistently reproduce the problem, restrict the available SPI range in
+charon.conf : spi_min = 0x10000000 spi_max = 0x10000002
+This limits the system to only 2 usable SPI values.
+Next, create more than 2 Child SA. each using unique pair of src/dst address.
+As soon as the 3rd Child SA is initiated, it will be assigned a duplicate
+SPI, since the SPI pool is already exhausted.
+With a narrow SPI range, the issue is consistently reproducible.
+With a broader/default range, it becomes rare and unpredictable.
+
+Current implementation:
+xfrm_spi_hash() lookup function computes hash using daddr, proto, and family.
+So if two SAs have the same SPI but different destination addresses, then
+they will:
+a. Hash into different buckets
+b. Be stored in different linked lists (byspi + h)
+c. Not be seen in the same hlist_for_each_entry_rcu() iteration.
+As a result, the lookup will result in NULL and kernel allows that Duplicate SPI
+
+Proposed Change:
+xfrm_state_lookup_spi_proto() does a truly global search - across all states,
+regardless of hash bucket and matches SPI and proto.
+
+Signed-off-by: Aakash Kumar S <saakashkumar@marvell.com>
+Acked-by: Herbert Xu <herbert@gondor.apana.org.au>
+Signed-off-by: Steffen Klassert <steffen.klassert@secunet.com>
+---
+ net/xfrm/xfrm_state.c | 72 ++++++++++++++++++++++++++-----------------
+ 1 file changed, 43 insertions(+), 29 deletions(-)
+
+diff --git a/net/xfrm/xfrm_state.c b/net/xfrm/xfrm_state.c
+index 77cc418ad69eaa..b3950234b15056 100644
+--- a/net/xfrm/xfrm_state.c
++++ b/net/xfrm/xfrm_state.c
+@@ -1711,6 +1711,26 @@ struct xfrm_state *xfrm_state_lookup_byspi(struct net *net, __be32 spi,
+ }
+ EXPORT_SYMBOL(xfrm_state_lookup_byspi);
+ 
++static struct xfrm_state *xfrm_state_lookup_spi_proto(struct net *net, __be32 spi, u8 proto)
++{
++	struct xfrm_state *x;
++	unsigned int i;
++
++	rcu_read_lock();
++	for (i = 0; i <= net->xfrm.state_hmask; i++) {
++		hlist_for_each_entry_rcu(x, &net->xfrm.state_byspi[i], byspi) {
++			if (x->id.spi == spi && x->id.proto == proto) {
++				if (!xfrm_state_hold_rcu(x))
++					continue;
++				rcu_read_unlock();
++				return x;
++			}
++		}
++	}
++	rcu_read_unlock();
++	return NULL;
++}
++
+ static void __xfrm_state_insert(struct xfrm_state *x)
+ {
+ 	struct net *net = xs_net(x);
+@@ -2555,10 +2575,8 @@ int xfrm_alloc_spi(struct xfrm_state *x, u32 low, u32 high,
+ 	unsigned int h;
+ 	struct xfrm_state *x0;
+ 	int err = -ENOENT;
+-	__be32 minspi = htonl(low);
+-	__be32 maxspi = htonl(high);
++	u32 range = high - low + 1;
+ 	__be32 newspi = 0;
+-	u32 mark = x->mark.v & x->mark.m;
+ 
+ 	spin_lock_bh(&x->lock);
+ 	if (x->km.state == XFRM_STATE_DEAD) {
+@@ -2572,38 +2590,34 @@ int xfrm_alloc_spi(struct xfrm_state *x, u32 low, u32 high,
+ 
+ 	err = -ENOENT;
+ 
+-	if (minspi == maxspi) {
+-		x0 = xfrm_state_lookup(net, mark, &x->id.daddr, minspi, x->id.proto, x->props.family);
+-		if (x0) {
+-			NL_SET_ERR_MSG(extack, "Requested SPI is already in use");
+-			xfrm_state_put(x0);
++	for (h = 0; h < range; h++) {
++		u32 spi = (low == high) ? low : get_random_u32_inclusive(low, high);
++		newspi = htonl(spi);
++
++		spin_lock_bh(&net->xfrm.xfrm_state_lock);
++		x0 = xfrm_state_lookup_spi_proto(net, newspi, x->id.proto);
++		if (!x0) {
++			x->id.spi = newspi;
++			h = xfrm_spi_hash(net, &x->id.daddr, newspi, x->id.proto, x->props.family);
++			XFRM_STATE_INSERT(byspi, &x->byspi, net->xfrm.state_byspi + h, x->xso.type);
++			spin_unlock_bh(&net->xfrm.xfrm_state_lock);
++			err = 0;
+ 			goto unlock;
+ 		}
+-		newspi = minspi;
+-	} else {
+-		u32 spi = 0;
+-		for (h = 0; h < high-low+1; h++) {
+-			spi = get_random_u32_inclusive(low, high);
+-			x0 = xfrm_state_lookup(net, mark, &x->id.daddr, htonl(spi), x->id.proto, x->props.family);
+-			if (x0 == NULL) {
+-				newspi = htonl(spi);
+-				break;
+-			}
+-			xfrm_state_put(x0);
++		xfrm_state_put(x0);
++		spin_unlock_bh(&net->xfrm.xfrm_state_lock);
++
++		if (signal_pending(current)) {
++			err = -ERESTARTSYS;
++			goto unlock;
+ 		}
++
++		if (low == high)
++			break;
+ 	}
+-	if (newspi) {
+-		spin_lock_bh(&net->xfrm.xfrm_state_lock);
+-		x->id.spi = newspi;
+-		h = xfrm_spi_hash(net, &x->id.daddr, x->id.spi, x->id.proto, x->props.family);
+-		XFRM_STATE_INSERT(byspi, &x->byspi, net->xfrm.state_byspi + h,
+-				  x->xso.type);
+-		spin_unlock_bh(&net->xfrm.xfrm_state_lock);
+ 
+-		err = 0;
+-	} else {
++	if (err)
+ 		NL_SET_ERR_MSG(extack, "No SPI available in the requested range");
+-	}
+ 
+ unlock:
+ 	spin_unlock_bh(&x->lock);
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/commit/?id=242041164339594ca019481d54b4f68a7aaff64e ---
+
+From 095928e7d80186c524013a5b5d54889fa2ec1eaa Mon Sep 17 00:00:00 2001
+From: Eric Biggers <ebiggers@kernel.org>
+Date: Sat, 23 Aug 2025 21:36:43 -0400
+Subject: [PATCH 1/2] ipv6: sr: Use HMAC-SHA1 and HMAC-SHA256 library functions
+
+Use the HMAC-SHA1 and HMAC-SHA256 library functions instead of
+crypto_shash.  This is simpler and faster.  Pre-allocating per-CPU hash
+transformation objects and descriptors is no longer needed, and a
+microbenchmark on x86_64 shows seg6_hmac_compute() (with HMAC-SHA256)
+dropping from ~2494 cycles to ~1978 cycles, a 20% improvement.
+
+Signed-off-by: Eric Biggers <ebiggers@kernel.org>
+Link: https://patch.msgid.link/20250824013644.71928-2-ebiggers@kernel.org
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+---
+ include/net/seg6_hmac.h |  12 ---
+ net/ipv6/Kconfig        |   7 +-
+ net/ipv6/seg6.c         |   7 --
+ net/ipv6/seg6_hmac.c    | 207 ++++++----------------------------------
+ 4 files changed, 30 insertions(+), 203 deletions(-)
+
+diff --git a/include/net/seg6_hmac.h b/include/net/seg6_hmac.h
+index 24f733b3e3fe9c..3fe4123dbbf0aa 100644
+--- a/include/net/seg6_hmac.h
++++ b/include/net/seg6_hmac.h
+@@ -19,7 +19,6 @@
+ #include <linux/seg6_hmac.h>
+ #include <linux/rhashtable-types.h>
+ 
+-#define SEG6_HMAC_MAX_DIGESTSIZE	160
+ #define SEG6_HMAC_RING_SIZE		256
+ 
+ struct seg6_hmac_info {
+@@ -32,13 +31,6 @@ struct seg6_hmac_info {
+ 	u8 alg_id;
+ };
+ 
+-struct seg6_hmac_algo {
+-	u8 alg_id;
+-	char name[64];
+-	struct crypto_shash * __percpu *tfms;
+-	struct shash_desc * __percpu *shashs;
+-};
+-
+ extern int seg6_hmac_compute(struct seg6_hmac_info *hinfo,
+ 			     struct ipv6_sr_hdr *hdr, struct in6_addr *saddr,
+ 			     u8 *output);
+@@ -50,13 +42,9 @@ extern int seg6_push_hmac(struct net *net, struct in6_addr *saddr,
+ 			  struct ipv6_sr_hdr *srh);
+ extern bool seg6_hmac_validate_skb(struct sk_buff *skb);
+ #ifdef CONFIG_IPV6_SEG6_HMAC
+-extern int seg6_hmac_init(void);
+-extern void seg6_hmac_exit(void);
+ extern int seg6_hmac_net_init(struct net *net);
+ extern void seg6_hmac_net_exit(struct net *net);
+ #else
+-static inline int seg6_hmac_init(void) { return 0; }
+-static inline void seg6_hmac_exit(void) {}
+ static inline int seg6_hmac_net_init(struct net *net) { return 0; }
+ static inline void seg6_hmac_net_exit(struct net *net) {}
+ #endif
+diff --git a/net/ipv6/Kconfig b/net/ipv6/Kconfig
+index 1c9c686d9522f7..b8f9a8c0302ee8 100644
+--- a/net/ipv6/Kconfig
++++ b/net/ipv6/Kconfig
+@@ -304,10 +304,9 @@ config IPV6_SEG6_LWTUNNEL
+ config IPV6_SEG6_HMAC
+ 	bool "IPv6: Segment Routing HMAC support"
+ 	depends on IPV6
+-	select CRYPTO
+-	select CRYPTO_HMAC
+-	select CRYPTO_SHA1
+-	select CRYPTO_SHA256
++	select CRYPTO_LIB_SHA1
++	select CRYPTO_LIB_SHA256
++	select CRYPTO_LIB_UTILS
+ 	help
+ 	  Support for HMAC signature generation and verification
+ 	  of SR-enabled packets.
+diff --git a/net/ipv6/seg6.c b/net/ipv6/seg6.c
+index 180da19c148c1d..a5c4c629b788cc 100644
+--- a/net/ipv6/seg6.c
++++ b/net/ipv6/seg6.c
+@@ -522,16 +522,10 @@ int __init seg6_init(void)
+ 	if (err)
+ 		goto out_unregister_iptun;
+ 
+-	err = seg6_hmac_init();
+-	if (err)
+-		goto out_unregister_seg6;
+-
+ 	pr_info("Segment Routing with IPv6\n");
+ 
+ out:
+ 	return err;
+-out_unregister_seg6:
+-	seg6_local_exit();
+ out_unregister_iptun:
+ 	seg6_iptunnel_exit();
+ out_unregister_genl:
+@@ -543,7 +537,6 @@ int __init seg6_init(void)
+ 
+ void seg6_exit(void)
+ {
+-	seg6_hmac_exit();
+ 	seg6_local_exit();
+ 	seg6_iptunnel_exit();
+ 	genl_unregister_family(&seg6_genl_family);
+diff --git a/net/ipv6/seg6_hmac.c b/net/ipv6/seg6_hmac.c
+index fd58426f222beb..61f6019df55b67 100644
+--- a/net/ipv6/seg6_hmac.c
++++ b/net/ipv6/seg6_hmac.c
+@@ -16,7 +16,6 @@
+ #include <linux/in6.h>
+ #include <linux/icmpv6.h>
+ #include <linux/mroute6.h>
+-#include <linux/slab.h>
+ #include <linux/rhashtable.h>
+ 
+ #include <linux/netfilter.h>
+@@ -34,7 +33,8 @@
+ #include <net/addrconf.h>
+ #include <net/xfrm.h>
+ 
+-#include <crypto/hash.h>
++#include <crypto/sha1.h>
++#include <crypto/sha2.h>
+ #include <crypto/utils.h>
+ #include <net/seg6.h>
+ #include <net/genetlink.h>
+@@ -78,17 +78,6 @@ static const struct rhashtable_params rht_params = {
+ 	.obj_cmpfn		= seg6_hmac_cmpfn,
+ };
+ 
+-static struct seg6_hmac_algo hmac_algos[] = {
+-	{
+-		.alg_id = SEG6_HMAC_ALGO_SHA1,
+-		.name = "hmac(sha1)",
+-	},
+-	{
+-		.alg_id = SEG6_HMAC_ALGO_SHA256,
+-		.name = "hmac(sha256)",
+-	},
+-};
+-
+ static struct sr6_tlv_hmac *seg6_get_tlv_hmac(struct ipv6_sr_hdr *srh)
+ {
+ 	struct sr6_tlv_hmac *tlv;
+@@ -108,75 +97,13 @@ static struct sr6_tlv_hmac *seg6_get_tlv_hmac(struct ipv6_sr_hdr *srh)
+ 	return tlv;
+ }
+ 
+-static struct seg6_hmac_algo *__hmac_get_algo(u8 alg_id)
+-{
+-	struct seg6_hmac_algo *algo;
+-	int i, alg_count;
+-
+-	alg_count = ARRAY_SIZE(hmac_algos);
+-	for (i = 0; i < alg_count; i++) {
+-		algo = &hmac_algos[i];
+-		if (algo->alg_id == alg_id)
+-			return algo;
+-	}
+-
+-	return NULL;
+-}
+-
+-static int __do_hmac(struct seg6_hmac_info *hinfo, const char *text, u8 psize,
+-		     u8 *output, int outlen)
+-{
+-	struct seg6_hmac_algo *algo;
+-	struct crypto_shash *tfm;
+-	struct shash_desc *shash;
+-	int ret, dgsize;
+-
+-	algo = __hmac_get_algo(hinfo->alg_id);
+-	if (!algo)
+-		return -ENOENT;
+-
+-	tfm = *this_cpu_ptr(algo->tfms);
+-
+-	dgsize = crypto_shash_digestsize(tfm);
+-	if (dgsize > outlen) {
+-		pr_debug("sr-ipv6: __do_hmac: digest size too big (%d / %d)\n",
+-			 dgsize, outlen);
+-		return -ENOMEM;
+-	}
+-
+-	ret = crypto_shash_setkey(tfm, hinfo->secret, hinfo->slen);
+-	if (ret < 0) {
+-		pr_debug("sr-ipv6: crypto_shash_setkey failed: err %d\n", ret);
+-		goto failed;
+-	}
+-
+-	shash = *this_cpu_ptr(algo->shashs);
+-	shash->tfm = tfm;
+-
+-	ret = crypto_shash_digest(shash, text, psize, output);
+-	if (ret < 0) {
+-		pr_debug("sr-ipv6: crypto_shash_digest failed: err %d\n", ret);
+-		goto failed;
+-	}
+-
+-	return dgsize;
+-
+-failed:
+-	return ret;
+-}
+-
+ int seg6_hmac_compute(struct seg6_hmac_info *hinfo, struct ipv6_sr_hdr *hdr,
+ 		      struct in6_addr *saddr, u8 *output)
+ {
+ 	__be32 hmackeyid = cpu_to_be32(hinfo->hmackeyid);
+-	u8 tmp_out[SEG6_HMAC_MAX_DIGESTSIZE];
+-	int plen, i, dgsize, wrsize;
++	int plen, i, ret = 0;
+ 	char *ring, *off;
+ 
+-	/* a 160-byte buffer for digest output allows to store highest known
+-	 * hash function (RadioGatun) with up to 1216 bits
+-	 */
+-
+ 	/* saddr(16) + first_seg(1) + flags(1) + keyid(4) + seglist(16n) */
+ 	plen = 16 + 1 + 1 + 4 + (hdr->first_segment + 1) * 16;
+ 
+@@ -219,22 +146,26 @@ int seg6_hmac_compute(struct seg6_hmac_info *hinfo, struct ipv6_sr_hdr *hdr,
+ 		off += 16;
+ 	}
+ 
+-	dgsize = __do_hmac(hinfo, ring, plen, tmp_out,
+-			   SEG6_HMAC_MAX_DIGESTSIZE);
++	switch (hinfo->alg_id) {
++	case SEG6_HMAC_ALGO_SHA1:
++		hmac_sha1_usingrawkey(hinfo->secret, hinfo->slen, ring, plen,
++				      output);
++		static_assert(SEG6_HMAC_FIELD_LEN > SHA1_DIGEST_SIZE);
++		memset(&output[SHA1_DIGEST_SIZE], 0,
++		       SEG6_HMAC_FIELD_LEN - SHA1_DIGEST_SIZE);
++		break;
++	case SEG6_HMAC_ALGO_SHA256:
++		hmac_sha256_usingrawkey(hinfo->secret, hinfo->slen, ring, plen,
++					output);
++		static_assert(SEG6_HMAC_FIELD_LEN == SHA256_DIGEST_SIZE);
++		break;
++	default:
++		ret = -ENOENT;
++		break;
++	}
+ 	local_unlock_nested_bh(&hmac_storage.bh_lock);
+ 	local_bh_enable();
+-
+-	if (dgsize < 0)
+-		return dgsize;
+-
+-	wrsize = SEG6_HMAC_FIELD_LEN;
+-	if (wrsize > dgsize)
+-		wrsize = dgsize;
+-
+-	memset(output, 0, SEG6_HMAC_FIELD_LEN);
+-	memcpy(output, tmp_out, wrsize);
+-
+-	return 0;
++	return ret;
+ }
+ EXPORT_SYMBOL(seg6_hmac_compute);
+ 
+@@ -305,8 +236,13 @@ int seg6_hmac_info_add(struct net *net, u32 key, struct seg6_hmac_info *hinfo)
+ 	struct seg6_pernet_data *sdata = seg6_pernet(net);
+ 	int err;
+ 
+-	if (!__hmac_get_algo(hinfo->alg_id))
++	switch (hinfo->alg_id) {
++	case SEG6_HMAC_ALGO_SHA1:
++	case SEG6_HMAC_ALGO_SHA256:
++		break;
++	default:
+ 		return -EINVAL;
++	}
+ 
+ 	err = rhashtable_lookup_insert_fast(&sdata->hmac_infos, &hinfo->node,
+ 					    rht_params);
+@@ -363,65 +299,6 @@ int seg6_push_hmac(struct net *net, struct in6_addr *saddr,
+ }
+ EXPORT_SYMBOL(seg6_push_hmac);
+ 
+-static int seg6_hmac_init_algo(void)
+-{
+-	struct seg6_hmac_algo *algo;
+-	struct crypto_shash *tfm;
+-	struct shash_desc *shash;
+-	int i, alg_count, cpu;
+-	int ret = -ENOMEM;
+-
+-	alg_count = ARRAY_SIZE(hmac_algos);
+-
+-	for (i = 0; i < alg_count; i++) {
+-		struct crypto_shash **p_tfm;
+-		int shsize;
+-
+-		algo = &hmac_algos[i];
+-		algo->tfms = alloc_percpu(struct crypto_shash *);
+-		if (!algo->tfms)
+-			goto error_out;
+-
+-		for_each_possible_cpu(cpu) {
+-			tfm = crypto_alloc_shash(algo->name, 0, 0);
+-			if (IS_ERR(tfm)) {
+-				ret = PTR_ERR(tfm);
+-				goto error_out;
+-			}
+-			p_tfm = per_cpu_ptr(algo->tfms, cpu);
+-			*p_tfm = tfm;
+-		}
+-
+-		p_tfm = raw_cpu_ptr(algo->tfms);
+-		tfm = *p_tfm;
+-
+-		shsize = sizeof(*shash) + crypto_shash_descsize(tfm);
+-
+-		algo->shashs = alloc_percpu(struct shash_desc *);
+-		if (!algo->shashs)
+-			goto error_out;
+-
+-		for_each_possible_cpu(cpu) {
+-			shash = kzalloc_node(shsize, GFP_KERNEL,
+-					     cpu_to_node(cpu));
+-			if (!shash)
+-				goto error_out;
+-			*per_cpu_ptr(algo->shashs, cpu) = shash;
+-		}
+-	}
+-
+-	return 0;
+-
+-error_out:
+-	seg6_hmac_exit();
+-	return ret;
+-}
+-
+-int __init seg6_hmac_init(void)
+-{
+-	return seg6_hmac_init_algo();
+-}
+-
+ int __net_init seg6_hmac_net_init(struct net *net)
+ {
+ 	struct seg6_pernet_data *sdata = seg6_pernet(net);
+@@ -429,36 +306,6 @@ int __net_init seg6_hmac_net_init(struct net *net)
+ 	return rhashtable_init(&sdata->hmac_infos, &rht_params);
+ }
+ 
+-void seg6_hmac_exit(void)
+-{
+-	struct seg6_hmac_algo *algo = NULL;
+-	struct crypto_shash *tfm;
+-	struct shash_desc *shash;
+-	int i, alg_count, cpu;
+-
+-	alg_count = ARRAY_SIZE(hmac_algos);
+-	for (i = 0; i < alg_count; i++) {
+-		algo = &hmac_algos[i];
+-
+-		if (algo->shashs) {
+-			for_each_possible_cpu(cpu) {
+-				shash = *per_cpu_ptr(algo->shashs, cpu);
+-				kfree(shash);
+-			}
+-			free_percpu(algo->shashs);
+-		}
+-
+-		if (algo->tfms) {
+-			for_each_possible_cpu(cpu) {
+-				tfm = *per_cpu_ptr(algo->tfms, cpu);
+-				crypto_free_shash(tfm);
+-			}
+-			free_percpu(algo->tfms);
+-		}
+-	}
+-}
+-EXPORT_SYMBOL(seg6_hmac_exit);
+-
+ void __net_exit seg6_hmac_net_exit(struct net *net)
+ {
+ 	struct seg6_pernet_data *sdata = seg6_pernet(net);
+
+From fe60065689048edf4df99fffdb180a2166f9a54d Mon Sep 17 00:00:00 2001
+From: Eric Biggers <ebiggers@kernel.org>
+Date: Sat, 23 Aug 2025 21:36:44 -0400
+Subject: [PATCH 2/2] ipv6: sr: Prepare HMAC key ahead of time
+
+Prepare the HMAC key when it is added to the kernel, instead of
+preparing it implicitly for every packet.  This significantly improves
+the performance of seg6_hmac_compute().  A microbenchmark on x86_64
+shows seg6_hmac_compute() (with HMAC-SHA256) dropping from ~1978 cycles
+to ~1419 cycles, a 28% improvement.
+
+The size of 'struct seg6_hmac_info' increases by 128 bytes, but that
+should be fine, since there should not be a massive number of keys.
+
+Signed-off-by: Eric Biggers <ebiggers@kernel.org>
+Link: https://patch.msgid.link/20250824013644.71928-3-ebiggers@kernel.org
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+---
+ include/net/seg6_hmac.h |  8 ++++++++
+ net/ipv6/seg6_hmac.c    | 14 +++++++++-----
+ 2 files changed, 17 insertions(+), 5 deletions(-)
+
+diff --git a/include/net/seg6_hmac.h b/include/net/seg6_hmac.h
+index 3fe4123dbbf0aa..e9f41725933e44 100644
+--- a/include/net/seg6_hmac.h
++++ b/include/net/seg6_hmac.h
+@@ -9,6 +9,8 @@
+ #ifndef _NET_SEG6_HMAC_H
+ #define _NET_SEG6_HMAC_H
+ 
++#include <crypto/sha1.h>
++#include <crypto/sha2.h>
+ #include <net/flow.h>
+ #include <net/ip6_fib.h>
+ #include <net/sock.h>
+@@ -26,9 +28,15 @@ struct seg6_hmac_info {
+ 	struct rcu_head rcu;
+ 
+ 	u32 hmackeyid;
++	/* The raw key, kept only so it can be returned back to userspace */
+ 	char secret[SEG6_HMAC_SECRET_LEN];
+ 	u8 slen;
+ 	u8 alg_id;
++	/* The prepared key, which the calculations actually use */
++	union {
++		struct hmac_sha1_key sha1;
++		struct hmac_sha256_key sha256;
++	} key;
+ };
+ 
+ extern int seg6_hmac_compute(struct seg6_hmac_info *hinfo,
+diff --git a/net/ipv6/seg6_hmac.c b/net/ipv6/seg6_hmac.c
+index 61f6019df55b67..ee6bac0160acea 100644
+--- a/net/ipv6/seg6_hmac.c
++++ b/net/ipv6/seg6_hmac.c
+@@ -148,19 +148,18 @@ int seg6_hmac_compute(struct seg6_hmac_info *hinfo, struct ipv6_sr_hdr *hdr,
+ 
+ 	switch (hinfo->alg_id) {
+ 	case SEG6_HMAC_ALGO_SHA1:
+-		hmac_sha1_usingrawkey(hinfo->secret, hinfo->slen, ring, plen,
+-				      output);
++		hmac_sha1(&hinfo->key.sha1, ring, plen, output);
+ 		static_assert(SEG6_HMAC_FIELD_LEN > SHA1_DIGEST_SIZE);
+ 		memset(&output[SHA1_DIGEST_SIZE], 0,
+ 		       SEG6_HMAC_FIELD_LEN - SHA1_DIGEST_SIZE);
+ 		break;
+ 	case SEG6_HMAC_ALGO_SHA256:
+-		hmac_sha256_usingrawkey(hinfo->secret, hinfo->slen, ring, plen,
+-					output);
++		hmac_sha256(&hinfo->key.sha256, ring, plen, output);
+ 		static_assert(SEG6_HMAC_FIELD_LEN == SHA256_DIGEST_SIZE);
+ 		break;
+ 	default:
+-		ret = -ENOENT;
++		WARN_ON_ONCE(1);
++		ret = -EINVAL;
+ 		break;
+ 	}
+ 	local_unlock_nested_bh(&hmac_storage.bh_lock);
+@@ -238,7 +237,12 @@ int seg6_hmac_info_add(struct net *net, u32 key, struct seg6_hmac_info *hinfo)
+ 
+ 	switch (hinfo->alg_id) {
+ 	case SEG6_HMAC_ALGO_SHA1:
++		hmac_sha1_preparekey(&hinfo->key.sha1,
++				     hinfo->secret, hinfo->slen);
++		break;
+ 	case SEG6_HMAC_ALGO_SHA256:
++		hmac_sha256_preparekey(&hinfo->key.sha256,
++				       hinfo->secret, hinfo->slen);
+ 		break;
+ 	default:
+ 		return -EINVAL;
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/commit/?id=3c14917953a51a22f4fa7e13dfc13a4ec09bf348 ---
+
+From 3c14917953a51a22f4fa7e13dfc13a4ec09bf348 Mon Sep 17 00:00:00 2001
+From: Mingming Cao <mmc@linux.ibm.com>
+Date: Thu, 21 Aug 2025 06:02:15 -0700
+Subject: [PATCH] ibmvnic: Increase max subcrq indirect entries with fallback
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+POWER8 support a maximum of 16 subcrq indirect descriptor entries per
+ H_SEND_SUB_CRQ_INDIRECT call, while POWER9 and newer hypervisors
+ support up to 128 entries. Increasing the max number of indirect
+descriptor entries improves batching efficiency and reduces
+hcall overhead, which enhances throughput under large workload on POWER9+.
+
+Currently, ibmvnic driver always uses a fixed number of max indirect
+descriptor entries (16). send_subcrq_indirect() treats all hypervisor
+errors the same:
+ - Cleanup and Drop the entire batch of descriptors.
+ - Return an error to the caller.
+ - Rely on TCP/IP retransmissions to recover.
+ - If the hypervisor returns H_PARAMETER (e.g., because 128
+   entries are not supported on POWER8), the driver will continue
+   to drop batches, resulting in unnecessary packet loss.
+
+In this patch:
+Raise the default maximum indirect entries to 128 to improve ibmvnic
+batching on morden platform. But also gracefully fall back to
+16 entries for Power 8 systems.
+
+Since there is no VIO interface to query the hypervisor’s supported
+limit, vnic handles send_subcrq_indirect() H_PARAMETER errors:
+ - On first H_PARAMETER failure, log the failure context
+ - Reduce max_indirect_entries to 16 and allow the single batch to drop.
+ - Subsequent calls automatically use the correct lower limit,
+    avoiding repeated drops.
+
+The goal is to  optimizes performance on modern systems while handles
+falling back for older POWER8 hypervisors.
+
+Performance shows 40% improvements with MTU (1500) on largework load.
+
+Signed-off-by: Mingming Cao <mmc@linux.ibm.com>
+Reviewed-by: Brian King <bjking1@linux.ibm.com>
+Reviewed-by: Haren Myneni <haren@linux.ibm.com>
+Reviewed-by: Simon Horman <horms@kernel.org>
+Link: https://patch.msgid.link/20250821130215.97960-1-mmc@linux.ibm.com
+Signed-off-by: Paolo Abeni <pabeni@redhat.com>
+---
+ drivers/net/ethernet/ibm/ibmvnic.c | 59 ++++++++++++++++++++++++++----
+ drivers/net/ethernet/ibm/ibmvnic.h |  6 ++-
+ 2 files changed, 56 insertions(+), 9 deletions(-)
+
+diff --git a/drivers/net/ethernet/ibm/ibmvnic.c b/drivers/net/ethernet/ibm/ibmvnic.c
+index eec971567aacf4..3808148c1fc717 100644
+--- a/drivers/net/ethernet/ibm/ibmvnic.c
++++ b/drivers/net/ethernet/ibm/ibmvnic.c
+@@ -756,6 +756,17 @@ static void deactivate_rx_pools(struct ibmvnic_adapter *adapter)
+ 		adapter->rx_pool[i].active = 0;
+ }
+ 
++static void ibmvnic_set_safe_max_ind_descs(struct ibmvnic_adapter *adapter)
++{
++	if (adapter->cur_max_ind_descs > IBMVNIC_SAFE_IND_DESC) {
++		netdev_info(adapter->netdev,
++			    "set max ind descs from %u to safe limit %u\n",
++			    adapter->cur_max_ind_descs,
++			    IBMVNIC_SAFE_IND_DESC);
++		adapter->cur_max_ind_descs = IBMVNIC_SAFE_IND_DESC;
++	}
++}
++
+ static void replenish_rx_pool(struct ibmvnic_adapter *adapter,
+ 			      struct ibmvnic_rx_pool *pool)
+ {
+@@ -843,7 +854,7 @@ static void replenish_rx_pool(struct ibmvnic_adapter *adapter,
+ 		sub_crq->rx_add.len = cpu_to_be32(pool->buff_size << shift);
+ 
+ 		/* if send_subcrq_indirect queue is full, flush to VIOS */
+-		if (ind_bufp->index == IBMVNIC_MAX_IND_DESCS ||
++		if (ind_bufp->index == adapter->cur_max_ind_descs ||
+ 		    i == count - 1) {
+ 			lpar_rc =
+ 				send_subcrq_indirect(adapter, handle,
+@@ -862,6 +873,14 @@ static void replenish_rx_pool(struct ibmvnic_adapter *adapter,
+ failure:
+ 	if (lpar_rc != H_PARAMETER && lpar_rc != H_CLOSED)
+ 		dev_err_ratelimited(dev, "rx: replenish packet buffer failed\n");
++
++	/* Detect platform limit H_PARAMETER */
++	if (lpar_rc == H_PARAMETER)
++		ibmvnic_set_safe_max_ind_descs(adapter);
++
++	/* For all error case, temporarily drop only this batch
++	 * Rely on TCP/IP retransmissions to retry and recover
++	 */
+ 	for (i = ind_bufp->index - 1; i >= 0; --i) {
+ 		struct ibmvnic_rx_buff *rx_buff;
+ 
+@@ -2381,16 +2400,28 @@ static int ibmvnic_tx_scrq_flush(struct ibmvnic_adapter *adapter,
+ 		rc = send_subcrq_direct(adapter, handle,
+ 					(u64 *)ind_bufp->indir_arr);
+ 
+-	if (rc)
++	if (rc) {
++		dev_err_ratelimited(&adapter->vdev->dev,
++				    "tx_flush failed, rc=%u (%llu entries dma=%pad handle=%llx)\n",
++				    rc, entries, &dma_addr, handle);
++		/* Detect platform limit H_PARAMETER */
++		if (rc == H_PARAMETER)
++			ibmvnic_set_safe_max_ind_descs(adapter);
++
++		/* For all error case, temporarily drop only this batch
++		 * Rely on TCP/IP retransmissions to retry and recover
++		 */
+ 		ibmvnic_tx_scrq_clean_buffer(adapter, tx_scrq);
+-	else
++	} else {
+ 		ind_bufp->index = 0;
++	}
+ 	return rc;
+ }
+ 
+ static netdev_tx_t ibmvnic_xmit(struct sk_buff *skb, struct net_device *netdev)
+ {
+ 	struct ibmvnic_adapter *adapter = netdev_priv(netdev);
++	u32 cur_max_ind_descs = adapter->cur_max_ind_descs;
+ 	int queue_num = skb_get_queue_mapping(skb);
+ 	u8 *hdrs = (u8 *)&adapter->tx_rx_desc_req;
+ 	struct device *dev = &adapter->vdev->dev;
+@@ -2590,7 +2621,7 @@ static netdev_tx_t ibmvnic_xmit(struct sk_buff *skb, struct net_device *netdev)
+ 	tx_crq.v1.n_crq_elem = num_entries;
+ 	tx_buff->num_entries = num_entries;
+ 	/* flush buffer if current entry can not fit */
+-	if (num_entries + ind_bufp->index > IBMVNIC_MAX_IND_DESCS) {
++	if (num_entries + ind_bufp->index > cur_max_ind_descs) {
+ 		lpar_rc = ibmvnic_tx_scrq_flush(adapter, tx_scrq, true);
+ 		if (lpar_rc != H_SUCCESS)
+ 			goto tx_flush_err;
+@@ -2603,7 +2634,7 @@ static netdev_tx_t ibmvnic_xmit(struct sk_buff *skb, struct net_device *netdev)
+ 	ind_bufp->index += num_entries;
+ 	if (__netdev_tx_sent_queue(txq, skb->len,
+ 				   netdev_xmit_more() &&
+-				   ind_bufp->index < IBMVNIC_MAX_IND_DESCS)) {
++				   ind_bufp->index < cur_max_ind_descs)) {
+ 		lpar_rc = ibmvnic_tx_scrq_flush(adapter, tx_scrq, true);
+ 		if (lpar_rc != H_SUCCESS)
+ 			goto tx_err;
+@@ -4006,7 +4037,7 @@ static void release_sub_crq_queue(struct ibmvnic_adapter *adapter,
+ 	}
+ 
+ 	dma_free_coherent(dev,
+-			  IBMVNIC_IND_ARR_SZ,
++			  IBMVNIC_IND_MAX_ARR_SZ,
+ 			  scrq->ind_buf.indir_arr,
+ 			  scrq->ind_buf.indir_dma);
+ 
+@@ -4063,7 +4094,7 @@ static struct ibmvnic_sub_crq_queue *init_sub_crq_queue(struct ibmvnic_adapter
+ 
+ 	scrq->ind_buf.indir_arr =
+ 		dma_alloc_coherent(dev,
+-				   IBMVNIC_IND_ARR_SZ,
++				   IBMVNIC_IND_MAX_ARR_SZ,
+ 				   &scrq->ind_buf.indir_dma,
+ 				   GFP_KERNEL);
+ 
+@@ -6369,6 +6400,19 @@ static int ibmvnic_reset_init(struct ibmvnic_adapter *adapter, bool reset)
+ 			rc = reset_sub_crq_queues(adapter);
+ 		}
+ 	} else {
++		if (adapter->reset_reason == VNIC_RESET_MOBILITY) {
++			/* After an LPM, reset the max number of indirect
++			 * subcrq descriptors per H_SEND_SUB_CRQ_INDIRECT
++			 * hcall to the default max (e.g POWER8 -> POWER10)
++			 *
++			 * If the new destination platform does not support
++			 * the higher limit max (e.g. POWER10-> POWER8 LPM)
++			 * H_PARAMETER will trigger automatic fallback to the
++			 * safe minimum limit.
++			 */
++			adapter->cur_max_ind_descs = IBMVNIC_MAX_IND_DESCS;
++		}
++
+ 		rc = init_sub_crqs(adapter);
+ 	}
+ 
+@@ -6520,6 +6564,7 @@ static int ibmvnic_probe(struct vio_dev *dev, const struct vio_device_id *id)
+ 
+ 	adapter->wait_for_reset = false;
+ 	adapter->last_reset_time = jiffies;
++	adapter->cur_max_ind_descs = IBMVNIC_MAX_IND_DESCS;
+ 
+ 	rc = register_netdev(netdev);
+ 	if (rc) {
+diff --git a/drivers/net/ethernet/ibm/ibmvnic.h b/drivers/net/ethernet/ibm/ibmvnic.h
+index 246ddce753f929..480dc587078fb8 100644
+--- a/drivers/net/ethernet/ibm/ibmvnic.h
++++ b/drivers/net/ethernet/ibm/ibmvnic.h
+@@ -29,8 +29,9 @@
+ #define IBMVNIC_BUFFS_PER_POOL	100
+ #define IBMVNIC_MAX_QUEUES	16
+ #define IBMVNIC_MAX_QUEUE_SZ   4096
+-#define IBMVNIC_MAX_IND_DESCS  16
+-#define IBMVNIC_IND_ARR_SZ	(IBMVNIC_MAX_IND_DESCS * 32)
++#define IBMVNIC_MAX_IND_DESCS 128
++#define IBMVNIC_SAFE_IND_DESC 16
++#define IBMVNIC_IND_MAX_ARR_SZ (IBMVNIC_MAX_IND_DESCS * 32)
+ 
+ #define IBMVNIC_TSO_BUF_SZ	65536
+ #define IBMVNIC_TSO_BUFS	64
+@@ -930,6 +931,7 @@ struct ibmvnic_adapter {
+ 	struct ibmvnic_control_ip_offload_buffer ip_offload_ctrl;
+ 	dma_addr_t ip_offload_ctrl_tok;
+ 	u32 msg_enable;
++	u32 cur_max_ind_descs;
+ 
+ 	/* Vital Product Data (VPD) */
+ 	struct ibmvnic_vpd *vpd;
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/commit/?id=df534e757321ae6efe848a6a787098c22a390ac6 ---
+
+From df534e757321ae6efe848a6a787098c22a390ac6 Mon Sep 17 00:00:00 2001
+From: David Yang <mmyangfl@gmail.com>
+Date: Sun, 24 Aug 2025 09:30:03 +0800
+Subject: [PATCH] net: phylink: remove stale an_enabled from doc
+
+state->an_enabled was removed by
+commit 4ee9b0dcf09f ("net: phylink: remove an_enabled")
+but is left in mac_config() doc, so clean it.
+
+Signed-off-by: David Yang <mmyangfl@gmail.com>
+Reviewed-by: Russell King (Oracle) <rmk+kernel@armlinux.org.uk>
+Link: https://patch.msgid.link/20250824013009.2443580-1-mmyangfl@gmail.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+---
+ include/linux/phylink.h | 7 +++----
+ 1 file changed, 3 insertions(+), 4 deletions(-)
+
+diff --git a/include/linux/phylink.h b/include/linux/phylink.h
+index 30659b615fca8c..9af0411761d756 100644
+--- a/include/linux/phylink.h
++++ b/include/linux/phylink.h
+@@ -320,9 +320,8 @@ int mac_prepare(struct phylink_config *config, unsigned int mode,
+  *   If in 802.3z mode, the link speed is fixed, dependent on the
+  *   @state->interface. Duplex and pause modes are negotiated via
+  *   the in-band configuration word. Advertised pause modes are set
+- *   according to the @state->an_enabled and @state->advertising
+- *   flags. Beware of MACs which only support full duplex at gigabit
+- *   and higher speeds.
++ *   according to @state->advertising. Beware of MACs which only
++ *   support full duplex at gigabit and higher speeds.
+  *
+  *   If in Cisco SGMII mode, the link speed and duplex mode are passed
+  *   in the serial bitstream 16-bit configuration word, and the MAC
+@@ -331,7 +330,7 @@ int mac_prepare(struct phylink_config *config, unsigned int mode,
+  *   responsible for reading the configuration word and configuring
+  *   itself accordingly.
+  *
+- *   Valid state members: interface, an_enabled, pause, advertising.
++ *   Valid state members: interface, pause, advertising.
+  *
+  * Implementations are expected to update the MAC to reflect the
+  * requested settings - i.o.w., if nothing has changed between two
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/commit/?id=b1c92cdf5af3198e8fbc1345a80e2a1dff386c02 ---
+
+From 6d3f753c9ce164d88675fef57d0dab9cff4ec86c Mon Sep 17 00:00:00 2001
+From: Jiawen Wu <jiawenwu@trustnetic.com>
+Date: Thu, 21 Aug 2025 10:34:05 +0800
+Subject: [PATCH 1/4] net: ngbe: change the default ITR setting
+
+Change the default RX/TX ITR for wx_mac_em devices from 20K to 7K, which
+is an experience value from out-of-tree ngbe driver, to get higher
+performance on some platforms with weak single-core performance.
+
+TCP_SRTEAM test on Phytium 2000+ shows that the throughput of 64-Byte
+packets is increased from 350.53Mbits/s to 395.92Mbits/s.
+
+Signed-off-by: Jiawen Wu <jiawenwu@trustnetic.com>
+Reviewed-by: Michal Swiatkowski <michal.swiatkowski@linux.intel.com>
+Link: https://patch.msgid.link/20250821023408.53472-2-jiawenwu@trustnetic.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+---
+ drivers/net/ethernet/wangxun/libwx/wx_ethtool.c | 12 ++++++++----
+ drivers/net/ethernet/wangxun/ngbe/ngbe_main.c   |  5 ++---
+ 2 files changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/net/ethernet/wangxun/libwx/wx_ethtool.c b/drivers/net/ethernet/wangxun/libwx/wx_ethtool.c
+index c12a4cb951f68c..d9412e55b5b21c 100644
+--- a/drivers/net/ethernet/wangxun/libwx/wx_ethtool.c
++++ b/drivers/net/ethernet/wangxun/libwx/wx_ethtool.c
+@@ -359,10 +359,14 @@ int wx_set_coalesce(struct net_device *netdev,
+ 	else
+ 		wx->rx_itr_setting = ec->rx_coalesce_usecs;
+ 
+-	if (wx->rx_itr_setting == 1)
+-		rx_itr_param = WX_20K_ITR;
+-	else
++	if (wx->rx_itr_setting == 1) {
++		if (wx->mac.type == wx_mac_em)
++			rx_itr_param = WX_7K_ITR;
++		else
++			rx_itr_param = WX_20K_ITR;
++	} else {
+ 		rx_itr_param = wx->rx_itr_setting;
++	}
+ 
+ 	if (ec->tx_coalesce_usecs > 1)
+ 		wx->tx_itr_setting = ec->tx_coalesce_usecs << 2;
+@@ -377,7 +381,7 @@ int wx_set_coalesce(struct net_device *netdev,
+ 			tx_itr_param = WX_12K_ITR;
+ 			break;
+ 		default:
+-			tx_itr_param = WX_20K_ITR;
++			tx_itr_param = WX_7K_ITR;
+ 			break;
+ 		}
+ 	} else {
+diff --git a/drivers/net/ethernet/wangxun/ngbe/ngbe_main.c b/drivers/net/ethernet/wangxun/ngbe/ngbe_main.c
+index e0fc897b0a58a2..3fff73ae44af53 100644
+--- a/drivers/net/ethernet/wangxun/ngbe/ngbe_main.c
++++ b/drivers/net/ethernet/wangxun/ngbe/ngbe_main.c
+@@ -119,9 +119,8 @@ static int ngbe_sw_init(struct wx *wx)
+ 						   num_online_cpus());
+ 	wx->rss_enabled = true;
+ 
+-	/* enable itr by default in dynamic mode */
+-	wx->rx_itr_setting = 1;
+-	wx->tx_itr_setting = 1;
++	wx->rx_itr_setting = WX_7K_ITR;
++	wx->tx_itr_setting = WX_7K_ITR;
+ 
+ 	/* set default ring sizes */
+ 	wx->tx_ring_count = NGBE_DEFAULT_TXD;
+
+From fd4aa243f154a80bbeb3dd311d2114eeb538f479 Mon Sep 17 00:00:00 2001
+From: Jiawen Wu <jiawenwu@trustnetic.com>
+Date: Thu, 21 Aug 2025 10:34:06 +0800
+Subject: [PATCH 2/4] net: wangxun: limit tx_max_coalesced_frames_irq
+
+Add limitation on tx_max_coalesced_frames_irq as 0 ~ 65535, because
+'wx->tx_work_limit' is declared as a member of type u16.
+
+Signed-off-by: Jiawen Wu <jiawenwu@trustnetic.com>
+Reviewed-by: Jacob Keller <jacob.e.keller@intel.com>
+Link: https://patch.msgid.link/20250821023408.53472-3-jiawenwu@trustnetic.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+---
+ drivers/net/ethernet/wangxun/libwx/wx_ethtool.c | 7 +++++--
+ 1 file changed, 5 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/ethernet/wangxun/libwx/wx_ethtool.c b/drivers/net/ethernet/wangxun/libwx/wx_ethtool.c
+index d9412e55b5b21c..590a5901cf77a2 100644
+--- a/drivers/net/ethernet/wangxun/libwx/wx_ethtool.c
++++ b/drivers/net/ethernet/wangxun/libwx/wx_ethtool.c
+@@ -334,8 +334,11 @@ int wx_set_coalesce(struct net_device *netdev,
+ 			return -EOPNOTSUPP;
+ 	}
+ 
+-	if (ec->tx_max_coalesced_frames_irq)
+-		wx->tx_work_limit = ec->tx_max_coalesced_frames_irq;
++	if (ec->tx_max_coalesced_frames_irq > U16_MAX  ||
++	    !ec->tx_max_coalesced_frames_irq)
++		return -EINVAL;
++
++	wx->tx_work_limit = ec->tx_max_coalesced_frames_irq;
+ 
+ 	switch (wx->mac.type) {
+ 	case wx_mac_sp:
+
+From 5f43f2171abb4ad326f861ea3f00b7d0afbf6675 Mon Sep 17 00:00:00 2001
+From: Jiawen Wu <jiawenwu@trustnetic.com>
+Date: Thu, 21 Aug 2025 10:34:07 +0800
+Subject: [PATCH 3/4] net: wangxun: cleanup the code in wx_set_coalesce()
+
+Cleanup the code for the next patch to add adaptive RX coalesce.
+
+Signed-off-by: Jiawen Wu <jiawenwu@trustnetic.com>
+Reviewed-by: Michal Swiatkowski <michal.swiatkowski@linux.intel.com>
+Link: https://patch.msgid.link/20250821023408.53472-4-jiawenwu@trustnetic.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+---
+ .../net/ethernet/wangxun/libwx/wx_ethtool.c   | 28 ++++++-------------
+ 1 file changed, 8 insertions(+), 20 deletions(-)
+
+diff --git a/drivers/net/ethernet/wangxun/libwx/wx_ethtool.c b/drivers/net/ethernet/wangxun/libwx/wx_ethtool.c
+index 590a5901cf77a2..c7b3f5087b6697 100644
+--- a/drivers/net/ethernet/wangxun/libwx/wx_ethtool.c
++++ b/drivers/net/ethernet/wangxun/libwx/wx_ethtool.c
+@@ -343,13 +343,19 @@ int wx_set_coalesce(struct net_device *netdev,
+ 	switch (wx->mac.type) {
+ 	case wx_mac_sp:
+ 		max_eitr = WX_SP_MAX_EITR;
++		rx_itr_param = WX_20K_ITR;
++		tx_itr_param = WX_12K_ITR;
+ 		break;
+ 	case wx_mac_aml:
+ 	case wx_mac_aml40:
+ 		max_eitr = WX_AML_MAX_EITR;
++		rx_itr_param = WX_20K_ITR;
++		tx_itr_param = WX_12K_ITR;
+ 		break;
+ 	default:
+ 		max_eitr = WX_EM_MAX_EITR;
++		rx_itr_param = WX_7K_ITR;
++		tx_itr_param = WX_7K_ITR;
+ 		break;
+ 	}
+ 
+@@ -362,34 +368,16 @@ int wx_set_coalesce(struct net_device *netdev,
+ 	else
+ 		wx->rx_itr_setting = ec->rx_coalesce_usecs;
+ 
+-	if (wx->rx_itr_setting == 1) {
+-		if (wx->mac.type == wx_mac_em)
+-			rx_itr_param = WX_7K_ITR;
+-		else
+-			rx_itr_param = WX_20K_ITR;
+-	} else {
++	if (wx->rx_itr_setting != 1)
+ 		rx_itr_param = wx->rx_itr_setting;
+-	}
+ 
+ 	if (ec->tx_coalesce_usecs > 1)
+ 		wx->tx_itr_setting = ec->tx_coalesce_usecs << 2;
+ 	else
+ 		wx->tx_itr_setting = ec->tx_coalesce_usecs;
+ 
+-	if (wx->tx_itr_setting == 1) {
+-		switch (wx->mac.type) {
+-		case wx_mac_sp:
+-		case wx_mac_aml:
+-		case wx_mac_aml40:
+-			tx_itr_param = WX_12K_ITR;
+-			break;
+-		default:
+-			tx_itr_param = WX_7K_ITR;
+-			break;
+-		}
+-	} else {
++	if (wx->tx_itr_setting != 1)
+ 		tx_itr_param = wx->tx_itr_setting;
+-	}
+ 
+ 	/* mixed Rx/Tx */
+ 	if (wx->q_vector[0]->tx.count && wx->q_vector[0]->rx.count)
+
+From 40477b8bb04876940b2045a47a48b31e8c69c553 Mon Sep 17 00:00:00 2001
+From: Jiawen Wu <jiawenwu@trustnetic.com>
+Date: Thu, 21 Aug 2025 10:34:08 +0800
+Subject: [PATCH 4/4] net: wangxun: support to use adaptive RX/TX coalescing
+
+Support to turn on/off adaptive RX/TX coalesce. When adaptive coalesce
+is on, use DIM algorithm for a dynamic interrupt moderation.
+
+Signed-off-by: Jiawen Wu <jiawenwu@trustnetic.com>
+Link: https://patch.msgid.link/20250821023408.53472-5-jiawenwu@trustnetic.com
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+---
+ drivers/net/ethernet/wangxun/Kconfig          |   1 +
+ .../net/ethernet/wangxun/libwx/wx_ethtool.c   |  26 ++++-
+ drivers/net/ethernet/wangxun/libwx/wx_lib.c   | 103 +++++++++++++++++-
+ drivers/net/ethernet/wangxun/libwx/wx_type.h  |   5 +
+ .../net/ethernet/wangxun/libwx/wx_vf_lib.c    |   2 +-
+ .../net/ethernet/wangxun/libwx/wx_vf_lib.h    |   1 +
+ .../net/ethernet/wangxun/ngbe/ngbe_ethtool.c  |   3 +-
+ drivers/net/ethernet/wangxun/ngbe/ngbe_main.c |   1 +
+ .../net/ethernet/wangxun/ngbevf/ngbevf_main.c |   1 +
+ .../ethernet/wangxun/txgbe/txgbe_ethtool.c    |   3 +-
+ .../net/ethernet/wangxun/txgbe/txgbe_main.c   |   1 +
+ .../ethernet/wangxun/txgbevf/txgbevf_main.c   |   1 +
+ 12 files changed, 141 insertions(+), 7 deletions(-)
+
+diff --git a/drivers/net/ethernet/wangxun/Kconfig b/drivers/net/ethernet/wangxun/Kconfig
+index 424ec321212814..d138dea7d208d7 100644
+--- a/drivers/net/ethernet/wangxun/Kconfig
++++ b/drivers/net/ethernet/wangxun/Kconfig
+@@ -20,6 +20,7 @@ config LIBWX
+ 	tristate
+ 	depends on PTP_1588_CLOCK_OPTIONAL
+ 	select PAGE_POOL
++	select DIMLIB
+ 	help
+ 	Common library for Wangxun(R) Ethernet drivers.
+ 
+diff --git a/drivers/net/ethernet/wangxun/libwx/wx_ethtool.c b/drivers/net/ethernet/wangxun/libwx/wx_ethtool.c
+index c7b3f5087b6697..9572b9f28e599e 100644
+--- a/drivers/net/ethernet/wangxun/libwx/wx_ethtool.c
++++ b/drivers/net/ethernet/wangxun/libwx/wx_ethtool.c
+@@ -303,6 +303,11 @@ int wx_get_coalesce(struct net_device *netdev,
+ 	else
+ 		ec->rx_coalesce_usecs = wx->rx_itr_setting >> 2;
+ 
++	if (wx->adaptive_itr) {
++		ec->use_adaptive_rx_coalesce = 1;
++		ec->use_adaptive_tx_coalesce = 1;
++	}
++
+ 	/* if in mixed tx/rx queues per vector mode, report only rx settings */
+ 	if (wx->q_vector[0]->tx.count && wx->q_vector[0]->rx.count)
+ 		return 0;
+@@ -363,19 +368,34 @@ int wx_set_coalesce(struct net_device *netdev,
+ 	    (ec->tx_coalesce_usecs > (max_eitr >> 2)))
+ 		return -EINVAL;
+ 
++	if (ec->use_adaptive_rx_coalesce) {
++		wx->adaptive_itr = true;
++		wx->rx_itr_setting = 1;
++		wx->tx_itr_setting = 1;
++		return 0;
++	}
++
+ 	if (ec->rx_coalesce_usecs > 1)
+ 		wx->rx_itr_setting = ec->rx_coalesce_usecs << 2;
+ 	else
+ 		wx->rx_itr_setting = ec->rx_coalesce_usecs;
+ 
+-	if (wx->rx_itr_setting != 1)
+-		rx_itr_param = wx->rx_itr_setting;
+-
+ 	if (ec->tx_coalesce_usecs > 1)
+ 		wx->tx_itr_setting = ec->tx_coalesce_usecs << 2;
+ 	else
+ 		wx->tx_itr_setting = ec->tx_coalesce_usecs;
+ 
++	if (wx->adaptive_itr) {
++		wx->adaptive_itr = false;
++		wx->rx_itr_setting = rx_itr_param;
++		wx->tx_itr_setting = tx_itr_param;
++	} else if (wx->rx_itr_setting == 1 || wx->tx_itr_setting == 1) {
++		wx->adaptive_itr = true;
++	}
++
++	if (wx->rx_itr_setting != 1)
++		rx_itr_param = wx->rx_itr_setting;
++
+ 	if (wx->tx_itr_setting != 1)
+ 		tx_itr_param = wx->tx_itr_setting;
+ 
+diff --git a/drivers/net/ethernet/wangxun/libwx/wx_lib.c b/drivers/net/ethernet/wangxun/libwx/wx_lib.c
+index 723785ef87bb09..5086db060c61c7 100644
+--- a/drivers/net/ethernet/wangxun/libwx/wx_lib.c
++++ b/drivers/net/ethernet/wangxun/libwx/wx_lib.c
+@@ -16,6 +16,7 @@
+ #include "wx_lib.h"
+ #include "wx_ptp.h"
+ #include "wx_hw.h"
++#include "wx_vf_lib.h"
+ 
+ /* Lookup table mapping the HW PTYPE to the bit field for decoding */
+ static struct wx_dec_ptype wx_ptype_lookup[256] = {
+@@ -832,6 +833,36 @@ static bool wx_clean_tx_irq(struct wx_q_vector *q_vector,
+ 	return !!budget;
+ }
+ 
++static void wx_update_rx_dim_sample(struct wx_q_vector *q_vector)
++{
++	struct dim_sample sample = {};
++
++	dim_update_sample(q_vector->total_events,
++			  q_vector->rx.total_packets,
++			  q_vector->rx.total_bytes,
++			  &sample);
++
++	net_dim(&q_vector->rx.dim, &sample);
++}
++
++static void wx_update_tx_dim_sample(struct wx_q_vector *q_vector)
++{
++	struct dim_sample sample = {};
++
++	dim_update_sample(q_vector->total_events,
++			  q_vector->tx.total_packets,
++			  q_vector->tx.total_bytes,
++			  &sample);
++
++	net_dim(&q_vector->tx.dim, &sample);
++}
++
++static void wx_update_dim_sample(struct wx_q_vector *q_vector)
++{
++	wx_update_rx_dim_sample(q_vector);
++	wx_update_tx_dim_sample(q_vector);
++}
++
+ /**
+  * wx_poll - NAPI polling RX/TX cleanup routine
+  * @napi: napi struct with our devices info in it
+@@ -878,6 +909,8 @@ static int wx_poll(struct napi_struct *napi, int budget)
+ 
+ 	/* all work done, exit the polling mode */
+ 	if (likely(napi_complete_done(napi, work_done))) {
++		if (wx->adaptive_itr)
++			wx_update_dim_sample(q_vector);
+ 		if (netif_running(wx->netdev))
+ 			wx_intr_enable(wx, WX_INTR_Q(q_vector->v_idx));
+ 	}
+@@ -1591,6 +1624,65 @@ netdev_tx_t wx_xmit_frame(struct sk_buff *skb,
+ }
+ EXPORT_SYMBOL(wx_xmit_frame);
+ 
++static void wx_set_itr(struct wx_q_vector *q_vector)
++{
++	struct wx *wx = q_vector->wx;
++	u32 new_itr;
++
++	if (!wx->adaptive_itr)
++		return;
++
++	/* use the smallest value of new ITR delay calculations */
++	new_itr = min(q_vector->rx.itr, q_vector->tx.itr);
++	new_itr <<= 2;
++
++	if (new_itr != q_vector->itr) {
++		/* save the algorithm value here */
++		q_vector->itr = new_itr;
++
++		if (wx->pdev->is_virtfn)
++			wx_write_eitr_vf(q_vector);
++		else
++			wx_write_eitr(q_vector);
++	}
++}
++
++static void wx_rx_dim_work(struct work_struct *work)
++{
++	struct dim *dim = container_of(work, struct dim, work);
++	struct dim_cq_moder rx_moder;
++	struct wx_ring_container *rx;
++	struct wx_q_vector *q_vector;
++
++	rx = container_of(dim, struct wx_ring_container, dim);
++
++	rx_moder = net_dim_get_rx_moderation(dim->mode, dim->profile_ix);
++	rx->itr = rx_moder.usec;
++
++	q_vector = container_of(rx, struct wx_q_vector, rx);
++	wx_set_itr(q_vector);
++
++	dim->state = DIM_START_MEASURE;
++}
++
++static void wx_tx_dim_work(struct work_struct *work)
++{
++	struct dim *dim = container_of(work, struct dim, work);
++	struct dim_cq_moder tx_moder;
++	struct wx_ring_container *tx;
++	struct wx_q_vector *q_vector;
++
++	tx = container_of(dim, struct wx_ring_container, dim);
++
++	tx_moder = net_dim_get_tx_moderation(dim->mode, dim->profile_ix);
++	tx->itr = tx_moder.usec;
++
++	q_vector = container_of(tx, struct wx_q_vector, tx);
++	wx_set_itr(q_vector);
++
++	dim->state = DIM_START_MEASURE;
++}
++
+ void wx_napi_enable_all(struct wx *wx)
+ {
+ 	struct wx_q_vector *q_vector;
+@@ -1598,6 +1690,11 @@ void wx_napi_enable_all(struct wx *wx)
+ 
+ 	for (q_idx = 0; q_idx < wx->num_q_vectors; q_idx++) {
+ 		q_vector = wx->q_vector[q_idx];
++
++		INIT_WORK(&q_vector->rx.dim.work, wx_rx_dim_work);
++		INIT_WORK(&q_vector->tx.dim.work, wx_tx_dim_work);
++		q_vector->rx.dim.mode = DIM_CQ_PERIOD_MODE_START_FROM_CQE;
++		q_vector->tx.dim.mode = DIM_CQ_PERIOD_MODE_START_FROM_CQE;
+ 		napi_enable(&q_vector->napi);
+ 	}
+ }
+@@ -1611,6 +1708,8 @@ void wx_napi_disable_all(struct wx *wx)
+ 	for (q_idx = 0; q_idx < wx->num_q_vectors; q_idx++) {
+ 		q_vector = wx->q_vector[q_idx];
+ 		napi_disable(&q_vector->napi);
++		disable_work_sync(&q_vector->rx.dim.work);
++		disable_work_sync(&q_vector->tx.dim.work);
+ 	}
+ }
+ EXPORT_SYMBOL(wx_napi_disable_all);
+@@ -2197,8 +2296,10 @@ irqreturn_t wx_msix_clean_rings(int __always_unused irq, void *data)
+ 	struct wx_q_vector *q_vector = data;
+ 
+ 	/* EIAM disabled interrupts (on this vector) for us */
+-	if (q_vector->rx.ring || q_vector->tx.ring)
++	if (q_vector->rx.ring || q_vector->tx.ring) {
+ 		napi_schedule_irqoff(&q_vector->napi);
++		q_vector->total_events++;
++	}
+ 
+ 	return IRQ_HANDLED;
+ }
+diff --git a/drivers/net/ethernet/wangxun/libwx/wx_type.h b/drivers/net/ethernet/wangxun/libwx/wx_type.h
+index 9d5d10f9e41079..ec63e7ec8b2421 100644
+--- a/drivers/net/ethernet/wangxun/libwx/wx_type.h
++++ b/drivers/net/ethernet/wangxun/libwx/wx_type.h
+@@ -10,6 +10,7 @@
+ #include <linux/netdevice.h>
+ #include <linux/if_vlan.h>
+ #include <linux/phylink.h>
++#include <linux/dim.h>
+ #include <net/ip.h>
+ 
+ #define WX_NCSI_SUP                             0x8000
+@@ -1033,6 +1034,7 @@ struct wx_ring_container {
+ 	unsigned int total_packets;     /* total packets processed this int */
+ 	u8 count;                       /* total number of rings in vector */
+ 	u8 itr;                         /* current ITR setting for ring */
++	struct dim dim;                 /* data for net_dim algorithm */
+ };
+ struct wx_ring {
+ 	struct wx_ring *next;           /* pointer to next ring in q_vector */
+@@ -1089,6 +1091,8 @@ struct wx_q_vector {
+ 	struct napi_struct napi;
+ 	struct rcu_head rcu;    /* to avoid race with update stats on free */
+ 
++	u16 total_events;       /* number of interrupts processed */
++
+ 	char name[IFNAMSIZ + 17];
+ 
+ 	/* for dynamic allocation of rings associated with this q_vector */
+@@ -1268,6 +1272,7 @@ struct wx {
+ 	int num_rx_queues;
+ 	u16 rx_itr_setting;
+ 	u16 rx_work_limit;
++	bool adaptive_itr;
+ 
+ 	int num_q_vectors;      /* current number of q_vectors for device */
+ 	int max_q_vectors;      /* upper limit of q_vectors for device */
+diff --git a/drivers/net/ethernet/wangxun/libwx/wx_vf_lib.c b/drivers/net/ethernet/wangxun/libwx/wx_vf_lib.c
+index 3023ea2732ef2d..a87887b9f8ee34 100644
+--- a/drivers/net/ethernet/wangxun/libwx/wx_vf_lib.c
++++ b/drivers/net/ethernet/wangxun/libwx/wx_vf_lib.c
+@@ -10,7 +10,7 @@
+ #include "wx_vf.h"
+ #include "wx_vf_lib.h"
+ 
+-static void wx_write_eitr_vf(struct wx_q_vector *q_vector)
++void wx_write_eitr_vf(struct wx_q_vector *q_vector)
+ {
+ 	struct wx *wx = q_vector->wx;
+ 	int v_idx = q_vector->v_idx;
+diff --git a/drivers/net/ethernet/wangxun/libwx/wx_vf_lib.h b/drivers/net/ethernet/wangxun/libwx/wx_vf_lib.h
+index 43ea126b79eb79..a4bd23c9280012 100644
+--- a/drivers/net/ethernet/wangxun/libwx/wx_vf_lib.h
++++ b/drivers/net/ethernet/wangxun/libwx/wx_vf_lib.h
+@@ -4,6 +4,7 @@
+ #ifndef _WX_VF_LIB_H_
+ #define _WX_VF_LIB_H_
+ 
++void wx_write_eitr_vf(struct wx_q_vector *q_vector);
+ void wx_configure_msix_vf(struct wx *wx);
+ int wx_write_uc_addr_list_vf(struct net_device *netdev);
+ void wx_setup_psrtype_vf(struct wx *wx);
+diff --git a/drivers/net/ethernet/wangxun/ngbe/ngbe_ethtool.c b/drivers/net/ethernet/wangxun/ngbe/ngbe_ethtool.c
+index 7e2d9ec38a3062..4363bab3349687 100644
+--- a/drivers/net/ethernet/wangxun/ngbe/ngbe_ethtool.c
++++ b/drivers/net/ethernet/wangxun/ngbe/ngbe_ethtool.c
+@@ -115,7 +115,8 @@ static int ngbe_set_channels(struct net_device *dev,
+ 
+ static const struct ethtool_ops ngbe_ethtool_ops = {
+ 	.supported_coalesce_params = ETHTOOL_COALESCE_USECS |
+-				     ETHTOOL_COALESCE_TX_MAX_FRAMES_IRQ,
++				     ETHTOOL_COALESCE_TX_MAX_FRAMES_IRQ |
++				     ETHTOOL_COALESCE_USE_ADAPTIVE,
+ 	.get_drvinfo		= wx_get_drvinfo,
+ 	.get_link		= ethtool_op_get_link,
+ 	.get_link_ksettings	= wx_get_link_ksettings,
+diff --git a/drivers/net/ethernet/wangxun/ngbe/ngbe_main.c b/drivers/net/ethernet/wangxun/ngbe/ngbe_main.c
+index 3fff73ae44af53..58488e138beb43 100644
+--- a/drivers/net/ethernet/wangxun/ngbe/ngbe_main.c
++++ b/drivers/net/ethernet/wangxun/ngbe/ngbe_main.c
+@@ -119,6 +119,7 @@ static int ngbe_sw_init(struct wx *wx)
+ 						   num_online_cpus());
+ 	wx->rss_enabled = true;
+ 
++	wx->adaptive_itr = false;
+ 	wx->rx_itr_setting = WX_7K_ITR;
+ 	wx->tx_itr_setting = WX_7K_ITR;
+ 
+diff --git a/drivers/net/ethernet/wangxun/ngbevf/ngbevf_main.c b/drivers/net/ethernet/wangxun/ngbevf/ngbevf_main.c
+index c1246ab5239c9b..5f9ddb5e5403c2 100644
+--- a/drivers/net/ethernet/wangxun/ngbevf/ngbevf_main.c
++++ b/drivers/net/ethernet/wangxun/ngbevf/ngbevf_main.c
+@@ -100,6 +100,7 @@ static int ngbevf_sw_init(struct wx *wx)
+ 	wx->mac.max_tx_queues = NGBEVF_MAX_TX_QUEUES;
+ 	wx->mac.max_rx_queues = NGBEVF_MAX_RX_QUEUES;
+ 	/* Enable dynamic interrupt throttling rates */
++	wx->adaptive_itr = true;
+ 	wx->rx_itr_setting = 1;
+ 	wx->tx_itr_setting = 1;
+ 	/* set default ring sizes */
+diff --git a/drivers/net/ethernet/wangxun/txgbe/txgbe_ethtool.c b/drivers/net/ethernet/wangxun/txgbe/txgbe_ethtool.c
+index a4753402660e18..b496ec502feda7 100644
+--- a/drivers/net/ethernet/wangxun/txgbe/txgbe_ethtool.c
++++ b/drivers/net/ethernet/wangxun/txgbe/txgbe_ethtool.c
+@@ -538,7 +538,8 @@ static int txgbe_set_rxnfc(struct net_device *dev, struct ethtool_rxnfc *cmd)
+ 
+ static const struct ethtool_ops txgbe_ethtool_ops = {
+ 	.supported_coalesce_params = ETHTOOL_COALESCE_USECS |
+-				     ETHTOOL_COALESCE_TX_MAX_FRAMES_IRQ,
++				     ETHTOOL_COALESCE_TX_MAX_FRAMES_IRQ |
++				     ETHTOOL_COALESCE_USE_ADAPTIVE,
+ 	.get_drvinfo		= wx_get_drvinfo,
+ 	.nway_reset		= wx_nway_reset,
+ 	.get_link		= ethtool_op_get_link,
+diff --git a/drivers/net/ethernet/wangxun/txgbe/txgbe_main.c b/drivers/net/ethernet/wangxun/txgbe/txgbe_main.c
+index a5867f3c93fc31..c4c4d70d8466a8 100644
+--- a/drivers/net/ethernet/wangxun/txgbe/txgbe_main.c
++++ b/drivers/net/ethernet/wangxun/txgbe/txgbe_main.c
+@@ -401,6 +401,7 @@ static int txgbe_sw_init(struct wx *wx)
+ 	set_bit(WX_FLAG_MULTI_64_FUNC, wx->flags);
+ 
+ 	/* enable itr by default in dynamic mode */
++	wx->adaptive_itr = true;
+ 	wx->rx_itr_setting = 1;
+ 	wx->tx_itr_setting = 1;
+ 
+diff --git a/drivers/net/ethernet/wangxun/txgbevf/txgbevf_main.c b/drivers/net/ethernet/wangxun/txgbevf/txgbevf_main.c
+index ebfce3cf753edb..3755bb399f7190 100644
+--- a/drivers/net/ethernet/wangxun/txgbevf/txgbevf_main.c
++++ b/drivers/net/ethernet/wangxun/txgbevf/txgbevf_main.c
+@@ -144,6 +144,7 @@ static int txgbevf_sw_init(struct wx *wx)
+ 	wx->mac.max_tx_queues = TXGBEVF_MAX_TX_QUEUES;
+ 	wx->mac.max_rx_queues = TXGBEVF_MAX_RX_QUEUES;
+ 	/* Enable dynamic interrupt throttling rates */
++	wx->adaptive_itr = true;
+ 	wx->rx_itr_setting = 1;
+ 	wx->tx_itr_setting = 1;
+ 	/* set default ring sizes */

@@ -1,0 +1,32 @@
+# Patch Context: SYZBOT-784ccb935f9900cc
+
+## Section 1
+- **Source**: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=5c02c447eaeda29d3da121a2e17b97ccaf579b51
+
+### Commit Message
+```
+[PATCH] HID: hiddev: Fix race in in hiddev_disconnect()
+
+Syzbot reports that "hiddev" is used after it's free in hiddev_disconnect().
+The hiddev_disconnect() function sets "hiddev->exist = 0;" so
+hiddev_release() can free it as soon as we drop the "existancelock"
+lock.  This patch moves the mutex_unlock(&hiddev->existancelock) until
+after we have finished using it.
+
+Reported-by: syzbot+784ccb935f9900cc7c9e@syzkaller.appspotmail.com
+Fixes: 7f77897ef2b6 ("HID: hiddev: fix potential use-after-free")
+Suggested-by: Alan Stern <stern@rowland.harvard.edu>
+Signed-off-by: Dan Carpenter <dan.carpenter@oracle.com>
+Signed-off-by: Jiri Kosina <jkosina@suse.cz>
+---
+ drivers/hid/usbhid/hiddev.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+```
+
+### File: `drivers/hid/usbhid/hiddev.c`
+
+**Changed lines:**
+```diff
+-		mutex_unlock(&hiddev->existancelock);
++		mutex_unlock(&hiddev->existancelock);
+```

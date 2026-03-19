@@ -1,0 +1,2535 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=88084a3df1672e131ddc1b4e39eeacfd39864acf ---
+
+From 88084a3df1672e131ddc1b4e39eeacfd39864acf Mon Sep 17 00:00:00 2001
+From: Linus Torvalds <torvalds@linux-foundation.org>
+Date: Sun, 3 Jul 2022 15:39:28 -0700
+Subject: [PATCH] Linux 5.19-rc5
+
+---
+ Makefile | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Makefile b/Makefile
+index 8973b285ce6c7e..990d2ee79186ca 100644
+--- a/Makefile
++++ b/Makefile
+@@ -2,7 +2,7 @@
+ VERSION = 5
+ PATCHLEVEL = 19
+ SUBLEVEL = 0
+-EXTRAVERSION = -rc4
++EXTRAVERSION = -rc5
+ NAME = Superb Owl
+ 
+ # *DOCUMENTATION*
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=b0f571ecd7943423c25947439045f0d352ca3dbf ---
+
+From b0f571ecd7943423c25947439045f0d352ca3dbf Mon Sep 17 00:00:00 2001
+From: David Howells <dhowells@redhat.com>
+Date: Wed, 24 Aug 2022 17:35:45 +0100
+Subject: [PATCH] rxrpc: Fix locking in rxrpc's sendmsg
+
+Fix three bugs in the rxrpc's sendmsg implementation:
+
+ (1) rxrpc_new_client_call() should release the socket lock when returning
+     an error from rxrpc_get_call_slot().
+
+ (2) rxrpc_wait_for_tx_window_intr() will return without the call mutex
+     held in the event that we're interrupted by a signal whilst waiting
+     for tx space on the socket or relocking the call mutex afterwards.
+
+     Fix this by: (a) moving the unlock/lock of the call mutex up to
+     rxrpc_send_data() such that the lock is not held around all of
+     rxrpc_wait_for_tx_window*() and (b) indicating to higher callers
+     whether we're return with the lock dropped.  Note that this means
+     recvmsg() will not block on this call whilst we're waiting.
+
+ (3) After dropping and regaining the call mutex, rxrpc_send_data() needs
+     to go and recheck the state of the tx_pending buffer and the
+     tx_total_len check in case we raced with another sendmsg() on the same
+     call.
+
+Thinking on this some more, it might make sense to have different locks for
+sendmsg() and recvmsg().  There's probably no need to make recvmsg() wait
+for sendmsg().  It does mean that recvmsg() can return MSG_EOR indicating
+that a call is dead before a sendmsg() to that call returns - but that can
+currently happen anyway.
+
+Without fix (2), something like the following can be induced:
+
+	WARNING: bad unlock balance detected!
+	5.16.0-rc6-syzkaller #0 Not tainted
+	-------------------------------------
+	syz-executor011/3597 is trying to release lock (&call->user_mutex) at:
+	[<ffffffff885163a3>] rxrpc_do_sendmsg+0xc13/0x1350 net/rxrpc/sendmsg.c:748
+	but there are no more locks to release!
+
+	other info that might help us debug this:
+	no locks held by syz-executor011/3597.
+	...
+	Call Trace:
+	 <TASK>
+	 __dump_stack lib/dump_stack.c:88 [inline]
+	 dump_stack_lvl+0xcd/0x134 lib/dump_stack.c:106
+	 print_unlock_imbalance_bug include/trace/events/lock.h:58 [inline]
+	 __lock_release kernel/locking/lockdep.c:5306 [inline]
+	 lock_release.cold+0x49/0x4e kernel/locking/lockdep.c:5657
+	 __mutex_unlock_slowpath+0x99/0x5e0 kernel/locking/mutex.c:900
+	 rxrpc_do_sendmsg+0xc13/0x1350 net/rxrpc/sendmsg.c:748
+	 rxrpc_sendmsg+0x420/0x630 net/rxrpc/af_rxrpc.c:561
+	 sock_sendmsg_nosec net/socket.c:704 [inline]
+	 sock_sendmsg+0xcf/0x120 net/socket.c:724
+	 ____sys_sendmsg+0x6e8/0x810 net/socket.c:2409
+	 ___sys_sendmsg+0xf3/0x170 net/socket.c:2463
+	 __sys_sendmsg+0xe5/0x1b0 net/socket.c:2492
+	 do_syscall_x64 arch/x86/entry/common.c:50 [inline]
+	 do_syscall_64+0x35/0xb0 arch/x86/entry/common.c:80
+	 entry_SYSCALL_64_after_hwframe+0x44/0xae
+
+[Thanks to Hawkins Jiawei and Khalid Masum for their attempts to fix this]
+
+Fixes: bc5e3a546d55 ("rxrpc: Use MSG_WAITALL to tell sendmsg() to temporarily ignore signals")
+Reported-by: syzbot+7f0483225d0c94cb3441@syzkaller.appspotmail.com
+Signed-off-by: David Howells <dhowells@redhat.com>
+Reviewed-by: Marc Dionne <marc.dionne@auristor.com>
+Tested-by: syzbot+7f0483225d0c94cb3441@syzkaller.appspotmail.com
+cc: Hawkins Jiawei <yin31149@gmail.com>
+cc: Khalid Masum <khalid.masum.92@gmail.com>
+cc: Dan Carpenter <dan.carpenter@oracle.com>
+cc: linux-afs@lists.infradead.org
+Link: https://lore.kernel.org/r/166135894583.600315.7170979436768124075.stgit@warthog.procyon.org.uk
+Signed-off-by: Jakub Kicinski <kuba@kernel.org>
+---
+ net/rxrpc/call_object.c |  4 +-
+ net/rxrpc/sendmsg.c     | 92 ++++++++++++++++++++++++-----------------
+ 2 files changed, 57 insertions(+), 39 deletions(-)
+
+diff --git a/net/rxrpc/call_object.c b/net/rxrpc/call_object.c
+index 84d0a41096450c..6401cdf7a62469 100644
+--- a/net/rxrpc/call_object.c
++++ b/net/rxrpc/call_object.c
+@@ -285,8 +285,10 @@ struct rxrpc_call *rxrpc_new_client_call(struct rxrpc_sock *rx,
+ 	_enter("%p,%lx", rx, p->user_call_ID);
+ 
+ 	limiter = rxrpc_get_call_slot(p, gfp);
+-	if (!limiter)
++	if (!limiter) {
++		release_sock(&rx->sk);
+ 		return ERR_PTR(-ERESTARTSYS);
++	}
+ 
+ 	call = rxrpc_alloc_client_call(rx, srx, gfp, debug_id);
+ 	if (IS_ERR(call)) {
+diff --git a/net/rxrpc/sendmsg.c b/net/rxrpc/sendmsg.c
+index 1d38e279e2efaa..3c3a626459debb 100644
+--- a/net/rxrpc/sendmsg.c
++++ b/net/rxrpc/sendmsg.c
+@@ -51,10 +51,7 @@ static int rxrpc_wait_for_tx_window_intr(struct rxrpc_sock *rx,
+ 			return sock_intr_errno(*timeo);
+ 
+ 		trace_rxrpc_transmit(call, rxrpc_transmit_wait);
+-		mutex_unlock(&call->user_mutex);
+ 		*timeo = schedule_timeout(*timeo);
+-		if (mutex_lock_interruptible(&call->user_mutex) < 0)
+-			return sock_intr_errno(*timeo);
+ 	}
+ }
+ 
+@@ -290,37 +287,48 @@ static int rxrpc_queue_packet(struct rxrpc_sock *rx, struct rxrpc_call *call,
+ static int rxrpc_send_data(struct rxrpc_sock *rx,
+ 			   struct rxrpc_call *call,
+ 			   struct msghdr *msg, size_t len,
+-			   rxrpc_notify_end_tx_t notify_end_tx)
++			   rxrpc_notify_end_tx_t notify_end_tx,
++			   bool *_dropped_lock)
+ {
+ 	struct rxrpc_skb_priv *sp;
+ 	struct sk_buff *skb;
+ 	struct sock *sk = &rx->sk;
++	enum rxrpc_call_state state;
+ 	long timeo;
+-	bool more;
+-	int ret, copied;
++	bool more = msg->msg_flags & MSG_MORE;
++	int ret, copied = 0;
+ 
+ 	timeo = sock_sndtimeo(sk, msg->msg_flags & MSG_DONTWAIT);
+ 
+ 	/* this should be in poll */
+ 	sk_clear_bit(SOCKWQ_ASYNC_NOSPACE, sk);
+ 
++reload:
++	ret = -EPIPE;
+ 	if (sk->sk_shutdown & SEND_SHUTDOWN)
+-		return -EPIPE;
+-
+-	more = msg->msg_flags & MSG_MORE;
+-
++		goto maybe_error;
++	state = READ_ONCE(call->state);
++	ret = -ESHUTDOWN;
++	if (state >= RXRPC_CALL_COMPLETE)
++		goto maybe_error;
++	ret = -EPROTO;
++	if (state != RXRPC_CALL_CLIENT_SEND_REQUEST &&
++	    state != RXRPC_CALL_SERVER_ACK_REQUEST &&
++	    state != RXRPC_CALL_SERVER_SEND_REPLY)
++		goto maybe_error;
++
++	ret = -EMSGSIZE;
+ 	if (call->tx_total_len != -1) {
+-		if (len > call->tx_total_len)
+-			return -EMSGSIZE;
+-		if (!more && len != call->tx_total_len)
+-			return -EMSGSIZE;
++		if (len - copied > call->tx_total_len)
++			goto maybe_error;
++		if (!more && len - copied != call->tx_total_len)
++			goto maybe_error;
+ 	}
+ 
+ 	skb = call->tx_pending;
+ 	call->tx_pending = NULL;
+ 	rxrpc_see_skb(skb, rxrpc_skb_seen);
+ 
+-	copied = 0;
+ 	do {
+ 		/* Check to see if there's a ping ACK to reply to. */
+ 		if (call->ackr_reason == RXRPC_ACK_PING_RESPONSE)
+@@ -331,16 +339,8 @@ static int rxrpc_send_data(struct rxrpc_sock *rx,
+ 
+ 			_debug("alloc");
+ 
+-			if (!rxrpc_check_tx_space(call, NULL)) {
+-				ret = -EAGAIN;
+-				if (msg->msg_flags & MSG_DONTWAIT)
+-					goto maybe_error;
+-				ret = rxrpc_wait_for_tx_window(rx, call,
+-							       &timeo,
+-							       msg->msg_flags & MSG_WAITALL);
+-				if (ret < 0)
+-					goto maybe_error;
+-			}
++			if (!rxrpc_check_tx_space(call, NULL))
++				goto wait_for_space;
+ 
+ 			/* Work out the maximum size of a packet.  Assume that
+ 			 * the security header is going to be in the padded
+@@ -468,6 +468,27 @@ static int rxrpc_send_data(struct rxrpc_sock *rx,
+ efault:
+ 	ret = -EFAULT;
+ 	goto out;
++
++wait_for_space:
++	ret = -EAGAIN;
++	if (msg->msg_flags & MSG_DONTWAIT)
++		goto maybe_error;
++	mutex_unlock(&call->user_mutex);
++	*_dropped_lock = true;
++	ret = rxrpc_wait_for_tx_window(rx, call, &timeo,
++				       msg->msg_flags & MSG_WAITALL);
++	if (ret < 0)
++		goto maybe_error;
++	if (call->interruptibility == RXRPC_INTERRUPTIBLE) {
++		if (mutex_lock_interruptible(&call->user_mutex) < 0) {
++			ret = sock_intr_errno(timeo);
++			goto maybe_error;
++		}
++	} else {
++		mutex_lock(&call->user_mutex);
++	}
++	*_dropped_lock = false;
++	goto reload;
+ }
+ 
+ /*
+@@ -629,6 +650,7 @@ int rxrpc_do_sendmsg(struct rxrpc_sock *rx, struct msghdr *msg, size_t len)
+ 	enum rxrpc_call_state state;
+ 	struct rxrpc_call *call;
+ 	unsigned long now, j;
++	bool dropped_lock = false;
+ 	int ret;
+ 
+ 	struct rxrpc_send_params p = {
+@@ -737,21 +759,13 @@ int rxrpc_do_sendmsg(struct rxrpc_sock *rx, struct msghdr *msg, size_t len)
+ 			ret = rxrpc_send_abort_packet(call);
+ 	} else if (p.command != RXRPC_CMD_SEND_DATA) {
+ 		ret = -EINVAL;
+-	} else if (rxrpc_is_client_call(call) &&
+-		   state != RXRPC_CALL_CLIENT_SEND_REQUEST) {
+-		/* request phase complete for this client call */
+-		ret = -EPROTO;
+-	} else if (rxrpc_is_service_call(call) &&
+-		   state != RXRPC_CALL_SERVER_ACK_REQUEST &&
+-		   state != RXRPC_CALL_SERVER_SEND_REPLY) {
+-		/* Reply phase not begun or not complete for service call. */
+-		ret = -EPROTO;
+ 	} else {
+-		ret = rxrpc_send_data(rx, call, msg, len, NULL);
++		ret = rxrpc_send_data(rx, call, msg, len, NULL, &dropped_lock);
+ 	}
+ 
+ out_put_unlock:
+-	mutex_unlock(&call->user_mutex);
++	if (!dropped_lock)
++		mutex_unlock(&call->user_mutex);
+ error_put:
+ 	rxrpc_put_call(call, rxrpc_call_put);
+ 	_leave(" = %d", ret);
+@@ -779,6 +793,7 @@ int rxrpc_kernel_send_data(struct socket *sock, struct rxrpc_call *call,
+ 			   struct msghdr *msg, size_t len,
+ 			   rxrpc_notify_end_tx_t notify_end_tx)
+ {
++	bool dropped_lock = false;
+ 	int ret;
+ 
+ 	_enter("{%d,%s},", call->debug_id, rxrpc_call_states[call->state]);
+@@ -796,7 +811,7 @@ int rxrpc_kernel_send_data(struct socket *sock, struct rxrpc_call *call,
+ 	case RXRPC_CALL_SERVER_ACK_REQUEST:
+ 	case RXRPC_CALL_SERVER_SEND_REPLY:
+ 		ret = rxrpc_send_data(rxrpc_sk(sock->sk), call, msg, len,
+-				      notify_end_tx);
++				      notify_end_tx, &dropped_lock);
+ 		break;
+ 	case RXRPC_CALL_COMPLETE:
+ 		read_lock_bh(&call->state_lock);
+@@ -810,7 +825,8 @@ int rxrpc_kernel_send_data(struct socket *sock, struct rxrpc_call *call,
+ 		break;
+ 	}
+ 
+-	mutex_unlock(&call->user_mutex);
++	if (!dropped_lock)
++		mutex_unlock(&call->user_mutex);
+ 	_leave(" = %d", ret);
+ 	return ret;
+ }
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=15b3f48a4339e3c16acf18624e2b7f60bc5e9a2c ---
+
+From 5b8a9a8fd1f0c3d55d407cf759d54ca68798d9ad Mon Sep 17 00:00:00 2001
+From: Masahiro Yamada <masahiroy@kernel.org>
+Date: Tue, 9 Aug 2022 23:11:17 +0900
+Subject: [PATCH 1/5] modpost: fix module versioning when a symbol lacks valid
+ CRC
+
+Since commit 7b4537199a4a ("kbuild: link symbol CRCs at final link,
+removing CONFIG_MODULE_REL_CRCS"), module versioning is broken on
+some architectures. Loading a module fails with "disagrees about
+version of symbol module_layout".
+
+On such architectures (e.g. ARCH=sparc build with sparc64_defconfig),
+modpost shows a warning, like follows:
+
+  WARNING: modpost: EXPORT symbol "_mcount" [vmlinux] version generation failed, symbol will not be versioned.
+  Is "_mcount" prototyped in <asm/asm-prototypes.h>?
+
+Previously, it was a harmless warning (CRC check was just skipped),
+but now wrong CRCs are used for comparison because invalid CRCs are
+just skipped.
+
+  $ sparc64-linux-gnu-nm -n vmlinux
+    [snip]
+  0000000000c2cea0 r __ksymtab__kstrtol
+  0000000000c2ceb8 r __ksymtab__kstrtoul
+  0000000000c2ced0 r __ksymtab__local_bh_enable
+  0000000000c2cee8 r __ksymtab__mcount
+  0000000000c2cf00 r __ksymtab__printk
+  0000000000c2cf18 r __ksymtab__raw_read_lock
+  0000000000c2cf30 r __ksymtab__raw_read_lock_bh
+    [snip]
+  0000000000c53b34 D __crc__kstrtol
+  0000000000c53b38 D __crc__kstrtoul
+  0000000000c53b3c D __crc__local_bh_enable
+  0000000000c53b40 D __crc__printk
+  0000000000c53b44 D __crc__raw_read_lock
+  0000000000c53b48 D __crc__raw_read_lock_bh
+
+Please notice __crc__mcount is missing here.
+
+When the module subsystem looks up a CRC that comes after, it results
+in reading out a wrong address. For example, when __crc__printk is
+needed, the module subsystem reads 0xc53b44 instead of 0xc53b40.
+
+All CRC entries must be output for correct index accessing. Invalid
+CRCs will be unused, but are needed to keep the one-to-one mapping
+between __ksymtab_* and __crc_*.
+
+The best is to fix all modpost warnings, but several warnings are still
+remaining on less popular architectures.
+
+Fixes: 7b4537199a4a ("kbuild: link symbol CRCs at final link, removing CONFIG_MODULE_REL_CRCS")
+Reported-by: matoro <matoro_mailinglist_kernel@matoro.tk>
+Signed-off-by: Masahiro Yamada <masahiroy@kernel.org>
+Tested-by: matoro <matoro_mailinglist_kernel@matoro.tk>
+---
+ scripts/mod/modpost.c | 4 +---
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/scripts/mod/modpost.c b/scripts/mod/modpost.c
+index 55e32af2e53f00..2c80da0220c326 100644
+--- a/scripts/mod/modpost.c
++++ b/scripts/mod/modpost.c
+@@ -2021,13 +2021,11 @@ static void add_exported_symbols(struct buffer *buf, struct module *mod)
+ 	/* record CRCs for exported symbols */
+ 	buf_printf(buf, "\n");
+ 	list_for_each_entry(sym, &mod->exported_symbols, list) {
+-		if (!sym->crc_valid) {
++		if (!sym->crc_valid)
+ 			warn("EXPORT symbol \"%s\" [%s%s] version generation failed, symbol will not be versioned.\n"
+ 			     "Is \"%s\" prototyped in <asm/asm-prototypes.h>?\n",
+ 			     sym->name, mod->name, mod->is_vmlinux ? "" : ".ko",
+ 			     sym->name);
+-			continue;
+-		}
+ 
+ 		buf_printf(buf, "SYMBOL_CRC(%s, 0x%08x, \"%s\");\n",
+ 			   sym->name, sym->crc, sym->is_gpl_only ? "_gpl" : "");
+
+From 0df499eaf3c1a43ebb0a84ac854262e3fa731bcf Mon Sep 17 00:00:00 2001
+From: Jiri Slaby <jslaby@suse.cz>
+Date: Wed, 10 Aug 2022 11:26:03 +0200
+Subject: [PATCH 2/5] kbuild: dummy-tools: pretend we understand
+ __LONG_DOUBLE_128__
+
+There is a test in powerpc's Kconfig which checks __LONG_DOUBLE_128__
+and sets CONFIG_PPC_LONG_DOUBLE_128 if it is understood by the compiler.
+
+We currently don't handle it, so this results in PPC_LONG_DOUBLE_128 not
+being in super-config generated by dummy-tools. So take this into
+account in the gcc script and preprocess __LONG_DOUBLE_128__ as "1".
+
+Signed-off-by: Jiri Slaby <jslaby@suse.cz>
+Signed-off-by: Masahiro Yamada <masahiroy@kernel.org>
+---
+ scripts/dummy-tools/gcc | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/scripts/dummy-tools/gcc b/scripts/dummy-tools/gcc
+index 7db82584343559..1db1889f6d81e2 100755
+--- a/scripts/dummy-tools/gcc
++++ b/scripts/dummy-tools/gcc
+@@ -59,7 +59,7 @@ fi
+ if arg_contain -E "$@"; then
+ 	# For scripts/cc-version.sh; This emulates GCC 20.0.0
+ 	if arg_contain - "$@"; then
+-		sed -n '/^GCC/{s/__GNUC__/20/; s/__GNUC_MINOR__/0/; s/__GNUC_PATCHLEVEL__/0/; p;}'
++		sed -n '/^GCC/{s/__GNUC__/20/; s/__GNUC_MINOR__/0/; s/__GNUC_PATCHLEVEL__/0/; p;}; s/__LONG_DOUBLE_128__/1/ p'
+ 		exit 0
+ 	else
+ 		echo "no input files" >&2
+
+From 370655bc183b1824ba623e621b58e8c2616c839c Mon Sep 17 00:00:00 2001
+From: Nathan Chancellor <nathan@kernel.org>
+Date: Wed, 10 Aug 2022 16:01:33 -0700
+Subject: [PATCH 3/5] scripts/Makefile.extrawarn: Do not disable clang's
+ -Wformat-zero-length
+
+There are no instances of this warning in the tree across several
+difference architectures and configurations. This was added by
+commit 26ea6bb1fef0 ("kbuild, LLVMLinux: Supress warnings unless W=1-3")
+back in 2014, where it might have been necessary, but there are no
+instances of it now so stop disabling it to increase warning coverage
+for clang.
+
+Signed-off-by: Nathan Chancellor <nathan@kernel.org>
+Signed-off-by: Masahiro Yamada <masahiroy@kernel.org>
+---
+ scripts/Makefile.extrawarn | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/scripts/Makefile.extrawarn b/scripts/Makefile.extrawarn
+index f5f0d6f09053f0..0621c39a395567 100644
+--- a/scripts/Makefile.extrawarn
++++ b/scripts/Makefile.extrawarn
+@@ -49,7 +49,6 @@ ifdef CONFIG_CC_IS_CLANG
+ KBUILD_CFLAGS += -Wno-initializer-overrides
+ KBUILD_CFLAGS += -Wno-format
+ KBUILD_CFLAGS += -Wno-sign-compare
+-KBUILD_CFLAGS += -Wno-format-zero-length
+ KBUILD_CFLAGS += $(call cc-disable-warning, pointer-to-enum-cast)
+ KBUILD_CFLAGS += -Wno-tautological-constant-out-of-range-compare
+ KBUILD_CFLAGS += $(call cc-disable-warning, unaligned-access)
+
+From 113147510b48e764e624e3d0e6707a1e48bc05a9 Mon Sep 17 00:00:00 2001
+From: Masahiro Yamada <masahiroy@kernel.org>
+Date: Sun, 14 Aug 2022 08:09:28 +0900
+Subject: [PATCH 4/5] kbuild: fix the modules order between drivers and libs
+
+Commit b2c885549122 ("kbuild: update modules.order only when contained
+modules are updated") accidentally changed the modules order.
+
+Prior to that commit, the modules order was determined based on
+vmlinux-dirs, which lists core-y/m, drivers-y/m, libs-y/m, in this order.
+
+Now, subdir-modorder lists them in a different order: core-y/m, libs-y/m,
+drivers-y/m.
+
+Presumably, there was no practical issue because the modules in drivers
+and libs are orthogonal, but there is no reason to have this distortion.
+
+Get back to the original order.
+
+Fixes: b2c885549122 ("kbuild: update modules.order only when contained modules are updated")
+Signed-off-by: Masahiro Yamada <masahiroy@kernel.org>
+---
+ Makefile | 6 ++----
+ 1 file changed, 2 insertions(+), 4 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index f09673b6c11d73..697ab397fe31f1 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1113,13 +1113,11 @@ vmlinux-alldirs	:= $(sort $(vmlinux-dirs) Documentation \
+ 		     $(patsubst %/,%,$(filter %/, $(core-) \
+ 			$(drivers-) $(libs-))))
+ 
+-subdir-modorder := $(addsuffix modules.order,$(filter %/, \
+-			$(core-y) $(core-m) $(libs-y) $(libs-m) \
+-			$(drivers-y) $(drivers-m)))
+-
+ build-dirs	:= $(vmlinux-dirs)
+ clean-dirs	:= $(vmlinux-alldirs)
+ 
++subdir-modorder := $(addsuffix /modules.order, $(build-dirs))
++
+ # Externally visible symbols (used by link-vmlinux.sh)
+ KBUILD_VMLINUX_OBJS := $(head-y) $(patsubst %/,%/built-in.a, $(core-y))
+ KBUILD_VMLINUX_OBJS += $(addsuffix built-in.a, $(filter %/, $(libs-y)))
+
+From 4be72c1b9f298b4ad42391322eaddef64b282716 Mon Sep 17 00:00:00 2001
+From: Guru Das Srinagesh <quic_gurus@quicinc.com>
+Date: Thu, 4 Aug 2022 10:46:14 -0700
+Subject: [PATCH 5/5] scripts/clang-tools: Remove
+ DeprecatedOrUnsafeBufferHandling check
+
+This `clang-analyzer` check flags the use of memset(), suggesting a more
+secure version of the API, such as memset_s(), which does not exist in
+the kernel:
+
+  warning: Call to function 'memset' is insecure as it does not provide
+  security checks introduced in the C11 standard. Replace with analogous
+  functions that support length arguments or provides boundary checks such
+  as 'memset_s' in case of C11
+  [clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling]
+
+Signed-off-by: Guru Das Srinagesh <quic_gurus@quicinc.com>
+Reviewed-by: Nick Desaulniers <ndesaulniers@google.com>
+Signed-off-by: Masahiro Yamada <masahiroy@kernel.org>
+---
+ scripts/clang-tools/run-clang-tools.py | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/scripts/clang-tools/run-clang-tools.py b/scripts/clang-tools/run-clang-tools.py
+index f754415af398b7..1337cedca096dd 100755
+--- a/scripts/clang-tools/run-clang-tools.py
++++ b/scripts/clang-tools/run-clang-tools.py
+@@ -51,6 +51,7 @@ def run_analysis(entry):
+         checks += "linuxkernel-*"
+     else:
+         checks += "clang-analyzer-*"
++        checks += ",-clang-analyzer-security.insecureAPI.DeprecatedOrUnsafeBufferHandling"
+     p = subprocess.run(["clang-tidy", "-p", args.path, checks, entry["file"]],
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.STDOUT,
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/netdev/net.git/commit/?id=f1e941dbf80a9b8bab0bffbc4cbe41cc7f4c6fb6 ---
+
+From f1e941dbf80a9b8bab0bffbc4cbe41cc7f4c6fb6 Mon Sep 17 00:00:00 2001
+From: Duoming Zhou <duoming@zju.edu.cn>
+Date: Thu, 18 Aug 2022 17:06:21 +0800
+Subject: [PATCH] nfc: pn533: Fix use-after-free bugs caused by
+ pn532_cmd_timeout
+
+When the pn532 uart device is detaching, the pn532_uart_remove()
+is called. But there are no functions in pn532_uart_remove() that
+could delete the cmd_timeout timer, which will cause use-after-free
+bugs. The process is shown below:
+
+    (thread 1)                  |        (thread 2)
+                                |  pn532_uart_send_frame
+pn532_uart_remove               |    mod_timer(&pn532->cmd_timeout,...)
+  ...                           |    (wait a time)
+  kfree(pn532) //FREE           |    pn532_cmd_timeout
+                                |      pn532_uart_send_frame
+                                |        pn532->... //USE
+
+This patch adds del_timer_sync() in pn532_uart_remove() in order to
+prevent the use-after-free bugs. What's more, the pn53x_unregister_nfc()
+is well synchronized, it sets nfc_dev->shutting_down to true and there
+are no syscalls could restart the cmd_timeout timer.
+
+Fixes: c656aa4c27b1 ("nfc: pn533: add UART phy driver")
+Signed-off-by: Duoming Zhou <duoming@zju.edu.cn>
+Signed-off-by: David S. Miller <davem@davemloft.net>
+---
+ drivers/nfc/pn533/uart.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/nfc/pn533/uart.c b/drivers/nfc/pn533/uart.c
+index 2caf997f9bc94a..07596bf5f7d6d6 100644
+--- a/drivers/nfc/pn533/uart.c
++++ b/drivers/nfc/pn533/uart.c
+@@ -310,6 +310,7 @@ static void pn532_uart_remove(struct serdev_device *serdev)
+ 	pn53x_unregister_nfc(pn532->priv);
+ 	serdev_device_close(serdev);
+ 	pn53x_common_clean(pn532->priv);
++	del_timer_sync(&pn532->cmd_timeout);
+ 	kfree_skb(pn532->recv_skb);
+ 	kfree(pn532);
+ }
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=568035b01cfb107af8d2e4bd2fb9aea22cf5b868 ---
+
+From 568035b01cfb107af8d2e4bd2fb9aea22cf5b868 Mon Sep 17 00:00:00 2001
+From: Linus Torvalds <torvalds@linux-foundation.org>
+Date: Sun, 14 Aug 2022 15:50:18 -0700
+Subject: [PATCH] Linux 6.0-rc1
+
+---
+ Makefile | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index 5f5c43a524550c..f09673b6c11d73 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,9 +1,9 @@
+ # SPDX-License-Identifier: GPL-2.0
+-VERSION = 5
+-PATCHLEVEL = 19
++VERSION = 6
++PATCHLEVEL = 0
+ SUBLEVEL = 0
+-EXTRAVERSION =
+-NAME = Superb Owl
++EXTRAVERSION = -rc1
++NAME = Hurr durr I'ma ninja sloth
+ 
+ # *DOCUMENTATION*
+ # To see a list of typical targets execute "make help"
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=1c23f9e627a7b412978b4e852793c5e3c3efc555 ---
+
+From 1c23f9e627a7b412978b4e852793c5e3c3efc555 Mon Sep 17 00:00:00 2001
+From: Linus Torvalds <torvalds@linux-foundation.org>
+Date: Sun, 21 Aug 2022 17:32:54 -0700
+Subject: [PATCH] Linux 6.0-rc2
+
+---
+ Makefile | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Makefile b/Makefile
+index 697ab397fe31f1..c7705f7496012f 100644
+--- a/Makefile
++++ b/Makefile
+@@ -2,7 +2,7 @@
+ VERSION = 6
+ PATCHLEVEL = 0
+ SUBLEVEL = 0
+-EXTRAVERSION = -rc1
++EXTRAVERSION = -rc2
+ NAME = Hurr durr I'ma ninja sloth
+ 
+ # *DOCUMENTATION*
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=438645193e59e91761ccb3fa55f6ce70b615ff93 ---
+
+From 2d5446da5acecf9c67db1c9d55ae2c3e5de01f8d Mon Sep 17 00:00:00 2001
+From: Guodong Liu <guodong.liu@mediatek.corp-partner.google.com>
+Date: Wed, 10 Nov 2021 15:19:00 +0800
+Subject: [PATCH 1/3] pinctrl: mediatek: fix global-out-of-bounds issue
+
+When eint virtual eint number is greater than gpio number,
+it maybe produce 'desc[eint_n]' size globle-out-of-bounds issue.
+
+Signed-off-by: Guodong Liu <guodong.liu@mediatek.corp-partner.google.com>
+Signed-off-by: Zhiyong Tao <zhiyong.tao@mediatek.com>
+Reviewed-by: Chen-Yu Tsai <wenst@chromium.org>
+Link: https://lore.kernel.org/r/20211110071900.4490-2-zhiyong.tao@mediatek.com
+Signed-off-by: Linus Walleij <linus.walleij@linaro.org>
+---
+ drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c b/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c
+index 91553b2fc1605f..53779822348da7 100644
+--- a/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c
++++ b/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.c
+@@ -285,8 +285,12 @@ static int mtk_xt_get_gpio_n(void *data, unsigned long eint_n,
+ 	desc = (const struct mtk_pin_desc *)hw->soc->pins;
+ 	*gpio_chip = &hw->chip;
+ 
+-	/* Be greedy to guess first gpio_n is equal to eint_n */
+-	if (desc[eint_n].eint.eint_n == eint_n)
++	/*
++	 * Be greedy to guess first gpio_n is equal to eint_n.
++	 * Only eint virtual eint number is greater than gpio number.
++	 */
++	if (hw->soc->npins > eint_n &&
++	    desc[eint_n].eint.eint_n == eint_n)
+ 		*gpio_n = eint_n;
+ 	else
+ 		*gpio_n = mtk_xt_find_eint_num(hw, eint_n);
+
+From 266423e60ea1b953fcc0cd97f3dad85857e434d1 Mon Sep 17 00:00:00 2001
+From: Phil Elwell <phil@raspberrypi.com>
+Date: Mon, 6 Dec 2021 09:22:36 +0000
+Subject: [PATCH 2/3] pinctrl: bcm2835: Change init order for gpio hogs
+
+...and gpio-ranges
+
+pinctrl-bcm2835 is a combined pinctrl/gpio driver. Currently the gpio
+side is registered first, but this breaks gpio hogs (which are
+configured during gpiochip_add_data). Part of the hog initialisation
+is a call to pinctrl_gpio_request, and since the pinctrl driver hasn't
+yet been registered this results in an -EPROBE_DEFER from which it can
+never recover.
+
+Change the initialisation sequence to register the pinctrl driver
+first.
+
+This also solves a similar problem with the gpio-ranges property, which
+is required in order for released pins to be returned to inputs.
+
+Fixes: 73345a18d464b ("pinctrl: bcm2835: Pass irqchip when adding gpiochip")
+Signed-off-by: Phil Elwell <phil@raspberrypi.com>
+Reviewed-by: Florian Fainelli <f.fainelli@gmail.com>
+Link: https://lore.kernel.org/r/20211206092237.4105895-2-phil@raspberrypi.com
+Signed-off-by: Linus Walleij <linus.walleij@linaro.org>
+---
+ drivers/pinctrl/bcm/pinctrl-bcm2835.c | 29 +++++++++++++++------------
+ 1 file changed, 16 insertions(+), 13 deletions(-)
+
+diff --git a/drivers/pinctrl/bcm/pinctrl-bcm2835.c b/drivers/pinctrl/bcm/pinctrl-bcm2835.c
+index 2abcc6ce4eba33..b607d10e4cbd84 100644
+--- a/drivers/pinctrl/bcm/pinctrl-bcm2835.c
++++ b/drivers/pinctrl/bcm/pinctrl-bcm2835.c
+@@ -1244,6 +1244,18 @@ static int bcm2835_pinctrl_probe(struct platform_device *pdev)
+ 		raw_spin_lock_init(&pc->irq_lock[i]);
+ 	}
+ 
++	pc->pctl_desc = *pdata->pctl_desc;
++	pc->pctl_dev = devm_pinctrl_register(dev, &pc->pctl_desc, pc);
++	if (IS_ERR(pc->pctl_dev)) {
++		gpiochip_remove(&pc->gpio_chip);
++		return PTR_ERR(pc->pctl_dev);
++	}
++
++	pc->gpio_range = *pdata->gpio_range;
++	pc->gpio_range.base = pc->gpio_chip.base;
++	pc->gpio_range.gc = &pc->gpio_chip;
++	pinctrl_add_gpio_range(pc->pctl_dev, &pc->gpio_range);
++
+ 	girq = &pc->gpio_chip.irq;
+ 	girq->chip = &bcm2835_gpio_irq_chip;
+ 	girq->parent_handler = bcm2835_gpio_irq_handler;
+@@ -1251,8 +1263,10 @@ static int bcm2835_pinctrl_probe(struct platform_device *pdev)
+ 	girq->parents = devm_kcalloc(dev, BCM2835_NUM_IRQS,
+ 				     sizeof(*girq->parents),
+ 				     GFP_KERNEL);
+-	if (!girq->parents)
++	if (!girq->parents) {
++		pinctrl_remove_gpio_range(pc->pctl_dev, &pc->gpio_range);
+ 		return -ENOMEM;
++	}
+ 
+ 	if (is_7211) {
+ 		pc->wake_irq = devm_kcalloc(dev, BCM2835_NUM_IRQS,
+@@ -1307,21 +1321,10 @@ static int bcm2835_pinctrl_probe(struct platform_device *pdev)
+ 	err = gpiochip_add_data(&pc->gpio_chip, pc);
+ 	if (err) {
+ 		dev_err(dev, "could not add GPIO chip\n");
++		pinctrl_remove_gpio_range(pc->pctl_dev, &pc->gpio_range);
+ 		return err;
+ 	}
+ 
+-	pc->pctl_desc = *pdata->pctl_desc;
+-	pc->pctl_dev = devm_pinctrl_register(dev, &pc->pctl_desc, pc);
+-	if (IS_ERR(pc->pctl_dev)) {
+-		gpiochip_remove(&pc->gpio_chip);
+-		return PTR_ERR(pc->pctl_dev);
+-	}
+-
+-	pc->gpio_range = *pdata->gpio_range;
+-	pc->gpio_range.base = pc->gpio_chip.base;
+-	pc->gpio_range.gc = &pc->gpio_chip;
+-	pinctrl_add_gpio_range(pc->pctl_dev, &pc->gpio_range);
+-
+ 	return 0;
+ }
+ 
+
+From b67210cc217f9ca1c576909454d846970c13dfd4 Mon Sep 17 00:00:00 2001
+From: Fabien Dessenne <fabien.dessenne@foss.st.com>
+Date: Wed, 15 Dec 2021 10:58:08 +0100
+Subject: [PATCH 3/3] pinctrl: stm32: consider the GPIO offset to expose all
+ the GPIO lines
+
+Consider the GPIO controller offset (from "gpio-ranges") to compute the
+maximum GPIO line number.
+This fixes an issue where gpio-ranges uses a non-null offset.
+  e.g.: gpio-ranges = <&pinctrl 6 86 10>
+        In that case the last valid GPIO line is not 9 but 15 (6 + 10 - 1)
+
+Cc: stable@vger.kernel.org
+Fixes: 67e2996f72c7 ("pinctrl: stm32: fix the reported number of GPIO lines per bank")
+Reported-by: Christoph Fritz <chf.fritz@googlemail.com>
+Signed-off-by: Fabien Dessenne <fabien.dessenne@foss.st.com>
+Link: https://lore.kernel.org/r/20211215095808.621716-1-fabien.dessenne@foss.st.com
+Signed-off-by: Linus Walleij <linus.walleij@linaro.org>
+---
+ drivers/pinctrl/stm32/pinctrl-stm32.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/pinctrl/stm32/pinctrl-stm32.c b/drivers/pinctrl/stm32/pinctrl-stm32.c
+index 24764ebcc93688..9ed76473157076 100644
+--- a/drivers/pinctrl/stm32/pinctrl-stm32.c
++++ b/drivers/pinctrl/stm32/pinctrl-stm32.c
+@@ -1251,10 +1251,10 @@ static int stm32_gpiolib_register_bank(struct stm32_pinctrl *pctl,
+ 		bank_nr = args.args[1] / STM32_GPIO_PINS_PER_BANK;
+ 		bank->gpio_chip.base = args.args[1];
+ 
+-		npins = args.args[2];
+-		while (!of_parse_phandle_with_fixed_args(np, "gpio-ranges", 3,
+-							 ++i, &args))
+-			npins += args.args[2];
++		/* get the last defined gpio line (offset + nb of pins) */
++		npins = args.args[0] + args.args[2];
++		while (!of_parse_phandle_with_fixed_args(np, "gpio-ranges", 3, ++i, &args))
++			npins = max(npins, (int)(args.args[0] + args.args[2]));
+ 	} else {
+ 		bank_nr = pctl->nbanks;
+ 		bank->gpio_chip.base = bank_nr * STM32_GPIO_PINS_PER_BANK;
+
+
+# --- Patch from: https://github.com/torvalds/linux/commit/568035b01cfb107af8d2e4bd2fb9aea22cf5b868 ---
+
+From 568035b01cfb107af8d2e4bd2fb9aea22cf5b868 Mon Sep 17 00:00:00 2001
+From: Linus Torvalds <torvalds@linux-foundation.org>
+Date: Sun, 14 Aug 2022 15:50:18 -0700
+Subject: [PATCH] Linux 6.0-rc1
+
+---
+ Makefile | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index 5f5c43a524550c..f09673b6c11d73 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,9 +1,9 @@
+ # SPDX-License-Identifier: GPL-2.0
+-VERSION = 5
+-PATCHLEVEL = 19
++VERSION = 6
++PATCHLEVEL = 0
+ SUBLEVEL = 0
+-EXTRAVERSION =
+-NAME = Superb Owl
++EXTRAVERSION = -rc1
++NAME = Hurr durr I'ma ninja sloth
+ 
+ # *DOCUMENTATION*
+ # To see a list of typical targets execute "make help"
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=59250f8a7f3a60a2661b84cbafc1e0eb5d05ec9b ---
+
+From 7fbd166a8f2d697c3e2b4c8432d33253f00266b3 Mon Sep 17 00:00:00 2001
+From: Joe Perches <joe@perches.com>
+Date: Thu, 14 Apr 2022 19:13:24 -0700
+Subject: [PATCH 01/14] MAINTAINERS: Broadcom internal lists aren't maintainers
+
+Convert the broadcom internal list M: and L: entries to R: as exploder
+email addresses are neither maintainers nor mailing lists.
+
+Reorder the entries as necessary.
+
+Link: https://lkml.kernel.org/r/04eb301f5b3adbefdd78e76657eff0acb3e3d87f.camel@perches.com
+Signed-off-by: Joe Perches <joe@perches.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ MAINTAINERS | 64 ++++++++++++++++++++++++++---------------------------
+ 1 file changed, 32 insertions(+), 32 deletions(-)
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 7341667e731394..d76c9aa1d38acb 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -3743,7 +3743,7 @@ F:	include/linux/platform_data/b53.h
+ 
+ BROADCOM BCM2711/BCM2835 ARM ARCHITECTURE
+ M:	Nicolas Saenz Julienne <nsaenz@kernel.org>
+-L:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-rpi-kernel@lists.infradead.org (moderated for non-subscribers)
+ L:	linux-arm-kernel@lists.infradead.org (moderated for non-subscribers)
+ S:	Maintained
+@@ -3758,7 +3758,7 @@ BROADCOM BCM281XX/BCM11XXX/BCM216XX ARM ARCHITECTURE
+ M:	Florian Fainelli <f.fainelli@gmail.com>
+ M:	Ray Jui <rjui@broadcom.com>
+ M:	Scott Branden <sbranden@broadcom.com>
+-M:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ S:	Maintained
+ T:	git git://github.com/broadcom/mach-bcm
+ F:	arch/arm/mach-bcm/
+@@ -3778,7 +3778,7 @@ F:	arch/mips/include/asm/mach-bcm47xx/*
+ 
+ BROADCOM BCM4908 ETHERNET DRIVER
+ M:	Rafał Miłecki <rafal@milecki.pl>
+-M:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	netdev@vger.kernel.org
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/net/brcm,bcm4908-enet.yaml
+@@ -3787,7 +3787,7 @@ F:	drivers/net/ethernet/broadcom/unimac.h
+ 
+ BROADCOM BCM4908 PINMUX DRIVER
+ M:	Rafał Miłecki <rafal@milecki.pl>
+-M:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-gpio@vger.kernel.org
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/pinctrl/brcm,bcm4908-pinctrl.yaml
+@@ -3797,7 +3797,7 @@ BROADCOM BCM5301X ARM ARCHITECTURE
+ M:	Florian Fainelli <f.fainelli@gmail.com>
+ M:	Hauke Mehrtens <hauke@hauke-m.de>
+ M:	Rafał Miłecki <zajec5@gmail.com>
+-M:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-arm-kernel@lists.infradead.org (moderated for non-subscribers)
+ S:	Maintained
+ F:	arch/arm/boot/dts/bcm470*
+@@ -3808,7 +3808,7 @@ F:	arch/arm/mach-bcm/bcm_5301x.c
+ BROADCOM BCM53573 ARM ARCHITECTURE
+ M:	Florian Fainelli <f.fainelli@gmail.com>
+ M:	Rafał Miłecki <rafal@milecki.pl>
+-L:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-arm-kernel@lists.infradead.org (moderated for non-subscribers)
+ S:	Maintained
+ F:	arch/arm/boot/dts/bcm47189*
+@@ -3816,7 +3816,7 @@ F:	arch/arm/boot/dts/bcm53573*
+ 
+ BROADCOM BCM63XX ARM ARCHITECTURE
+ M:	Florian Fainelli <f.fainelli@gmail.com>
+-M:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-arm-kernel@lists.infradead.org (moderated for non-subscribers)
+ S:	Maintained
+ T:	git git://github.com/broadcom/stblinux.git
+@@ -3830,7 +3830,7 @@ F:	drivers/usb/gadget/udc/bcm63xx_udc.*
+ 
+ BROADCOM BCM7XXX ARM ARCHITECTURE
+ M:	Florian Fainelli <f.fainelli@gmail.com>
+-M:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-arm-kernel@lists.infradead.org (moderated for non-subscribers)
+ S:	Maintained
+ T:	git git://github.com/broadcom/stblinux.git
+@@ -3848,21 +3848,21 @@ N:	bcm7120
+ BROADCOM BDC DRIVER
+ M:	Al Cooper <alcooperx@gmail.com>
+ L:	linux-usb@vger.kernel.org
+-L:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/usb/brcm,bdc.yaml
+ F:	drivers/usb/gadget/udc/bdc/
+ 
+ BROADCOM BMIPS CPUFREQ DRIVER
+ M:	Markus Mayer <mmayer@broadcom.com>
+-M:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-pm@vger.kernel.org
+ S:	Maintained
+ F:	drivers/cpufreq/bmips-cpufreq.c
+ 
+ BROADCOM BMIPS MIPS ARCHITECTURE
+ M:	Florian Fainelli <f.fainelli@gmail.com>
+-L:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-mips@vger.kernel.org
+ S:	Maintained
+ T:	git git://github.com/broadcom/stblinux.git
+@@ -3928,53 +3928,53 @@ F:	drivers/net/wireless/broadcom/brcm80211/
+ BROADCOM BRCMSTB GPIO DRIVER
+ M:	Doug Berger <opendmb@gmail.com>
+ M:	Florian Fainelli <f.fainelli@gmail.com>
+-L:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ S:	Supported
+ F:	Documentation/devicetree/bindings/gpio/brcm,brcmstb-gpio.yaml
+ F:	drivers/gpio/gpio-brcmstb.c
+ 
+ BROADCOM BRCMSTB I2C DRIVER
+ M:	Kamal Dasu <kdasu.kdev@gmail.com>
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-i2c@vger.kernel.org
+-L:	bcm-kernel-feedback-list@broadcom.com
+ S:	Supported
+ F:	Documentation/devicetree/bindings/i2c/brcm,brcmstb-i2c.yaml
+ F:	drivers/i2c/busses/i2c-brcmstb.c
+ 
+ BROADCOM BRCMSTB UART DRIVER
+ M:	Al Cooper <alcooperx@gmail.com>
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-serial@vger.kernel.org
+-L:	bcm-kernel-feedback-list@broadcom.com
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/serial/brcm,bcm7271-uart.yaml
+ F:	drivers/tty/serial/8250/8250_bcm7271.c
+ 
+ BROADCOM BRCMSTB USB EHCI DRIVER
+ M:	Al Cooper <alcooperx@gmail.com>
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-usb@vger.kernel.org
+-L:	bcm-kernel-feedback-list@broadcom.com
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/usb/brcm,bcm7445-ehci.yaml
+ F:	drivers/usb/host/ehci-brcm.*
+ 
+ BROADCOM BRCMSTB USB PIN MAP DRIVER
+ M:	Al Cooper <alcooperx@gmail.com>
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-usb@vger.kernel.org
+-L:	bcm-kernel-feedback-list@broadcom.com
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/usb/brcm,usb-pinmap.yaml
+ F:	drivers/usb/misc/brcmstb-usb-pinmap.c
+ 
+ BROADCOM BRCMSTB USB2 and USB3 PHY DRIVER
+ M:	Al Cooper <alcooperx@gmail.com>
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-kernel@vger.kernel.org
+-L:	bcm-kernel-feedback-list@broadcom.com
+ S:	Maintained
+ F:	drivers/phy/broadcom/phy-brcm-usb*
+ 
+ BROADCOM ETHERNET PHY DRIVERS
+ M:	Florian Fainelli <f.fainelli@gmail.com>
+-L:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	netdev@vger.kernel.org
+ S:	Supported
+ F:	Documentation/devicetree/bindings/net/broadcom-bcm87xx.txt
+@@ -3985,7 +3985,7 @@ F:	include/linux/brcmphy.h
+ BROADCOM GENET ETHERNET DRIVER
+ M:	Doug Berger <opendmb@gmail.com>
+ M:	Florian Fainelli <f.fainelli@gmail.com>
+-L:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	netdev@vger.kernel.org
+ S:	Supported
+ F:	Documentation/devicetree/bindings/net/brcm,bcmgenet.yaml
+@@ -3999,7 +3999,7 @@ F:	include/linux/platform_data/mdio-bcm-unimac.h
+ BROADCOM IPROC ARM ARCHITECTURE
+ M:	Ray Jui <rjui@broadcom.com>
+ M:	Scott Branden <sbranden@broadcom.com>
+-M:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-arm-kernel@lists.infradead.org (moderated for non-subscribers)
+ S:	Maintained
+ T:	git git://github.com/broadcom/stblinux.git
+@@ -4027,7 +4027,7 @@ N:	stingray
+ 
+ BROADCOM IPROC GBIT ETHERNET DRIVER
+ M:	Rafał Miłecki <rafal@milecki.pl>
+-M:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	netdev@vger.kernel.org
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/net/brcm,amac.yaml
+@@ -4036,7 +4036,7 @@ F:	drivers/net/ethernet/broadcom/unimac.h
+ 
+ BROADCOM KONA GPIO DRIVER
+ M:	Ray Jui <rjui@broadcom.com>
+-L:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ S:	Supported
+ F:	Documentation/devicetree/bindings/gpio/brcm,kona-gpio.txt
+ F:	drivers/gpio/gpio-bcm-kona.c
+@@ -4069,7 +4069,7 @@ F:	drivers/firmware/broadcom/*
+ BROADCOM PMB (POWER MANAGEMENT BUS) DRIVER
+ M:	Rafał Miłecki <rafal@milecki.pl>
+ M:	Florian Fainelli <f.fainelli@gmail.com>
+-M:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-pm@vger.kernel.org
+ S:	Maintained
+ T:	git git://github.com/broadcom/stblinux.git
+@@ -4085,7 +4085,7 @@ F:	include/linux/bcma/
+ 
+ BROADCOM SPI DRIVER
+ M:	Kamal Dasu <kdasu.kdev@gmail.com>
+-M:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/spi/brcm,spi-bcm-qspi.yaml
+ F:	drivers/spi/spi-bcm-qspi.*
+@@ -4094,7 +4094,7 @@ F:	drivers/spi/spi-iproc-qspi.c
+ 
+ BROADCOM STB AVS CPUFREQ DRIVER
+ M:	Markus Mayer <mmayer@broadcom.com>
+-M:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-pm@vger.kernel.org
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/cpufreq/brcm,stb-avs-cpu-freq.txt
+@@ -4102,7 +4102,7 @@ F:	drivers/cpufreq/brcmstb*
+ 
+ BROADCOM STB AVS TMON DRIVER
+ M:	Markus Mayer <mmayer@broadcom.com>
+-M:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-pm@vger.kernel.org
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/thermal/brcm,avs-tmon.yaml
+@@ -4110,7 +4110,7 @@ F:	drivers/thermal/broadcom/brcmstb*
+ 
+ BROADCOM STB DPFE DRIVER
+ M:	Markus Mayer <mmayer@broadcom.com>
+-M:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-arm-kernel@lists.infradead.org (moderated for non-subscribers)
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/memory-controllers/brcm,dpfe-cpu.yaml
+@@ -4119,8 +4119,8 @@ F:	drivers/memory/brcmstb_dpfe.c
+ BROADCOM STB NAND FLASH DRIVER
+ M:	Brian Norris <computersforpeace@gmail.com>
+ M:	Kamal Dasu <kdasu.kdev@gmail.com>
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-mtd@lists.infradead.org
+-L:	bcm-kernel-feedback-list@broadcom.com
+ S:	Maintained
+ F:	drivers/mtd/nand/raw/brcmnand/
+ F:	include/linux/platform_data/brcmnand.h
+@@ -4129,7 +4129,7 @@ BROADCOM STB PCIE DRIVER
+ M:	Jim Quinlan <jim2101024@gmail.com>
+ M:	Nicolas Saenz Julienne <nsaenz@kernel.org>
+ M:	Florian Fainelli <f.fainelli@gmail.com>
+-M:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-pci@vger.kernel.org
+ S:	Maintained
+ F:	Documentation/devicetree/bindings/pci/brcm,stb-pcie.yaml
+@@ -4137,7 +4137,7 @@ F:	drivers/pci/controller/pcie-brcmstb.c
+ 
+ BROADCOM SYSTEMPORT ETHERNET DRIVER
+ M:	Florian Fainelli <f.fainelli@gmail.com>
+-L:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	netdev@vger.kernel.org
+ S:	Supported
+ F:	drivers/net/ethernet/broadcom/bcmsysport.*
+@@ -4154,7 +4154,7 @@ F:	drivers/net/ethernet/broadcom/tg3.*
+ 
+ BROADCOM VK DRIVER
+ M:	Scott Branden <scott.branden@broadcom.com>
+-L:	bcm-kernel-feedback-list@broadcom.com
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ S:	Supported
+ F:	drivers/misc/bcm-vk/
+ F:	include/uapi/linux/misc/bcm_vk.h
+@@ -17648,8 +17648,8 @@ K:	\bTIF_SECCOMP\b
+ 
+ SECURE DIGITAL HOST CONTROLLER INTERFACE (SDHCI) Broadcom BRCMSTB DRIVER
+ M:	Al Cooper <alcooperx@gmail.com>
++R:	Broadcom Kernel Team <bcm-kernel-feedback-list@broadcom.com>
+ L:	linux-mmc@vger.kernel.org
+-L:	bcm-kernel-feedback-list@broadcom.com
+ S:	Maintained
+ F:	drivers/mmc/host/sdhci-brcmstb*
+ 
+
+From 1bdec44b1eee32e311b44b5b06144bb7d9b33938 Mon Sep 17 00:00:00 2001
+From: Hugh Dickins <hughd@google.com>
+Date: Thu, 14 Apr 2022 19:13:27 -0700
+Subject: [PATCH 02/14] tmpfs: fix regressions from wider use of ZERO_PAGE
+
+Chuck Lever reported fsx-based xfstests generic 075 091 112 127 failing
+when 5.18-rc1 NFS server exports tmpfs: bisected to recent tmpfs change.
+
+Whilst nfsd_splice_action() does contain some questionable handling of
+repeated pages, and Chuck was able to work around there, history from
+Mark Hemment makes clear that there might be similar dangers elsewhere:
+it was not a good idea for me to pass ZERO_PAGE down to unknown actors.
+
+Revert shmem_file_read_iter() to using ZERO_PAGE for holes only when
+iter_is_iovec(); in other cases, use the more natural iov_iter_zero()
+instead of copy_page_to_iter().
+
+We would use iov_iter_zero() throughout, but the x86 clear_user() is not
+nearly so well optimized as copy to user (dd of 1T sparse tmpfs file
+takes 57 seconds rather than 44 seconds).
+
+And now pagecache_init() does not need to SetPageUptodate(ZERO_PAGE(0)):
+which had caused boot failure on arm noMMU STM32F7 and STM32H7 boards
+
+Link: https://lkml.kernel.org/r/9a978571-8648-e830-5735-1f4748ce2e30@google.com
+Fixes: 56a8c8eb1eaf ("tmpfs: do not allocate pages on read")
+Signed-off-by: Hugh Dickins <hughd@google.com>
+Reported-by: Patrice CHOTARD <patrice.chotard@foss.st.com>
+Reported-by: Chuck Lever III <chuck.lever@oracle.com>
+Tested-by: Chuck Lever III <chuck.lever@oracle.com>
+Cc: Mark Hemment <markhemm@googlemail.com>
+Cc: Patrice CHOTARD <patrice.chotard@foss.st.com>
+Cc: Mikulas Patocka <mpatocka@redhat.com>
+Cc: Lukas Czerner <lczerner@redhat.com>
+Cc: Christoph Hellwig <hch@lst.de>
+Cc: "Darrick J. Wong" <djwong@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ mm/filemap.c |  6 ------
+ mm/shmem.c   | 31 ++++++++++++++++++++-----------
+ 2 files changed, 20 insertions(+), 17 deletions(-)
+
+diff --git a/mm/filemap.c b/mm/filemap.c
+index 3a5ffb5587cd05..9a1eef6c5d350e 100644
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -1063,12 +1063,6 @@ void __init pagecache_init(void)
+ 		init_waitqueue_head(&folio_wait_table[i]);
+ 
+ 	page_writeback_init();
+-
+-	/*
+-	 * tmpfs uses the ZERO_PAGE for reading holes: it is up-to-date,
+-	 * and splice's page_cache_pipe_buf_confirm() needs to see that.
+-	 */
+-	SetPageUptodate(ZERO_PAGE(0));
+ }
+ 
+ /*
+diff --git a/mm/shmem.c b/mm/shmem.c
+index 529c9ad3e92643..4b2fea33158e8a 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -2513,7 +2513,6 @@ static ssize_t shmem_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
+ 		pgoff_t end_index;
+ 		unsigned long nr, ret;
+ 		loff_t i_size = i_size_read(inode);
+-		bool got_page;
+ 
+ 		end_index = i_size >> PAGE_SHIFT;
+ 		if (index > end_index)
+@@ -2570,24 +2569,34 @@ static ssize_t shmem_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
+ 			 */
+ 			if (!offset)
+ 				mark_page_accessed(page);
+-			got_page = true;
++			/*
++			 * Ok, we have the page, and it's up-to-date, so
++			 * now we can copy it to user space...
++			 */
++			ret = copy_page_to_iter(page, offset, nr, to);
++			put_page(page);
++
++		} else if (iter_is_iovec(to)) {
++			/*
++			 * Copy to user tends to be so well optimized, but
++			 * clear_user() not so much, that it is noticeably
++			 * faster to copy the zero page instead of clearing.
++			 */
++			ret = copy_page_to_iter(ZERO_PAGE(0), offset, nr, to);
+ 		} else {
+-			page = ZERO_PAGE(0);
+-			got_page = false;
++			/*
++			 * But submitting the same page twice in a row to
++			 * splice() - or others? - can result in confusion:
++			 * so don't attempt that optimization on pipes etc.
++			 */
++			ret = iov_iter_zero(nr, to);
+ 		}
+ 
+-		/*
+-		 * Ok, we have the page, and it's up-to-date, so
+-		 * now we can copy it to user space...
+-		 */
+-		ret = copy_page_to_iter(page, offset, nr, to);
+ 		retval += ret;
+ 		offset += ret;
+ 		index += offset >> PAGE_SHIFT;
+ 		offset &= ~PAGE_MASK;
+ 
+-		if (got_page)
+-			put_page(page);
+ 		if (!iov_iter_count(to))
+ 			break;
+ 		if (ret < nr) {
+
+From f9b141f93659e09a52e28791ccbaf69c273b8e92 Mon Sep 17 00:00:00 2001
+From: Axel Rasmussen <axelrasmussen@google.com>
+Date: Thu, 14 Apr 2022 19:13:31 -0700
+Subject: [PATCH 03/14] mm/secretmem: fix panic when growing a memfd_secret
+
+When one tries to grow an existing memfd_secret with ftruncate, one gets
+a panic [1].  For example, doing the following reliably induces the
+panic:
+
+    fd = memfd_secret();
+
+    ftruncate(fd, 10);
+    ptr = mmap(NULL, 10, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+    strcpy(ptr, "123456789");
+
+    munmap(ptr, 10);
+    ftruncate(fd, 20);
+
+The basic reason for this is, when we grow with ftruncate, we call down
+into simple_setattr, and then truncate_inode_pages_range, and eventually
+we try to zero part of the memory.  The normal truncation code does this
+via the direct map (i.e., it calls page_address() and hands that to
+memset()).
+
+For memfd_secret though, we specifically don't map our pages via the
+direct map (i.e.  we call set_direct_map_invalid_noflush() on every
+fault).  So the address returned by page_address() isn't useful, and
+when we try to memset() with it we panic.
+
+This patch avoids the panic by implementing a custom setattr for
+memfd_secret, which detects resizes specifically (setting the size for
+the first time works just fine, since there are no existing pages to try
+to zero), and rejects them with EINVAL.
+
+One could argue growing should be supported, but I think that will
+require a significantly more lengthy change.  So, I propose a minimal
+fix for the benefit of stable kernels, and then perhaps to extend
+memfd_secret to support growing in a separate patch.
+
+[1]:
+
+  BUG: unable to handle page fault for address: ffffa0a889277028
+  #PF: supervisor write access in kernel mode
+  #PF: error_code(0x0002) - not-present page
+  PGD afa01067 P4D afa01067 PUD 83f909067 PMD 83f8bf067 PTE 800ffffef6d88060
+  Oops: 0002 [#1] PREEMPT SMP DEBUG_PAGEALLOC PTI
+  CPU: 0 PID: 281 Comm: repro Not tainted 5.17.0-dbg-DEV #1
+  Hardware name: QEMU Standard PC (i440FX + PIIX, 1996), BIOS 1.15.0-1 04/01/2014
+  RIP: 0010:memset_erms+0x9/0x10
+  Code: c1 e9 03 40 0f b6 f6 48 b8 01 01 01 01 01 01 01 01 48 0f af c6 f3 48 ab 89 d1 f3 aa 4c 89 c8 c3 90 49 89 f9 40 88 f0 48 89 d1 <f3> aa 4c 89 c8 c3 90 49 89 fa 40 0f b6 ce 48 b8 01 01 01 01 01 01
+  RSP: 0018:ffffb932c09afbf0 EFLAGS: 00010246
+  RAX: 0000000000000000 RBX: ffffda63c4249dc0 RCX: 0000000000000fd8
+  RDX: 0000000000000fd8 RSI: 0000000000000000 RDI: ffffa0a889277028
+  RBP: ffffb932c09afc00 R08: 0000000000001000 R09: ffffa0a889277028
+  R10: 0000000000020023 R11: 0000000000000000 R12: ffffda63c4249dc0
+  R13: ffffa0a890d70d98 R14: 0000000000000028 R15: 0000000000000fd8
+  FS:  00007f7294899580(0000) GS:ffffa0af9bc00000(0000) knlGS:0000000000000000
+  CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+  CR2: ffffa0a889277028 CR3: 0000000107ef6006 CR4: 0000000000370ef0
+  DR0: 0000000000000000 DR1: 0000000000000000 DR2: 0000000000000000
+  DR3: 0000000000000000 DR6: 00000000fffe0ff0 DR7: 0000000000000400
+  Call Trace:
+   ? zero_user_segments+0x82/0x190
+   truncate_inode_partial_folio+0xd4/0x2a0
+   truncate_inode_pages_range+0x380/0x830
+   truncate_setsize+0x63/0x80
+   simple_setattr+0x37/0x60
+   notify_change+0x3d8/0x4d0
+   do_sys_ftruncate+0x162/0x1d0
+   __x64_sys_ftruncate+0x1c/0x20
+   do_syscall_64+0x44/0xa0
+   entry_SYSCALL_64_after_hwframe+0x44/0xae
+  Modules linked in: xhci_pci xhci_hcd virtio_net net_failover failover virtio_blk virtio_balloon uhci_hcd ohci_pci ohci_hcd evdev ehci_pci ehci_hcd 9pnet_virtio 9p netfs 9pnet
+  CR2: ffffa0a889277028
+
+[lkp@intel.com: secretmem_iops can be static]
+  Signed-off-by: kernel test robot <lkp@intel.com>
+[axelrasmussen@google.com: return EINVAL]
+
+Link: https://lkml.kernel.org/r/20220324210909.1843814-1-axelrasmussen@google.com
+Link: https://lkml.kernel.org/r/20220412193023.279320-1-axelrasmussen@google.com
+Signed-off-by: Axel Rasmussen <axelrasmussen@google.com>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Matthew Wilcox <willy@infradead.org>
+Cc: <stable@vger.kernel.org>
+Cc: kernel test robot <lkp@intel.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ mm/secretmem.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/mm/secretmem.c b/mm/secretmem.c
+index 098638d3b8a41c..3b3cf2892b6ae8 100644
+--- a/mm/secretmem.c
++++ b/mm/secretmem.c
+@@ -158,6 +158,22 @@ const struct address_space_operations secretmem_aops = {
+ 	.isolate_page	= secretmem_isolate_page,
+ };
+ 
++static int secretmem_setattr(struct user_namespace *mnt_userns,
++			     struct dentry *dentry, struct iattr *iattr)
++{
++	struct inode *inode = d_inode(dentry);
++	unsigned int ia_valid = iattr->ia_valid;
++
++	if ((ia_valid & ATTR_SIZE) && inode->i_size)
++		return -EINVAL;
++
++	return simple_setattr(mnt_userns, dentry, iattr);
++}
++
++static const struct inode_operations secretmem_iops = {
++	.setattr = secretmem_setattr,
++};
++
+ static struct vfsmount *secretmem_mnt;
+ 
+ static struct file *secretmem_file_create(unsigned long flags)
+@@ -177,6 +193,7 @@ static struct file *secretmem_file_create(unsigned long flags)
+ 	mapping_set_gfp_mask(inode->i_mapping, GFP_HIGHUSER);
+ 	mapping_set_unevictable(inode->i_mapping);
+ 
++	inode->i_op = &secretmem_iops;
+ 	inode->i_mapping->a_ops = &secretmem_aops;
+ 
+ 	/* pretend we are a normal file with zero size */
+
+From 25934fcfb93c4687ad32fd3d062bcf03457129d4 Mon Sep 17 00:00:00 2001
+From: Zqiang <qiang1.zhang@intel.com>
+Date: Thu, 14 Apr 2022 19:13:34 -0700
+Subject: [PATCH 04/14] irq_work: use kasan_record_aux_stack_noalloc() record
+ callstack
+
+On PREEMPT_RT kernel and KASAN is enabled.  the kasan_record_aux_stack()
+may call alloc_pages(), and the rt-spinlock will be acquired, if currently
+in atomic context, will trigger warning:
+
+  BUG: sleeping function called from invalid context at kernel/locking/spinlock_rt.c:46
+  in_atomic(): 1, irqs_disabled(): 1, non_block: 0, pid: 239, name: bootlogd
+  Preemption disabled at:
+  [<ffffffffbab1a531>] rt_mutex_slowunlock+0xa1/0x4e0
+  CPU: 3 PID: 239 Comm: bootlogd Tainted: G        W 5.17.1-rt17-yocto-preempt-rt+ #105
+  Hardware name: QEMU Standard PC (Q35 + ICH9, 2009), BIOS rel-1.15.0-0-g2dd4b9b3f840-prebuilt.qemu.org 04/01/2014
+  Call Trace:
+     __might_resched.cold+0x13b/0x173
+     rt_spin_lock+0x5b/0xf0
+     get_page_from_freelist+0x20c/0x1610
+     __alloc_pages+0x25e/0x5e0
+     __stack_depot_save+0x3c0/0x4a0
+     kasan_save_stack+0x3a/0x50
+     __kasan_record_aux_stack+0xb6/0xc0
+     kasan_record_aux_stack+0xe/0x10
+     irq_work_queue_on+0x6a/0x1c0
+     pull_rt_task+0x631/0x6b0
+     do_balance_callbacks+0x56/0x80
+     __balance_callbacks+0x63/0x90
+     rt_mutex_setprio+0x349/0x880
+     rt_mutex_slowunlock+0x22a/0x4e0
+     rt_spin_unlock+0x49/0x80
+     uart_write+0x186/0x2b0
+     do_output_char+0x2e9/0x3a0
+     n_tty_write+0x306/0x800
+     file_tty_write.isra.0+0x2af/0x450
+     tty_write+0x22/0x30
+     new_sync_write+0x27c/0x3a0
+     vfs_write+0x3f7/0x5d0
+     ksys_write+0xd9/0x180
+     __x64_sys_write+0x43/0x50
+     do_syscall_64+0x44/0x90
+     entry_SYSCALL_64_after_hwframe+0x44/0xae
+
+Fix it by using kasan_record_aux_stack_noalloc() to avoid the call to
+alloc_pages().
+
+Link: https://lkml.kernel.org/r/20220402142555.2699582-1-qiang1.zhang@intel.com
+Signed-off-by: Zqiang <qiang1.zhang@intel.com>
+Cc: Andrey Ryabinin <ryabinin.a.a@gmail.com>
+Cc: Alexander Potapenko <glider@google.com>
+Cc: Andrey Konovalov <andreyknvl@gmail.com>
+Cc: Dmitry Vyukov <dvyukov@google.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ kernel/irq_work.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kernel/irq_work.c b/kernel/irq_work.c
+index f7df715ec28e6d..7afa40fe5cc43e 100644
+--- a/kernel/irq_work.c
++++ b/kernel/irq_work.c
+@@ -137,7 +137,7 @@ bool irq_work_queue_on(struct irq_work *work, int cpu)
+ 	if (!irq_work_claim(work))
+ 		return false;
+ 
+-	kasan_record_aux_stack(work);
++	kasan_record_aux_stack_noalloc(work);
+ 
+ 	preempt_disable();
+ 	if (cpu != smp_processor_id()) {
+
+From b1add418d457bc30cdd6a89c2bba092cd8941fcf Mon Sep 17 00:00:00 2001
+From: Vincenzo Frascino <vincenzo.frascino@arm.com>
+Date: Thu, 14 Apr 2022 19:13:37 -0700
+Subject: [PATCH 05/14] kasan: fix hw tags enablement when KUNIT tests are
+ disabled
+
+Kasan enables hw tags via kasan_enable_tagging() which based on the mode
+passed via kernel command line selects the correct hw backend.
+kasan_enable_tagging() is meant to be invoked indirectly via the cpu
+features framework of the architectures that support these backends.
+Currently the invocation of this function is guarded by
+CONFIG_KASAN_KUNIT_TEST which allows the enablement of the correct backend
+only when KUNIT tests are enabled in the kernel.
+
+This inconsistency was introduced in commit:
+
+  ed6d74446cbf ("kasan: test: support async (again) and asymm modes for HW_TAGS")
+
+... and prevents to enable MTE on arm64 when KUNIT tests for kasan hw_tags are
+disabled.
+
+Fix the issue making sure that the CONFIG_KASAN_KUNIT_TEST guard does not
+prevent the correct invocation of kasan_enable_tagging().
+
+Link: https://lkml.kernel.org/r/20220408124323.10028-1-vincenzo.frascino@arm.com
+Fixes: ed6d74446cbf ("kasan: test: support async (again) and asymm modes for HW_TAGS")
+Signed-off-by: Vincenzo Frascino <vincenzo.frascino@arm.com>
+Reviewed-by: Andrey Konovalov <andreyknvl@gmail.com>
+Cc: Andrey Ryabinin <ryabinin.a.a@gmail.com>
+Cc: Alexander Potapenko <glider@google.com>
+Cc: Dmitry Vyukov <dvyukov@google.com>
+Cc: Catalin Marinas <catalin.marinas@arm.com>
+Cc: Will Deacon <will@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ mm/kasan/hw_tags.c |  5 +++--
+ mm/kasan/kasan.h   | 10 ++++++----
+ 2 files changed, 9 insertions(+), 6 deletions(-)
+
+diff --git a/mm/kasan/hw_tags.c b/mm/kasan/hw_tags.c
+index 07a76c46daa5ac..9e1b6544bfa8e6 100644
+--- a/mm/kasan/hw_tags.c
++++ b/mm/kasan/hw_tags.c
+@@ -336,8 +336,6 @@ void __kasan_poison_vmalloc(const void *start, unsigned long size)
+ 
+ #endif
+ 
+-#if IS_ENABLED(CONFIG_KASAN_KUNIT_TEST)
+-
+ void kasan_enable_tagging(void)
+ {
+ 	if (kasan_arg_mode == KASAN_ARG_MODE_ASYNC)
+@@ -347,6 +345,9 @@ void kasan_enable_tagging(void)
+ 	else
+ 		hw_enable_tagging_sync();
+ }
++
++#if IS_ENABLED(CONFIG_KASAN_KUNIT_TEST)
++
+ EXPORT_SYMBOL_GPL(kasan_enable_tagging);
+ 
+ void kasan_force_async_fault(void)
+diff --git a/mm/kasan/kasan.h b/mm/kasan/kasan.h
+index d79b83d673b144..b01b4bbe040958 100644
+--- a/mm/kasan/kasan.h
++++ b/mm/kasan/kasan.h
+@@ -355,25 +355,27 @@ static inline const void *arch_kasan_set_tag(const void *addr, u8 tag)
+ #define hw_set_mem_tag_range(addr, size, tag, init) \
+ 			arch_set_mem_tag_range((addr), (size), (tag), (init))
+ 
++void kasan_enable_tagging(void);
++
+ #else /* CONFIG_KASAN_HW_TAGS */
+ 
+ #define hw_enable_tagging_sync()
+ #define hw_enable_tagging_async()
+ #define hw_enable_tagging_asymm()
+ 
++static inline void kasan_enable_tagging(void) { }
++
+ #endif /* CONFIG_KASAN_HW_TAGS */
+ 
+ #if defined(CONFIG_KASAN_HW_TAGS) && IS_ENABLED(CONFIG_KASAN_KUNIT_TEST)
+ 
+-void kasan_enable_tagging(void);
+ void kasan_force_async_fault(void);
+ 
+-#else /* CONFIG_KASAN_HW_TAGS || CONFIG_KASAN_KUNIT_TEST */
++#else /* CONFIG_KASAN_HW_TAGS && CONFIG_KASAN_KUNIT_TEST */
+ 
+-static inline void kasan_enable_tagging(void) { }
+ static inline void kasan_force_async_fault(void) { }
+ 
+-#endif /* CONFIG_KASAN_HW_TAGS || CONFIG_KASAN_KUNIT_TEST */
++#endif /* CONFIG_KASAN_HW_TAGS && CONFIG_KASAN_KUNIT_TEST */
+ 
+ #ifdef CONFIG_KASAN_SW_TAGS
+ u8 kasan_random_tag(void);
+
+From 2dfe63e61cc31ee59ce951672b0850b5229cd5b0 Mon Sep 17 00:00:00 2001
+From: Marco Elver <elver@google.com>
+Date: Thu, 14 Apr 2022 19:13:40 -0700
+Subject: [PATCH 06/14] mm, kfence: support kmem_dump_obj() for KFENCE objects
+
+Calling kmem_obj_info() via kmem_dump_obj() on KFENCE objects has been
+producing garbage data due to the object not actually being maintained
+by SLAB or SLUB.
+
+Fix this by implementing __kfence_obj_info() that copies relevant
+information to struct kmem_obj_info when the object was allocated by
+KFENCE; this is called by a common kmem_obj_info(), which also calls the
+slab/slub/slob specific variant now called __kmem_obj_info().
+
+For completeness, kmem_dump_obj() now displays if the object was
+allocated by KFENCE.
+
+Link: https://lore.kernel.org/all/20220323090520.GG16885@xsang-OptiPlex-9020/
+Link: https://lkml.kernel.org/r/20220406131558.3558585-1-elver@google.com
+Fixes: b89fb5ef0ce6 ("mm, kfence: insert KFENCE hooks for SLUB")
+Fixes: d3fb45f370d9 ("mm, kfence: insert KFENCE hooks for SLAB")
+Signed-off-by: Marco Elver <elver@google.com>
+Reviewed-by: Hyeonggon Yoo <42.hyeyoo@gmail.com>
+Reported-by: kernel test robot <oliver.sang@intel.com>
+Acked-by: Vlastimil Babka <vbabka@suse.cz>	[slab]
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ include/linux/kfence.h | 24 +++++++++++++++++++++
+ mm/kfence/core.c       | 21 -------------------
+ mm/kfence/kfence.h     | 21 +++++++++++++++++++
+ mm/kfence/report.c     | 47 ++++++++++++++++++++++++++++++++++++++++++
+ mm/slab.c              |  2 +-
+ mm/slab.h              |  2 +-
+ mm/slab_common.c       |  9 ++++++++
+ mm/slob.c              |  2 +-
+ mm/slub.c              |  2 +-
+ 9 files changed, 105 insertions(+), 25 deletions(-)
+
+diff --git a/include/linux/kfence.h b/include/linux/kfence.h
+index f49e64222628ae..726857a4b68054 100644
+--- a/include/linux/kfence.h
++++ b/include/linux/kfence.h
+@@ -204,6 +204,22 @@ static __always_inline __must_check bool kfence_free(void *addr)
+  */
+ bool __must_check kfence_handle_page_fault(unsigned long addr, bool is_write, struct pt_regs *regs);
+ 
++#ifdef CONFIG_PRINTK
++struct kmem_obj_info;
++/**
++ * __kfence_obj_info() - fill kmem_obj_info struct
++ * @kpp: kmem_obj_info to be filled
++ * @object: the object
++ *
++ * Return:
++ * * false - not a KFENCE object
++ * * true - a KFENCE object, filled @kpp
++ *
++ * Copies information to @kpp for KFENCE objects.
++ */
++bool __kfence_obj_info(struct kmem_obj_info *kpp, void *object, struct slab *slab);
++#endif
++
+ #else /* CONFIG_KFENCE */
+ 
+ static inline bool is_kfence_address(const void *addr) { return false; }
+@@ -221,6 +237,14 @@ static inline bool __must_check kfence_handle_page_fault(unsigned long addr, boo
+ 	return false;
+ }
+ 
++#ifdef CONFIG_PRINTK
++struct kmem_obj_info;
++static inline bool __kfence_obj_info(struct kmem_obj_info *kpp, void *object, struct slab *slab)
++{
++	return false;
++}
++#endif
++
+ #endif
+ 
+ #endif /* _LINUX_KFENCE_H */
+diff --git a/mm/kfence/core.c b/mm/kfence/core.c
+index a203747ad2c06e..9b2b5f56f4aeff 100644
+--- a/mm/kfence/core.c
++++ b/mm/kfence/core.c
+@@ -231,27 +231,6 @@ static bool kfence_unprotect(unsigned long addr)
+ 	return !KFENCE_WARN_ON(!kfence_protect_page(ALIGN_DOWN(addr, PAGE_SIZE), false));
+ }
+ 
+-static inline struct kfence_metadata *addr_to_metadata(unsigned long addr)
+-{
+-	long index;
+-
+-	/* The checks do not affect performance; only called from slow-paths. */
+-
+-	if (!is_kfence_address((void *)addr))
+-		return NULL;
+-
+-	/*
+-	 * May be an invalid index if called with an address at the edge of
+-	 * __kfence_pool, in which case we would report an "invalid access"
+-	 * error.
+-	 */
+-	index = (addr - (unsigned long)__kfence_pool) / (PAGE_SIZE * 2) - 1;
+-	if (index < 0 || index >= CONFIG_KFENCE_NUM_OBJECTS)
+-		return NULL;
+-
+-	return &kfence_metadata[index];
+-}
+-
+ static inline unsigned long metadata_to_pageaddr(const struct kfence_metadata *meta)
+ {
+ 	unsigned long offset = (meta - kfence_metadata + 1) * PAGE_SIZE * 2;
+diff --git a/mm/kfence/kfence.h b/mm/kfence/kfence.h
+index 9a6c4b1b12a88d..600f2e2431d6dc 100644
+--- a/mm/kfence/kfence.h
++++ b/mm/kfence/kfence.h
+@@ -96,6 +96,27 @@ struct kfence_metadata {
+ 
+ extern struct kfence_metadata kfence_metadata[CONFIG_KFENCE_NUM_OBJECTS];
+ 
++static inline struct kfence_metadata *addr_to_metadata(unsigned long addr)
++{
++	long index;
++
++	/* The checks do not affect performance; only called from slow-paths. */
++
++	if (!is_kfence_address((void *)addr))
++		return NULL;
++
++	/*
++	 * May be an invalid index if called with an address at the edge of
++	 * __kfence_pool, in which case we would report an "invalid access"
++	 * error.
++	 */
++	index = (addr - (unsigned long)__kfence_pool) / (PAGE_SIZE * 2) - 1;
++	if (index < 0 || index >= CONFIG_KFENCE_NUM_OBJECTS)
++		return NULL;
++
++	return &kfence_metadata[index];
++}
++
+ /* KFENCE error types for report generation. */
+ enum kfence_error_type {
+ 	KFENCE_ERROR_OOB,		/* Detected a out-of-bounds access. */
+diff --git a/mm/kfence/report.c b/mm/kfence/report.c
+index f93a7b2a338be7..f5a6d8ba3e21fe 100644
+--- a/mm/kfence/report.c
++++ b/mm/kfence/report.c
+@@ -273,3 +273,50 @@ void kfence_report_error(unsigned long address, bool is_write, struct pt_regs *r
+ 	/* We encountered a memory safety error, taint the kernel! */
+ 	add_taint(TAINT_BAD_PAGE, LOCKDEP_STILL_OK);
+ }
++
++#ifdef CONFIG_PRINTK
++static void kfence_to_kp_stack(const struct kfence_track *track, void **kp_stack)
++{
++	int i, j;
++
++	i = get_stack_skipnr(track->stack_entries, track->num_stack_entries, NULL);
++	for (j = 0; i < track->num_stack_entries && j < KS_ADDRS_COUNT; ++i, ++j)
++		kp_stack[j] = (void *)track->stack_entries[i];
++	if (j < KS_ADDRS_COUNT)
++		kp_stack[j] = NULL;
++}
++
++bool __kfence_obj_info(struct kmem_obj_info *kpp, void *object, struct slab *slab)
++{
++	struct kfence_metadata *meta = addr_to_metadata((unsigned long)object);
++	unsigned long flags;
++
++	if (!meta)
++		return false;
++
++	/*
++	 * If state is UNUSED at least show the pointer requested; the rest
++	 * would be garbage data.
++	 */
++	kpp->kp_ptr = object;
++
++	/* Requesting info an a never-used object is almost certainly a bug. */
++	if (WARN_ON(meta->state == KFENCE_OBJECT_UNUSED))
++		return true;
++
++	raw_spin_lock_irqsave(&meta->lock, flags);
++
++	kpp->kp_slab = slab;
++	kpp->kp_slab_cache = meta->cache;
++	kpp->kp_objp = (void *)meta->addr;
++	kfence_to_kp_stack(&meta->alloc_track, kpp->kp_stack);
++	if (meta->state == KFENCE_OBJECT_FREED)
++		kfence_to_kp_stack(&meta->free_track, kpp->kp_free_stack);
++	/* get_stack_skipnr() ensures the first entry is outside allocator. */
++	kpp->kp_ret = kpp->kp_stack[0];
++
++	raw_spin_unlock_irqrestore(&meta->lock, flags);
++
++	return true;
++}
++#endif
+diff --git a/mm/slab.c b/mm/slab.c
+index b04e40078bdf7d..0edb474edef183 100644
+--- a/mm/slab.c
++++ b/mm/slab.c
+@@ -3665,7 +3665,7 @@ EXPORT_SYMBOL(__kmalloc_node_track_caller);
+ #endif /* CONFIG_NUMA */
+ 
+ #ifdef CONFIG_PRINTK
+-void kmem_obj_info(struct kmem_obj_info *kpp, void *object, struct slab *slab)
++void __kmem_obj_info(struct kmem_obj_info *kpp, void *object, struct slab *slab)
+ {
+ 	struct kmem_cache *cachep;
+ 	unsigned int objnr;
+diff --git a/mm/slab.h b/mm/slab.h
+index fd7ae2024897d5..95eb34174c1bb5 100644
+--- a/mm/slab.h
++++ b/mm/slab.h
+@@ -868,7 +868,7 @@ struct kmem_obj_info {
+ 	void *kp_stack[KS_ADDRS_COUNT];
+ 	void *kp_free_stack[KS_ADDRS_COUNT];
+ };
+-void kmem_obj_info(struct kmem_obj_info *kpp, void *object, struct slab *slab);
++void __kmem_obj_info(struct kmem_obj_info *kpp, void *object, struct slab *slab);
+ #endif
+ 
+ #ifdef CONFIG_HAVE_HARDENED_USERCOPY_ALLOCATOR
+diff --git a/mm/slab_common.c b/mm/slab_common.c
+index 6ee64d6208b395..2b3206a2c3b510 100644
+--- a/mm/slab_common.c
++++ b/mm/slab_common.c
+@@ -555,6 +555,13 @@ bool kmem_valid_obj(void *object)
+ }
+ EXPORT_SYMBOL_GPL(kmem_valid_obj);
+ 
++static void kmem_obj_info(struct kmem_obj_info *kpp, void *object, struct slab *slab)
++{
++	if (__kfence_obj_info(kpp, object, slab))
++		return;
++	__kmem_obj_info(kpp, object, slab);
++}
++
+ /**
+  * kmem_dump_obj - Print available slab provenance information
+  * @object: slab object for which to find provenance information.
+@@ -590,6 +597,8 @@ void kmem_dump_obj(void *object)
+ 		pr_cont(" slab%s %s", cp, kp.kp_slab_cache->name);
+ 	else
+ 		pr_cont(" slab%s", cp);
++	if (is_kfence_address(object))
++		pr_cont(" (kfence)");
+ 	if (kp.kp_objp)
+ 		pr_cont(" start %px", kp.kp_objp);
+ 	if (kp.kp_data_offset)
+diff --git a/mm/slob.c b/mm/slob.c
+index dfa6808dff36f5..40ea6e2d4ccd3f 100644
+--- a/mm/slob.c
++++ b/mm/slob.c
+@@ -463,7 +463,7 @@ static void slob_free(void *block, int size)
+ }
+ 
+ #ifdef CONFIG_PRINTK
+-void kmem_obj_info(struct kmem_obj_info *kpp, void *object, struct slab *slab)
++void __kmem_obj_info(struct kmem_obj_info *kpp, void *object, struct slab *slab)
+ {
+ 	kpp->kp_ptr = object;
+ 	kpp->kp_slab = slab;
+diff --git a/mm/slub.c b/mm/slub.c
+index 74d92aa4a3a28d..ed5c2c03a47aae 100644
+--- a/mm/slub.c
++++ b/mm/slub.c
+@@ -4312,7 +4312,7 @@ int __kmem_cache_shutdown(struct kmem_cache *s)
+ }
+ 
+ #ifdef CONFIG_PRINTK
+-void kmem_obj_info(struct kmem_obj_info *kpp, void *object, struct slab *slab)
++void __kmem_obj_info(struct kmem_obj_info *kpp, void *object, struct slab *slab)
+ {
+ 	void *base;
+ 	int __maybe_unused i;
+
+From e553f62f10d93551eb883eca227ac54d1a4fad84 Mon Sep 17 00:00:00 2001
+From: Juergen Gross <jgross@suse.com>
+Date: Thu, 14 Apr 2022 19:13:43 -0700
+Subject: [PATCH 07/14] mm, page_alloc: fix build_zonerefs_node()
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Since commit 6aa303defb74 ("mm, vmscan: only allocate and reclaim from
+zones with pages managed by the buddy allocator") only zones with free
+memory are included in a built zonelist.  This is problematic when e.g.
+all memory of a zone has been ballooned out when zonelists are being
+rebuilt.
+
+The decision whether to rebuild the zonelists when onlining new memory
+is done based on populated_zone() returning 0 for the zone the memory
+will be added to.  The new zone is added to the zonelists only, if it
+has free memory pages (managed_zone() returns a non-zero value) after
+the memory has been onlined.  This implies, that onlining memory will
+always free the added pages to the allocator immediately, but this is
+not true in all cases: when e.g. running as a Xen guest the onlined new
+memory will be added only to the ballooned memory list, it will be freed
+only when the guest is being ballooned up afterwards.
+
+Another problem with using managed_zone() for the decision whether a
+zone is being added to the zonelists is, that a zone with all memory
+used will in fact be removed from all zonelists in case the zonelists
+happen to be rebuilt.
+
+Use populated_zone() when building a zonelist as it has been done before
+that commit.
+
+There was a report that QubesOS (based on Xen) is hitting this problem.
+Xen has switched to use the zone device functionality in kernel 5.9 and
+QubesOS wants to use memory hotplugging for guests in order to be able
+to start a guest with minimal memory and expand it as needed.  This was
+the report leading to the patch.
+
+Link: https://lkml.kernel.org/r/20220407120637.9035-1-jgross@suse.com
+Fixes: 6aa303defb74 ("mm, vmscan: only allocate and reclaim from zones with pages managed by the buddy allocator")
+Signed-off-by: Juergen Gross <jgross@suse.com>
+Reported-by: Marek Marczykowski-Górecki <marmarek@invisiblethingslab.com>
+Acked-by: Michal Hocko <mhocko@suse.com>
+Acked-by: David Hildenbrand <david@redhat.com>
+Cc: Marek Marczykowski-Górecki <marmarek@invisiblethingslab.com>
+Reviewed-by: Wei Yang <richard.weiyang@gmail.com>
+Cc: <stable@vger.kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ mm/page_alloc.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 6e5b4488a0c571..33ca8cab21e6ed 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -6131,7 +6131,7 @@ static int build_zonerefs_node(pg_data_t *pgdat, struct zoneref *zonerefs)
+ 	do {
+ 		zone_type--;
+ 		zone = pgdat->node_zones + zone_type;
+-		if (managed_zone(zone)) {
++		if (populated_zone(zone)) {
+ 			zoneref_set_zone(zone, &zonerefs[nr_zones++]);
+ 			check_highest_zone(zone_type);
+ 		}
+
+From e914d8f00391520ecc4495dd0ca0124538ab7119 Mon Sep 17 00:00:00 2001
+From: Minchan Kim <minchan@kernel.org>
+Date: Thu, 14 Apr 2022 19:13:46 -0700
+Subject: [PATCH 08/14] mm: fix unexpected zeroed page mapping with zram swap
+
+Two processes under CLONE_VM cloning, user process can be corrupted by
+seeing zeroed page unexpectedly.
+
+      CPU A                        CPU B
+
+  do_swap_page                do_swap_page
+  SWP_SYNCHRONOUS_IO path     SWP_SYNCHRONOUS_IO path
+  swap_readpage valid data
+    swap_slot_free_notify
+      delete zram entry
+                              swap_readpage zeroed(invalid) data
+                              pte_lock
+                              map the *zero data* to userspace
+                              pte_unlock
+  pte_lock
+  if (!pte_same)
+    goto out_nomap;
+  pte_unlock
+  return and next refault will
+  read zeroed data
+
+The swap_slot_free_notify is bogus for CLONE_VM case since it doesn't
+increase the refcount of swap slot at copy_mm so it couldn't catch up
+whether it's safe or not to discard data from backing device.  In the
+case, only the lock it could rely on to synchronize swap slot freeing is
+page table lock.  Thus, this patch gets rid of the swap_slot_free_notify
+function.  With this patch, CPU A will see correct data.
+
+      CPU A                        CPU B
+
+  do_swap_page                do_swap_page
+  SWP_SYNCHRONOUS_IO path     SWP_SYNCHRONOUS_IO path
+                              swap_readpage original data
+                              pte_lock
+                              map the original data
+                              swap_free
+                                swap_range_free
+                                  bd_disk->fops->swap_slot_free_notify
+  swap_readpage read zeroed data
+                              pte_unlock
+  pte_lock
+  if (!pte_same)
+    goto out_nomap;
+  pte_unlock
+  return
+  on next refault will see mapped data by CPU B
+
+The concern of the patch would increase memory consumption since it
+could keep wasted memory with compressed form in zram as well as
+uncompressed form in address space.  However, most of cases of zram uses
+no readahead and do_swap_page is followed by swap_free so it will free
+the compressed form from in zram quickly.
+
+Link: https://lkml.kernel.org/r/YjTVVxIAsnKAXjTd@google.com
+Fixes: 0bcac06f27d7 ("mm, swap: skip swapcache for swapin of synchronous device")
+Reported-by: Ivan Babrou <ivan@cloudflare.com>
+Tested-by: Ivan Babrou <ivan@cloudflare.com>
+Signed-off-by: Minchan Kim <minchan@kernel.org>
+Cc: Nitin Gupta <ngupta@vflare.org>
+Cc: Sergey Senozhatsky <senozhatsky@chromium.org>
+Cc: Jens Axboe <axboe@kernel.dk>
+Cc: David Hildenbrand <david@redhat.com>
+Cc: <stable@vger.kernel.org>	[4.14+]
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ mm/page_io.c | 54 ----------------------------------------------------
+ 1 file changed, 54 deletions(-)
+
+diff --git a/mm/page_io.c b/mm/page_io.c
+index b417f000b49eb1..89fbf3cae30f7c 100644
+--- a/mm/page_io.c
++++ b/mm/page_io.c
+@@ -51,54 +51,6 @@ void end_swap_bio_write(struct bio *bio)
+ 	bio_put(bio);
+ }
+ 
+-static void swap_slot_free_notify(struct page *page)
+-{
+-	struct swap_info_struct *sis;
+-	struct gendisk *disk;
+-	swp_entry_t entry;
+-
+-	/*
+-	 * There is no guarantee that the page is in swap cache - the software
+-	 * suspend code (at least) uses end_swap_bio_read() against a non-
+-	 * swapcache page.  So we must check PG_swapcache before proceeding with
+-	 * this optimization.
+-	 */
+-	if (unlikely(!PageSwapCache(page)))
+-		return;
+-
+-	sis = page_swap_info(page);
+-	if (data_race(!(sis->flags & SWP_BLKDEV)))
+-		return;
+-
+-	/*
+-	 * The swap subsystem performs lazy swap slot freeing,
+-	 * expecting that the page will be swapped out again.
+-	 * So we can avoid an unnecessary write if the page
+-	 * isn't redirtied.
+-	 * This is good for real swap storage because we can
+-	 * reduce unnecessary I/O and enhance wear-leveling
+-	 * if an SSD is used as the as swap device.
+-	 * But if in-memory swap device (eg zram) is used,
+-	 * this causes a duplicated copy between uncompressed
+-	 * data in VM-owned memory and compressed data in
+-	 * zram-owned memory.  So let's free zram-owned memory
+-	 * and make the VM-owned decompressed page *dirty*,
+-	 * so the page should be swapped out somewhere again if
+-	 * we again wish to reclaim it.
+-	 */
+-	disk = sis->bdev->bd_disk;
+-	entry.val = page_private(page);
+-	if (disk->fops->swap_slot_free_notify && __swap_count(entry) == 1) {
+-		unsigned long offset;
+-
+-		offset = swp_offset(entry);
+-
+-		SetPageDirty(page);
+-		disk->fops->swap_slot_free_notify(sis->bdev,
+-				offset);
+-	}
+-}
+-
+ static void end_swap_bio_read(struct bio *bio)
+ {
+ 	struct page *page = bio_first_page_all(bio);
+@@ -114,7 +66,6 @@ static void end_swap_bio_read(struct bio *bio)
+ 	}
+ 
+ 	SetPageUptodate(page);
+-	swap_slot_free_notify(page);
+ out:
+ 	unlock_page(page);
+ 	WRITE_ONCE(bio->bi_private, NULL);
+@@ -394,11 +345,6 @@ int swap_readpage(struct page *page, bool synchronous)
+ 	if (sis->flags & SWP_SYNCHRONOUS_IO) {
+ 		ret = bdev_read_page(sis->bdev, swap_page_sector(page), page);
+ 		if (!ret) {
+-			if (trylock_page(page)) {
+-				swap_slot_free_notify(page);
+-				unlock_page(page);
+-			}
+-
+ 			count_vm_event(PSWPIN);
+ 			goto out;
+ 		}
+
+From 31ca72fa7540bb654b55c56adaf99305847376e0 Mon Sep 17 00:00:00 2001
+From: Charan Teja Kalla <quic_charante@quicinc.com>
+Date: Thu, 14 Apr 2022 19:13:49 -0700
+Subject: [PATCH 09/14] mm: compaction: fix compiler warning when
+ CONFIG_COMPACTION=n
+
+The below warning is reported when CONFIG_COMPACTION=n:
+
+   mm/compaction.c:56:27: warning: 'HPAGE_FRAG_CHECK_INTERVAL_MSEC' defined but not used [-Wunused-const-variable=]
+      56 | static const unsigned int HPAGE_FRAG_CHECK_INTERVAL_MSEC = 500;
+         |                           ^~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+Fix it by moving 'HPAGE_FRAG_CHECK_INTERVAL_MSEC' under
+CONFIG_COMPACTION defconfig.
+
+Also since this is just a 'static const int' type, use #define for it.
+
+Link: https://lkml.kernel.org/r/1647608518-20924-1-git-send-email-quic_charante@quicinc.com
+Signed-off-by: Charan Teja Kalla <quic_charante@quicinc.com>
+Reported-by: kernel test robot <lkp@intel.com>
+Acked-by: Vlastimil Babka <vbabka@suse.cz>
+Cc: Nitin Gupta <nigupta@nvidia.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ mm/compaction.c | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/mm/compaction.c b/mm/compaction.c
+index c3e37aa9ff9e43..fe915db6149b9c 100644
+--- a/mm/compaction.c
++++ b/mm/compaction.c
+@@ -26,6 +26,11 @@
+ #include "internal.h"
+ 
+ #ifdef CONFIG_COMPACTION
++/*
++ * Fragmentation score check interval for proactive compaction purposes.
++ */
++#define HPAGE_FRAG_CHECK_INTERVAL_MSEC	(500)
++
+ static inline void count_compact_event(enum vm_event_item item)
+ {
+ 	count_vm_event(item);
+@@ -50,11 +55,6 @@ static inline void count_compact_events(enum vm_event_item item, long delta)
+ #define pageblock_start_pfn(pfn)	block_start_pfn(pfn, pageblock_order)
+ #define pageblock_end_pfn(pfn)		block_end_pfn(pfn, pageblock_order)
+ 
+-/*
+- * Fragmentation score check interval for proactive compaction purposes.
+- */
+-static const unsigned int HPAGE_FRAG_CHECK_INTERVAL_MSEC = 500;
+-
+ /*
+  * Page order with-respect-to which proactive compaction
+  * calculates external fragmentation, which is used as
+
+From 5a317412ef884763fdf7aa17f9f3636959d11d8f Mon Sep 17 00:00:00 2001
+From: Mike Kravetz <mike.kravetz@oracle.com>
+Date: Thu, 14 Apr 2022 19:13:52 -0700
+Subject: [PATCH 10/14] hugetlb: do not demote poisoned hugetlb pages
+
+It is possible for poisoned hugetlb pages to reside on the free lists.
+The huge page allocation routines which dequeue entries from the free
+lists make a point of avoiding poisoned pages.  There is no such check
+and avoidance in the demote code path.
+
+If a hugetlb page on the is on a free list, poison will only be set in
+the head page rather then the page with the actual error.  If such a
+page is demoted, then the poison flag may follow the wrong page.  A page
+without error could have poison set, and a page with poison could not
+have the flag set.
+
+Check for poison before attempting to demote a hugetlb page.  Also,
+return -EBUSY to the caller if only poisoned pages are on the free list.
+
+Link: https://lkml.kernel.org/r/20220307215707.50916-1-mike.kravetz@oracle.com
+Fixes: 8531fc6f52f5 ("hugetlb: add hugetlb demote page support")
+Signed-off-by: Mike Kravetz <mike.kravetz@oracle.com>
+Reviewed-by: Naoya Horiguchi <naoya.horiguchi@nec.com>
+Cc: <stable@vger.kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ mm/hugetlb.c | 17 ++++++++++-------
+ 1 file changed, 10 insertions(+), 7 deletions(-)
+
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index b34f50156f7ec2..f8ca7cca3c1ab0 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -3475,7 +3475,6 @@ static int demote_pool_huge_page(struct hstate *h, nodemask_t *nodes_allowed)
+ {
+ 	int nr_nodes, node;
+ 	struct page *page;
+-	int rc = 0;
+ 
+ 	lockdep_assert_held(&hugetlb_lock);
+ 
+@@ -3486,15 +3485,19 @@ static int demote_pool_huge_page(struct hstate *h, nodemask_t *nodes_allowed)
+ 	}
+ 
+ 	for_each_node_mask_to_free(h, nr_nodes, node, nodes_allowed) {
+-		if (!list_empty(&h->hugepage_freelists[node])) {
+-			page = list_entry(h->hugepage_freelists[node].next,
+-					struct page, lru);
+-			rc = demote_free_huge_page(h, page);
+-			break;
++		list_for_each_entry(page, &h->hugepage_freelists[node], lru) {
++			if (PageHWPoison(page))
++				continue;
++
++			return demote_free_huge_page(h, page);
+ 		}
+ 	}
+ 
+-	return rc;
++	/*
++	 * Only way to get here is if all pages on free lists are poisoned.
++	 * Return -EBUSY so that caller will not retry.
++	 */
++	return -EBUSY;
+ }
+ 
+ #define HSTATE_ATTR_RO(_name) \
+
+From 354e923df042a11d1ab8ca06b3ebfab3a018a4ec Mon Sep 17 00:00:00 2001
+From: Andrew Morton <akpm@linux-foundation.org>
+Date: Thu, 14 Apr 2022 19:13:55 -0700
+Subject: [PATCH 11/14] revert "fs/binfmt_elf: fix PT_LOAD p_align values for
+ loaders"
+
+Commit 925346c129da11 ("fs/binfmt_elf: fix PT_LOAD p_align values for
+loaders") was an attempt to fix regressions due to 9630f0d60fec5f
+("fs/binfmt_elf: use PT_LOAD p_align values for static PIE").
+
+But regressionss continue to be reported:
+
+  https://lore.kernel.org/lkml/cb5b81bd-9882-e5dc-cd22-54bdbaaefbbc@leemhuis.info/
+  https://bugzilla.kernel.org/show_bug.cgi?id=215720
+  https://lkml.kernel.org/r/b685f3d0-da34-531d-1aa9-479accd3e21b@leemhuis.info
+
+This patch reverts the fix, so the original can also be reverted.
+
+Fixes: 925346c129da11 ("fs/binfmt_elf: fix PT_LOAD p_align values for loaders")
+Cc: H.J. Lu <hjl.tools@gmail.com>
+Cc: Chris Kennelly <ckennelly@google.com>
+Cc: Al Viro <viro@zeniv.linux.org.uk>
+Cc: Alexey Dobriyan <adobriyan@gmail.com>
+Cc: Song Liu <songliubraving@fb.com>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Ian Rogers <irogers@google.com>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Sandeep Patil <sspatil@google.com>
+Cc: Fangrui Song <maskray@google.com>
+Cc: Nick Desaulniers <ndesaulniers@google.com>
+Cc: Kirill A. Shutemov <kirill.shutemov@linux.intel.com>
+Cc: Mike Kravetz <mike.kravetz@oracle.com>
+Cc: Shuah Khan <shuah@kernel.org>
+Cc: Thorsten Leemhuis <regressions@leemhuis.info>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: <stable@vger.kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ fs/binfmt_elf.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/fs/binfmt_elf.c b/fs/binfmt_elf.c
+index 6556e13ed95f0d..37d9c455d53510 100644
+--- a/fs/binfmt_elf.c
++++ b/fs/binfmt_elf.c
+@@ -1118,7 +1118,7 @@ static int load_elf_binary(struct linux_binprm *bprm)
+ 			 * without MAP_FIXED nor MAP_FIXED_NOREPLACE).
+ 			 */
+ 			alignment = maximum_alignment(elf_phdata, elf_ex->e_phnum);
+-			if (interpreter || alignment > ELF_MIN_ALIGN) {
++			if (alignment > ELF_MIN_ALIGN) {
+ 				load_bias = ELF_ET_DYN_BASE;
+ 				if (current->flags & PF_RANDOMIZE)
+ 					load_bias += arch_mmap_rnd();
+
+From aeb7923733d100b86c6bc68e7ae32913b0cec9d8 Mon Sep 17 00:00:00 2001
+From: Andrew Morton <akpm@linux-foundation.org>
+Date: Thu, 14 Apr 2022 19:13:58 -0700
+Subject: [PATCH 12/14] revert "fs/binfmt_elf: use PT_LOAD p_align values for
+ static PIE"
+
+Despite Mike's attempted fix (925346c129da117122), regressions reports
+continue:
+
+  https://lore.kernel.org/lkml/cb5b81bd-9882-e5dc-cd22-54bdbaaefbbc@leemhuis.info/
+  https://bugzilla.kernel.org/show_bug.cgi?id=215720
+  https://lkml.kernel.org/r/b685f3d0-da34-531d-1aa9-479accd3e21b@leemhuis.info
+
+So revert this patch.
+
+Fixes: 9630f0d60fec ("fs/binfmt_elf: use PT_LOAD p_align values for static PIE")
+Cc: Alexey Dobriyan <adobriyan@gmail.com>
+Cc: Al Viro <viro@zeniv.linux.org.uk>
+Cc: Chris Kennelly <ckennelly@google.com>
+Cc: David Rientjes <rientjes@google.com>
+Cc: Fangrui Song <maskray@google.com>
+Cc: H.J. Lu <hjl.tools@gmail.com>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Ian Rogers <irogers@google.com>
+Cc: Kirill A. Shutemov <kirill.shutemov@linux.intel.com>
+Cc: Mike Kravetz <mike.kravetz@oracle.com>
+Cc: Mike Rapoport <rppt@kernel.org>
+Cc: Nick Desaulniers <ndesaulniers@google.com>
+Cc: Sandeep Patil <sspatil@google.com>
+Cc: Shuah Khan <shuah@kernel.org>
+Cc: Song Liu <songliubraving@fb.com>
+Cc: Suren Baghdasaryan <surenb@google.com>
+Cc: Thorsten Leemhuis <regressions@leemhuis.info>
+Cc: <stable@vger.kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ fs/binfmt_elf.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/fs/binfmt_elf.c b/fs/binfmt_elf.c
+index 37d9c455d53510..63c7ebb0da8987 100644
+--- a/fs/binfmt_elf.c
++++ b/fs/binfmt_elf.c
+@@ -1117,11 +1117,11 @@ static int load_elf_binary(struct linux_binprm *bprm)
+ 			 * independently randomized mmap region (0 load_bias
+ 			 * without MAP_FIXED nor MAP_FIXED_NOREPLACE).
+ 			 */
+-			alignment = maximum_alignment(elf_phdata, elf_ex->e_phnum);
+-			if (alignment > ELF_MIN_ALIGN) {
++			if (interpreter) {
+ 				load_bias = ELF_ET_DYN_BASE;
+ 				if (current->flags & PF_RANDOMIZE)
+ 					load_bias += arch_mmap_rnd();
++				alignment = maximum_alignment(elf_phdata, elf_ex->e_phnum);
+ 				if (alignment)
+ 					load_bias &= ~(alignment - 1);
+ 				elf_flags |= MAP_FIXED_NOREPLACE;
+
+From c12cd77cb028255663810e6c4528f0325facff66 Mon Sep 17 00:00:00 2001
+From: Omar Sandoval <osandov@fb.com>
+Date: Thu, 14 Apr 2022 19:14:01 -0700
+Subject: [PATCH 13/14] mm/vmalloc: fix spinning drain_vmap_work after reading
+ from /proc/vmcore
+
+Commit 3ee48b6af49c ("mm, x86: Saving vmcore with non-lazy freeing of
+vmas") introduced set_iounmap_nonlazy(), which sets vmap_lazy_nr to
+lazy_max_pages() + 1, ensuring that any future vunmaps() immediately
+purge the vmap areas instead of doing it lazily.
+
+Commit 690467c81b1a ("mm/vmalloc: Move draining areas out of caller
+context") moved the purging from the vunmap() caller to a worker thread.
+Unfortunately, set_iounmap_nonlazy() can cause the worker thread to spin
+(possibly forever).  For example, consider the following scenario:
+
+ 1. Thread reads from /proc/vmcore. This eventually calls
+    __copy_oldmem_page() -> set_iounmap_nonlazy(), which sets
+    vmap_lazy_nr to lazy_max_pages() + 1.
+
+ 2. Then it calls free_vmap_area_noflush() (via iounmap()), which adds 2
+    pages (one page plus the guard page) to the purge list and
+    vmap_lazy_nr. vmap_lazy_nr is now lazy_max_pages() + 3, so the
+    drain_vmap_work is scheduled.
+
+ 3. Thread returns from the kernel and is scheduled out.
+
+ 4. Worker thread is scheduled in and calls drain_vmap_area_work(). It
+    frees the 2 pages on the purge list. vmap_lazy_nr is now
+    lazy_max_pages() + 1.
+
+ 5. This is still over the threshold, so it tries to purge areas again,
+    but doesn't find anything.
+
+ 6. Repeat 5.
+
+If the system is running with only one CPU (which is typicial for kdump)
+and preemption is disabled, then this will never make forward progress:
+there aren't any more pages to purge, so it hangs.  If there is more
+than one CPU or preemption is enabled, then the worker thread will spin
+forever in the background.  (Note that if there were already pages to be
+purged at the time that set_iounmap_nonlazy() was called, this bug is
+avoided.)
+
+This can be reproduced with anything that reads from /proc/vmcore
+multiple times.  E.g., vmcore-dmesg /proc/vmcore.
+
+It turns out that improvements to vmap() over the years have obsoleted
+the need for this "optimization".  I benchmarked `dd if=/proc/vmcore
+of=/dev/null` with 4k and 1M read sizes on a system with a 32GB vmcore.
+The test was run on 5.17, 5.18-rc1 with a fix that avoided the hang, and
+5.18-rc1 with set_iounmap_nonlazy() removed entirely:
+
+    |5.17  |5.18+fix|5.18+removal
+  4k|40.86s|  40.09s|      26.73s
+  1M|24.47s|  23.98s|      21.84s
+
+The removal was the fastest (by a wide margin with 4k reads).  This
+patch removes set_iounmap_nonlazy().
+
+Link: https://lkml.kernel.org/r/52f819991051f9b865e9ce25605509bfdbacadcd.1649277321.git.osandov@fb.com
+Fixes: 690467c81b1a  ("mm/vmalloc: Move draining areas out of caller context")
+Signed-off-by: Omar Sandoval <osandov@fb.com>
+Acked-by: Chris Down <chris@chrisdown.name>
+Reviewed-by: Uladzislau Rezki (Sony) <urezki@gmail.com>
+Reviewed-by: Christoph Hellwig <hch@lst.de>
+Acked-by: Baoquan He <bhe@redhat.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ arch/x86/include/asm/io.h       |  2 --
+ arch/x86/kernel/crash_dump_64.c |  1 -
+ mm/vmalloc.c                    | 11 -----------
+ 3 files changed, 14 deletions(-)
+
+diff --git a/arch/x86/include/asm/io.h b/arch/x86/include/asm/io.h
+index f6d91ecb802678..e9736af126b29e 100644
+--- a/arch/x86/include/asm/io.h
++++ b/arch/x86/include/asm/io.h
+@@ -210,8 +210,6 @@ void __iomem *ioremap(resource_size_t offset, unsigned long size);
+ extern void iounmap(volatile void __iomem *addr);
+ #define iounmap iounmap
+ 
+-extern void set_iounmap_nonlazy(void);
+-
+ #ifdef __KERNEL__
+ 
+ void memcpy_fromio(void *, const volatile void __iomem *, size_t);
+diff --git a/arch/x86/kernel/crash_dump_64.c b/arch/x86/kernel/crash_dump_64.c
+index a7f617a3981d45..97529552dd2496 100644
+--- a/arch/x86/kernel/crash_dump_64.c
++++ b/arch/x86/kernel/crash_dump_64.c
+@@ -37,7 +37,6 @@ static ssize_t __copy_oldmem_page(unsigned long pfn, char *buf, size_t csize,
+ 	} else
+ 		memcpy(buf, vaddr + offset, csize);
+ 
+-	set_iounmap_nonlazy();
+ 	iounmap((void __iomem *)vaddr);
+ 	return csize;
+ }
+diff --git a/mm/vmalloc.c b/mm/vmalloc.c
+index e163372d396798..0b17498a34f1bf 100644
+--- a/mm/vmalloc.c
++++ b/mm/vmalloc.c
+@@ -1671,17 +1671,6 @@ static DEFINE_MUTEX(vmap_purge_lock);
+ /* for per-CPU blocks */
+ static void purge_fragmented_blocks_allcpus(void);
+ 
+-#ifdef CONFIG_X86_64
+-/*
+- * called before a call to iounmap() if the caller wants vm_area_struct's
+- * immediately freed.
+- */
+-void set_iounmap_nonlazy(void)
+-{
+-	atomic_long_set(&vmap_lazy_nr, lazy_max_pages()+1);
+-}
+-#endif /* CONFIG_X86_64 */
+-
+ /*
+  * Purges all lazily-freed vmap areas.
+  */
+
+From 23c2d497de21f25898fbea70aeb292ab8acc8c94 Mon Sep 17 00:00:00 2001
+From: Patrick Wang <patrick.wang.shcn@gmail.com>
+Date: Thu, 14 Apr 2022 19:14:04 -0700
+Subject: [PATCH 14/14] mm: kmemleak: take a full lowmem check in
+ kmemleak_*_phys()
+
+The kmemleak_*_phys() apis do not check the address for lowmem's min
+boundary, while the caller may pass an address below lowmem, which will
+trigger an oops:
+
+  # echo scan > /sys/kernel/debug/kmemleak
+  Unable to handle kernel paging request at virtual address ff5fffffffe00000
+  Oops [#1]
+  Modules linked in:
+  CPU: 2 PID: 134 Comm: bash Not tainted 5.18.0-rc1-next-20220407 #33
+  Hardware name: riscv-virtio,qemu (DT)
+  epc : scan_block+0x74/0x15c
+   ra : scan_block+0x72/0x15c
+  epc : ffffffff801e5806 ra : ffffffff801e5804 sp : ff200000104abc30
+   gp : ffffffff815cd4e8 tp : ff60000004cfa340 t0 : 0000000000000200
+   t1 : 00aaaaaac23954cc t2 : 00000000000003ff s0 : ff200000104abc90
+   s1 : ffffffff81b0ff28 a0 : 0000000000000000 a1 : ff5fffffffe01000
+   a2 : ffffffff81b0ff28 a3 : 0000000000000002 a4 : 0000000000000001
+   a5 : 0000000000000000 a6 : ff200000104abd7c a7 : 0000000000000005
+   s2 : ff5fffffffe00ff9 s3 : ffffffff815cd998 s4 : ffffffff815d0e90
+   s5 : ffffffff81b0ff28 s6 : 0000000000000020 s7 : ffffffff815d0eb0
+   s8 : ffffffffffffffff s9 : ff5fffffffe00000 s10: ff5fffffffe01000
+   s11: 0000000000000022 t3 : 00ffffffaa17db4c t4 : 000000000000000f
+   t5 : 0000000000000001 t6 : 0000000000000000
+  status: 0000000000000100 badaddr: ff5fffffffe00000 cause: 000000000000000d
+    scan_gray_list+0x12e/0x1a6
+    kmemleak_scan+0x2aa/0x57e
+    kmemleak_write+0x32a/0x40c
+    full_proxy_write+0x56/0x82
+    vfs_write+0xa6/0x2a6
+    ksys_write+0x6c/0xe2
+    sys_write+0x22/0x2a
+    ret_from_syscall+0x0/0x2
+
+The callers may not quite know the actual address they pass(e.g. from
+devicetree).  So the kmemleak_*_phys() apis should guarantee the address
+they finally use is in lowmem range, so check the address for lowmem's
+min boundary.
+
+Link: https://lkml.kernel.org/r/20220413122925.33856-1-patrick.wang.shcn@gmail.com
+Signed-off-by: Patrick Wang <patrick.wang.shcn@gmail.com>
+Acked-by: Catalin Marinas <catalin.marinas@arm.com>
+Cc: <stable@vger.kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ mm/kmemleak.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/mm/kmemleak.c b/mm/kmemleak.c
+index acd7cbb82e1604..a182f5ddaf68b3 100644
+--- a/mm/kmemleak.c
++++ b/mm/kmemleak.c
+@@ -1132,7 +1132,7 @@ EXPORT_SYMBOL(kmemleak_no_scan);
+ void __ref kmemleak_alloc_phys(phys_addr_t phys, size_t size, int min_count,
+ 			       gfp_t gfp)
+ {
+-	if (!IS_ENABLED(CONFIG_HIGHMEM) || PHYS_PFN(phys) < max_low_pfn)
++	if (PHYS_PFN(phys) >= min_low_pfn && PHYS_PFN(phys) < max_low_pfn)
+ 		kmemleak_alloc(__va(phys), size, min_count, gfp);
+ }
+ EXPORT_SYMBOL(kmemleak_alloc_phys);
+@@ -1146,7 +1146,7 @@ EXPORT_SYMBOL(kmemleak_alloc_phys);
+  */
+ void __ref kmemleak_free_part_phys(phys_addr_t phys, size_t size)
+ {
+-	if (!IS_ENABLED(CONFIG_HIGHMEM) || PHYS_PFN(phys) < max_low_pfn)
++	if (PHYS_PFN(phys) >= min_low_pfn && PHYS_PFN(phys) < max_low_pfn)
+ 		kmemleak_free_part(__va(phys), size);
+ }
+ EXPORT_SYMBOL(kmemleak_free_part_phys);
+@@ -1158,7 +1158,7 @@ EXPORT_SYMBOL(kmemleak_free_part_phys);
+  */
+ void __ref kmemleak_not_leak_phys(phys_addr_t phys)
+ {
+-	if (!IS_ENABLED(CONFIG_HIGHMEM) || PHYS_PFN(phys) < max_low_pfn)
++	if (PHYS_PFN(phys) >= min_low_pfn && PHYS_PFN(phys) < max_low_pfn)
+ 		kmemleak_not_leak(__va(phys));
+ }
+ EXPORT_SYMBOL(kmemleak_not_leak_phys);
+@@ -1170,7 +1170,7 @@ EXPORT_SYMBOL(kmemleak_not_leak_phys);
+  */
+ void __ref kmemleak_ignore_phys(phys_addr_t phys)
+ {
+-	if (!IS_ENABLED(CONFIG_HIGHMEM) || PHYS_PFN(phys) < max_low_pfn)
++	if (PHYS_PFN(phys) >= min_low_pfn && PHYS_PFN(phys) < max_low_pfn)
+ 		kmemleak_ignore(__va(phys));
+ }
+ EXPORT_SYMBOL(kmemleak_ignore_phys);

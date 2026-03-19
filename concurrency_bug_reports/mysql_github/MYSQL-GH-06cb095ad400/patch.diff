@@ -1,0 +1,58 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/06cb095ad4002ad5b2d2e821cfc8d2b484d21804 ---
+
+From 06cb095ad4002ad5b2d2e821cfc8d2b484d21804 Mon Sep 17 00:00:00 2001
+From: Ole John Aske <ole.john.aske@oracle.com>
+Date: Tue, 12 Dec 2023 13:10:03 +0100
+Subject: [PATCH] Bug#36066725 Regular mgmd hangs when sending it a stop node
+ for ndbmtd
+
+Root cause is that the mutexes 'theMultiTransporterMutex' and
+'clusterMgrThreadMutex' are taken in different order in the
+two respective call chains:
+
+1) ClusterMgr::threadMain() -> lock() -> NdbMutex_Lock(clusterMgrThreadMutex)
+   - ::threadMain(), holding clusterMgrThreadMutex -> TransporterFacade::startConnecting()
+     - TF::startConnecting -> lockMultiTransporters()  <<<< HANG while holding clusterMgrThreadMutex
+
+2) TransporterRegistry::report_disconnect() -> lockMultiTransporters()
+   - ::report_disconnect(), holding theMultiTransporterMutex, -> TransporterFacade::reportDisconnect()
+     - TF::reportDisconnect -> ClusterMgr::reportDisconnected()
+       - ClusterMgr::reportDisconnected() -> lock()
+         - lock() -> NdbMutex_Lock(clusterMgrThreadMutex) <<<< Held by 1)
+
+Patch change TransporterRegistry::report_disconnect() such that the
+theMultiTransporterMutex is released before calling reportDisconnect(NodeId).
+
+It should be sufficient to hold theMultiTransporterMutex while
+::report_disconnect check if we are disconnecting a multiTransporter,
+and if all its Trps are in DISCONNECTED state. When this
+finished we have set up 'ready_to_disconnect' and can release
+theMultiTransporterMutex before -> reportDisconnect()
+
+Change-Id: I19be0d9d92184efb8f20a92aa7189b9b85f069bc
+---
+ storage/ndb/src/common/transporter/TransporterRegistry.cpp | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/storage/ndb/src/common/transporter/TransporterRegistry.cpp b/storage/ndb/src/common/transporter/TransporterRegistry.cpp
+index 2f94134a7420..dfcad5db3a35 100644
+--- a/storage/ndb/src/common/transporter/TransporterRegistry.cpp
++++ b/storage/ndb/src/common/transporter/TransporterRegistry.cpp
+@@ -2283,6 +2283,7 @@ void TransporterRegistry::report_disconnect(TransporterReceiveHandle &recvdata,
+       remove_allTransporters(this_trp);
+     }
+   }  // End of multiTransporter DISCONNECT handling
++  unlockMultiTransporters();
+ 
+   if (ready_to_disconnect)  //  5)
+   {
+@@ -2290,7 +2291,6 @@ void TransporterRegistry::report_disconnect(TransporterReceiveHandle &recvdata,
+                    localNodeId, node_id));
+     recvdata.reportDisconnect(node_id, errnum);
+   }
+-  unlockMultiTransporters();
+   DBUG_VOID_RETURN;
+ }
+ 

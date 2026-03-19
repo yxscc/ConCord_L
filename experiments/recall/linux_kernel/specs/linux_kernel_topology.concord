@@ -1,0 +1,279 @@
+// =============================================================================
+// Linux Kernel Concurrency Topology (项目级别通用定义)
+// =============================================================================
+// 本文件定义 Linux 内核的并发原语，适用于所有 Linux 内核漏洞分析。
+// 用户在分析任何 Linux 内核并发漏洞时，应首先引入此 topology。
+// =============================================================================
+
+topology LinuxKernel {
+
+    // -------------------------------------------------------------------------
+    // Workqueue: 普通 work
+    // -------------------------------------------------------------------------
+    
+    // queue_work(wq, work) - 将 work 排入 workqueue
+    primitive Fork {
+        trigger: call("queue_work", wq, work);
+        target: entry(work->func);
+        data_flow: work;
+    }
+    
+    // schedule_work(work) - 排入系统默认 workqueue
+    primitive Fork {
+        trigger: call("schedule_work", work);
+        target: entry(work->func);
+        data_flow: work;
+    }
+
+    // cancel_work_sync(work) - 同步取消并等待 work 完成
+    primitive Join {
+        trigger: call("cancel_work_sync", work);
+        source: exit(work->func);
+    }
+
+    // flush_work(work) - 等待特定 work 完成
+    primitive Join {
+        trigger: call("flush_work", work);
+        source: exit(work->func);
+    }
+
+    // flush_workqueue(wq) - 等待 workqueue 中所有 work 完成
+    primitive Join {
+        trigger: call("flush_workqueue", wq);
+        source: exit(work->func);  // 注意：这是一个近似
+    }
+
+    // -------------------------------------------------------------------------
+    // Workqueue: delayed work
+    // -------------------------------------------------------------------------
+
+    // queue_delayed_work(wq, dwork, delay) - 延迟排入
+    primitive Fork {
+        trigger: call("queue_delayed_work", wq, dwork, _);
+        target: entry(dwork->work.func);
+        data_flow: dwork;
+    }
+
+    // schedule_delayed_work(dwork, delay) - 延迟排入系统默认 workqueue
+    primitive Fork {
+        trigger: call("schedule_delayed_work", dwork, _);
+        target: entry(dwork->work.func);
+        data_flow: dwork;
+    }
+
+    // cancel_delayed_work_sync(dwork) - 同步取消延迟 work
+    primitive Join {
+        trigger: call("cancel_delayed_work_sync", dwork);
+        source: exit(dwork->work.func);
+    }
+
+    // disable_delayed_work_sync(dwork) - 禁用并同步等待（防止重新排队）
+    primitive Join {
+        trigger: call("disable_delayed_work_sync", dwork);
+        source: exit(dwork->work.func);
+    }
+
+    // 注意: cancel_delayed_work() 不是 Join！
+    // 它只能取消已排队但未开始的 work，无法阻止正在执行的 work 重新排队
+
+    // -------------------------------------------------------------------------
+    // Kthread
+    // -------------------------------------------------------------------------
+
+    // kthread_create(fn, data, name) - 创建内核线程
+    primitive Fork {
+        trigger: call("kthread_create", fn, data, _);
+        target: entry(arg[0]);
+        data_flow: arg[1];
+    }
+
+    // kthread_run(fn, data, name) - 创建并启动内核线程
+    primitive Fork {
+        trigger: call("kthread_run", fn, data, _);
+        target: entry(arg[0]);
+        data_flow: arg[1];
+    }
+
+    // kthread_stop(task) - 停止内核线程并等待
+    primitive Join {
+        trigger: call("kthread_stop", task);
+        source: exit(task->thread_fn);  // 近似
+    }
+
+    // -------------------------------------------------------------------------
+    // Tasklet
+    // -------------------------------------------------------------------------
+
+    primitive Fork {
+        trigger: call("tasklet_schedule", t);
+        target: entry(t->func);
+        data_flow: t;
+    }
+
+    primitive Join {
+        trigger: call("tasklet_kill", t);
+        source: exit(t->func);
+    }
+
+    // -------------------------------------------------------------------------
+    // Timer
+    // -------------------------------------------------------------------------
+
+    primitive Fork {
+        trigger: call("add_timer", timer);
+        target: entry(timer->function);
+        data_flow: timer;
+    }
+
+    primitive Fork {
+        trigger: call("mod_timer", timer, _);
+        target: entry(timer->function);
+        data_flow: timer;
+    }
+
+    primitive Join {
+        trigger: call("del_timer_sync", timer);
+        source: exit(timer->function);
+    }
+
+    // 注意: del_timer() 不是 Join，类似 cancel_delayed_work()
+
+    // -------------------------------------------------------------------------
+    // RCU (Read-Copy-Update)
+    // -------------------------------------------------------------------------
+
+    // call_rcu(head, func) - 异步 RCU 回调
+    primitive Fork {
+        trigger: call("call_rcu", head, func);
+        target: entry(arg[1]);
+        data_flow: head;
+    }
+
+    // synchronize_rcu() - 等待所有 RCU 读侧临界区结束
+    primitive Join {
+        trigger: call("synchronize_rcu");
+        source: exit(rcu_callback);  // 近似：表示 RCU grace period 结束
+    }
+
+    // -------------------------------------------------------------------------
+    // Completion
+    // -------------------------------------------------------------------------
+
+    // complete(comp) - 发出完成信号
+    primitive Ordering {
+        pre: call("complete", comp);
+        post: call("wait_for_completion", comp);
+    }
+
+    // complete_all(comp) - 唤醒所有等待者
+    primitive Ordering {
+        pre: call("complete_all", comp);
+        post: call("wait_for_completion", comp);
+    }
+
+    // -------------------------------------------------------------------------
+    // SRCU (Sleepable RCU)
+    // -------------------------------------------------------------------------
+
+    // synchronize_srcu(sp) - 等待 SRCU 读侧临界区结束
+    primitive Join {
+        trigger: call("synchronize_srcu", sp);
+        source: exit(srcu_callback);  // 近似
+    }
+
+    // call_srcu(sp, head, func) - 异步 SRCU 回调
+    primitive Fork {
+        trigger: call("call_srcu", sp, head, func);
+        target: entry(arg[2]);
+        data_flow: head;
+    }
+
+    // 注意: srcu_read_lock/srcu_read_unlock 用于建立读侧临界区
+    // 它们不直接产生 Fork/Join 边，而是用于 guard 语义
+
+    // -------------------------------------------------------------------------
+    // Runtime PM
+    // -------------------------------------------------------------------------
+
+    // pm_runtime_barrier(dev) - 等待所有 runtime PM 回调完成
+    primitive Join {
+        trigger: call("pm_runtime_barrier", dev);
+        source: exit(dev->pm_ops);  // 近似
+    }
+
+    // pm_runtime_get_sync(dev) - 同步恢复设备电源
+    // 注意：这不是完整的 barrier，无法等待已在运行的 idle 回调
+    
+    // -------------------------------------------------------------------------
+    // Waitqueue
+    // -------------------------------------------------------------------------
+
+    // wake_up -> wait 的顺序关系
+    primitive Ordering {
+        pre: call("wake_up", wq);
+        post: call("wait_event", wq, _);
+    }
+
+    primitive Ordering {
+        pre: call("wake_up", wq);
+        post: call("wait_event_interruptible", wq, _);
+    }
+
+    primitive Ordering {
+        pre: call("wake_up_all", wq);
+        post: call("wait_event", wq, _);
+    }
+
+    // prepare_to_wait / finish_wait 配对
+    primitive Ordering {
+        pre: call("prepare_to_wait", wq, wait, _);
+        post: call("finish_wait", wq, wait);
+    }
+
+    // -------------------------------------------------------------------------
+    // Refcount (引用计数)
+    // -------------------------------------------------------------------------
+    
+    // 注意: refcount 操作通常用于 guard 语义而非拓扑边
+    // refcount_inc_not_zero 返回 false 时表示对象可能已释放
+    // 这在 pattern 中用 guard 表达更合适
+
+    // -------------------------------------------------------------------------
+    // Task Work
+    // -------------------------------------------------------------------------
+
+    // task_work_add(task, work, mode) - 添加 task work
+    primitive Fork {
+        trigger: call("task_work_add", task, work, _);
+        target: entry(work->func);
+        data_flow: work;
+    }
+
+    // task_work_cancel(task, func) - 取消 task work（不同步）
+    // 注意: 不是 Join，需要额外同步机制
+
+    // -------------------------------------------------------------------------
+    // RCU Wait (rcuwait)
+    // -------------------------------------------------------------------------
+
+    primitive Ordering {
+        pre: call("rcuwait_wake_up", w);
+        post: call("rcuwait_wait_event", w, _);
+    }
+
+    // -------------------------------------------------------------------------
+    // Notifier Chain
+    // -------------------------------------------------------------------------
+
+    // blocking_notifier_call_chain - 调用通知链
+    // 注意: 可能导致递归调用，在 pattern 中检测
+
+    // -------------------------------------------------------------------------
+    // Mutex / Spinlock (用于 guard 语义)
+    // -------------------------------------------------------------------------
+    
+    // 锁操作通常用于 guard 保护关系，而非拓扑边
+    // mutex_lock/mutex_unlock, spin_lock/spin_unlock 等
+    // 在具体 pattern 中根据需要定义局部 guard
+
+}

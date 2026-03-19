@@ -1,0 +1,155 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/3fe0378ecb5eb693e54b656196767f7dbe08fb0b ---
+
+From 3fe0378ecb5eb693e54b656196767f7dbe08fb0b Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Magnus=20Bl=C3=A5udd?= <magnus.blaudd@oracle.com>
+Date: Wed, 27 Nov 2024 12:51:55 +0100
+Subject: [PATCH] BUG#37331118 Applier prepare error retry [compare_error]
+
+The replication applier normally retries temporary errors occurring
+while applying transactions. Such retry logic is not performed for
+transactions containing row events where the STMT_END_F flag is missing.
+For such events, the statement will instead be committed as an
+additional step while applying the subsequent COMMIT query event when it
+is detected that there are still locked tables. When committing the
+statement, temporary errors are not handled properly.
+
+This second patch fixes the handling of statement commit failure to
+compare the returned error code in the same way as other failures. This
+means that rather than attempting to commit the entire transaction (and
+encountering an error indicating it has been rolled back), the applier
+will now report the error and properly retry it as many times as
+configured by the transaction retry settings.
+In addition, the failure analysis capabilities are improved by extending
+the error reporting to include all the warnings from the failed
+statement commit, this is done in the same format and style as when
+failing to apply row log events.
+
+The effect of this change can be seen in the test implemented by the
+prior patch:
+ - the error code that stops replication is now the error from failing
+   to commit the statement. Its also the same error code as when
+   same error occurs without missing STMT_END_F.
+ - the transaction retry attempt counter shows that the transaction was
+   retried several times.
+
+Each retry attempt output two lines to the MySQL Server log files, first
+line indicates that error occured when committing statement and includes
+all warnings, the second line only contains the actual error:
+  <date> [Warning] [MY-010584] [Repl] Replica SQL for channel '':
+    Worker 1 failed executing transaction 'ANONYMOUS' at source log
+    binlog.000002, end_log_pos 711; Error in cleaning up after an event
+    preceding the commit;  Got temporary error 266 'Time-out in NDB,
+    probably caused by deadlock' from NDB, Error_code: 1297; Lock wait
+    timeout exceeded; try restarting transaction, Error_code: 1205; Got
+    error 146 - 'Lock timed out; Retry transaction' during COMMIT,
+    Error_code: 1180; the group log file/position: binlog.000002
+    0, Error_code: MY-000001
+  <date> [Warning] [MY-010584] [Repl] Replica SQL for channel '':
+    Worker 1 failed executing transaction 'ANONYMOUS' at source log
+    binlog.000002, end_log_pos 711; Error 'Lock wait timeout exceeded;
+    try restarting transaction' on query. Default database: ''. Query:
+    'COMMIT', Error_code: MY-001205
+
+Change-Id: I47337b8ae0841976219f70aa94d2861dd7b1ed6f
+---
+ .../ndb_rpl/r/mta_prepare_error_retry.result  | 10 ++++-----
+ .../ndb_rpl/t/mta_prepare_error_retry.test    |  2 +-
+ sql/log_event.cc                              | 22 ++++++++++++++-----
+ 3 files changed, 23 insertions(+), 11 deletions(-)
+
+diff --git a/mysql-test/suite/ndb_rpl/r/mta_prepare_error_retry.result b/mysql-test/suite/ndb_rpl/r/mta_prepare_error_retry.result
+index 45194948443b..ad537f3ac20d 100644
+--- a/mysql-test/suite/ndb_rpl/r/mta_prepare_error_retry.result
++++ b/mysql-test/suite/ndb_rpl/r/mta_prepare_error_retry.result
+@@ -79,17 +79,17 @@ CHANGE REPLICATION SOURCE TO
+ IGNORE_SERVER_IDS = (<last_server_id>);
+ include/rpl/start_replica.inc
+ # Wait for replication error
+-include/rpl/wait_for_applier_error.inc [errno=1180]
++include/rpl/wait_for_applier_error.inc [errno=1205]
+ SELECT LAST_ERROR_NUMBER, LAST_ERROR_MESSAGE,
+ APPLYING_TRANSACTION_RETRIES_COUNT
+ FROM performance_schema.replication_applier_status_by_worker
+ WHERE LAST_ERROR_NUMBER != 0;
+-LAST_ERROR_NUMBER	1180
+-LAST_ERROR_MESSAGE	Worker NNN failed executing transaction 'ANONYMOUS' at source log master-bin.000002, end_log_pos NNN; Error 'Got error 125 - 'Transaction has been rolled back' during COMMIT' on query. Default database: ''. Query: 'COMMIT'
+-APPLYING_TRANSACTION_RETRIES_COUNT	0
++LAST_ERROR_NUMBER	1205
++LAST_ERROR_MESSAGE	Worker NNN failed executing transaction 'ANONYMOUS' at source log master-bin.000002, end_log_pos NNN; Lock wait timeout exceeded; try restarting transaction
++APPLYING_TRANSACTION_RETRIES_COUNT	3
+ SELECT LAST_ERROR_NUMBER, LAST_ERROR_MESSAGE
+ FROM performance_schema.replication_applier_status_by_coordinator;
+-LAST_ERROR_NUMBER	1180
++LAST_ERROR_NUMBER	1205
+ LAST_ERROR_MESSAGE	Coordinator stopped because there were error(s) in the worker(s). The most recent failure being: Worker NNN failed executing transaction 'ANONYMOUS' at source log master-bin.000002, end_log_pos NNN. See error log and/or performance_schema.replication_applier_status_by_worker table for more details about this failure or others, if any.
+ SELECT id, what FROM test_multi_server_id ORDER BY id;
+ id	what
+diff --git a/mysql-test/suite/ndb_rpl/t/mta_prepare_error_retry.test b/mysql-test/suite/ndb_rpl/t/mta_prepare_error_retry.test
+index 45c9b7e4e3c3..f82416d25a83 100644
+--- a/mysql-test/suite/ndb_rpl/t/mta_prepare_error_retry.test
++++ b/mysql-test/suite/ndb_rpl/t/mta_prepare_error_retry.test
+@@ -123,7 +123,7 @@ eval CHANGE REPLICATION SOURCE TO
+ --source include/rpl/start_replica.inc
+ 
+ --echo # Wait for replication error
+-let $slave_sql_errno= 1180;
++let $slave_sql_errno= 1205;
+ --source include/rpl/wait_for_applier_error.inc
+ 
+ --replace_regex /end_log_pos [0-9]*/end_log_pos NNN/ /Worker [0-9]* failed/Worker NNN failed/
+diff --git a/sql/log_event.cc b/sql/log_event.cc
+index 3a3faadb6c5f..23edb093d88d 100644
+--- a/sql/log_event.cc
++++ b/sql/log_event.cc
+@@ -4423,7 +4423,9 @@ static bool is_silent_error(THD *thd) {
+ int Query_log_event::do_apply_event(Relay_log_info const *rli,
+                                     const char *query_arg, size_t q_len_arg) {
+   DBUG_TRACE;
+-  int expected_error, actual_error = 0;
++  DBUG_EXECUTE_IF("simulate_error_in_ddl", error_code = 1051;);
++  const int expected_error = error_code;
++  int actual_error = 0;
+   auto post_filters_actions_guard = create_scope_guard(
+       [&]() { thd->rpl_thd_ctx.post_filters_actions().clear(); });
+ 
+@@ -4502,14 +4504,26 @@ int Query_log_event::do_apply_event(Relay_log_info const *rli,
+     char llbuff[22];
+     if ((error =
+              rows_event_stmt_cleanup(const_cast<Relay_log_info *>(rli), thd))) {
++      char buff[MAX_SLAVE_ERRMSG]{0};
++      const char *buff_end = buff + sizeof(buff);
++      char *slider = buff;
++      Diagnostics_area::Sql_condition_iterator it =
++          thd->get_stmt_da()->sql_conditions();
++      for (const Sql_condition *err = it++;
++           err != nullptr && slider < buff_end - 1; err = it++) {
++        slider += snprintf(slider, buff_end - slider, " %s, Error_code: %d;",
++                           err->message_text(), err->mysql_errno());
++      }
+       const_cast<Relay_log_info *>(rli)->report(
+           ERROR_LEVEL, error,
+           "Error in cleaning up after an event preceding the commit; "
+-          "the group log file/position: %s %s",
++          "%s the group log file/position: %s %s",
++          buff,
+           const_cast<Relay_log_info *>(rli)->get_group_master_log_name_info(),
+           llstr(const_cast<Relay_log_info *>(rli)
+                     ->get_group_master_log_pos_info(),
+                 llbuff));
++      goto compare_errors;
+     }
+     /*
+       Executing a part of rli->stmt_done() logics that does not deal
+@@ -4552,9 +4566,7 @@ int Query_log_event::do_apply_event(Relay_log_info const *rli,
+     thd->set_query_id(next_query_id());
+     DBUG_PRINT("query", ("%s", thd->query().str));
+ 
+-    DBUG_EXECUTE_IF("simulate_error_in_ddl", error_code = 1051;);
+-
+-    if (ignored_error_code((expected_error = error_code)) ||
++    if (ignored_error_code((expected_error)) ||
+         !unexpected_error_code(expected_error)) {
+       if (flags2_inited)
+         /*

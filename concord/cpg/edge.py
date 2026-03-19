@@ -7,7 +7,7 @@ C2Graph 的边有三种类型：
 - CG (Call Graph): 调用图边
 """
 
-from typing import Optional, TYPE_CHECKING
+from typing import Optional, TYPE_CHECKING, Union
 from dataclasses import dataclass
 from enum import Enum
 
@@ -20,6 +20,10 @@ class EdgeType(Enum):
     CFG = "CFG"  # 控制流边
     DFG = "DFG"  # 数据流边
     CG = "CG"    # 调用图边
+    
+    # ACFG 新增边
+    SPAWN = "SPAWN"  # 异步任务孵化边
+    SYNC_BARRIER = "SYNC_BARRIER"  # 同步屏障边
 
 
 @dataclass
@@ -72,7 +76,7 @@ class Edge:
     id: str
     from_node_id: str
     to_node_id: str
-    edge_type: str  # CFG, DFG, CG 等
+    edge_type: Union[str, EdgeType]  # CFG, DFG, CG 等
     
     # 运行时引用（可选）
     from_node: Optional['Node'] = None
@@ -98,12 +102,22 @@ class Edge:
         to_node.add_in_edge(self)
         
         # 根据边类型添加到对应的集合
-        if self.edge_type == "CFG":
+        edge_type_str = self.edge_type if isinstance(self.edge_type, str) else self.edge_type.name
+        # 兼容：Gremlin/C2Graph 常用 "cfg/dfg/cg" 小写标签
+        edge_type_str = str(edge_type_str).upper()
+        
+        if edge_type_str == "CFG":
             from_node.add_cfg_edge(self)
             to_node.add_cfg_edge(self)
-        elif self.edge_type == "DFG":
+        elif edge_type_str == "DFG":
             from_node.add_dfg_edge(self)
             to_node.add_dfg_edge(self)
-        elif self.edge_type == "CG":
+        elif edge_type_str == "CG":
             from_node.add_cg_edge(self)
             to_node.add_cg_edge(self)
+        elif edge_type_str == EdgeType.SPAWN.name:
+            from_node.add_spawn_edge(self)
+            to_node.add_spawn_edge(self)
+        elif edge_type_str == EdgeType.SYNC_BARRIER.name:
+            from_node.add_sync_barrier_edge(self)
+            to_node.add_sync_barrier_edge(self)

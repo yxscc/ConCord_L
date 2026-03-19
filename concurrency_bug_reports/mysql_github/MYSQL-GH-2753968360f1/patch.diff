@@ -1,0 +1,389 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/2753968360f1f0749294f205fd593a7c048def61 ---
+
+From 2753968360f1f0749294f205fd593a7c048def61 Mon Sep 17 00:00:00 2001
+From: Frazer Clement <frazer.clement@oracle.com>
+Date: Wed, 30 Oct 2024 12:25:04 +0000
+Subject: [PATCH] Bug#35660890 Scans of multi ranges can lose fragment locks
+ for second and onwards ranges
+
+Part 1/3
+Add mechanism to check that fragment locks are released by
+LQH/QLQH block executing threads after each signal execution
+from the job buffer.
+
+This gives a safety net around making changes to fragment
+locking, checking that fragment lock tenure is always contained
+within a single signal execution's scope.
+
+The checks are added to the existing 'debug' global variable
+initialisation, so not active in production.
+
+Change-Id: If50e89ad35fb8a57f1500c085054b2199bcb1eb6
+
+Bug#35660890 Scans of multi ranges can lose fragment locks for second and onwards ranges
+
+Part 2/3
+
+Add testcase showing the reported problem.
+
+Reproducing the problem as-is requires concurrency between MRR
+scans using query threads and update operations committing on
+the LDM thread.
+
+However the root cause of the failure is a lack of lock coverage
+during the MRR scan.
+
+Adding a self-check to the scan code that the required lock is
+held causes the problem to surface simply by executing an
+MRR scan on a query thread.
+
+This patch :
+ - Adds a 'thread holds scan lock' assertion to the LQH code
+   which iterates multiple scan rows per RTB
+   - Could be other useful places to add such an assertion
+ - Adds a testcase running a number of MRR scans on a
+   cluster with query threads
+
+Change-Id: Ic6b725db6e70dcec7ce2b110084c2d63ad6be71b
+
+Bug#35660890 Scans of multi ranges can lose fragment locks for second and onwards ranges
+
+Part 3/3
+
+Fix as proposed in bug report, remove lock release from
+accScanCloseConfLab()
+
+This avoids releasing the fragment lock early in the MRR
+scan.
+
+If this release is required for another execution sequence
+then it is likely to trigger the check added in patch 1/3
+if that sequence is covered by testing.
+
+Change-Id: I6a7c7c8218e20c82254c399e02d426faf6dd9858
+---
+ .../suite/ndb/r/ndb_query_thread_mrr.result   |  9 ++++
+ .../suite/ndb/t/ndb_query_thread_mrr.cnf      |  4 ++
+ .../suite/ndb/t/ndb_query_thread_mrr.test     | 51 +++++++++++++++++++
+ storage/ndb/src/kernel/blocks/dblqh/Dblqh.hpp | 18 +++++++
+ .../ndb/src/kernel/blocks/dblqh/DblqhInit.cpp |  1 +
+ .../ndb/src/kernel/blocks/dblqh/DblqhMain.cpp | 28 +++++++++-
+ storage/ndb/src/kernel/vm/SimulatedBlock.cpp  | 20 ++++++++
+ storage/ndb/src/kernel/vm/SimulatedBlock.hpp  |  9 ++++
+ storage/ndb/src/kernel/vm/mt.cpp              | 13 +++++
+ storage/ndb/src/kernel/vm/mt.hpp              |  1 +
+ 10 files changed, 153 insertions(+), 1 deletion(-)
+ create mode 100644 mysql-test/suite/ndb/r/ndb_query_thread_mrr.result
+ create mode 100644 mysql-test/suite/ndb/t/ndb_query_thread_mrr.cnf
+ create mode 100644 mysql-test/suite/ndb/t/ndb_query_thread_mrr.test
+
+diff --git a/mysql-test/suite/ndb/r/ndb_query_thread_mrr.result b/mysql-test/suite/ndb/r/ndb_query_thread_mrr.result
+new file mode 100644
+index 000000000000..06a3e42461fe
+--- /dev/null
++++ b/mysql-test/suite/ndb/r/ndb_query_thread_mrr.result
+@@ -0,0 +1,9 @@
++create table t1 (a int primary key,
++b int,
++c int,
++key(c)) engine = ndb;
++Insert a number of rows
++Define a statement that will use MRR to read
++Run a number of iterations to likely get query thread usage
++Cleanup
++drop table t1;
+diff --git a/mysql-test/suite/ndb/t/ndb_query_thread_mrr.cnf b/mysql-test/suite/ndb/t/ndb_query_thread_mrr.cnf
+new file mode 100644
+index 000000000000..a83bbc4aed72
+--- /dev/null
++++ b/mysql-test/suite/ndb/t/ndb_query_thread_mrr.cnf
+@@ -0,0 +1,4 @@
++!include ../my.cnf
++[cluster_config.1]
++AutomaticThreadConfig=1
++NumCPUs=4
+diff --git a/mysql-test/suite/ndb/t/ndb_query_thread_mrr.test b/mysql-test/suite/ndb/t/ndb_query_thread_mrr.test
+new file mode 100644
+index 000000000000..66f65526af61
+--- /dev/null
++++ b/mysql-test/suite/ndb/t/ndb_query_thread_mrr.test
+@@ -0,0 +1,51 @@
++source include/have_ndb.inc;
++
++create table t1 (a int primary key,
++                 b int,
++                 c int,
++                 key(c)) engine = ndb;
++
++--echo Insert a number of rows
++let $rows=100;
++let $i=$rows;
++
++--disable_query_log
++--disable_result_log
++while($i)
++{
++  --eval insert into t1 values ($i, $i, $i);
++  --dec $i
++}
++--enable_result_log
++--enable_query_log
++
++--echo Define a statement that will use MRR to read
++
++let $q=  select * from t1 where
++    (c > 1 and c < 6) or        
++    (c > 20 and c < 30) or
++    (c > 60 and c < 65) or
++    (c > 70 and c < 73) or
++    (c > 200 and c < 210) order by a;
++
++#--echo Show use of MRR
++#--eval explain format=json into @e $q
++#select json_extract(@e, "$.query_block.ordering_operation.table.using_MRR") as using_MRR;
++
++
++--echo Run a number of iterations to likely get query thread usage
++
++--disable_query_log
++--disable_result_log
++let $iter=50;
++while ($iter)
++{
++  --eval $q
++  --dec $iter
++}
++--enable_result_log
++--enable_query_log
++
++--echo Cleanup
++
++drop table t1;
+diff --git a/storage/ndb/src/kernel/blocks/dblqh/Dblqh.hpp b/storage/ndb/src/kernel/blocks/dblqh/Dblqh.hpp
+index fc1a3aace20d..acdcb65935d9 100644
+--- a/storage/ndb/src/kernel/blocks/dblqh/Dblqh.hpp
++++ b/storage/ndb/src/kernel/blocks/dblqh/Dblqh.hpp
+@@ -4618,6 +4618,14 @@ class Dblqh : public SimulatedBlock {
+   void init_frags_to_execute_sr();
+   Uint32 get_frags_to_execute_sr();
+ 
++  /* Frag lock checks */
++  bool have_frag_scan_access() const;
++  /*
++    bool have_frag_read_key_access() const;
++    bool have_frag_write_key_access() const;
++    bool have_frag_exclusve_access() const;
++  */
++
+  public:
+   void increment_usage_count_for_table(Uint32 tableId);
+   void decrement_usage_count_for_table(Uint32 tableId);
+@@ -4654,6 +4662,9 @@ class Dblqh : public SimulatedBlock {
+   static Uint64 getTransactionMemoryNeed(
+       const Uint32 ldm_instance_count,
+       const ndb_mgm_configuration_iterator *mgm_cfg, const bool use_reserved);
++#if defined(USE_INIT_GLOBAL_VARIABLES)
++  void checkInitGlobalVariables() override;
++#endif
+ };
+ 
+ inline bool Dblqh::check_expand_shrink_ongoing(Uint32 tableId, Uint32 fragId) {
+@@ -5102,6 +5113,13 @@ inline void Dblqh::unlock_log_part(LogPartRecord *logPartPtrP) {
+   }
+ }
+ 
++inline bool Dblqh::have_frag_scan_access() const {
++  if (qt_likely(globalData.ndbMtQueryThreads > 0))
++    return (m_fragment_lock_status == FRAGMENT_LOCKED_IN_SCAN_MODE);
++
++  return true;
++}
++
+ #undef JAM_FILE_ID
+ 
+ #endif
+diff --git a/storage/ndb/src/kernel/blocks/dblqh/DblqhInit.cpp b/storage/ndb/src/kernel/blocks/dblqh/DblqhInit.cpp
+index c181725b256a..bf8ef7b8a8bc 100644
+--- a/storage/ndb/src/kernel/blocks/dblqh/DblqhInit.cpp
++++ b/storage/ndb/src/kernel/blocks/dblqh/DblqhInit.cpp
+@@ -244,6 +244,7 @@ void Dblqh::initRecords(const ndb_mgm_configuration_iterator *mgm_cfg,
+     };
+     init_global_ptrs(tmp, sizeof(tmp) / sizeof(tmp[0]));
+   }
++  init_global_block();
+ #endif
+   // Records with dynamic sizes
+   hostRecord = (HostRecord *)allocRecord("HostRecord", sizeof(HostRecord),
+diff --git a/storage/ndb/src/kernel/blocks/dblqh/DblqhMain.cpp b/storage/ndb/src/kernel/blocks/dblqh/DblqhMain.cpp
+index fc5ac27f0774..5a929840af6b 100644
+--- a/storage/ndb/src/kernel/blocks/dblqh/DblqhMain.cpp
++++ b/storage/ndb/src/kernel/blocks/dblqh/DblqhMain.cpp
+@@ -16141,7 +16141,6 @@ void Dblqh::accScanCloseConfLab(Signal *signal,
+     /* Start next range scan...*/
+     m_scan_direct_count++;
+     continueAfterReceivingAllAiLab(signal, tcConnectptr);
+-    release_frag_access(prim_tab_fragptr.p);
+     return;
+   }
+   TcConnectionrec *const regTcPtr = tcConnectptr.p;
+@@ -17096,8 +17095,10 @@ void Dblqh::send_next_NEXT_SCANREQ(Signal *signal, SimulatedBlock *block,
+       return;
+     }
+     jamDebug();
++    /* Request to call again */
+     ndbassert(m_in_send_next_scan == 2);
+     m_in_send_next_scan = 0;
++    ndbrequire(have_frag_scan_access());
+   } while (1);
+ }
+ 
+@@ -33877,3 +33878,28 @@ void Dblqh::decrement_usage_count_for_table(Uint32 tableId) {
+   ptrCheckGuard(tabPtr, ctabrecFileSize, tablerec);
+   tabPtr.p->usageCountR--;
+ }
++
++#if defined(USE_INIT_GLOBAL_VARIABLES)
++void Dblqh::checkInitGlobalVariables() {
++  /* Called between signal executions in the job buffer */
++  if (qt_likely(globalData.ndbMtQueryThreads > 0)) {
++    if (unlikely(m_fragment_lock_status != FRAGMENT_UNLOCKED)) {
++      jam();
++      jamLine(refToMain(reference()));
++      jamLine(refToInstance(reference()));
++      jamLine(m_fragment_lock_status);
++      jamLine(m_old_fragment_lock_status);
++
++      g_eventLogger->error(
++          "Block %u instance %u should be unlocked but has "
++          "fragment lock status %u "
++          "old status %u",
++          refToMain(reference()), refToInstance(reference()),
++          m_fragment_lock_status, m_old_fragment_lock_status);
++
++      const bool fragmentLockReleased = false;
++      ndbrequire(fragmentLockReleased);
++    }
++  }
++}
++#endif
+diff --git a/storage/ndb/src/kernel/vm/SimulatedBlock.cpp b/storage/ndb/src/kernel/vm/SimulatedBlock.cpp
+index 57b37e3260cc..420b76421dac 100644
+--- a/storage/ndb/src/kernel/vm/SimulatedBlock.cpp
++++ b/storage/ndb/src/kernel/vm/SimulatedBlock.cpp
+@@ -4085,6 +4085,12 @@ void SimulatedBlock::init_global_uint32(void **tmp, size_t cnt) {
+   mt_init_global_variables_uint32_instances(m_threadId, tmp, cnt);
+ #endif
+ }
++
++void SimulatedBlock::init_global_block() {
++#ifdef NDBD_MULTITHREADED
++  mt_init_global_variables_block(m_threadId, this);
++#endif
++}
+ #endif
+ 
+ int SimulatedBlock::cmp_key(Uint32 tab, const Uint32 *s1,
+@@ -5509,6 +5515,20 @@ Uint32 SimulatedBlock::m_num_query_thread_per_ldm = 0;
+ Uint32 SimulatedBlock::m_num_distribution_threads = 0;
+ bool SimulatedBlock::m_inited_rr_groups = false;
+ 
++#if defined(USE_INIT_GLOBAL_VARIABLES)
++void SimulatedBlock::checkInitGlobalVariables() {
++  jam();
++  jamLine(refToMain(reference()));
++  jamLine(refToInstance(reference()));
++
++  /* Blocks must override */
++  g_eventLogger->error(
++      "Unimplemented checkInitGlobalVariables in block %u instance %u\n",
++      refToMain(reference()), refToInstance(reference()));
++  ndbabort();
++}
++#endif
++
+ /**
+  * #undef is needed since this file is included by SimulatedBlock_nonmt.cpp
+  * and SimulatedBlock_mt.cpp
+diff --git a/storage/ndb/src/kernel/vm/SimulatedBlock.hpp b/storage/ndb/src/kernel/vm/SimulatedBlock.hpp
+index 770275e967c6..ef9c76ebe995 100644
+--- a/storage/ndb/src/kernel/vm/SimulatedBlock.hpp
++++ b/storage/ndb/src/kernel/vm/SimulatedBlock.hpp
+@@ -1516,6 +1516,7 @@ class alignas(NDB_CL) SimulatedBlock
+   void init_global_ptrs(void **tmp, size_t cnt);
+   void init_global_uint32_ptrs(void **tmp, size_t cnt);
+   void init_global_uint32(void **tmp, size_t cnt);
++  void init_global_block();
+   void disable_global_variables();
+   void enable_global_variables();
+ #endif
+@@ -2030,6 +2031,14 @@ class alignas(NDB_CL) SimulatedBlock
+     }
+   }
+ 
++#if defined(USE_INIT_GLOBAL_VARIABLES)
++  /**
++   * Optional method to check / init global variables between
++   * job buffer signal executions
++   */
++  virtual void checkInitGlobalVariables();
++#endif
++
+  protected:
+   /**
+    * SegmentUtils methods
+diff --git a/storage/ndb/src/kernel/vm/mt.cpp b/storage/ndb/src/kernel/vm/mt.cpp
+index 20402ba50212..f8c2bec7005c 100644
+--- a/storage/ndb/src/kernel/vm/mt.cpp
++++ b/storage/ndb/src/kernel/vm/mt.cpp
+@@ -1535,10 +1535,12 @@ struct alignas(NDB_CL) thr_data {
+   Uint32 m_global_variables_ptr_instances;
+   Uint32 m_global_variables_uint32_ptr_instances;
+   Uint32 m_global_variables_uint32_instances;
++  Uint32 m_global_variables_block_instances;
+   bool m_global_variables_enabled;
+   void *m_global_variables_ptrs[1024];
+   void *m_global_variables_uint32_ptrs[1024];
+   void *m_global_variables_uint32[1024];
++  SimulatedBlock *m_global_variables_block[MAX_INSTANCES_PER_THREAD];
+ #endif
+ };
+ 
+@@ -9744,6 +9746,8 @@ void mt_clear_global_variables(thr_data *selfptr) {
+       Uint32 *tmp = (Uint32 *)selfptr->m_global_variables_uint32[i];
+       (*tmp) = Uint32(~0);
+     }
++    for (Uint32 i = 0; i < selfptr->m_global_variables_block_instances; i++)
++      selfptr->m_global_variables_block[i]->checkInitGlobalVariables();
+   }
+ }
+ 
+@@ -9791,6 +9795,15 @@ void mt_init_global_variables_uint32_instances(Uint32 self, void **tmp,
+     selfptr->m_global_variables_uint32_instances = inx + 1;
+   }
+ }
++
++void mt_init_global_variables_block(Uint32 self, SimulatedBlock *block) {
++  struct thr_repository *rep = g_thr_repository;
++  struct thr_data *selfptr = &rep->m_thread[self];
++  const Uint32 inx = selfptr->m_global_variables_block_instances;
++  selfptr->m_global_variables_block[inx] = block;
++  selfptr->m_global_variables_block_instances = inx + 1;
++}
++
+ #endif
+ 
+ /**
+diff --git a/storage/ndb/src/kernel/vm/mt.hpp b/storage/ndb/src/kernel/vm/mt.hpp
+index d56f9d442a67..f71d2a94739f 100644
+--- a/storage/ndb/src/kernel/vm/mt.hpp
++++ b/storage/ndb/src/kernel/vm/mt.hpp
+@@ -229,6 +229,7 @@ void mt_disable_global_variables(Uint32 self);
+ void mt_init_global_variables_ptr_instances(Uint32, void **, size_t);
+ void mt_init_global_variables_uint32_ptr_instances(Uint32, void **, size_t);
+ void mt_init_global_variables_uint32_instances(Uint32, void **, size_t);
++void mt_init_global_variables_block(Uint32, class SimulatedBlock *);
+ #endif
+ 
+ #undef JAM_FILE_ID

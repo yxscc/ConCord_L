@@ -1,0 +1,98 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "fs/io_uring.c",
+          "changed_lines": [
+            "+\t__must_hold(&req->ctx->timeout_lock)",
+            "+static bool io_match_linked(struct io_kiocb *head)",
+            "+{",
+            "+\tstruct io_kiocb *req;",
+            "+",
+            "+\tio_for_each_link(req, head) {",
+            "+\t\tif (req->flags & REQ_F_INFLIGHT)",
+            "+\t\t\treturn true;",
+            "+\t}",
+            "+\treturn false;",
+            "+}",
+            "+",
+            "+/*",
+            "+ * As io_match_task() but protected against racing with linked timeouts.",
+            "+ * User must not hold timeout_lock.",
+            "+ */",
+            "+static bool io_match_task_safe(struct io_kiocb *head, struct task_struct *task,",
+            "+\t\t\t       bool cancel_all)",
+            "+{",
+            "+\tbool matched;",
+            "+",
+            "+\tif (task && head->task != task)",
+            "+\t\treturn false;",
+            "+\tif (cancel_all)",
+            "+\t\treturn true;",
+            "+",
+            "+\tif (head->flags & REQ_F_LINK_TIMEOUT) {",
+            "+\t\tstruct io_ring_ctx *ctx = head->ctx;",
+            "+",
+            "+\t\t/* protect against races with linked timeouts */",
+            "+\t\tspin_lock_irq(&ctx->timeout_lock);",
+            "+\t\tmatched = io_match_linked(head);",
+            "+\t\tspin_unlock_irq(&ctx->timeout_lock);",
+            "+\t} else {",
+            "+\t\tmatched = io_match_linked(head);",
+            "+\t}",
+            "+\treturn matched;",
+            "+}",
+            "+",
+            "-\tspin_lock_irq(&ctx->timeout_lock);",
+            "-\t\t\tif (io_match_task(req, tsk, cancel_all))",
+            "+\t\t\tif (io_match_task_safe(req, tsk, cancel_all))",
+            "-\tspin_unlock_irq(&ctx->timeout_lock);",
+            "-\tbool ret;",
+            "-\tif (!cancel->all && (req->flags & REQ_F_LINK_TIMEOUT)) {",
+            "-\t\tstruct io_ring_ctx *ctx = req->ctx;",
+            "-",
+            "-\t\t/* protect against races with linked timeouts */",
+            "-\t\tspin_lock_irq(&ctx->timeout_lock);",
+            "-\t\tret = io_match_task(req, cancel->task, cancel->all);",
+            "-\t\tspin_unlock_irq(&ctx->timeout_lock);",
+            "-\t} else {",
+            "-\t\tret = io_match_task(req, cancel->task, cancel->all);",
+            "-\t}",
+            "-\treturn ret;",
+            "+\treturn io_match_task_safe(req, cancel->task, cancel->all);",
+            "-\tspin_lock_irq(&ctx->timeout_lock);",
+            "-\t\tif (io_match_task(de->req, task, cancel_all)) {",
+            "+\t\tif (io_match_task_safe(de->req, task, cancel_all)) {",
+            "-\tspin_unlock_irq(&ctx->timeout_lock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 1278,
+              "new_start": 1278
+            },
+            {
+              "old_start": 1293,
+              "new_start": 1294
+            },
+            {
+              "old_start": 5699,
+              "new_start": 5738
+            },
+            {
+              "old_start": 9565,
+              "new_start": 9602
+            },
+            {
+              "old_start": 9588,
+              "new_start": 9614
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] io_uring: fix link traversal locking\n\nWARNING: inconsistent lock state\n5.16.0-rc2-syzkaller #0 Not tainted\ninconsistent {HARDIRQ-ON-W} -> {IN-HARDIRQ-W} usage.\nffff888078e11418 (&ctx->timeout_lock\n){?.+.}-{2:2}\n, at: io_timeout_fn+0x6f/0x360 fs/io_uring.c:5943\n{HARDIRQ-ON-W} state was registered at:\n  [...]\n  spin_unlock_irq include/linux/spinlock.h:399 [inline]\n  __io_poll_remove_one fs/io_uring.c:5669 [inline]\n  __io_poll_remove_one fs/io_uring.c:5654 [inline]\n  io_poll_remove_one+0x236/0x870 fs/io_uring.c:5680\n  io_poll_remove_all+0x1af/0x235 fs/io_uring.c:5709\n  io_ring_ctx_wait_and_kill+0x1cc/0x322 fs/io_uring.c:9534\n  io_uring_release+0x42/0x46 fs/io_uring.c:9554\n  __fput+0x286/0x9f0 fs/file_table.c:280\n  task_work_run+0xdd/0x1a0 kernel/task_work.c:164\n  exit_task_work include/linux/task_work.h:32 [inline]\n  do_exit+0xc14/0x2b40 kernel/exit.c:832\n\n674ee8e1b4a41 (\"io_uring: correct link-list traversal locking\") fixed a\ndata race but introduced a possible deadlock and inconsistentcy in irq\nstates. E.g.\n\nio_poll_remove_all()\n    spin_lock_irq(timeout_lock)\n    io_poll_remove_one()\n        spin_lock/unlock_irq(poll_lock);\n    spin_unlock_irq(timeout_lock)\n\nAnother type of problem is freeing a request while holding\n->timeout_lock, which may leads to a deadlock in\nio_commit_cqring() -> io_flush_timeouts() and other places.\n\nHaving 3 nested locks is also too ugly. Add io_match_task_safe(), which\nwould briefly take and release timeout_lock for race prevention inside,\nso the actuall request cancellation / free / etc. code doesn't have it\ntaken.\n\nReported-by: syzbot+ff49a3059d49b0ca0eec@syzkaller.appspotmail.com\nReported-by: syzbot+847f02ec20a6609a328b@syzkaller.appspotmail.com\nReported-by: syzbot+3368aadcd30425ceb53b@syzkaller.appspotmail.com\nReported-by: syzbot+51ce8887cdef77c9ac83@syzkaller.appspotmail.com\nReported-by: syzbot+3cb756a49d2f394a9ee3@syzkaller.appspotmail.com\nFixes: 674ee8e1b4a41 (\"io_uring: correct link-list traversal locking\")\nCc: stable@kernel",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=6af3f48bf6156a7f02e91aca64e2927c4bebda03"
+    }
+  ]
+}

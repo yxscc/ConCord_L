@@ -1,0 +1,42 @@
+bug_id: SYZBOT-d86c4426a01f60fe
+concurrent_entities:
+- 'Thread A: aio_poll() submitting IOCB_CMD_POLL on FUSE device'
+- 'Thread B: FUSE daemon or other path holding fiq->waitq.lock'
+- 'IRQ handler: attempting to acquire kioctx::ctx_lock'
+fix_detail: Introduced a separate fiq->lock spinlock to protect fuse_iqueue state
+  instead of reusing fiq->waitq.lock, and replaced wake_up_locked/wait_event_interruptible_exclusive_locked
+  with their IRQ-safe counterparts (wake_up/wait_event_interruptible_exclusive), eliminating
+  the circular lock dependency with kioctx::ctx_lock.
+fix_strategy: Refactor
+fix_year: '2019'
+interleaving_scenario: "Thread A (aio_poll):\n  spin_lock_irq(&ctx->ctx_lock)    \
+  \      # acquires ctx_lock with IRQs disabled\n  -> calls vfs_poll -> fuse_dev_poll\n\
+  \  -> spin_lock(&fiq->waitq.lock)          # tries to acquire waitq.lock\n  # BLOCKS\
+  \ because Thread B holds waitq.lock\n\nThread B (fuse request path):\n  spin_lock(&fiq->waitq.lock)\
+  \             # holds waitq.lock with IRQs enabled\n  # IRQ fires on same CPU or\
+  \ Thread B's CPU\n\nIRQ handler:\n  -> tries spin_lock(&ctx->ctx_lock)      # DEADLOCK:\
+  \ ctx_lock held by Thread A\n  # Thread A waits for waitq.lock held by Thread B\n\
+  \  # Thread B (or its CPU) is interrupted, IRQ waits for ctx_lock held by Thread\
+  \ A"
+label_confidence: high
+primitive_category: Explicit_Lock
+publish_year: '2019'
+severity:
+  cvss_base_score: Unknown
+  cvss_severity: Unknown
+shared_resource: fuse_iqueue::waitq.lock and kioctx::ctx_lock
+source: syzbot
+sync_error: Lock_Order_Violation
+sync_error_detail: 'AB-BA deadlock between kioctx::ctx_lock (IRQ-safe) and fuse_iqueue::waitq.lock
+  (not IRQ-safe): aio_poll() held ctx_lock with IRQs disabled then tried to acquire
+  waitq.lock, while other paths held waitq.lock with IRQs enabled, allowing an IRQ
+  handler to attempt ctx_lock.'
+sync_primitives_involved:
+- spin_lock
+- spin_lock_init
+- wake_up
+- wake_up_all
+- wait_event_interruptible_exclusive
+system: Linux
+violation_form: Deadlock
+vulnerability_type: Deadlock

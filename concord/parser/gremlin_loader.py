@@ -43,8 +43,14 @@ class GremlinLoader:
         payload = {"gremlin": gremlin_script}
         headers = {"Content-Type": "application/json"}
         
+        # 禁用代理
+        proxies = {
+            "http": None,
+            "https": None,
+        }
+        
         try:
-            response = requests.post(url, json=payload, headers=headers, timeout=30)
+            response = requests.post(url, json=payload, headers=headers, timeout=30, proxies=proxies)
             if response.status_code != 200:
                 print(f"Gremlin Server 响应状态码: {response.status_code}")
                 print(f"响应内容: {response.text[:200]}")

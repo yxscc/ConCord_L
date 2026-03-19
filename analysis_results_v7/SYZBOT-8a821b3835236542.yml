@@ -1,0 +1,61 @@
+bug_id: SYZBOT-8a821b3835236542
+concurrent_entities:
+- 'Thread A: bpf_tcp_close() - socket close path iterating psock->maps and deleting
+  hash elements'
+- 'Thread B: sock_hash_delete_elem() or sock_hash_free() - concurrently deleting the
+  same hash elements'
+fix_detail: Added a dedicated spinlock (maps_lock) to protect psock->maps list access,
+  acquired the hash bucket raw_spin_lock before deleting hash elements in bpf_tcp_close(),
+  added re-verification of element existence under the bucket lock to handle concurrent
+  deletion, and used RCU (call_rcu) for deferred freeing of the htab structure.
+fix_strategy: Add_Lock
+fix_year: '2018'
+interleaving_scenario: '# Thread A (bpf_tcp_close):
+
+  #   1. Iterates psock->maps without holding maps_lock
+
+  #   2. Reads e->hash_link to get htab_elem
+
+  #   3. Calls hlist_del_rcu(&e->hash_link->hash_node) without bucket lock
+
+  # Thread B (sock_hash_delete_elem or sock_hash_free):
+
+  #   1. Acquires bucket lock
+
+  #   2. Finds the same htab_elem in the hash bucket
+
+  #   3. Calls hlist_del_rcu and frees the element
+
+  #   4. Releases bucket lock
+
+  # Thread A (continued):
+
+  #   5. Accesses already-freed htab_elem → use-after-free
+
+  #   OR: Both threads do hlist_del_rcu on the same node → list corruption'
+label_confidence: high
+primitive_category: Explicit_Lock
+publish_year: '2018'
+severity:
+  cvss_base_score: Unknown
+  cvss_severity: Unknown
+shared_resource: psock->maps list and hash bucket entries (struct htab_elem linked
+  via hlist_node)
+source: syzbot
+sync_error: Missing_Lock
+sync_error_detail: bpf_tcp_close() iterated and modified psock->maps list and deleted
+  hash elements (hlist_del_rcu) without holding the bucket lock or any lock protecting
+  the maps list, while sock_hash_delete_elem() and sock_hash_free() could concurrently
+  delete the same elements.
+sync_primitives_involved:
+- spin_lock_bh
+- spin_unlock_bh
+- raw_spin_lock_bh
+- raw_spin_unlock_bh
+- rcu_assign_pointer
+- rcu_dereference
+- call_rcu
+- hlist_for_each_entry_rcu
+system: Linux
+violation_form: DataRace
+vulnerability_type: Use-After-Free

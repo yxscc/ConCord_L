@@ -1,0 +1,1103 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/664f78dd08c2f30b7bcf81c63a828ebe3309ef8c ---
+
+From 664f78dd08c2f30b7bcf81c63a828ebe3309ef8c Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Pawe=C5=82=20Olchawa?= <pawel.olchawa@oracle.com>
+Date: Sun, 10 Jun 2018 00:42:40 +0200
+Subject: [PATCH] BUG#28072385 INNODB CRASHES FROM LONG LOCK WAIT - LOG WRITER 
+             WAITING FOR CHECKPOINTER
+
+1. We missed a margin between boundary up to which log writer
+may write and boundary up to which log_free_check() calls do
+not have to wait (after they included the concurrency margin).
+This margin has been restored and it is called "extra_margin".
+
+2. There was a completely useless safety-margin equal to 10%
+of true redo capacity. The safety margin is supposed not to
+be used (never, ever). We decrease size of the margin to:
+  min(10% of true redo capacity, 1024 * UNIV_PAGE_SIZE).
+
+3. The concurrency margin became increased by 5% of redo capacity
+(after the safety_margin is subtracted from the redo capacity).
+Therefore the initial value of concurrency_margin is now greater
+by a value which does not depend on number of concurrent threads.
+This is an extra protection for two cases:
+  - when innodb_thread_concurrency = 0,
+  - when we miss a call to log_free_check() in some flow (bug).
+
+4. What's more, the concurrency_margin became adaptively increased
+when log_writer enters the extra_margin. If that happens, we had to
+either encounter a missing call to log_free_check() or we have the
+unlimited thread concurrency (innodb_thread_concurrency = 0) case.
+Then next log_free_check() calls are stopped even earlier and the
+log_writer thread proceeds further (it still has the extra_margin
+in which it can operate (5% of redo capacity)). We hopefully will
+resolve the problems (thanks to log_writer writing further, which
+allows to unlock the oldest dirty pages, flush them and advance
+the checkpoint) and next time we will stop users at log_free_check()
+calls earlier (this point might be moved up to even 50% of redo).
+When log_writer exits the extra_margin (by checkpoint advanced),
+it notices the fact and next time it re-enters the extra_margin,
+it increases the concurrency_margin again. Each time it increases
+the concurrency_margin, it does that by 20%.
+
+5. Do not kill MySQL explicitly when log_writer runs out of space
+in redo. Keep waiting and emit error every 5s. In case of real
+deadlock it is error monitor thread which kills MySQL (after 10s,
+so we would have the error and we could recognize the reason).
+
+6. Abort redo's archiver when log_writer started to overwrite
+non-archived yet region of the redo log.
+
+7. Decrease sleep time in loop which is executed when log_writer
+ran out of free space in redo log (or reached non-archived region).
+
+8. Do not emit warnings about running out of space in redo soon (we emit
+only error and only when we hit the final limit, and only once per 5s).
+
+9. Emit warning about overwriting non-archived region of redo only once
+per provided period.
+
+10. Introduced new monitor counters which allow to monitor scenarios
+in which we run out of free space in redo.
+
+11. Reclaim space in log recent_written buffer when log_writer is
+waiting for free space in redo log / archiver's progress.
+---
+ mysql-test/suite/innodb/r/monitor.result      |   4 +
+ .../r/innodb_monitor_disable_basic.result     |   4 +
+ .../r/innodb_monitor_enable_basic.result      |   4 +
+ .../r/innodb_monitor_reset_all_basic.result   |   4 +
+ .../r/innodb_monitor_reset_basic.result       |   4 +
+ storage/innobase/arch/arch0log.cc             |  12 +-
+ storage/innobase/buf/buf0flu.cc               |   4 +-
+ storage/innobase/include/arch0arch.h          |   3 +
+ storage/innobase/include/log0log.h            |  48 +---
+ storage/innobase/include/log0log.ic           |  18 +-
+ storage/innobase/include/log0types.h          |  45 ++-
+ storage/innobase/include/srv0mon.h            |   4 +
+ storage/innobase/log/log0buf.cc               |  15 +-
+ storage/innobase/log/log0chkp.cc              | 138 ++++-----
+ storage/innobase/log/log0write.cc             | 264 +++++++++++-------
+ storage/innobase/srv/srv0mon.cc               |  15 +
+ 16 files changed, 349 insertions(+), 237 deletions(-)
+
+diff --git a/mysql-test/suite/innodb/r/monitor.result b/mysql-test/suite/innodb/r/monitor.result
+index 4e36ad35cb76..b1dd1c68e0ba 100644
+--- a/mysql-test/suite/innodb/r/monitor.result
++++ b/mysql-test/suite/innodb/r/monitor.result
+@@ -185,9 +185,13 @@ log_partial_block_writes	disabled
+ log_padded	disabled
+ log_next_file	disabled
+ log_checkpoints	disabled
++log_free_space	disabled
++log_concurrency_margin	disabled
+ log_writer_no_waits	disabled
+ log_writer_waits	disabled
+ log_writer_wait_loops	disabled
++log_writer_on_file_space_waits	disabled
++log_writer_on_archiver_waits	disabled
+ log_flusher_no_waits	disabled
+ log_flusher_waits	disabled
+ log_flusher_wait_loops	disabled
+diff --git a/mysql-test/suite/sys_vars/r/innodb_monitor_disable_basic.result b/mysql-test/suite/sys_vars/r/innodb_monitor_disable_basic.result
+index 4132b2efa00d..9b3d37abbe7e 100644
+--- a/mysql-test/suite/sys_vars/r/innodb_monitor_disable_basic.result
++++ b/mysql-test/suite/sys_vars/r/innodb_monitor_disable_basic.result
+@@ -185,9 +185,13 @@ log_partial_block_writes	disabled
+ log_padded	disabled
+ log_next_file	disabled
+ log_checkpoints	disabled
++log_free_space	disabled
++log_concurrency_margin	disabled
+ log_writer_no_waits	disabled
+ log_writer_waits	disabled
+ log_writer_wait_loops	disabled
++log_writer_on_file_space_waits	disabled
++log_writer_on_archiver_waits	disabled
+ log_flusher_no_waits	disabled
+ log_flusher_waits	disabled
+ log_flusher_wait_loops	disabled
+diff --git a/mysql-test/suite/sys_vars/r/innodb_monitor_enable_basic.result b/mysql-test/suite/sys_vars/r/innodb_monitor_enable_basic.result
+index 4132b2efa00d..9b3d37abbe7e 100644
+--- a/mysql-test/suite/sys_vars/r/innodb_monitor_enable_basic.result
++++ b/mysql-test/suite/sys_vars/r/innodb_monitor_enable_basic.result
+@@ -185,9 +185,13 @@ log_partial_block_writes	disabled
+ log_padded	disabled
+ log_next_file	disabled
+ log_checkpoints	disabled
++log_free_space	disabled
++log_concurrency_margin	disabled
+ log_writer_no_waits	disabled
+ log_writer_waits	disabled
+ log_writer_wait_loops	disabled
++log_writer_on_file_space_waits	disabled
++log_writer_on_archiver_waits	disabled
+ log_flusher_no_waits	disabled
+ log_flusher_waits	disabled
+ log_flusher_wait_loops	disabled
+diff --git a/mysql-test/suite/sys_vars/r/innodb_monitor_reset_all_basic.result b/mysql-test/suite/sys_vars/r/innodb_monitor_reset_all_basic.result
+index 4132b2efa00d..9b3d37abbe7e 100644
+--- a/mysql-test/suite/sys_vars/r/innodb_monitor_reset_all_basic.result
++++ b/mysql-test/suite/sys_vars/r/innodb_monitor_reset_all_basic.result
+@@ -185,9 +185,13 @@ log_partial_block_writes	disabled
+ log_padded	disabled
+ log_next_file	disabled
+ log_checkpoints	disabled
++log_free_space	disabled
++log_concurrency_margin	disabled
+ log_writer_no_waits	disabled
+ log_writer_waits	disabled
+ log_writer_wait_loops	disabled
++log_writer_on_file_space_waits	disabled
++log_writer_on_archiver_waits	disabled
+ log_flusher_no_waits	disabled
+ log_flusher_waits	disabled
+ log_flusher_wait_loops	disabled
+diff --git a/mysql-test/suite/sys_vars/r/innodb_monitor_reset_basic.result b/mysql-test/suite/sys_vars/r/innodb_monitor_reset_basic.result
+index ff474666e7f0..cb9e8190864b 100644
+--- a/mysql-test/suite/sys_vars/r/innodb_monitor_reset_basic.result
++++ b/mysql-test/suite/sys_vars/r/innodb_monitor_reset_basic.result
+@@ -185,9 +185,13 @@ log_partial_block_writes	disabled
+ log_padded	disabled
+ log_next_file	disabled
+ log_checkpoints	disabled
++log_free_space	disabled
++log_concurrency_margin	disabled
+ log_writer_no_waits	disabled
+ log_writer_waits	disabled
+ log_writer_wait_loops	disabled
++log_writer_on_file_space_waits	disabled
++log_writer_on_archiver_waits	disabled
+ log_flusher_no_waits	disabled
+ log_flusher_waits	disabled
+ log_flusher_wait_loops	disabled
+diff --git a/storage/innobase/arch/arch0log.cc b/storage/innobase/arch/arch0log.cc
+index 220dd3b78618..f481c096e16a 100644
+--- a/storage/innobase/arch/arch0log.cc
++++ b/storage/innobase/arch/arch0log.cc
+@@ -462,6 +462,13 @@ dberr_t Arch_Log_Sys::stop(Arch_Group *group, lsn_t &stop_lsn, byte *log_blk,
+   return (err);
+ }
+ 
++/** Force to abort the archiver (state becomes ARCH_STATE_ABORT). */
++void Arch_Log_Sys::force_abort() {
++  lsn_t lsn_max = LSN_MAX; /* unused */
++  uint to_archive = 0;     /* unused */
++  check_set_state(true, &lsn_max, &to_archive);
++}
++
+ /** Release the current group from client.
+ @param[in]	group		group the client is attached to
+ @param[in]	is_durable	if client needs durable archiving */
+@@ -540,8 +547,6 @@ Arch_State Arch_Log_Sys::check_set_state(bool is_abort, lsn_t *archived_lsn,
+         *to_archive = m_chunk_size;
+       }
+ 
+-      need_to_abort = is_abort || (is_shutdown && *to_archive == 0);
+-
+       if (!need_to_abort) {
+         break;
+       }
+@@ -579,6 +584,9 @@ Arch_State Arch_Log_Sys::check_set_state(bool is_abort, lsn_t *archived_lsn,
+       break;
+ 
+     case ARCH_STATE_ABORT:
++      /* We could abort archiver from log_writer when
++      it is already in the aborted state (shutdown). */
++      break;
+ 
+     default:
+       ut_ad(false);
+diff --git a/storage/innobase/buf/buf0flu.cc b/storage/innobase/buf/buf0flu.cc
+index 4eeb20e4f7d9..664d26948e2c 100644
+--- a/storage/innobase/buf/buf0flu.cc
++++ b/storage/innobase/buf/buf0flu.cc
+@@ -2290,9 +2290,11 @@ static ulint af_get_pct_for_dirty() {
+  @return percent of io_capacity to flush to manage redo space */
+ static ulint af_get_pct_for_lsn(lsn_t age) /*!< in: current age of LSN. */
+ {
++  const lsn_t redo_capacity = log_sys->lsn_capacity_for_writer;
++
+   lsn_t max_async_age;
+   lsn_t lsn_age_factor;
+-  lsn_t af_lwm = (srv_adaptive_flushing_lwm * log_get_capacity()) / 100;
++  lsn_t af_lwm = (srv_adaptive_flushing_lwm * redo_capacity) / 100;
+ 
+   if (age < af_lwm) {
+     /* No adaptive flushing. */
+diff --git a/storage/innobase/include/arch0arch.h b/storage/innobase/include/arch0arch.h
+index 6e215ec3e984..6c9a15bb7da1 100644
+--- a/storage/innobase/include/arch0arch.h
++++ b/storage/innobase/include/arch0arch.h
+@@ -666,6 +666,9 @@ class Arch_Log_Sys {
+   dberr_t stop(Arch_Group *group, lsn_t &stop_lsn, byte *log_blk,
+                uint32_t &blk_len);
+ 
++  /** Force to abort the archiver (state becomes ARCH_STATE_ABORT). */
++  void force_abort();
++
+   /** Release the current group from client.
+   @param[in]	group		group the client is attached to
+   @param[in]	is_durable	if client needs durable archiving */
+diff --git a/storage/innobase/include/log0log.h b/storage/innobase/include/log0log.h
+index 675aaae6bc46..68f094c9cf13 100644
+--- a/storage/innobase/include/log0log.h
++++ b/storage/innobase/include/log0log.h
+@@ -481,11 +481,6 @@ inline lsn_t log_get_checkpoint_lsn(const log_t &log);
+ 
+ #ifndef UNIV_HOTBACKUP
+ 
+-/** Gets capacity of log files excluding headers of the log files.
+-@return capacity for bytes addressed by lsn (including headers and footers
+-of log blocks, excluding headers of log files) */
+-inline lsn_t log_get_capacity();
+-
+ /** When the oldest dirty page age exceeds this value, we start
+ an asynchronous preflush of dirty pages. This function does not
+ have side-effects, it only reads and returns the limit value.
+@@ -719,22 +714,23 @@ void log_wait_for_space_in_log_recent_closed(const log_t &log, lsn_t lsn);
+ available for range of sn values ending at the provided sn.
+ @see @ref sect_redo_log_waiting_for_writer
+ @param[in]     log     redo log
+-@param[in]     end_sn  inclusive end of the range of sn values */
++@param[in]     end_sn  end of the range of sn values */
+ void log_wait_for_space_in_log_buf(log_t &log, sn_t end_sn);
+ 
+-/** Waits until there is free space in the log files. The free space has to be
+-available for range of sn values ending at the provided sn.
+-@see @ref sect_redo_log_reclaim_space
+-@param[in]	log	redo log
+-@param[in]	end_sn	inclusive end of the range of sn values */
+-void log_wait_for_space_in_log_file(log_t &log, sn_t end_sn);
+-
+ /** Waits until there is free space for range of sn values ending
+ at the provided sn, in both the log buffer and in the log files.
+-@param[in]	log	redo log
+-@param[in]	end_sn	inclusive end of the range of sn values */
++@param[in]	log       redo log
++@param[in]	end_sn    end of the range of sn values */
+ void log_wait_for_space(log_t &log, sn_t end_sn);
+ 
++/** Waits until there is free space in log files which includes
++concurrency margin required for all threads. You should rather
++use log_free_check().
++@see @ref sect_redo_log_reclaim_space
++@param[in]	log   redo log
++@param[in]	sn    sn for which there should be concurrency margin */
++void log_free_check_wait(log_t &log, sn_t sn);
++
+ /** Updates sn limit values up to which user threads may consider the
+ reserved space as available both in the log buffer and in the log files.
+ Both limits - for the start and for the end of reservation, are updated.
+@@ -898,26 +894,8 @@ bool log_buffer_resize_low(log_t &log, size_t new_size, lsn_t end_lsn);
+ @param[in]	new_size	new size (in bytes) */
+ void log_write_ahead_resize(log_t &log, size_t new_size);
+ 
+-/** Calculates required size of margin in the log files, based on
+-thread concurrency limitations. Constant extra safety margin, not
+-related to concurrency, is also added.
+-@param[in]	log			redo log
+-@param[in]	thread_concurrency	thread concurrency
+-@return the required size of margin */
+-uint64_t log_calc_safe_concurrency_margin(const log_t &log,
+-                                          int thread_concurrency);
+-
+-/** Calculates required size of margin in the log files, based on
+-thread concurrency limitations. Constant extra safety margin, not
+-related to concurrency, is also added. The calculated margin is
+-truncated to at most half of the available space in log files.
+-@param[in]	log			redo log
+-@param[in]	thread_concurrency	thread concurrency
+-@param[out]	concurrency_margin	calculated and truncated margin
+-@retval true	margin was NOT truncated (there was space in log files)
+-@retval false	margin was truncated (log files had not enough space) */
+-bool log_calc_concurrency_margin(const log_t &log, int thread_concurrency,
+-                                 uint64_t &concurrency_margin);
++/** Increase concurrency_margin used inside log_free_check() calls. */
++void log_increase_concurrency_margin(log_t &log);
+ 
+ /** Prints information about important lsn values used in the redo log,
+ and some statistics about speed of writing and flushing of data.
+diff --git a/storage/innobase/include/log0log.ic b/storage/innobase/include/log0log.ic
+index ed09087829ae..f636b659b352 100644
+--- a/storage/innobase/include/log0log.ic
++++ b/storage/innobase/include/log0log.ic
+@@ -165,8 +165,6 @@ inline void log_block_store_checksum(byte *log_block) {
+ 
+ #ifndef UNIV_HOTBACKUP
+ 
+-inline lsn_t log_get_capacity() { return (log_sys->lsn_capacity); }
+-
+ inline lsn_t log_get_max_modified_age_async() {
+   return (log_sys->max_modified_age_async);
+ }
+@@ -204,19 +202,17 @@ inline void log_free_check() {
+   /** We prefer to wait now for the space in log file, because now
+   are not holding any latches of dirty pages. */
+ 
+-  sn_t sn = log.sn.load();
++  const sn_t sn = log.sn.load();
+ 
+   if (unlikely(sn > log.sn_limit_for_start.load())) {
+-    sn += log.concurrency_safe_free_margin;
+-
+-    sn += log.dict_persist_margin.load();
++    /* We need to wait, because the concurrency margin could be violated
++    if we let all threads to go forward after making this check now.
+ 
+-    /* We need to wait until at least concurrency_safe_free_margin
+-    bytes are free in the log file. If we proceeded without waiting
+-    it could happen, that we would x-lock very old dirty page in a
+-    mtr, making it impossible to reclaim the free space then. */
++    The waiting procedure is rather unlikely to happen for proper my.cnf.
++    Therefore we extracted the code to seperate function, to make the
++    inlined log_free_check() small. */
+ 
+-    log_wait_for_space_in_log_file(log, sn);
++    log_free_check_wait(log, sn);
+   }
+ }
+ 
+diff --git a/storage/innobase/include/log0types.h b/storage/innobase/include/log0types.h
+index 3ea53624d95b..2ee52cbd9ccc 100644
+--- a/storage/innobase/include/log0types.h
++++ b/storage/innobase/include/log0types.h
+@@ -208,9 +208,8 @@ struct alignas(INNOBASE_CACHE_LINE_SIZE) log_t {
+   Protected by: writer_mutex (writes). */
+   atomic_sn_t sn_limit_for_start;
+ 
+-  /** Margin used in calculation of @see sn_limit_for_start.
+-  Protected by: writer_mutex. */
+-  sn_t concurrency_safe_free_margin;
++  /** Margin used in calculation of @see sn_limit_for_start. */
++  atomic_sn_t concurrency_margin;
+ 
+   atomic_sn_t dict_persist_margin;
+ 
+@@ -348,6 +347,31 @@ struct alignas(INNOBASE_CACHE_LINE_SIZE) log_t {
+   including headers of the log files. */
+   uint64_t files_real_capacity;
+ 
++  /** Capacity of redo log files for log writer thread. The log writer
++  does not to exceed this value. If space is not reclaimed after 1 sec
++  wait, it writes only as much as can fit the free space or crashes if
++  there is no free space at all (checkpoint did not advance for 1 sec). */
++  lsn_t lsn_capacity_for_writer;
++
++  /** When this margin is being used, the log writer decides to increase
++  the concurrency_margin to stop new incoming mini transactions earlier,
++  on bigger margin. This is used to provide adaptive concurrency margin
++  calculation, which we need because we might have unlimited thread
++  concurrency setting or we could miss some log_free_check() calls.
++  It is just best effort to help getting out of the troubles. */
++  lsn_t extra_margin;
++
++  /** True if we haven't increased the concurrency_margin since we entered
++  (lsn_capacity_for_margin_inc..lsn_capacity_for_writer] range. This allows
++  to increase the margin only once per issue and wait until the issue becomes
++  resolved, still having an option to increase margin even more, if new issue
++  comes later. */
++  bool concurrency_margin_ok;
++
++  /** Maximum allowed concurrency_margin. We never set higher, even when we
++  increase the concurrency_margin in the adaptive solution. */
++  lsn_t max_concurrency_margin;
++
+ #ifndef UNIV_HOTBACKUP
+   /** Mutex which can be used to pause log writer thread. */
+   ib_mutex_t writer_mutex;
+@@ -460,10 +484,8 @@ struct alignas(INNOBASE_CACHE_LINE_SIZE) log_t {
+   that is including bytes for headers and footers of log blocks. */
+   size_t buf_size;
+ 
+-  /** Capacity of the log files in total, expressed in number of
+-  data bytes, that is excluding bytes for headers and footers of
+-  log blocks. */
+-  lsn_t sn_capacity;
++  /** Capacity of the log files available for log_free_check(). */
++  lsn_t lsn_capacity_for_free_check;
+ 
+   /** Lsn from which recovery has been started. */
+   lsn_t recovered_lsn;
+@@ -519,9 +541,8 @@ struct alignas(INNOBASE_CACHE_LINE_SIZE) log_t {
+ 
+   /** Capacity of log files excluding headers of the log files.
+   If the checkpoint age exceeds this, it is a serious error,
+-  because it is possible we will then overwrite log and spoil
+-  crash recovery. */
+-  lsn_t lsn_capacity;
++  because in such case we have already overwritten redo log. */
++  lsn_t lsn_real_capacity;
+ 
+   /** When the oldest dirty page age exceeds this value, we start
+   an asynchronous preflush of dirty pages. */
+@@ -535,10 +556,6 @@ struct alignas(INNOBASE_CACHE_LINE_SIZE) log_t {
+   checkpoint (requesting the log checkpointer thread to do it). */
+   lsn_t max_checkpoint_age_async;
+ 
+-  /** When checkpoint age exceeds this value, user thread needs
+-  to wait. The check is performed when a new query step is started. */
+-  lsn_t max_checkpoint_age;
+-
+   /** If should perform checkpoints every innodb_log_checkpoint_every ms.
+   Disabled during startup / shutdown. */
+   bool periodical_checkpoints_enabled;
+diff --git a/storage/innobase/include/srv0mon.h b/storage/innobase/include/srv0mon.h
+index 78e9e55cef2f..b4b9af65bfd5 100644
+--- a/storage/innobase/include/srv0mon.h
++++ b/storage/innobase/include/srv0mon.h
+@@ -344,10 +344,14 @@ enum monitor_id_t {
+   MONITOR_LOG_PADDED,
+   MONITOR_LOG_NEXT_FILE,
+   MONITOR_LOG_CHECKPOINTS,
++  MONITOR_LOG_FREE_SPACE,
++  MONITOR_LOG_CONCURRENCY_MARGIN,
+ 
+   MONITOR_LOG_WRITER_NO_WAITS,
+   MONITOR_LOG_WRITER_WAITS,
+   MONITOR_LOG_WRITER_WAIT_LOOPS,
++  MONITOR_LOG_WRITER_ON_FREE_SPACE_WAITS,
++  MONITOR_LOG_WRITER_ON_ARCHIVER_WAITS,
+ 
+   MONITOR_LOG_FLUSHER_NO_WAITS,
+   MONITOR_LOG_FLUSHER_WAITS,
+diff --git a/storage/innobase/log/log0buf.cc b/storage/innobase/log/log0buf.cc
+index 88600ca9f439..33d11a2a08ac 100644
+--- a/storage/innobase/log/log0buf.cc
++++ b/storage/innobase/log/log0buf.cc
+@@ -614,13 +614,18 @@ static void log_wait_for_space_after_reserving(log_t &log,
+   log_wait_for_space_in_log_buf(log, end_sn);
+ }
+ 
+-void log_wait_for_space_in_log_file(log_t &log, sn_t end_sn) {
+-  auto stop_condition = [&log, end_sn](bool) {
++void log_free_check_wait(log_t &log, sn_t sn) {
++  auto stop_condition = [&log, sn](bool) {
+ 
+-    const sn_t chkp_sn =
+-        log_translate_lsn_to_sn(log.last_checkpoint_lsn.load());
++    sn_t margins = log.concurrency_margin.load();
+ 
+-    return (end_sn <= chkp_sn + log.sn_capacity);
++    margins += log.dict_persist_margin.load();
++
++    const lsn_t start_lsn = log_translate_sn_to_lsn(sn + margins);
++
++    const lsn_t checkpoint_lsn = log.last_checkpoint_lsn.load();
++
++    return start_lsn <= checkpoint_lsn + log.lsn_capacity_for_free_check;
+   };
+ 
+   const auto wait_stats = ut_wait_for(0, 100, stop_condition);
+diff --git a/storage/innobase/log/log0chkp.cc b/storage/innobase/log/log0chkp.cc
+index 7b3d95d9e933..e28cc4f27209 100644
+--- a/storage/innobase/log/log0chkp.cc
++++ b/storage/innobase/log/log0chkp.cc
+@@ -905,8 +905,7 @@ void log_checkpointer(log_t *log_ptr) {
+ 
+ /* @{ */
+ 
+-uint64_t log_calc_safe_concurrency_margin(const log_t &log,
+-                                          int thread_concurrency) {
++static bool log_calc_concurrency_margin(log_t &log) {
+   ut_ad(log_writer_mutex_own(log));
+ 
+   uint64_t concurrency_margin;
+@@ -914,48 +913,39 @@ uint64_t log_calc_safe_concurrency_margin(const log_t &log,
+   /* Single thread, which keeps latches of dirty pages, that block
+   the checkpoint to advance, will have to finish writes to redo.
+   It won't write more than LOG_CHECKPOINT_FREE_PER_THREAD, before
+-  it checks, if it should wait for the checkpoint (log_free_check()) */
++  it checks, if it should wait for the checkpoint (log_free_check()). */
+   concurrency_margin = LOG_CHECKPOINT_FREE_PER_THREAD * UNIV_PAGE_SIZE;
+ 
+   /* We will have at most that many threads, that need to release
+   the latches. Note, that each thread will notice, that checkpoint
+   is required and will wait until it's done in log_free_check(). */
+-  concurrency_margin *= 10 + thread_concurrency;
++  concurrency_margin *= 10 + srv_thread_concurrency;
+ 
+-  /* Add extra safety */
++  /* Add constant extra safety */
+   concurrency_margin += LOG_CHECKPOINT_EXTRA_FREE * UNIV_PAGE_SIZE;
+ 
+-  return (concurrency_margin);
+-}
+-
+-bool log_calc_concurrency_margin(const log_t &log, int thread_concurrency,
+-                                 uint64_t &concurrency_margin) {
+-  ut_ad(log_writer_mutex_own(log));
+-
+-  concurrency_margin =
+-      log_calc_safe_concurrency_margin(log, thread_concurrency);
++  /* Add extra safety calculated from redo-size. It is 5% of 90%
++  of the real capacity (lsn_capacity is 90% of the real capacity). */
++  concurrency_margin += ut_uint64_align_down(
++      static_cast<uint64_t>(0.05 * log.lsn_capacity_for_writer),
++      OS_FILE_LOG_BLOCK_SIZE);
+ 
+-  if (concurrency_margin > log.lsn_capacity / 2) {
+-    concurrency_margin = log.lsn_capacity / 2;
+-
+-    concurrency_margin =
+-        ut_uint64_align_up(concurrency_margin, OS_FILE_LOG_BLOCK_SIZE);
+-
+-    return (false);
++  bool success;
++  if (concurrency_margin > log.max_concurrency_margin) {
++    concurrency_margin = log.max_concurrency_margin;
++    success = false;
++  } else {
++    success = true;
+   }
+ 
+-  return (true);
++  MONITOR_SET(MONITOR_LOG_CONCURRENCY_MARGIN, concurrency_margin);
++  log.concurrency_margin.store(concurrency_margin);
++  return success;
+ }
+ 
+ void log_update_limits(log_t &log) {
+-  const uint32_t extra_free = 2 * OS_FILE_LOG_BLOCK_SIZE;
+-
+-  const lsn_t chkp_lsn = log.last_checkpoint_lsn.load();
+-
+-  const sn_t sn_capacity = log.sn_capacity;
+-
+-  const sn_t sn_file_limit =
+-      log_translate_lsn_to_sn(chkp_lsn) + sn_capacity - extra_free;
++  const sn_t sn_file_limit = log_translate_lsn_to_sn(
++      log.last_checkpoint_lsn.load() + log.lsn_capacity_for_free_check);
+ 
+   LOG_SYNC_POINT("log_update_limits_middle_1");
+ 
+@@ -963,30 +953,26 @@ void log_update_limits(log_t &log) {
+ 
+   LOG_SYNC_POINT("log_update_limits_middle_2");
+ 
+-  const sn_t buf_size = log.buf_size_sn.load();
+-
+-  const sn_t sn_buf_limit =
+-      log_translate_lsn_to_sn(write_lsn) + buf_size - extra_free;
+-
+-  const sn_t limit_for_end = sn_buf_limit;
+-
+-  const sn_t limit_for_start = std::min(sn_file_limit, sn_buf_limit);
+-
+-  const sn_t concurrency_margin = log.concurrency_safe_free_margin;
+-
+-  const sn_t dict_persist_margin = log.dict_persist_margin.load();
+-
+-  const sn_t margins = concurrency_margin + dict_persist_margin;
++  const sn_t limit_for_end = log_translate_lsn_to_sn(write_lsn) +
++                             log.buf_size_sn.load() -
++                             2 * OS_FILE_LOG_BLOCK_SIZE;
+ 
+   log.sn_limit_for_end.store(limit_for_end);
+ 
+   LOG_SYNC_POINT("log_update_limits_middle_3");
+ 
++  sn_t limit_for_start = std::min(sn_file_limit, limit_for_end);
++
++  sn_t margins = 0;
++  margins += log.concurrency_margin.load();
++  margins += log.dict_persist_margin.load();
++
+   if (margins >= limit_for_start) {
+-    log.sn_limit_for_start.store(0);
++    limit_for_start = 0;
+   } else {
+-    log.sn_limit_for_start.store(limit_for_start - margins);
++    limit_for_start -= margins;
+   }
++  log.sn_limit_for_start.store(limit_for_start);
+ 
+   log.dict_suggest_checkpoint_lsn = 0;
+ }
+@@ -994,34 +980,41 @@ void log_update_limits(log_t &log) {
+ bool log_calc_max_ages(log_t &log) {
+   ut_ad(log_writer_mutex_own(log));
+ 
+-  log.lsn_capacity = log.files_real_capacity - LOG_FILE_HDR_SIZE * log.n_files;
++  log.lsn_real_capacity =
++      log.files_real_capacity - LOG_FILE_HDR_SIZE * log.n_files;
+ 
+-  /* We better have this extra safety if we allow to overwrite.. */
+-  log.lsn_capacity = static_cast<uint64_t>(log.lsn_capacity * 0.9);
++  /* Add safety margin, disallowed to be used (never, ever). */
++  const lsn_t safety_margin =
++      std::min(static_cast<lsn_t>(0.1 * log.lsn_real_capacity),
++               static_cast<lsn_t>(256 * LOG_CHECKPOINT_FREE_PER_THREAD *
++                                  UNIV_PAGE_SIZE));
+ 
+-  log.lsn_capacity =
+-      ut_uint64_align_down(log.lsn_capacity, OS_FILE_LOG_BLOCK_SIZE);
++  ut_a(log.lsn_real_capacity > safety_margin + OS_FILE_LOG_BLOCK_SIZE * 8);
+ 
+-  log.sn_capacity =
+-      log.lsn_capacity / OS_FILE_LOG_BLOCK_SIZE * LOG_BLOCK_DATA_SIZE;
++  log.lsn_capacity_for_writer = ut_uint64_align_down(
++      log.lsn_real_capacity - safety_margin, OS_FILE_LOG_BLOCK_SIZE);
+ 
+-  /* For each OS thread we must reserve so much free space in the
+-  log, that it can accommodate the log entries produced by single
+-  query steps: running out of free log space is a serious system
+-  error which requires rebooting the database. */
+-  uint64_t concurrency_margin;
++  /* Extra margin used for emergency increase of the concurrency_margin. */
++  log.extra_margin = ut_uint64_align_down(
++      static_cast<lsn_t>(log.lsn_capacity_for_writer * 0.05),
++      OS_FILE_LOG_BLOCK_SIZE);
++
++  /* Users stop in log-free-check call before they enter the extra_margin,
++  the log_writer can still go forward through the extra_margin, triggering
++  the emergency increase of concurrency_margin mean while. */
++  log.lsn_capacity_for_free_check =
++      log.lsn_capacity_for_writer - log.extra_margin;
+ 
+-  const bool success = log_calc_concurrency_margin(log, srv_thread_concurrency,
+-                                                   concurrency_margin);
++  log.max_concurrency_margin = ut_uint64_align_up(
++      log.lsn_capacity_for_writer / 2, OS_FILE_LOG_BLOCK_SIZE);
+ 
+-  uint64_t limit = log.lsn_capacity - concurrency_margin;
++  const bool success = log_calc_concurrency_margin(log);
+ 
+-  /* Add still some extra safety */
+-  limit = static_cast<uint64_t>(limit * 0.9);
++  log.concurrency_margin_ok = true;
+ 
+-  limit = ut_uint64_align_down(limit, OS_FILE_LOG_BLOCK_SIZE);
++  /* Set limits used in flushing and checkpointing mechanism. */
+ 
+-  log.max_checkpoint_age = limit;
++  const lsn_t limit = log.lsn_capacity_for_free_check;
+ 
+   log.max_modified_age_sync = limit - limit / LOG_POOL_PREFLUSH_RATIO_SYNC;
+ 
+@@ -1030,9 +1023,20 @@ bool log_calc_max_ages(log_t &log) {
+   log.max_checkpoint_age_async =
+       limit - limit / LOG_POOL_CHECKPOINT_RATIO_ASYNC;
+ 
+-  log.concurrency_safe_free_margin = concurrency_margin;
++  return success;
++}
++
++void log_increase_concurrency_margin(log_t &log) {
++  /* Increase margin by 20% but do not exceed maximum allowed size. */
++  const auto new_size =
++      std::min(log.max_concurrency_margin,
++               ut_uint64_align_up(
++                   static_cast<lsn_t>(log.concurrency_margin.load() * 1.2),
++                   OS_FILE_LOG_BLOCK_SIZE));
++
++  log.concurrency_margin.store(new_size);
+ 
+-  return (success);
++  MONITOR_SET(MONITOR_LOG_CONCURRENCY_MARGIN, new_size);
+ }
+ 
+   /* @} */
+diff --git a/storage/innobase/log/log0write.cc b/storage/innobase/log/log0write.cc
+index b20cd30d61a0..a9efe63dd24f 100644
+--- a/storage/innobase/log/log0write.cc
++++ b/storage/innobase/log/log0write.cc
+@@ -682,18 +682,34 @@ log block in a new log file, flushes header of the file. It stops after doing
+ single fil_io operation. The reason is that it might make sense to advance
+ lsn up to which we have ready data in log buffer for write, after time
+ consuming operation, such as fil_io. The log.write_lsn is advanced.
+-@param[in]	log		redo log
+-@param[in]	buffer		the beginning of first log block to write
+-@param[in]	buffer_size	number of bytes to write since 'buffer'
+-@param[in]	start_lsn	lsn corresponding to first block start */
++@param[in]  log            redo log
++@param[in]  buffer         the beginning of first log block to write
++@param[in]  buffer_size    number of bytes to write since 'buffer'
++@param[in]  start_lsn	lsn  corresponding to first block start */
+ static void log_files_write_buffer(log_t &log, byte *buffer, size_t buffer_size,
+                                    lsn_t start_lsn);
+ 
++/* Waits until there is free space in log files for log_writer to proceed.
++@param[in]  log             redo log
++@param[in]  last_write_lsn  previous log.write_lsn
++@param[in]  next_write_lsn  next log.write_lsn
++@return lsn up to which possible write is limited */
++static lsn_t log_writer_wait_on_checkpoint(log_t &log, lsn_t last_write_lsn,
++                                           lsn_t next_write_lsn);
++
++/* Waits until the archiver has archived enough for log_writer to proceed
++or until the archiver becomes aborted.
++@param[in]  log             redo log
++@param[in]  last_write_lsn  previous log.write_lsn
++@param[in]  next_write_lsn  next log.write_lsn */
++static void log_writer_wait_on_archiver(log_t &log, lsn_t last_write_lsn,
++                                        lsn_t next_write_lsn);
++
+ /** Writes fragment of the log buffer up to provided lsn (not further).
+ Stops after the first call to fil_io() (possibly at smaller lsn).
+ Main side-effect: log.write_lsn is advanced.
+-@param[in]	log		redo log
+-@param[in]	next_write_lsn	write up to this lsn value */
++@param[in]  log             redo log
++@param[in]  next_write_lsn  write up to this lsn value */
+ static void log_writer_write_buffer(log_t &log, lsn_t next_write_lsn);
+ 
+ /** Executes a synchronous flush of the log files (doing fsyncs).
+@@ -701,14 +717,14 @@ Advances log.flushed_to_disk_lsn and notifies log flush_notifier thread.
+ Note: if only a single log block was flushed to disk, user threads
+ waiting for lsns within the block are notified directly from here,
+ and log flush_notifier thread is not notified! (optimization)
+-@param[in,out]	log	redo log */
++@param[in,out]	log   redo log */
+ static void log_flush_low(log_t &log);
+ 
+ /** Writes encryption information to log header.
+-@param[in,out]	buf	log file header
+-@param[in]	key	encryption key
+-@param[in]	iv	encryption iv
+-@param[in]	is_boot	if it's for bootstrap */
++@param[in,out]  buf       log file header
++@param[in]      key       encryption key
++@param[in]      iv        encryption iv
++@param[in]      is_boot   if it's for bootstrap */
+ static bool log_file_header_fill_encryption(byte *buf, byte *key, byte *iv,
+                                             bool is_boot);
+ 
+@@ -1454,48 +1470,30 @@ static void log_files_write_buffer(log_t &log, byte *buffer, size_t buffer_size,
+   srv_stats.os_log_written.add(write_size - written_ahead);
+   MONITOR_INC_VALUE(MONITOR_LOG_PADDED, written_ahead);
+ 
+-  log.n_log_ios++;
+-
+-  update_current_write_ahead(log, real_offset, write_size);
+-}
+-
+-static void log_writer_write_buffer(log_t &log, lsn_t next_write_lsn) {
+-  ut_ad(log_writer_mutex_own(log));
+-
+-  LOG_SYNC_POINT("log_writer_write_begin");
+-
+-  const lsn_t last_write_lsn = log.write_lsn.load();
+-
+-  ut_a(log_lsn_validate(last_write_lsn) ||
+-       last_write_lsn % OS_FILE_LOG_BLOCK_SIZE == 0);
++  int64_t free_space = log.lsn_capacity_for_writer - log.extra_margin;
+ 
+-  ut_a(log_lsn_validate(next_write_lsn) ||
+-       next_write_lsn % OS_FILE_LOG_BLOCK_SIZE == 0);
++  /* The free space may be negative (up to -log.extra_margin), in which
++  case we are in the emergency mode, eating the extra margin and asking
++  to increase concurrency_margin. */
++  free_space -= new_write_lsn - log.last_checkpoint_lsn.load();
+ 
+-  ut_a(next_write_lsn - last_write_lsn <= log.buf_size);
+-  ut_a(next_write_lsn > last_write_lsn);
++  MONITOR_SET(MONITOR_LOG_FREE_SPACE, free_space);
+ 
+-  size_t start_offset = last_write_lsn % log.buf_size;
+-  size_t end_offset = next_write_lsn % log.buf_size;
+-
+-  if (start_offset >= end_offset) {
+-    ut_a(next_write_lsn - last_write_lsn >= log.buf_size - start_offset);
++  log.n_log_ios++;
+ 
+-    end_offset = log.buf_size;
+-    next_write_lsn = last_write_lsn + (end_offset - start_offset);
+-  }
+-  ut_a(start_offset < end_offset);
++  update_current_write_ahead(log, real_offset, write_size);
++}
+ 
+-  ut_a(end_offset % OS_FILE_LOG_BLOCK_SIZE == 0 ||
+-       end_offset % OS_FILE_LOG_BLOCK_SIZE >= LOG_BLOCK_HDR_SIZE);
++static lsn_t log_writer_wait_on_checkpoint(log_t &log, lsn_t last_write_lsn,
++                                           lsn_t next_write_lsn) {
++  const int32_t SLEEP_BETWEEN_RETRIES_IN_US = 100; /* 100us */
+ 
+-  int count = 0;
++  const int32_t TIME_UNTIL_ERROR_IN_US = 5000000; /* 5s */
+ 
+-  /* Wait until there is free space in log files.*/
++  ut_ad(log_writer_mutex_own(log));
+ 
++  int32_t count = 1;
+   lsn_t checkpoint_limited_lsn = LSN_MAX;
+-  lsn_t archiver_limited_lsn = LSN_MAX;
+-  lsn_t min_next_lsn = last_write_lsn + OS_FILE_LOG_BLOCK_SIZE;
+ 
+   while (true) {
+     lsn_t checkpoint_lsn = log.last_checkpoint_lsn.load();
+@@ -1503,29 +1501,40 @@ static void log_writer_write_buffer(log_t &log, lsn_t next_write_lsn) {
+     checkpoint_lsn =
+         ut_uint64_align_down(checkpoint_lsn, OS_FILE_LOG_BLOCK_SIZE);
+ 
+-    ut_a(min_next_lsn > checkpoint_lsn);
++    checkpoint_limited_lsn = checkpoint_lsn + log.lsn_capacity_for_writer;
+ 
+-    const lsn_t lsn_diff = min_next_lsn - checkpoint_lsn;
++    ut_a(last_write_lsn <= checkpoint_limited_lsn);
++    ut_a(next_write_lsn > checkpoint_lsn);
+ 
+-    if (lsn_diff <= log.lsn_capacity) {
+-      checkpoint_limited_lsn = checkpoint_lsn + log.lsn_capacity;
++    if (next_write_lsn + log.extra_margin <= checkpoint_limited_lsn) {
++      log.concurrency_margin_ok = true;
+       break;
+     }
+ 
+-    if (count >= 10) {
+-      ib::error(ER_IB_MSG_1234) << "Log writer overwriting data after"
+-                                   " checkpoint - waited too long (1 second),"
+-                                   " lag: "
+-                                << lsn_diff
+-                                << " bytes,"
+-                                   " checkpoint LSN: "
+-                                << checkpoint_lsn;
++    if (log.concurrency_margin_ok) {
++      log.concurrency_margin_ok = false;
++      log_increase_concurrency_margin(log);
++    }
+ 
+-      checkpoint_limited_lsn = min_next_lsn;
++    if (last_write_lsn + OS_FILE_LOG_BLOCK_SIZE <= checkpoint_limited_lsn) {
++      /* Write what we have - adjust the speed to speed of checkpoints
++      going forward (to speed of page-cleaners). */
+       break;
+     }
+ 
+-    /* We would overwrite data at checkpoint_lsn. */
++    (void)log_advance_ready_for_write_lsn(log);
++
++    const int32_t ATTEMPTS_UNTIL_ERROR =
++        TIME_UNTIL_ERROR_IN_US / SLEEP_BETWEEN_RETRIES_IN_US;
++
++    if (count % ATTEMPTS_UNTIL_ERROR == 0) {
++      /* We could not reclaim even single redo block for 5sec */
++
++      ib::error(ER_IB_MSG_1234) << "Out of space in the redo log."
++                                   " Checkpoint LSN: "
++                                << checkpoint_lsn << ".";
++    }
++
+     log_writer_mutex_exit(log);
+ 
+     /* We don't want to ask for sync checkpoint, because it
+@@ -1537,56 +1546,65 @@ static void log_writer_write_buffer(log_t &log, lsn_t next_write_lsn) {
+     checkpoint, and wait for some time. */
+     log_request_checkpoint(log, false);
+ 
+-    ib::warn(ER_IB_MSG_1235) << "Log writer is waiting for checkpointer to"
+-                                " to catch up lag: "
+-                             << lsn_diff
+-                             << " bytes,"
+-                                " checkpoint LSN: "
+-                             << checkpoint_lsn;
+-
+     count++;
+-    os_thread_sleep(100000); /* 100ms */
++    os_thread_sleep(SLEEP_BETWEEN_RETRIES_IN_US);
+ 
+-    log_writer_mutex_enter(log);
++    MONITOR_INC(MONITOR_LOG_WRITER_ON_FREE_SPACE_WAITS);
+ 
+-    if (log.write_lsn.load() > last_write_lsn) {
+-      return;
+-    }
++    log_writer_mutex_enter(log);
+   }
+ 
+-  LOG_SYNC_POINT("log_writer_after_checkpoint_check");
++  return checkpoint_limited_lsn;
++}
++
++static void log_writer_wait_on_archiver(log_t &log, lsn_t last_write_lsn,
++                                        lsn_t next_write_lsn) {
++  const int32_t SLEEP_BETWEEN_RETRIES_IN_US = 100; /* 100us */
++
++  const int32_t TIME_BETWEEN_WARNINGS_IN_US = 100000; /* 100ms */
++
++  const int32_t TIME_UNTIL_ERROR_IN_US = 1000000; /* 1s */
++
++  ut_ad(log_writer_mutex_own(log));
+ 
+-  count = 0;
++  int32_t count = 0;
+ 
+   while (arch_log_sys != nullptr && arch_log_sys->is_active()) {
+     lsn_t archiver_lsn = arch_log_sys->get_archived_lsn();
+ 
+     archiver_lsn = ut_uint64_align_down(archiver_lsn, OS_FILE_LOG_BLOCK_SIZE);
+ 
+-    ut_a(min_next_lsn >= archiver_lsn);
++    lsn_t archiver_limited_lsn = archiver_lsn + log.lsn_capacity_for_writer;
+ 
+-    const lsn_t lsn_diff = min_next_lsn - archiver_lsn;
++    ut_a(next_write_lsn > archiver_lsn);
+ 
+-    if (lsn_diff <= log.lsn_capacity) {
++    if (next_write_lsn <= archiver_limited_lsn) {
+       /* Between archive_lsn and next_write_lsn there is less
+       bytes than capacity of all log files. Writing log up to
+       next_write_lsn will not overwrite data at archiver_lsn.
+       There is no need to wait for the archiver. */
+-
+-      archiver_limited_lsn = archiver_lsn + log.lsn_capacity;
+       break;
+     }
+ 
+-    if (count >= 10) {
+-      ib::error(ER_IB_MSG_1236) << "Log writer overwriting data to"
+-                                   " archive - waited too long (1 second),"
+-                                   " lag: "
+-                                << lsn_diff
+-                                << " bytes,"
+-                                   " archiver LSN: "
+-                                << archiver_lsn;
++    (void)log_advance_ready_for_write_lsn(log);
++
++    const int32_t ATTEMPTS_UNTIL_ERROR =
++        TIME_UNTIL_ERROR_IN_US / SLEEP_BETWEEN_RETRIES_IN_US;
++
++    if (count >= ATTEMPTS_UNTIL_ERROR) {
++      log_writer_mutex_exit(log);
++
++      arch_log_sys->force_abort();
++
++      const lsn_t lag = next_write_lsn - archiver_limited_lsn;
++
++      ib::error(ER_IB_MSG_1236)
++          << "Log writer waited too long for redo-archiver"
++             " to advance (1 second). There are unarchived: "
++          << lag << " bytes. Archiver LSN: " << archiver_lsn
++          << ". Aborted the redo-archiver.";
+ 
+-      archiver_limited_lsn = min_next_lsn;
++      log_writer_mutex_enter(log);
+       break;
+     }
+ 
+@@ -1594,34 +1612,76 @@ static void log_writer_write_buffer(log_t &log, lsn_t next_write_lsn) {
+ 
+     log_writer_mutex_exit(log);
+ 
+-    ib::warn(ER_IB_MSG_1237) << "Log writer is waiting for archiver to"
+-                                " to catch up lag: "
+-                             << lsn_diff
+-                             << " bytes,"
+-                                " archiver LSN: "
+-                             << archiver_lsn;
++    const int32_t ATTEMPTS_BETWEEN_WARNINGS =
++        TIME_BETWEEN_WARNINGS_IN_US / SLEEP_BETWEEN_RETRIES_IN_US;
++
++    if (count % ATTEMPTS_BETWEEN_WARNINGS == 0) {
++      const lsn_t lag = next_write_lsn - archiver_limited_lsn;
++
++      ib::warn(ER_IB_MSG_1237)
++          << "Log writer is waiting for redo-archiver"
++             " to catch up unarchived: "
++          << lag << " bytes. Archiver LSN: " << archiver_lsn << ".";
++    }
+ 
+     count++;
+-    os_thread_sleep(100000); /* 100ms */
++    os_thread_sleep(SLEEP_BETWEEN_RETRIES_IN_US);
++
++    MONITOR_INC(MONITOR_LOG_WRITER_ON_ARCHIVER_WAITS);
+ 
+     log_writer_mutex_enter(log);
++  }
++}
+ 
+-    if (log.write_lsn.load() > last_write_lsn) {
+-      return;
+-    }
++static void log_writer_write_buffer(log_t &log, lsn_t next_write_lsn) {
++  ut_ad(log_writer_mutex_own(log));
++
++  LOG_SYNC_POINT("log_writer_write_begin");
++
++  const lsn_t last_write_lsn = log.write_lsn.load();
++
++  ut_a(log_lsn_validate(last_write_lsn) ||
++       last_write_lsn % OS_FILE_LOG_BLOCK_SIZE == 0);
++
++  ut_a(log_lsn_validate(next_write_lsn) ||
++       next_write_lsn % OS_FILE_LOG_BLOCK_SIZE == 0);
++
++  ut_a(next_write_lsn - last_write_lsn <= log.buf_size);
++  ut_a(next_write_lsn > last_write_lsn);
++
++  size_t start_offset = last_write_lsn % log.buf_size;
++  size_t end_offset = next_write_lsn % log.buf_size;
++
++  if (start_offset >= end_offset) {
++    ut_a(next_write_lsn - last_write_lsn >= log.buf_size - start_offset);
++
++    end_offset = log.buf_size;
++    next_write_lsn = last_write_lsn + (end_offset - start_offset);
+   }
++  ut_a(start_offset < end_offset);
+ 
+-  LOG_SYNC_POINT("log_writer_after_archiver_check");
++  ut_a(end_offset % OS_FILE_LOG_BLOCK_SIZE == 0 ||
++       end_offset % OS_FILE_LOG_BLOCK_SIZE >= LOG_BLOCK_HDR_SIZE);
+ 
+-  ut_a(checkpoint_limited_lsn < LSN_MAX);
++  /* Wait until there is free space in log files.*/
++
++  const lsn_t checkpoint_limited_lsn =
++      log_writer_wait_on_checkpoint(log, last_write_lsn, next_write_lsn);
+ 
+   ut_ad(log_writer_mutex_own(log));
++  ut_a(checkpoint_limited_lsn > last_write_lsn);
+ 
+-  ut_a(archiver_limited_lsn < LSN_MAX || arch_log_sys == nullptr ||
+-       !arch_log_sys->is_active());
++  LOG_SYNC_POINT("log_writer_after_checkpoint_check");
++
++  if (arch_log_sys != nullptr) {
++    log_writer_wait_on_archiver(log, last_write_lsn, next_write_lsn);
++  }
++
++  ut_ad(log_writer_mutex_own(log));
++
++  LOG_SYNC_POINT("log_writer_after_archiver_check");
+ 
+-  const lsn_t limit_for_next_write_lsn =
+-      std::min(checkpoint_limited_lsn, archiver_limited_lsn);
++  const lsn_t limit_for_next_write_lsn = checkpoint_limited_lsn;
+ 
+   if (limit_for_next_write_lsn < next_write_lsn) {
+     end_offset -= next_write_lsn - limit_for_next_write_lsn;
+diff --git a/storage/innobase/srv/srv0mon.cc b/storage/innobase/srv/srv0mon.cc
+index ccbbf3fb2984..15854830d273 100644
+--- a/storage/innobase/srv/srv0mon.cc
++++ b/storage/innobase/srv/srv0mon.cc
+@@ -882,10 +882,25 @@ static monitor_info_t innodb_counter_info[] = {
+     {"log_checkpoints", "log", "Number of checkpoints", MONITOR_NONE,
+      MONITOR_DEFAULT_START, MONITOR_LOG_CHECKPOINTS},
+ 
++    {"log_free_space", "log", "Free space in redo (emergency when negative).",
++     MONITOR_NONE, MONITOR_DEFAULT_START, MONITOR_LOG_FREE_SPACE},
++
++    {"log_concurrency_margin", "log",
++     "Current concurrency margin used (may increase).", MONITOR_NONE,
++     MONITOR_DEFAULT_START, MONITOR_LOG_CONCURRENCY_MARGIN},
++
+     MONITOR_WAIT_STATS("log_writer_", "log",
+                        "Waits on task in log_writer thread",
+                        MONITOR_LOG_WRITER_),
+ 
++    {"log_writer_on_file_space_waits", "log",
++     "Waits on free space in log writer", MONITOR_NONE, MONITOR_DEFAULT_START,
++     MONITOR_LOG_WRITER_ON_FREE_SPACE_WAITS},
++
++    {"log_writer_on_archiver_waits", "log",
++     "Waits on redo archiver in log writer", MONITOR_NONE,
++     MONITOR_DEFAULT_START, MONITOR_LOG_WRITER_ON_ARCHIVER_WAITS},
++
+     MONITOR_WAIT_STATS("log_flusher_", "log",
+                        "Waits on task in log_flusher thread",
+                        MONITOR_LOG_FLUSHER_),

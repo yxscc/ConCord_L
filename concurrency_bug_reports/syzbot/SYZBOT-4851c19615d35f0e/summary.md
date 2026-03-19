@@ -1,0 +1,71 @@
+# SYZBOT-4851c19615d35f0e - Syzbot Bug Report
+
+## Title
+KASAN: use-after-free Write in __crypto_shash_import
+
+- **Crash Type**: KASAN
+- **Subsystem**: 
+- **Reproducer**: 22
+- **Bisect**: C
+- **Crash Count**: done
+
+## References
+- Syzbot: https://syzkaller.appspot.com/bug?extid=4851c19615d35f0e4d68
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=0a84874c7e7dde5cdddc80a82093120e924a348b (crypto: shash - Fix buffer overrun in import function)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/commit/?id=7650f826f7b2d84782f9147c51687ff0364125e9 (crypto: shash - Handle partial blocks in API)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/crypto/shash.c?id=176e917e010cb7dcc605f11d2bc33f304292482b#n263 (crypto/shash.c:263)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/lib/dump_stack.c?id=176e917e010cb7dcc605f11d2bc33f304292482b#n120 (lib/dump_stack.c:120)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/kasan/report.c?id=176e917e010cb7dcc605f11d2bc33f304292482b#n408 (mm/kasan/report.c:408)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/kasan/report.c?id=176e917e010cb7dcc605f11d2bc33f304292482b#n521 (mm/kasan/report.c:521)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/kasan/report.c?id=176e917e010cb7dcc605f11d2bc33f304292482b#n634 (mm/kasan/report.c:634)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/crypto/shash.c?id=176e917e010cb7dcc605f11d2bc33f304292482b#n263 (crypto/shash.c:263)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/crypto/shash.c?id=176e917e010cb7dcc605f11d2bc33f304292482b#n286 (crypto/shash.c:286)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/crypto/algif_hash.c?id=176e917e010cb7dcc605f11d2bc33f304292482b#n267 (crypto/algif_hash.c:267)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/net/socket.c?id=176e917e010cb7dcc605f11d2bc33f304292482b#n1924 (net/socket.c:1924)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/net/socket.c?id=176e917e010cb7dcc605f11d2bc33f304292482b#n1964 (net/socket.c:1964)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/net/socket.c?id=176e917e010cb7dcc605f11d2bc33f304292482b#n1993 (net/socket.c:1993)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/net/socket.c?id=176e917e010cb7dcc605f11d2bc33f304292482b#n2006 (net/socket.c:2006)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/net/socket.c?id=176e917e010cb7dcc605f11d2bc33f304292482b#n2003 (net/socket.c:2003)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/net/socket.c?id=176e917e010cb7dcc605f11d2bc33f304292482b#n2003 (net/socket.c:2003)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/arch/x86/entry/syscall_64.c?id=176e917e010cb7dcc605f11d2bc33f304292482b#n63 (arch/x86/entry/syscall_64.c:63)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/arch/x86/entry/syscall_64.c?id=176e917e010cb7dcc605f11d2bc33f304292482b#n94 (arch/x86/entry/syscall_64.c:94)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=176e917e010cb7dcc605f11d2bc33f304292482b (176e917e010c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=176e917e010cb7dcc605f11d2bc33f304292482b (176e917e010c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=176e917e010cb7dcc605f11d2bc33f304292482b (176e917e010c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=015a99fa76650e7d6efa3e36f20c0f5b346fe9ce (015a99fa7665)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=015a99fa76650e7d6efa3e36f20c0f5b346fe9ce (015a99fa7665)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=015a99fa76650e7d6efa3e36f20c0f5b346fe9ce (015a99fa7665)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=015a99fa76650e7d6efa3e36f20c0f5b346fe9ce (015a99fa7665)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=44ed0f35df343d00b8d38006854f96e333104a66 (44ed0f35df34)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=44ed0f35df343d00b8d38006854f96e333104a66 (44ed0f35df34)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=914873bc7df913db988284876c16257e6ab772c6 (914873bc7df9)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=914873bc7df913db988284876c16257e6ab772c6 (914873bc7df9)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=914873bc7df913db988284876c16257e6ab772c6 (914873bc7df9)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=914873bc7df913db988284876c16257e6ab772c6 (914873bc7df9)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=914873bc7df913db988284876c16257e6ab772c6 (914873bc7df9)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=914873bc7df913db988284876c16257e6ab772c6 (914873bc7df9)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=914873bc7df913db988284876c16257e6ab772c6 (914873bc7df9)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=914873bc7df913db988284876c16257e6ab772c6 (914873bc7df9)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=914873bc7df913db988284876c16257e6ab772c6 (914873bc7df9)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=914873bc7df913db988284876c16257e6ab772c6 (914873bc7df9)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=914873bc7df913db988284876c16257e6ab772c6 (914873bc7df9)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=914873bc7df913db988284876c16257e6ab772c6 (914873bc7df9)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=914873bc7df913db988284876c16257e6ab772c6 (914873bc7df9)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=914873bc7df913db988284876c16257e6ab772c6 (914873bc7df9)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=914873bc7df913db988284876c16257e6ab772c6 (914873bc7df9)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=914873bc7df913db988284876c16257e6ab772c6 (914873bc7df9)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=3be1a7a31fbda82f3604b6c31e4f390110de1b46 (3be1a7a31fbd)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=3be1a7a31fbda82f3604b6c31e4f390110de1b46 (3be1a7a31fbd)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=460178e842c7a1e48a06df684c66eb5fd630bcf7 (460178e842c7)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=460178e842c7a1e48a06df684c66eb5fd630bcf7 (460178e842c7)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=44ed0f35df343d00b8d38006854f96e333104a66 (44ed0f35df34)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=785cdec46e9227f9433884ed3b436471e944007c (785cdec46e92)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=785cdec46e9227f9433884ed3b436471e944007c (785cdec46e92)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=785cdec46e9227f9433884ed3b436471e944007c (785cdec46e92)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=785cdec46e9227f9433884ed3b436471e944007c (785cdec46e92)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=785cdec46e9227f9433884ed3b436471e944007c (785cdec46e92)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=785cdec46e9227f9433884ed3b436471e944007c (785cdec46e92)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=785cdec46e9227f9433884ed3b436471e944007c (785cdec46e92)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=785cdec46e9227f9433884ed3b436471e944007c (785cdec46e92)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=785cdec46e9227f9433884ed3b436471e944007c (785cdec46e92)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=785cdec46e9227f9433884ed3b436471e944007c (785cdec46e92)

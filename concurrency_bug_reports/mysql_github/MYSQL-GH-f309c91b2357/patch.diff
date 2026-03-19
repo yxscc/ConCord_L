@@ -1,0 +1,4044 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/f309c91b23579c1e8c6a815d46792e2b1bff7fa8 ---
+
+From f309c91b23579c1e8c6a815d46792e2b1bff7fa8 Mon Sep 17 00:00:00 2001
+From: Krystian Warzocha <krystian.warzocha@oracle.com>
+Date: Mon, 7 Jul 2025 21:52:29 +0200
+Subject: [PATCH] Bug#33472935: dict_stats_analyze_index() may always discard
+ optimal index-based access paths
+
+Problem:
+--------
+Both foreground ANALYZE command and the background statistics
+thread invoke dict_stats_analyze_index() to gather index
+statistics.
+
+These InnoDB persistent statistics are kept in shared dict
+objects and read without latching by the cost-based optimizer
+to calculate costs for access paths including table scan and
+index-based ones.
+
+There are three problems:
+
+  1) When dict_stats_analyze_index() is in progress, empty
+     index statistics may be read concurrently by the server.
+     For a big enough table, REF access path could be disabled,
+     even if it could be much more efficient than table scan.
+
+  2) When dict_stats_analyze_index() does an error return,
+     empty index statistics lasts until the next call on the
+     same index. There are two possible consequences. One is
+     always making table scan due to implied zero table rows.
+     The other is disabled REF access path as above.
+
+  3) There is a risk of thread race conditions because
+     optimizer is reading statistics without latches.
+
+In these cases, optimal index-based access paths could be
+disabled until statistics are refreshed and table scan is used
+even for large tables, which can hurt query performance. It is
+caused by the lack of locking during statistics calculation and
+clearing them at the beginning of the time-consuming calculation.
+
+Analysis:
+---------
+1. Why the optimizer chooses a bad plan on empty statistics:
+
+The optimizer uses KEY::rec_per_key to estimate selectivity of
+join conditions and equality ranges (in the latter case if
+the count exceeds sysvar eq_range_index_dive_limit). When the
+statistic value is big enough, REF access path is considered
+useless.
+
+The rec_per_key statistic is converted from stat_n_diff_key_vals
+by innodb_rec_per_key(), and set to stat_n_rows if it is zero as
+in empty statistics. So REF access path is always considered
+useless for a big enough table. Note that BUG#99924 suggests
+a magic number instead of stat_n_rows as a workaround.
+
+The optimizer uses file->stats.records to estimate table scan
+cost. When it is small enough, table scan is considered the
+optimal access path, so index-based paths are disabled.
+
+The records statistic is from dict_table_t::stat_n_rows, which
+is in turn from index_t::stat_n_diff_key_vals of the primary
+index. Zero is small enough to always select table scan.
+
+2. How empty statistics are generated?
+
+When statistics are being gathered, the server is free to fetch
+statistics by info() calls without lock for performance reasons.
+For example, opening a table on cache miss invokes
+info(HA_STATUS_CONST | HA_STATUS_NO_LOCK) to set rec_per_key and
+its float variant; optimizer initialization invokes
+info(HA_STATUS_VARIABLE | HA_STATUS_NO_LOCK) to set file->stats.
+
+Note that dict_stats_analyze_index() performs in-place
+empty, calculate and fill operations on dict_index_t objects.
+
+Calculation could take some time, giving a chance
+for reading empty statistics. Since the server caches rec_per_key
+with TABLE_SHARE, the problem occurs only when cache miss happens
+during statistics calculation.
+
+There is no restore of statistics when their calculation fails.
+This leaves empty statistics even beyond the scope of
+dict_stats_analyze_index(). If the index is primary index,
+dict_table_t::stat_n_rows will be set to zero in
+dict_stats_update_persistent().
+
+Similar issue happens with non-persistent statistics in
+dict_stats_update_transient().
+
+Fix:
+----
+Statistics are not cleared during their calculation. New
+statistics are calculated using separate structure. They are only
+overwritten at the end of dict_stats_analyze_index_low and
+dict_stats_update_transient. This prevents read of empty statistics.
+
+In addition, reading statistics by the optimizer is secured
+using locks preventing reading any inconsistent state.
+
+New statistics are saved only when calculation was successful.
+Otherwise, the stats are leaved in the old state which is guaranteed
+to be initialized by dict_stats_init(). Retrying mechanism is
+introduced for the rare case of errors i.e. tree rebuild during
+calculation.
+
+Fix based on contribution from Casa Zang from Tencent (casazhang@tencent.com).
+
+Change-Id: I9801566b21d3bd5f78ad18dae95f46290deee741
+---
+ .../r/index-stats-during-analyze.result       | 1449 +++++++++++++++++
+ .../innodb/t/index-stats-during-analyze.test  |  513 ++++++
+ sql/debug_sync.cc                             |    5 +-
+ sql/debug_sync.h                              |   23 +-
+ sql/table.cc                                  |    5 +-
+ storage/innobase/btr/btr0cur.cc               |   29 +-
+ storage/innobase/dict/dict0dd.cc              |    3 +-
+ storage/innobase/dict/dict0dict.cc            |   85 +-
+ storage/innobase/dict/dict0stats.cc           |  466 +++++-
+ storage/innobase/dict/mem.cc                  |    7 +-
+ storage/innobase/handler/ha_innodb.cc         |  207 ++-
+ storage/innobase/handler/ha_innodb.h          |   22 +
+ storage/innobase/handler/ha_innopart.cc       |  158 +-
+ storage/innobase/handler/ha_innopart.h        |   13 +
+ storage/innobase/include/btr0cur.h            |   15 +-
+ storage/innobase/include/dict0dict.h          |   25 +-
+ storage/innobase/include/dict0dict.ic         |    8 +-
+ storage/innobase/include/dict0mem.h           |   25 +
+ storage/innobase/include/sync0sync.h          |    1 +
+ storage/innobase/include/sync0types.h         |    2 +
+ storage/innobase/sync/sync0debug.cc           |    5 +
+ storage/innobase/sync/sync0sync.cc            |    1 +
+ unittest/gunit/xplugin/xpl/stubs/misc.cc      |    2 +-
+ 23 files changed, 2764 insertions(+), 305 deletions(-)
+ create mode 100644 mysql-test/suite/innodb/r/index-stats-during-analyze.result
+ create mode 100644 mysql-test/suite/innodb/t/index-stats-during-analyze.test
+
+diff --git a/mysql-test/suite/innodb/r/index-stats-during-analyze.result b/mysql-test/suite/innodb/r/index-stats-during-analyze.result
+new file mode 100644
+index 000000000000..149e14ad740f
+--- /dev/null
++++ b/mysql-test/suite/innodb/r/index-stats-during-analyze.result
+@@ -0,0 +1,1449 @@
++CREATE TABLE t1 (a int primary key auto_increment, b int, key(b));
++insert t1 values (1,1), (2,2);
++SET SESSION DEBUG='+d,dict_stats_simulate_undefined_size';
++analyze table t1;
++Table	Op	Msg_type	Msg_text
++test.t1	analyze	status	OK
++select n_rows,clustered_index_size from mysql.innodb_table_stats where table_name = 't1';
++n_rows	clustered_index_size
++#	1
++select index_name, stat_name, stat_value, sample_size, stat_description from mysql.innodb_index_stats where table_name = 't1';
++index_name	stat_name	stat_value	sample_size	stat_description
++PRIMARY	n_diff_pfx01	#	1	a
++PRIMARY	n_leaf_pages	#	NULL	Number of leaf pages in the index
++PRIMARY	size	#	NULL	Number of pages in the index
++b	n_diff_pfx01	#	1	b
++b	n_diff_pfx02	#	1	b,a
++b	n_leaf_pages	#	NULL	Number of leaf pages in the index
++b	size	#	NULL	Number of pages in the index
++SET SESSION DEBUG='-d,dict_stats_simulate_undefined_size';
++drop table t1;
++create table t1 (a int, b int, key(b));
++SET SESSION DEBUG='+d,dict_stats_simulate_tree_change';
++analyze table t1;
++Table	Op	Msg_type	Msg_text
++test.t1	analyze	status	OK
++select n_rows,clustered_index_size from mysql.innodb_table_stats where table_name = 't1';
++n_rows	clustered_index_size
++#	97
++select index_name, stat_name, stat_value, sample_size, stat_description from mysql.innodb_index_stats where table_name = 't1';
++index_name	stat_name	stat_value	sample_size	stat_description
++GEN_CLUST_INDEX	n_diff_pfx01	#	20	DB_ROW_ID
++GEN_CLUST_INDEX	n_leaf_pages	#	NULL	Number of leaf pages in the index
++GEN_CLUST_INDEX	size	#	NULL	Number of pages in the index
++b	n_diff_pfx01	#	18	b
++b	n_diff_pfx02	#	18	b,DB_ROW_ID
++b	n_leaf_pages	#	NULL	Number of leaf pages in the index
++b	size	#	NULL	Number of pages in the index
++SET SESSION DEBUG='-d,dict_stats_simulate_tree_change';
++drop table t1;
++create table t1 (a int primary key auto_increment, b int);
++create table t2 (a int primary key auto_increment, b int, c int, key(b));
++analyze table t1;
++Table	Op	Msg_type	Msg_text
++test.t1	analyze	status	OK
++analyze table t2;
++Table	Op	Msg_type	Msg_text
++test.t2	analyze	status	OK
++SET SESSION DEBUG='+d,fetch_number_of_rows_info_const';
++SET eq_range_index_dive_limit = 1;
++EXPLAIN select * from t2 where b = 1;
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t2	NULL	ref	b	b	5	const	1	100.00	NULL
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t2`.`a` AS `a`,`test`.`t2`.`b` AS `b`,`test`.`t2`.`c` AS `c` from `test`.`t2` where (`test`.`t2`.`b` = 1)
++SET eq_range_index_dive_limit = DEFAULT;
++EXPLAIN select * from t1 join t2 using (b);
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	2	100.00	Using where
++1	SIMPLE	t2	NULL	ref	b	b	5	test.t1.b	1	100.00	NULL
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t1`.`b` AS `b`,`test`.`t1`.`a` AS `a`,`test`.`t2`.`a` AS `a`,`test`.`t2`.`c` AS `c` from `test`.`t1` join `test`.`t2` where (`test`.`t2`.`b` = `test`.`t1`.`b`)
++SET DEBUG_SYNC='dict_stats_analyze_index_empty_sk wait_for continue_analyze execute 1';
++analyze table t2;
++SET eq_range_index_dive_limit = 1;
++EXPLAIN select * from t2 where b = 1;
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t2	NULL	ref	b	b	5	const	1	100.00	NULL
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t2`.`a` AS `a`,`test`.`t2`.`b` AS `b`,`test`.`t2`.`c` AS `c` from `test`.`t2` where (`test`.`t2`.`b` = 1)
++SET eq_range_index_dive_limit = DEFAULT;
++EXPLAIN select * from t1 join t2 using (b);
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	2	100.00	Using where
++1	SIMPLE	t2	NULL	ref	b	b	5	test.t1.b	1	100.00	NULL
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t1`.`b` AS `b`,`test`.`t1`.`a` AS `a`,`test`.`t2`.`a` AS `a`,`test`.`t2`.`c` AS `c` from `test`.`t1` join `test`.`t2` where (`test`.`t2`.`b` = `test`.`t1`.`b`)
++SET DEBUG_SYNC = "now signal continue_analyze";
++Table	Op	Msg_type	Msg_text
++test.t2	analyze	status	OK
++SET SESSION DEBUG='-d,fetch_number_of_rows_info_const';
++drop table t1, t2;
++SET DEBUG_SYNC = 'RESET';
++create table t1 (a int primary key auto_increment, x int, b int, c char(64), d int, key(b), key(d));
++insert t1 values (1,1,1,'x',1),(2,2,2,'x',2);
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 1;
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 1;
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 1;
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 1;
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 1;
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 2;
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 2;
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 2;
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 2;
++analyze table t1;
++Table	Op	Msg_type	Msg_text
++test.t1	analyze	status	OK
++SET DEBUG_SYNC = "innodb_inplace_alter_table_enter signal ddl_in_progress wait_for finish_ddl execute 1";
++alter table t1 drop column x;
++SET DEBUG_SYNC = "now wait_for ddl_in_progress";
++SET DEBUG = '+d,skip_flush_for_analyze';
++analyze table t1;
++Table	Op	Msg_type	Msg_text
++test.t1	analyze	status	OK
++SET DEBUG = '-d,skip_flush_for_analyze';
++select n_rows,clustered_index_size from mysql.innodb_table_stats where table_name = 't1';
++n_rows	clustered_index_size
++#	1
++select index_name, stat_name, stat_value, sample_size, stat_description from mysql.innodb_index_stats where table_name = 't1';
++index_name	stat_name	stat_value	sample_size	stat_description
++PRIMARY	n_diff_pfx01	#	1	a
++PRIMARY	n_leaf_pages	#	NULL	Number of leaf pages in the index
++PRIMARY	size	#	NULL	Number of pages in the index
++b	n_diff_pfx01	#	1	b
++b	n_diff_pfx02	#	1	b,a
++b	n_leaf_pages	#	NULL	Number of leaf pages in the index
++b	size	#	NULL	Number of pages in the index
++d	n_diff_pfx01	#	1	d
++d	n_diff_pfx02	#	1	d,a
++d	n_leaf_pages	#	NULL	Number of leaf pages in the index
++d	size	#	NULL	Number of pages in the index
++explain select * from t1 where b >= 2;
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	NULL	range	b	b	5	NULL	16	100.00	Using index condition
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t1`.`a` AS `a`,`test`.`t1`.`x` AS `x`,`test`.`t1`.`b` AS `b`,`test`.`t1`.`c` AS `c`,`test`.`t1`.`d` AS `d` from `test`.`t1` where (`test`.`t1`.`b` >= 2)
++SET DEBUG_SYNC = "now signal finish_ddl";
++select n_rows,clustered_index_size from mysql.innodb_table_stats where table_name = 't1';
++n_rows	clustered_index_size
++#	1
++select index_name, stat_name, stat_value, sample_size, stat_description from mysql.innodb_index_stats where table_name = 't1';
++index_name	stat_name	stat_value	sample_size	stat_description
++PRIMARY	n_diff_pfx01	#	1	a
++PRIMARY	n_leaf_pages	#	NULL	Number of leaf pages in the index
++PRIMARY	size	#	NULL	Number of pages in the index
++b	n_diff_pfx01	#	1	b
++b	n_diff_pfx02	#	1	b,a
++b	n_leaf_pages	#	NULL	Number of leaf pages in the index
++b	size	#	NULL	Number of pages in the index
++d	n_diff_pfx01	#	1	d
++d	n_diff_pfx02	#	1	d,a
++d	n_leaf_pages	#	NULL	Number of leaf pages in the index
++d	size	#	NULL	Number of pages in the index
++explain select * from t1 where b >= 2;
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	NULL	range	b	b	5	NULL	16	100.00	Using index condition
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t1`.`a` AS `a`,`test`.`t1`.`b` AS `b`,`test`.`t1`.`c` AS `c`,`test`.`t1`.`d` AS `d` from `test`.`t1` where (`test`.`t1`.`b` >= 2)
++drop table t1;
++SET DEBUG_SYNC = 'RESET';
++create table t1 (a int primary key auto_increment, b int, c int, key(b));
++create table t2 (a int primary key auto_increment, b int);
++insert t1 values (1,1,1);
++insert t2 values (1, 1);
++delete from t1;
++delete from t2;
++select n_rows,clustered_index_size from mysql.innodb_table_stats where table_name = 't1';
++n_rows	clustered_index_size
++#	1
++select index_name, stat_name, stat_value, sample_size, stat_description from mysql.innodb_index_stats where table_name = 't1';
++index_name	stat_name	stat_value	sample_size	stat_description
++PRIMARY	n_diff_pfx01	#	1	a
++PRIMARY	n_leaf_pages	#	NULL	Number of leaf pages in the index
++PRIMARY	size	#	NULL	Number of pages in the index
++b	n_diff_pfx01	#	1	b
++b	n_diff_pfx02	#	1	b,a
++b	n_leaf_pages	#	NULL	Number of leaf pages in the index
++b	size	#	NULL	Number of pages in the index
++SET eq_range_index_dive_limit = 1;
++explain select * from t1 where b = 1;
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	NULL	ref	b	b	5	const	1	100.00	NULL
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t1`.`a` AS `a`,`test`.`t1`.`b` AS `b`,`test`.`t1`.`c` AS `c` from `test`.`t1` where (`test`.`t1`.`b` = 1)
++SET eq_range_index_dive_limit = DEFAULT;
++explain select * from t2 join t1 using (b);
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t2	NULL	ALL	NULL	NULL	NULL	NULL	1	100.00	Using where
++1	SIMPLE	t1	NULL	ref	b	b	5	test.t2.b	1	100.00	NULL
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t2`.`b` AS `b`,`test`.`t2`.`a` AS `a`,`test`.`t1`.`a` AS `a`,`test`.`t1`.`c` AS `c` from `test`.`t2` join `test`.`t1` where (`test`.`t1`.`b` = `test`.`t2`.`b`)
++analyze table t1;
++Table	Op	Msg_type	Msg_text
++test.t1	analyze	status	OK
++analyze table t2;
++Table	Op	Msg_type	Msg_text
++test.t2	analyze	status	OK
++select n_rows,clustered_index_size from mysql.innodb_table_stats where table_name = 't1';
++n_rows	clustered_index_size
++#	4
++select index_name, stat_name, stat_value, sample_size, stat_description from mysql.innodb_index_stats where table_name = 't1';
++index_name	stat_name	stat_value	sample_size	stat_description
++PRIMARY	n_diff_pfx01	#	3	a
++PRIMARY	n_leaf_pages	#	NULL	Number of leaf pages in the index
++PRIMARY	size	#	NULL	Number of pages in the index
++b	n_diff_pfx01	#	1	b
++b	n_diff_pfx02	#	1	b,a
++b	n_leaf_pages	#	NULL	Number of leaf pages in the index
++b	size	#	NULL	Number of pages in the index
++SET DEBUG_SYNC='inconsistent_secondary_stats_copy SIGNAL ready EXECUTE 1';
++analyze table t1;;
++SET DEBUG_SYNC='now WAIT_FOR ready';
++SET eq_range_index_dive_limit = 1;
++explain select * from t1 where b = 2;
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	NULL	ref	b	b	5	const	1	100.00	NULL
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t1`.`a` AS `a`,`test`.`t1`.`b` AS `b`,`test`.`t1`.`c` AS `c` from `test`.`t1` where (`test`.`t1`.`b` = 2)
++SET eq_range_index_dive_limit = DEFAULT;
++explain select * from t2 join t1 using (b);
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t2	NULL	ALL	NULL	NULL	NULL	NULL	2	100.00	Using where
++1	SIMPLE	t1	NULL	ref	b	b	5	test.t2.b	1	100.00	NULL
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t2`.`b` AS `b`,`test`.`t2`.`a` AS `a`,`test`.`t1`.`a` AS `a`,`test`.`t1`.`c` AS `c` from `test`.`t2` join `test`.`t1` where (`test`.`t1`.`b` = `test`.`t2`.`b`)
++SET DEBUG_SYNC = 'now SIGNAL finish';
++Table	Op	Msg_type	Msg_text
++test.t1	analyze	status	OK
++analyze table t1;
++Table	Op	Msg_type	Msg_text
++test.t1	analyze	status	OK
++analyze table t2;
++Table	Op	Msg_type	Msg_text
++test.t2	analyze	status	OK
++select n_rows,clustered_index_size from mysql.innodb_table_stats where table_name = 't1';
++n_rows	clustered_index_size
++#	4
++select index_name, stat_name, stat_value, sample_size, stat_description from mysql.innodb_index_stats where table_name = 't1';
++index_name	stat_name	stat_value	sample_size	stat_description
++PRIMARY	n_diff_pfx01	#	3	a
++PRIMARY	n_leaf_pages	#	NULL	Number of leaf pages in the index
++PRIMARY	size	#	NULL	Number of pages in the index
++b	n_diff_pfx01	#	1	b
++b	n_diff_pfx02	#	1	b,a
++b	n_leaf_pages	#	NULL	Number of leaf pages in the index
++b	size	#	NULL	Number of pages in the index
++SET eq_range_index_dive_limit = 1;
++explain select * from t1 where b = 2;
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	NULL	ref	b	b	5	const	1	100.00	NULL
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t1`.`a` AS `a`,`test`.`t1`.`b` AS `b`,`test`.`t1`.`c` AS `c` from `test`.`t1` where (`test`.`t1`.`b` = 2)
++SET eq_range_index_dive_limit = DEFAULT;
++explain select * from t2 join t1 using (b);
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t2	NULL	ALL	NULL	NULL	NULL	NULL	2	100.00	Using where
++1	SIMPLE	t1	NULL	ref	b	b	5	test.t2.b	1	100.00	NULL
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t2`.`b` AS `b`,`test`.`t2`.`a` AS `a`,`test`.`t1`.`a` AS `a`,`test`.`t1`.`c` AS `c` from `test`.`t2` join `test`.`t1` where (`test`.`t1`.`b` = `test`.`t2`.`b`)
++drop table t1, t2;
++SET DEBUG_SYNC = 'RESET';
++SET GLOBAL innodb_stats_auto_recalc = OFF;
++create table t1 (a int primary key auto_increment, b int);
++create table t2 (a int primary key auto_increment, b int, c int, key key_c(c), key key_b(b));
++analyze table t1;
++Table	Op	Msg_type	Msg_text
++test.t1	analyze	status	OK
++analyze table t2;
++Table	Op	Msg_type	Msg_text
++test.t2	analyze	status	OK
++SET eq_range_index_dive_limit = 1;
++EXPLAIN select * from t2 where b = 1;
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t2	NULL	ALL	key_b	NULL	NULL	NULL	16	100.00	Using where
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t2`.`a` AS `a`,`test`.`t2`.`b` AS `b`,`test`.`t2`.`c` AS `c` from `test`.`t2` where (`test`.`t2`.`b` = 1)
++SET eq_range_index_dive_limit = DEFAULT;
++EXPLAIN select * from t1 join t2 using (b);
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	2	100.00	NULL
++1	SIMPLE	t2	NULL	ALL	key_b	NULL	NULL	NULL	16	100.00	Using where; Using join buffer (hash join)
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t1`.`b` AS `b`,`test`.`t1`.`a` AS `a`,`test`.`t2`.`a` AS `a`,`test`.`t2`.`c` AS `c` from `test`.`t1` join `test`.`t2` where (`test`.`t2`.`b` = `test`.`t1`.`b`)
++SET DEBUG_SYNC='begin_of_index_stats_read signal run_query execute 1';
++analyze table t2;;
++SET DEBUG_SYNC='now wait_for run_query';
++ALTER TABLE t2 DROP INDEX key_b;
++SET eq_range_index_dive_limit = 1;
++EXPLAIN select * from t2 where b = 1;
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t2	NULL	ALL	NULL	NULL	NULL	NULL	16	10.00	Using where
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t2`.`a` AS `a`,`test`.`t2`.`b` AS `b`,`test`.`t2`.`c` AS `c` from `test`.`t2` where (`test`.`t2`.`b` = 1)
++SET eq_range_index_dive_limit = DEFAULT;
++EXPLAIN select * from t1 join t2 using (b);
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	2	100.00	NULL
++1	SIMPLE	t2	NULL	ALL	NULL	NULL	NULL	NULL	16	10.00	Using where; Using join buffer (hash join)
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t1`.`b` AS `b`,`test`.`t1`.`a` AS `a`,`test`.`t2`.`a` AS `a`,`test`.`t2`.`c` AS `c` from `test`.`t1` join `test`.`t2` where (`test`.`t2`.`b` = `test`.`t1`.`b`)
++Table	Op	Msg_type	Msg_text
++test.t2	analyze	status	OK
++drop table t1, t2;
++SET DEBUG_SYNC = 'RESET';
++SET GLOBAL innodb_stats_auto_recalc = DEFAULT;
++SET GLOBAL innodb_stats_auto_recalc = OFF;
++SET GLOBAL innodb_stats_persistent = OFF;
++create table t1 (a int primary key auto_increment, b int);
++create table t2 (a int primary key auto_increment, b int, c int, key(b));
++analyze table t1;
++Table	Op	Msg_type	Msg_text
++test.t1	analyze	status	OK
++analyze table t2;
++Table	Op	Msg_type	Msg_text
++test.t2	analyze	status	OK
++SET eq_range_index_dive_limit = 1;
++EXPLAIN select * from t2 where b = 1;
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t2	NULL	ref	b	b	5	const	1	100.00	NULL
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t2`.`a` AS `a`,`test`.`t2`.`b` AS `b`,`test`.`t2`.`c` AS `c` from `test`.`t2` where (`test`.`t2`.`b` = 1)
++SET eq_range_index_dive_limit = DEFAULT;
++EXPLAIN select * from t1 join t2 using (b);
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	2	100.00	Using where
++1	SIMPLE	t2	NULL	ref	b	b	5	test.t1.b	1	100.00	NULL
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t1`.`b` AS `b`,`test`.`t1`.`a` AS `a`,`test`.`t2`.`a` AS `a`,`test`.`t2`.`c` AS `c` from `test`.`t1` join `test`.`t2` where (`test`.`t2`.`b` = `test`.`t1`.`b`)
++SET DEBUG_SYNC='dict_stats_analyze_index_empty_sk wait_for continue_analyze execute 1';
++analyze table t2;;
++SET eq_range_index_dive_limit = 1;
++EXPLAIN select * from t2 where b = 1;
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t2	NULL	ref	b	b	5	const	1	100.00	NULL
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t2`.`a` AS `a`,`test`.`t2`.`b` AS `b`,`test`.`t2`.`c` AS `c` from `test`.`t2` where (`test`.`t2`.`b` = 1)
++SET eq_range_index_dive_limit = DEFAULT;
++EXPLAIN select * from t1 join t2 using (b);
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	NULL	ALL	NULL	NULL	NULL	NULL	2	100.00	Using where
++1	SIMPLE	t2	NULL	ref	b	b	5	test.t1.b	1	100.00	NULL
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t1`.`b` AS `b`,`test`.`t1`.`a` AS `a`,`test`.`t2`.`a` AS `a`,`test`.`t2`.`c` AS `c` from `test`.`t1` join `test`.`t2` where (`test`.`t2`.`b` = `test`.`t1`.`b`)
++SET DEBUG_SYNC = "now signal continue_analyze";
++Table	Op	Msg_type	Msg_text
++test.t2	analyze	status	OK
++drop table t1, t2;
++SET DEBUG_SYNC = 'RESET';
++SET GLOBAL innodb_stats_auto_recalc = DEFAULT;
++SET GLOBAL innodb_stats_persistent = DEFAULT;
++create table t1 (a int primary key auto_increment, b int)
++PARTITION BY RANGE (a) (
++PARTITION p0 VALUES LESS THAN (2),
++PARTITION p1 VALUES LESS THAN MAXVALUE
++);
++create table t2 (a int primary key auto_increment, b int, c int, key(b))
++PARTITION BY RANGE (a) (
++PARTITION p0 VALUES LESS THAN (100),
++PARTITION p1 VALUES LESS THAN (200),
++PARTITION p2 VALUES LESS THAN (300),
++PARTITION p3 VALUES LESS THAN (400),
++PARTITION p4 VALUES LESS THAN (500),
++PARTITION p5 VALUES LESS THAN (600),
++PARTITION p6 VALUES LESS THAN (700),
++PARTITION p7 VALUES LESS THAN (800),
++PARTITION p8 VALUES LESS THAN (900),
++PARTITION p9 VALUES LESS THAN MAXVALUE
++);
++select * from t2;
++a	b	c
++1	1	1
++2	2	2
++3	3	3
++4	4	4
++5	5	5
++6	6	6
++7	7	7
++8	8	8
++9	9	9
++10	10	10
++11	11	11
++12	12	12
++13	13	13
++14	14	14
++15	15	15
++16	16	16
++17	17	17
++18	18	18
++19	19	19
++20	20	20
++21	21	21
++22	22	22
++23	23	23
++24	24	24
++25	25	25
++26	26	26
++27	27	27
++28	28	28
++29	29	29
++30	30	30
++31	31	31
++32	32	32
++33	33	33
++34	34	34
++35	35	35
++36	36	36
++37	37	37
++38	38	38
++39	39	39
++40	40	40
++41	41	41
++42	42	42
++43	43	43
++44	44	44
++45	45	45
++46	46	46
++47	47	47
++48	48	48
++49	49	49
++50	50	50
++51	51	51
++52	52	52
++53	53	53
++54	54	54
++55	55	55
++56	56	56
++57	57	57
++58	58	58
++59	59	59
++60	60	60
++61	61	61
++62	62	62
++63	63	63
++64	64	64
++65	65	65
++66	66	66
++67	67	67
++68	68	68
++69	69	69
++70	70	70
++71	71	71
++72	72	72
++73	73	73
++74	74	74
++75	75	75
++76	76	76
++77	77	77
++78	78	78
++79	79	79
++80	80	80
++81	81	81
++82	82	82
++83	83	83
++84	84	84
++85	85	85
++86	86	86
++87	87	87
++88	88	88
++89	89	89
++90	90	90
++91	91	91
++92	92	92
++93	93	93
++94	94	94
++95	95	95
++96	96	96
++97	97	97
++98	98	98
++99	99	99
++100	100	100
++101	101	101
++102	102	102
++103	103	103
++104	104	104
++105	105	105
++106	106	106
++107	107	107
++108	108	108
++109	109	109
++110	110	110
++111	111	111
++112	112	112
++113	113	113
++114	114	114
++115	115	115
++116	116	116
++117	117	117
++118	118	118
++119	119	119
++120	120	120
++121	121	121
++122	122	122
++123	123	123
++124	124	124
++125	125	125
++126	126	126
++127	127	127
++128	128	128
++129	129	129
++130	130	130
++131	131	131
++132	132	132
++133	133	133
++134	134	134
++135	135	135
++136	136	136
++137	137	137
++138	138	138
++139	139	139
++140	140	140
++141	141	141
++142	142	142
++143	143	143
++144	144	144
++145	145	145
++146	146	146
++147	147	147
++148	148	148
++149	149	149
++150	150	150
++151	151	151
++152	152	152
++153	153	153
++154	154	154
++155	155	155
++156	156	156
++157	157	157
++158	158	158
++159	159	159
++160	160	160
++161	161	161
++162	162	162
++163	163	163
++164	164	164
++165	165	165
++166	166	166
++167	167	167
++168	168	168
++169	169	169
++170	170	170
++171	171	171
++172	172	172
++173	173	173
++174	174	174
++175	175	175
++176	176	176
++177	177	177
++178	178	178
++179	179	179
++180	180	180
++181	181	181
++182	182	182
++183	183	183
++184	184	184
++185	185	185
++186	186	186
++187	187	187
++188	188	188
++189	189	189
++190	190	190
++191	191	191
++192	192	192
++193	193	193
++194	194	194
++195	195	195
++196	196	196
++197	197	197
++198	198	198
++199	199	199
++200	200	200
++201	201	201
++202	202	202
++203	203	203
++204	204	204
++205	205	205
++206	206	206
++207	207	207
++208	208	208
++209	209	209
++210	210	210
++211	211	211
++212	212	212
++213	213	213
++214	214	214
++215	215	215
++216	216	216
++217	217	217
++218	218	218
++219	219	219
++220	220	220
++221	221	221
++222	222	222
++223	223	223
++224	224	224
++225	225	225
++226	226	226
++227	227	227
++228	228	228
++229	229	229
++230	230	230
++231	231	231
++232	232	232
++233	233	233
++234	234	234
++235	235	235
++236	236	236
++237	237	237
++238	238	238
++239	239	239
++240	240	240
++241	241	241
++242	242	242
++243	243	243
++244	244	244
++245	245	245
++246	246	246
++247	247	247
++248	248	248
++249	249	249
++250	250	250
++251	251	251
++252	252	252
++253	253	253
++254	254	254
++255	255	255
++256	256	256
++257	257	257
++258	258	258
++259	259	259
++260	260	260
++261	261	261
++262	262	262
++263	263	263
++264	264	264
++265	265	265
++266	266	266
++267	267	267
++268	268	268
++269	269	269
++270	270	270
++271	271	271
++272	272	272
++273	273	273
++274	274	274
++275	275	275
++276	276	276
++277	277	277
++278	278	278
++279	279	279
++280	280	280
++281	281	281
++282	282	282
++283	283	283
++284	284	284
++285	285	285
++286	286	286
++287	287	287
++288	288	288
++289	289	289
++290	290	290
++291	291	291
++292	292	292
++293	293	293
++294	294	294
++295	295	295
++296	296	296
++297	297	297
++298	298	298
++299	299	299
++300	300	300
++301	301	301
++302	302	302
++303	303	303
++304	304	304
++305	305	305
++306	306	306
++307	307	307
++308	308	308
++309	309	309
++310	310	310
++311	311	311
++312	312	312
++313	313	313
++314	314	314
++315	315	315
++316	316	316
++317	317	317
++318	318	318
++319	319	319
++320	320	320
++321	321	321
++322	322	322
++323	323	323
++324	324	324
++325	325	325
++326	326	326
++327	327	327
++328	328	328
++329	329	329
++330	330	330
++331	331	331
++332	332	332
++333	333	333
++334	334	334
++335	335	335
++336	336	336
++337	337	337
++338	338	338
++339	339	339
++340	340	340
++341	341	341
++342	342	342
++343	343	343
++344	344	344
++345	345	345
++346	346	346
++347	347	347
++348	348	348
++349	349	349
++350	350	350
++351	351	351
++352	352	352
++353	353	353
++354	354	354
++355	355	355
++356	356	356
++357	357	357
++358	358	358
++359	359	359
++360	360	360
++361	361	361
++362	362	362
++363	363	363
++364	364	364
++365	365	365
++366	366	366
++367	367	367
++368	368	368
++369	369	369
++370	370	370
++371	371	371
++372	372	372
++373	373	373
++374	374	374
++375	375	375
++376	376	376
++377	377	377
++378	378	378
++379	379	379
++380	380	380
++381	381	381
++382	382	382
++383	383	383
++384	384	384
++385	385	385
++386	386	386
++387	387	387
++388	388	388
++389	389	389
++390	390	390
++391	391	391
++392	392	392
++393	393	393
++394	394	394
++395	395	395
++396	396	396
++397	397	397
++398	398	398
++399	399	399
++400	400	400
++401	401	401
++402	402	402
++403	403	403
++404	404	404
++405	405	405
++406	406	406
++407	407	407
++408	408	408
++409	409	409
++410	410	410
++411	411	411
++412	412	412
++413	413	413
++414	414	414
++415	415	415
++416	416	416
++417	417	417
++418	418	418
++419	419	419
++420	420	420
++421	421	421
++422	422	422
++423	423	423
++424	424	424
++425	425	425
++426	426	426
++427	427	427
++428	428	428
++429	429	429
++430	430	430
++431	431	431
++432	432	432
++433	433	433
++434	434	434
++435	435	435
++436	436	436
++437	437	437
++438	438	438
++439	439	439
++440	440	440
++441	441	441
++442	442	442
++443	443	443
++444	444	444
++445	445	445
++446	446	446
++447	447	447
++448	448	448
++449	449	449
++450	450	450
++451	451	451
++452	452	452
++453	453	453
++454	454	454
++455	455	455
++456	456	456
++457	457	457
++458	458	458
++459	459	459
++460	460	460
++461	461	461
++462	462	462
++463	463	463
++464	464	464
++465	465	465
++466	466	466
++467	467	467
++468	468	468
++469	469	469
++470	470	470
++471	471	471
++472	472	472
++473	473	473
++474	474	474
++475	475	475
++476	476	476
++477	477	477
++478	478	478
++479	479	479
++480	480	480
++481	481	481
++482	482	482
++483	483	483
++484	484	484
++485	485	485
++486	486	486
++487	487	487
++488	488	488
++489	489	489
++490	490	490
++491	491	491
++492	492	492
++493	493	493
++494	494	494
++495	495	495
++496	496	496
++497	497	497
++498	498	498
++499	499	499
++500	500	500
++501	501	501
++502	502	502
++503	503	503
++504	504	504
++505	505	505
++506	506	506
++507	507	507
++508	508	508
++509	509	509
++510	510	510
++511	511	511
++512	512	512
++513	513	513
++514	514	514
++515	515	515
++516	516	516
++517	517	517
++518	518	518
++519	519	519
++520	520	520
++521	521	521
++522	522	522
++523	523	523
++524	524	524
++525	525	525
++526	526	526
++527	527	527
++528	528	528
++529	529	529
++530	530	530
++531	531	531
++532	532	532
++533	533	533
++534	534	534
++535	535	535
++536	536	536
++537	537	537
++538	538	538
++539	539	539
++540	540	540
++541	541	541
++542	542	542
++543	543	543
++544	544	544
++545	545	545
++546	546	546
++547	547	547
++548	548	548
++549	549	549
++550	550	550
++551	551	551
++552	552	552
++553	553	553
++554	554	554
++555	555	555
++556	556	556
++557	557	557
++558	558	558
++559	559	559
++560	560	560
++561	561	561
++562	562	562
++563	563	563
++564	564	564
++565	565	565
++566	566	566
++567	567	567
++568	568	568
++569	569	569
++570	570	570
++571	571	571
++572	572	572
++573	573	573
++574	574	574
++575	575	575
++576	576	576
++577	577	577
++578	578	578
++579	579	579
++580	580	580
++581	581	581
++582	582	582
++583	583	583
++584	584	584
++585	585	585
++586	586	586
++587	587	587
++588	588	588
++589	589	589
++590	590	590
++591	591	591
++592	592	592
++593	593	593
++594	594	594
++595	595	595
++596	596	596
++597	597	597
++598	598	598
++599	599	599
++600	600	600
++601	601	601
++602	602	602
++603	603	603
++604	604	604
++605	605	605
++606	606	606
++607	607	607
++608	608	608
++609	609	609
++610	610	610
++611	611	611
++612	612	612
++613	613	613
++614	614	614
++615	615	615
++616	616	616
++617	617	617
++618	618	618
++619	619	619
++620	620	620
++621	621	621
++622	622	622
++623	623	623
++624	624	624
++625	625	625
++626	626	626
++627	627	627
++628	628	628
++629	629	629
++630	630	630
++631	631	631
++632	632	632
++633	633	633
++634	634	634
++635	635	635
++636	636	636
++637	637	637
++638	638	638
++639	639	639
++640	640	640
++641	641	641
++642	642	642
++643	643	643
++644	644	644
++645	645	645
++646	646	646
++647	647	647
++648	648	648
++649	649	649
++650	650	650
++651	651	651
++652	652	652
++653	653	653
++654	654	654
++655	655	655
++656	656	656
++657	657	657
++658	658	658
++659	659	659
++660	660	660
++661	661	661
++662	662	662
++663	663	663
++664	664	664
++665	665	665
++666	666	666
++667	667	667
++668	668	668
++669	669	669
++670	670	670
++671	671	671
++672	672	672
++673	673	673
++674	674	674
++675	675	675
++676	676	676
++677	677	677
++678	678	678
++679	679	679
++680	680	680
++681	681	681
++682	682	682
++683	683	683
++684	684	684
++685	685	685
++686	686	686
++687	687	687
++688	688	688
++689	689	689
++690	690	690
++691	691	691
++692	692	692
++693	693	693
++694	694	694
++695	695	695
++696	696	696
++697	697	697
++698	698	698
++699	699	699
++700	700	700
++701	701	701
++702	702	702
++703	703	703
++704	704	704
++705	705	705
++706	706	706
++707	707	707
++708	708	708
++709	709	709
++710	710	710
++711	711	711
++712	712	712
++713	713	713
++714	714	714
++715	715	715
++716	716	716
++717	717	717
++718	718	718
++719	719	719
++720	720	720
++721	721	721
++722	722	722
++723	723	723
++724	724	724
++725	725	725
++726	726	726
++727	727	727
++728	728	728
++729	729	729
++730	730	730
++731	731	731
++732	732	732
++733	733	733
++734	734	734
++735	735	735
++736	736	736
++737	737	737
++738	738	738
++739	739	739
++740	740	740
++741	741	741
++742	742	742
++743	743	743
++744	744	744
++745	745	745
++746	746	746
++747	747	747
++748	748	748
++749	749	749
++750	750	750
++751	751	751
++752	752	752
++753	753	753
++754	754	754
++755	755	755
++756	756	756
++757	757	757
++758	758	758
++759	759	759
++760	760	760
++761	761	761
++762	762	762
++763	763	763
++764	764	764
++765	765	765
++766	766	766
++767	767	767
++768	768	768
++769	769	769
++770	770	770
++771	771	771
++772	772	772
++773	773	773
++774	774	774
++775	775	775
++776	776	776
++777	777	777
++778	778	778
++779	779	779
++780	780	780
++781	781	781
++782	782	782
++783	783	783
++784	784	784
++785	785	785
++786	786	786
++787	787	787
++788	788	788
++789	789	789
++790	790	790
++791	791	791
++792	792	792
++793	793	793
++794	794	794
++795	795	795
++796	796	796
++797	797	797
++798	798	798
++799	799	799
++800	800	800
++801	801	801
++802	802	802
++803	803	803
++804	804	804
++805	805	805
++806	806	806
++807	807	807
++808	808	808
++809	809	809
++810	810	810
++811	811	811
++812	812	812
++813	813	813
++814	814	814
++815	815	815
++816	816	816
++817	817	817
++818	818	818
++819	819	819
++820	820	820
++821	821	821
++822	822	822
++823	823	823
++824	824	824
++825	825	825
++826	826	826
++827	827	827
++828	828	828
++829	829	829
++830	830	830
++831	831	831
++832	832	832
++833	833	833
++834	834	834
++835	835	835
++836	836	836
++837	837	837
++838	838	838
++839	839	839
++840	840	840
++841	841	841
++842	842	842
++843	843	843
++844	844	844
++845	845	845
++846	846	846
++847	847	847
++848	848	848
++849	849	849
++850	850	850
++851	851	851
++852	852	852
++853	853	853
++854	854	854
++855	855	855
++856	856	856
++857	857	857
++858	858	858
++859	859	859
++860	860	860
++861	861	861
++862	862	862
++863	863	863
++864	864	864
++865	865	865
++866	866	866
++867	867	867
++868	868	868
++869	869	869
++870	870	870
++871	871	871
++872	872	872
++873	873	873
++874	874	874
++875	875	875
++876	876	876
++877	877	877
++878	878	878
++879	879	879
++880	880	880
++881	881	881
++882	882	882
++883	883	883
++884	884	884
++885	885	885
++886	886	886
++887	887	887
++888	888	888
++889	889	889
++890	890	890
++891	891	891
++892	892	892
++893	893	893
++894	894	894
++895	895	895
++896	896	896
++897	897	897
++898	898	898
++899	899	899
++900	900	900
++901	901	901
++902	902	902
++903	903	903
++904	904	904
++905	905	905
++906	906	906
++907	907	907
++908	908	908
++909	909	909
++910	910	910
++911	911	911
++912	912	912
++913	913	913
++914	914	914
++915	915	915
++916	916	916
++917	917	917
++918	918	918
++919	919	919
++920	920	920
++921	921	921
++922	922	922
++923	923	923
++924	924	924
++925	925	925
++926	926	926
++927	927	927
++928	928	928
++929	929	929
++930	930	930
++931	931	931
++932	932	932
++933	933	933
++934	934	934
++935	935	935
++936	936	936
++937	937	937
++938	938	938
++939	939	939
++940	940	940
++941	941	941
++942	942	942
++943	943	943
++944	944	944
++945	945	945
++946	946	946
++947	947	947
++948	948	948
++949	949	949
++950	950	950
++951	951	951
++952	952	952
++953	953	953
++954	954	954
++955	955	955
++956	956	956
++957	957	957
++958	958	958
++959	959	959
++960	960	960
++961	961	961
++962	962	962
++963	963	963
++964	964	964
++965	965	965
++966	966	966
++967	967	967
++968	968	968
++969	969	969
++970	970	970
++971	971	971
++972	972	972
++973	973	973
++974	974	974
++975	975	975
++976	976	976
++977	977	977
++978	978	978
++979	979	979
++980	980	980
++981	981	981
++982	982	982
++983	983	983
++984	984	984
++985	985	985
++986	986	986
++987	987	987
++988	988	988
++989	989	989
++990	990	990
++991	991	991
++992	992	992
++993	993	993
++994	994	994
++995	995	995
++996	996	996
++997	997	997
++998	998	998
++999	999	999
++1000	1000	1000
++1001	1001	1001
++1002	1002	1002
++1003	1003	1003
++1004	1004	1004
++1005	1005	1005
++1006	1006	1006
++1007	1007	1007
++1008	1008	1008
++1009	1009	1009
++1010	1010	1010
++1011	1011	1011
++1012	1012	1012
++1013	1013	1013
++1014	1014	1014
++1015	1015	1015
++1016	1016	1016
++1017	1017	1017
++1018	1018	1018
++1019	1019	1019
++1020	1020	1020
++1021	1021	1021
++1022	1022	1022
++1023	1023	1023
++1024	1024	1024
++ANALYZE TABLE t1;
++Table	Op	Msg_type	Msg_text
++test.t1	analyze	status	OK
++ANALYZE TABLE t2;
++Table	Op	Msg_type	Msg_text
++test.t2	analyze	status	OK
++SET eq_range_index_dive_limit = 1;
++explain select * from t1 where b = 2;
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	p0,p1	ALL	NULL	NULL	NULL	NULL	2	50.00	Using where
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t1`.`a` AS `a`,`test`.`t1`.`b` AS `b` from `test`.`t1` where (`test`.`t1`.`b` = 2)
++SET eq_range_index_dive_limit = DEFAULT;
++explain select * from t2 join t1 using (b);
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	p0,p1	ALL	NULL	NULL	NULL	NULL	2	100.00	Using where
++1	SIMPLE	t2	p0,p1,p2,p3,p4,p5,p6,p7,p8,p9	ref	b	b	5	test.t1.b	1	100.00	NULL
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t2`.`b` AS `b`,`test`.`t2`.`a` AS `a`,`test`.`t2`.`c` AS `c`,`test`.`t1`.`a` AS `a` from `test`.`t2` join `test`.`t1` where (`test`.`t2`.`b` = `test`.`t1`.`b`)
++SET DEBUG_SYNC='partial_stats_copy SIGNAL ready EXECUTE 1';
++analyze table t1;;
++SET eq_range_index_dive_limit = 1;
++explain select * from t1 where b = 2;
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	p0,p1	ALL	NULL	NULL	NULL	NULL	2	50.00	Using where
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t1`.`a` AS `a`,`test`.`t1`.`b` AS `b` from `test`.`t1` where (`test`.`t1`.`b` = 2)
++SET eq_range_index_dive_limit = DEFAULT;
++explain select * from t2 join t1 using (b);
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	p0,p1	ALL	NULL	NULL	NULL	NULL	2	100.00	Using where
++1	SIMPLE	t2	p0,p1,p2,p3,p4,p5,p6,p7,p8,p9	ref	b	b	5	test.t1.b	1	100.00	NULL
++Warnings:
++Note	1003	/* select#1 */ select `test`.`t2`.`b` AS `b`,`test`.`t2`.`a` AS `a`,`test`.`t2`.`c` AS `c`,`test`.`t1`.`a` AS `a` from `test`.`t2` join `test`.`t1` where (`test`.`t2`.`b` = `test`.`t1`.`b`)
++SET DEBUG_SYNC = 'now SIGNAL finish';
++Table	Op	Msg_type	Msg_text
++test.t1	analyze	status	OK
++drop table t1, t2;
++SET DEBUG_SYNC = 'RESET';
++CREATE TABLE t1 (
++pk INT NOT NULL AUTO_INCREMENT,
++c1 varchar(100) DEFAULT NULL,
++c2 INT NOT NULL,
++PRIMARY KEY (pk),
++UNIQUE KEY ukey (c2,c1)
++);
++SET GLOBAL DEBUG='+d,syncpoint_completed_stats_computation';
++INSERT INTO t1(pk, c2) VALUES (100, 0), (101, 0), (102, 0), (103, 0);
++SET DEBUG_SYNC='now WAIT_FOR reached_completed_stats_computation';
++SET GLOBAL DEBUG='-d,syncpoint_completed_stats_computation';
++INSERT INTO t1(pk, c2) VALUES (104, 0), (105, 0), (106, 0), (107, 0);
++ANALYZE TABLE t1;
++Table	Op	Msg_type	Msg_text
++test.t1	analyze	status	OK
++SET DEBUG_SYNC='now SIGNAL continue_completed_stats_computation';
++EXPLAIN SELECT COUNT(DISTINCT(c2)) FROM t1 WHERE pk IN (102, 101);
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	NULL	range	PRIMARY,ukey	PRIMARY	4	NULL	2	100.00	Using where
++Warnings:
++Note	1003	/* select#1 */ select count(distinct `test`.`t1`.`c2`) AS `COUNT(DISTINCT(c2))` from `test`.`t1` where (`test`.`t1`.`pk` in (102,101))
++EXPLAIN SELECT COUNT(DISTINCT(c2)) FROM t1 WHERE pk IN (102, 100);
++id	select_type	table	partitions	type	possible_keys	key	key_len	ref	rows	filtered	Extra
++1	SIMPLE	t1	NULL	range	PRIMARY,ukey	PRIMARY	4	NULL	2	100.00	Using where
++Warnings:
++Note	1003	/* select#1 */ select count(distinct `test`.`t1`.`c2`) AS `COUNT(DISTINCT(c2))` from `test`.`t1` where (`test`.`t1`.`pk` in (102,100))
++drop table t1;
+diff --git a/mysql-test/suite/innodb/t/index-stats-during-analyze.test b/mysql-test/suite/innodb/t/index-stats-during-analyze.test
+new file mode 100644
+index 000000000000..cf32e7fc4eae
+--- /dev/null
++++ b/mysql-test/suite/innodb/t/index-stats-during-analyze.test
+@@ -0,0 +1,513 @@
++#
++# Bug#33472935 dict_stats_analyze_index() may always discard optimal index-based access paths
++#
++# Tests that make sure that index statistics are not empty for non-empty tables.
++# Calculation of index statistics can be time consuming for large tables and reading
++# them in some contexts (i.e. query optimization) is not locking. Before the fix of Bug#33472935
++# it was possible to get empty statistics for not empty tables. It was caused by the
++# lack of locking during stats calculation and clearing them before time-consuming
++# calculation. Or by error happening during that process. Those tests make sure it
++# works at every point of the statistics calculation process.
++#
++
++--source include/have_debug.inc
++--source include/have_debug_sync.inc
++
++
++
++#
++# Verify error return: undefined tree size.
++#
++
++CREATE TABLE t1 (a int primary key auto_increment, b int, key(b));
++insert t1 values (1,1), (2,2);
++
++SET SESSION DEBUG='+d,dict_stats_simulate_undefined_size';
++
++analyze table t1;
++--sorted_result
++--replace_column 1 #
++select n_rows,clustered_index_size from mysql.innodb_table_stats where table_name = 't1';
++--sorted_result
++--replace_column 3 #
++select index_name, stat_name, stat_value, sample_size, stat_description from mysql.innodb_index_stats where table_name = 't1';
++
++SET SESSION DEBUG='-d,dict_stats_simulate_undefined_size';
++drop table t1;
++
++
++
++#
++# Verify error return: tree change.
++#
++
++create table t1 (a int, b int, key(b));
++# Prepare 16384 rows to get a tree with more than one level ...
++--disable_query_log
++insert t1 values (1, 1);
++let $i=14;
++while ($i)
++{
++  --eval insert t1 select * from t1;
++  dec $i;
++}
++--enable_query_log
++
++SET SESSION DEBUG='+d,dict_stats_simulate_tree_change';
++
++analyze table t1;
++--sorted_result
++--replace_column 1 #
++select n_rows,clustered_index_size from mysql.innodb_table_stats where table_name = 't1';
++--sorted_result
++--replace_column 3 #
++select index_name, stat_name, stat_value, sample_size, stat_description from mysql.innodb_index_stats where table_name = 't1';
++
++SET SESSION DEBUG='-d,dict_stats_simulate_tree_change';
++drop table t1;
++
++
++
++#
++# Zero n_diff during analyze may disable REF access paths.
++#
++
++connect (other,localhost,root,,);
++
++create table t1 (a int primary key auto_increment, b int);
++create table t2 (a int primary key auto_increment, b int, c int, key(b));
++# Prepare data ...
++--disable_query_log
++insert t1 values (1,1), (2,2);
++let $i=16;
++while ($i)
++{
++  --eval insert t2 values ($i,$i,$i)
++  dec $i;
++}
++--enable_query_log
++analyze table t1;
++analyze table t2;
++
++# Simulate HA_STATUS_CONST in fetch_number_of_rows(), because
++# ha_innobase::open() is only invoked on table cache miss.
++SET SESSION DEBUG='+d,fetch_number_of_rows_info_const';
++
++# With correct n_diff, ref access is used for t2.
++
++# Favor index statistics over index dive.
++SET eq_range_index_dive_limit = 1;
++EXPLAIN select * from t2 where b = 1;
++SET eq_range_index_dive_limit = DEFAULT;
++
++EXPLAIN select * from t1 join t2 using (b);
++
++connection other;
++# Let ANALYZE pause right after dict_stats_empty_index() on the first secondary index.
++SET DEBUG_SYNC='dict_stats_analyze_index_empty_sk wait_for continue_analyze execute 1';
++--send analyze table t2
++
++connection default;
++
++# With temporary zero n_diff, table scan is used for t2.
++# With correct n_diff, ref access is used for t2.
++
++# Favor index statistics over index dive.
++SET eq_range_index_dive_limit = 1;
++EXPLAIN select * from t2 where b = 1;
++SET eq_range_index_dive_limit = DEFAULT;
++
++EXPLAIN select * from t1 join t2 using (b);
++
++SET DEBUG_SYNC = "now signal continue_analyze";
++
++connection other;
++--reap
++
++connection default;
++disconnect other;
++
++SET SESSION DEBUG='-d,fetch_number_of_rows_info_const';
++
++drop table t1, t2;
++SET DEBUG_SYNC = 'RESET';
++
++
++
++#
++# Check stats during online ALTER
++#
++
++connect (other,localhost,root,,);
++
++connection default;
++create table t1 (a int primary key auto_increment, x int, b int, c char(64), d int, key(b), key(d));
++insert t1 values (1,1,1,'x',1),(2,2,2,'x',2);
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 1;
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 1;
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 1;
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 1;
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 1;
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 2;
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 2;
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 2;
++insert t1(x,b,c,d) select x,b,c,d from t1 where b = 2;
++analyze table t1;
++
++connection other;
++SET DEBUG_SYNC = "innodb_inplace_alter_table_enter signal ddl_in_progress wait_for finish_ddl execute 1";
++--send alter table t1 drop column x
++
++connection default;
++SET DEBUG_SYNC = "now wait_for ddl_in_progress";
++# Use non-blocking ANALYZE to simulate async invocation of dict_stats_update() in the background stats thread.
++# Otherwise, the next query waits the completion of the online alter which corrects the stats.
++SET DEBUG = '+d,skip_flush_for_analyze';
++analyze table t1;
++SET DEBUG = '-d,skip_flush_for_analyze';
++--sorted_result
++--replace_column 1 #
++select n_rows,clustered_index_size from mysql.innodb_table_stats where table_name = 't1';
++--sorted_result
++--replace_column 3 #
++select index_name, stat_name, stat_value, sample_size, stat_description from mysql.innodb_index_stats where table_name = 't1';
++# With zero stat_n_rows, it is table scan (2.45) even if the real table might be very big.
++# With correct stat_n_rows, it is range access.
++explain select * from t1 where b >= 2;
++SET DEBUG_SYNC = "now signal finish_ddl";
++
++connection other;
++--reap
++
++connection default;
++--sorted_result
++--replace_column 1 #
++select n_rows,clustered_index_size from mysql.innodb_table_stats where table_name = 't1';
++--sorted_result
++--replace_column 3 #
++select index_name, stat_name, stat_value, sample_size, stat_description from mysql.innodb_index_stats where table_name = 't1';
++# With stat_n_rows corrected by the completion of the online alter, it is range access again.
++explain select * from t1 where b >= 2;
++
++drop table t1;
++
++SET DEBUG_SYNC = 'RESET';
++
++
++
++#
++# Check stats and query plan during inconsistent read of them.
++#
++
++connection default;
++create table t1 (a int primary key auto_increment, b int, c int, key(b));
++create table t2 (a int primary key auto_increment, b int);
++insert t1 values (1,1,1);
++insert t2 values (1, 1);
++delete from t1; # After full delete stats are cleared
++delete from t2; # After full delete stats are cleared
++
++--sorted_result
++--replace_column 1 #
++select n_rows,clustered_index_size from mysql.innodb_table_stats where table_name = 't1';
++--sorted_result
++--replace_column 3 #
++select index_name, stat_name, stat_value, sample_size, stat_description from mysql.innodb_index_stats where table_name = 't1';
++
++SET eq_range_index_dive_limit = 1;
++explain select * from t1 where b = 1;
++SET eq_range_index_dive_limit = DEFAULT;
++explain select * from t2 join t1 using (b);
++
++--disable_query_log
++insert t2 values (1, 1);
++insert t2 values (2, 2);
++let $i=1024;
++while ($i)
++{
++  --eval insert t1 values ($i,$i,$i)
++  dec $i;
++}
++--enable_query_log
++
++analyze table t1;
++analyze table t2;
++
++--sorted_result
++--replace_column 1 #
++select n_rows,clustered_index_size from mysql.innodb_table_stats where table_name = 't1';
++--sorted_result
++--replace_column 3 #
++select index_name, stat_name, stat_value, sample_size, stat_description from mysql.innodb_index_stats where table_name = 't1';
++
++connection other;
++SET DEBUG_SYNC='inconsistent_secondary_stats_copy SIGNAL ready EXECUTE 1';
++--send analyze table t1;
++connection default;
++SET DEBUG_SYNC='now WAIT_FOR ready';
++SET eq_range_index_dive_limit = 1;
++explain select * from t1 where b = 2;
++SET eq_range_index_dive_limit = DEFAULT;
++explain select * from t2 join t1 using (b);
++SET DEBUG_SYNC = 'now SIGNAL finish';
++
++connection other;
++--reap
++
++connection default;
++
++analyze table t1;
++analyze table t2;
++
++--sorted_result
++--replace_column 1 #
++select n_rows,clustered_index_size from mysql.innodb_table_stats where table_name = 't1';
++--sorted_result
++--replace_column 3 #
++select index_name, stat_name, stat_value, sample_size, stat_description from mysql.innodb_index_stats where table_name = 't1';
++
++SET eq_range_index_dive_limit = 1;
++explain select * from t1 where b = 2;
++SET eq_range_index_dive_limit = DEFAULT;
++explain select * from t2 join t1 using (b);
++
++drop table t1, t2;
++
++SET DEBUG_SYNC = 'RESET';
++
++
++
++#
++# Check stats and query plan during interrupted read and no auto recalc.
++#
++
++SET GLOBAL innodb_stats_auto_recalc = OFF;
++
++create table t1 (a int primary key auto_increment, b int);
++create table t2 (a int primary key auto_increment, b int, c int, key key_c(c), key key_b(b));
++
++# Prepare data ...
++--disable_query_log
++insert t1 values (1,1), (2,2);
++let $i=16;
++while ($i)
++{
++  # Make index values equal to force table scan
++  --eval insert t2 values ($i,1,1)
++  dec $i;
++}
++--enable_query_log
++
++analyze table t1;
++analyze table t2;
++
++# Favor index statistics over index dive.
++SET eq_range_index_dive_limit = 1;
++EXPLAIN select * from t2 where b = 1;
++SET eq_range_index_dive_limit = DEFAULT;
++
++EXPLAIN select * from t1 join t2 using (b);
++
++connection other;
++# Let ANALYZE pause right after dict_stats_empty_index() on the first secondary index.
++SET DEBUG_SYNC='begin_of_index_stats_read signal run_query execute 1';
++--send analyze table t2;
++
++connection default;
++
++SET DEBUG_SYNC='now wait_for run_query';
++
++# With zero n_diff, table scan is used for t1 and t2.
++
++# Favor index statistics over index dive.
++ALTER TABLE t2 DROP INDEX key_b;
++SET eq_range_index_dive_limit = 1;
++EXPLAIN select * from t2 where b = 1;
++SET eq_range_index_dive_limit = DEFAULT;
++
++EXPLAIN select * from t1 join t2 using (b);
++
++connection other;
++--reap
++
++connection default;
++
++drop table t1, t2;
++SET DEBUG_SYNC = 'RESET';
++
++SET GLOBAL innodb_stats_auto_recalc = DEFAULT;
++
++
++
++#
++# Check stats and query plan during interrupted read and no auto recalc.
++#
++
++SET GLOBAL innodb_stats_auto_recalc = OFF;
++SET GLOBAL innodb_stats_persistent = OFF;
++
++create table t1 (a int primary key auto_increment, b int);
++create table t2 (a int primary key auto_increment, b int, c int, key(b));
++
++# Prepare data ...
++--disable_query_log
++insert t1 values (1,1), (2,2);
++let $i=16;
++while ($i)
++{
++  --eval insert t2 values ($i,$i,$i)
++  dec $i;
++}
++--enable_query_log
++analyze table t1;
++analyze table t2;
++
++# With correct n_diff, ref access is used for t2.
++
++# Favor index statistics over index dive.
++SET eq_range_index_dive_limit = 1;
++EXPLAIN select * from t2 where b = 1;
++SET eq_range_index_dive_limit = DEFAULT;
++
++EXPLAIN select * from t1 join t2 using (b);
++
++connection other;
++# Let ANALYZE pause on the first secondary index.
++SET DEBUG_SYNC='dict_stats_analyze_index_empty_sk wait_for continue_analyze execute 1';
++--send analyze table t2;
++
++connection default;
++
++# With zero n_diff, table scan is used for t2.
++# With correct n_diff, ref access is used for t2.
++
++# Favor index statistics over index dive.
++#SET DEBUG_SYNC="now wait_for ready"
++SET eq_range_index_dive_limit = 1;
++EXPLAIN select * from t2 where b = 1;
++SET eq_range_index_dive_limit = DEFAULT;
++
++EXPLAIN select * from t1 join t2 using (b);
++
++SET DEBUG_SYNC = "now signal continue_analyze";
++
++connection other;
++--reap
++
++connection default;
++
++drop table t1, t2;
++SET DEBUG_SYNC = 'RESET';
++
++SET GLOBAL innodb_stats_auto_recalc = DEFAULT;
++SET GLOBAL innodb_stats_persistent = DEFAULT;
++
++
++
++#
++# Check stats and query plan during interrupted read and partitions.
++# There is an separate logic for reading stats for partitioned tables.
++#
++
++create table t1 (a int primary key auto_increment, b int)
++PARTITION BY RANGE (a) (
++  PARTITION p0 VALUES LESS THAN (2),
++  PARTITION p1 VALUES LESS THAN MAXVALUE
++);
++
++create table t2 (a int primary key auto_increment, b int, c int, key(b))
++PARTITION BY RANGE (a) (
++  PARTITION p0 VALUES LESS THAN (100),
++  PARTITION p1 VALUES LESS THAN (200),
++  PARTITION p2 VALUES LESS THAN (300),
++  PARTITION p3 VALUES LESS THAN (400),
++  PARTITION p4 VALUES LESS THAN (500),
++  PARTITION p5 VALUES LESS THAN (600),
++  PARTITION p6 VALUES LESS THAN (700),
++  PARTITION p7 VALUES LESS THAN (800),
++  PARTITION p8 VALUES LESS THAN (900),
++  PARTITION p9 VALUES LESS THAN MAXVALUE
++);
++
++# Prepare 4096 rows to get a tree with more than one level ...
++--disable_query_log
++insert t1 values (1, 1), (2, 2);
++let $i=1024;
++while ($i)
++{
++  --eval insert t2 values($i, $i, $i);
++  dec $i;
++}
++--enable_query_log
++select * from t2;
++
++ANALYZE TABLE t1;
++ANALYZE TABLE t2;
++
++SET eq_range_index_dive_limit = 1;
++explain select * from t1 where b = 2;
++SET eq_range_index_dive_limit = DEFAULT;
++explain select * from t2 join t1 using (b);
++
++
++connection other;
++SET DEBUG_SYNC='partial_stats_copy SIGNAL ready EXECUTE 1';
++--send analyze table t1;
++connection default;
++SET eq_range_index_dive_limit = 1;
++explain select * from t1 where b = 2;
++SET eq_range_index_dive_limit = DEFAULT;
++explain select * from t2 join t1 using (b);
++SET DEBUG_SYNC = 'now SIGNAL finish';
++
++connection other;
++--reap
++
++connection default;
++disconnect other;
++
++drop table t1, t2;
++SET DEBUG_SYNC = 'RESET';
++
++
++#
++# Check if there are no races between analyze command
++# and background thread.
++#
++CREATE TABLE t1 (
++  pk INT NOT NULL AUTO_INCREMENT,
++  c1 varchar(100) DEFAULT NULL,
++  c2 INT NOT NULL,
++  PRIMARY KEY (pk),
++  UNIQUE KEY ukey (c2,c1)
++);
++
++# Somewhere during data entry stats compute will be triggered.
++# We wish to pause it right after computation but before storing the stats.
++# The computed statistics will be based on some of these. Or
++# perhaps all.
++SET GLOBAL DEBUG='+d,syncpoint_completed_stats_computation';
++INSERT INTO t1(pk, c2) VALUES (100, 0), (101, 0), (102, 0), (103, 0);
++SET DEBUG_SYNC='now WAIT_FOR reached_completed_stats_computation';
++# the mechanism did its job, disable it, so it doesn't trigger for ANALYZE
++SET GLOBAL DEBUG='-d,syncpoint_completed_stats_computation';
++# We now insert some more rows, which the previous computation didn't see.
++INSERT INTO t1(pk, c2) VALUES (104, 0), (105, 0), (106, 0), (107, 0);
++# We now request update of the stats:
++ANALYZE TABLE t1;
++# And then unpause the old background thread that calculates
++# statistics based on those partial data:
++SET DEBUG_SYNC='now SIGNAL continue_completed_stats_computation';
++let query1= SELECT COUNT(DISTINCT(c2)) FROM t1 WHERE pk IN (102, 101);
++let query2= SELECT COUNT(DISTINCT(c2)) FROM t1 WHERE pk IN (102, 100);
++eval EXPLAIN $query1;
++eval EXPLAIN $query2;
++
++
++drop table t1;
++
++
++--disable_query_log
++call mtr.add_suppression("Detected too long lock waiting around");
++call mtr.add_suppression("debug sync point wait timed out");
++--enable_query_log
+diff --git a/sql/debug_sync.cc b/sql/debug_sync.cc
+index f50b0b04c6d0..6c9afe8e0060 100644
+--- a/sql/debug_sync.cc
++++ b/sql/debug_sync.cc
+@@ -1985,7 +1985,7 @@ bool debug_sync_set_action(THD *thd, const char *action_str, size_t len) {
+   return rc;
+ }
+ 
+-void conditional_sync_point(std::string name) {
++void conditional_sync_point(std::string name, unsigned short timeout) {
+   if (current_thd == nullptr) return;
+   const std::string debug_symbol = "syncpoint_" + name;
+   DBUG_EXECUTE_IF(debug_symbol.c_str(), {
+@@ -1996,6 +1996,9 @@ void conditional_sync_point(std::string name) {
+                         name.c_str()));
+     std::string act =
+         "now SIGNAL reached_" + name + " WAIT_FOR continue_" + name;
++    if (timeout) {
++      act += " TIMEOUT " + std::to_string(timeout);
++    }
+     bool ret = debug_sync_set_action(current_thd, act.c_str(), act.length());
+     assert(!ret);
+   });
+diff --git a/sql/debug_sync.h b/sql/debug_sync.h
+index dba2c554e748..b6a97b57e7ae 100644
+--- a/sql/debug_sync.h
++++ b/sql/debug_sync.h
+@@ -67,7 +67,8 @@ extern bool debug_sync_set_action(THD *thd, const char *action_str, size_t len);
+ extern bool debug_sync_update(THD *thd, char *val_str);
+ extern uchar *debug_sync_value_ptr(THD *thd);
+ extern void conditional_sync_point_for_timestamp(std::string name);
+-extern void conditional_sync_point(std::string name);
++extern void conditional_sync_point(std::string name,
++                                   unsigned short timeout = 0);
+ 
+ /**
+   This macro simplifies when a DBUG_EXECUTE_IF will generate a given
+@@ -95,6 +96,25 @@ extern void conditional_sync_point(std::string name);
+   */
+ #define CONDITIONAL_SYNC_POINT(NAME) conditional_sync_point(NAME)
+ 
++/**
++  Set a sync point that is activated by setting
++  @@debug='d,syncpoint_NAME', and which will emit the signal
++  "reached_NAME" and wait for the signal "continue_NAME"
++
++  @param[in] NAME The name of the debug symbol. This should indicate
++    the logical point in time in the code flow where it
++    appears. Usually it should have the form "before_EVENT" or
++    "after_EVENT", where EVENT identifies something that the code
++    does. EVENT might for instance be the name of a function in the
++    source code.  The sync point might be reused by multiple tests, so
++    the name should relate to what the server does and not the test
++    scenario.
++
++  @param[in] TIMEOUT Timeout to use during conditional wait_for.
++*/
++#define CONDITIONAL_SYNC_POINT_TIMEOUT(NAME, TIMEOUT) \
++  conditional_sync_point(NAME, TIMEOUT)
++
+ /**
+    Set a sync point that is activated by setting
+    @@debug='d,syncpoint_NAME_TIMESTAMP', where NAME is given as an
+@@ -127,6 +147,7 @@ extern void conditional_sync_point(std::string name);
+   do {                                   \
+   } while (0)
+ #define CONDITIONAL_SYNC_POINT(NAME)
++#define CONDITIONAL_SYNC_POINT_TIMEOUT(NAME, TIMEOUT)
+ #define CONDITIONAL_SYNC_POINT_FOR_TIMESTAMP(NAME)
+ 
+ #endif /* defined(ENABLED_DEBUG_SYNC) */
+diff --git a/sql/table.cc b/sql/table.cc
+index 30ad45521b89..cac2df5d824d 100644
+--- a/sql/table.cc
++++ b/sql/table.cc
+@@ -6677,7 +6677,10 @@ int Table_ref::fetch_number_of_rows(ha_rows fallback_estimate) {
+                  // Recursive reference is never a const table
+                  fallback_estimate);
+   } else {
+-    int error = table->file->info(HA_STATUS_VARIABLE | HA_STATUS_NO_LOCK);
++    uint flags = HA_STATUS_VARIABLE | HA_STATUS_NO_LOCK;
++    DBUG_EXECUTE_IF("fetch_number_of_rows_info_const",
++                    { flags |= HA_STATUS_CONST; });
++    int error = table->file->info(flags);
+     DBUG_EXECUTE_IF("bug35208539_raise_error", error = HA_ERR_GENERIC;);
+     if (error) {
+       return error;
+diff --git a/storage/innobase/btr/btr0cur.cc b/storage/innobase/btr/btr0cur.cc
+index e7ee514f0fd4..7f2ba5e6b412 100644
+--- a/storage/innobase/btr/btr0cur.cc
++++ b/storage/innobase/btr/btr0cur.cc
+@@ -5387,19 +5387,8 @@ static void btr_record_not_null_field_in_rec(const dict_index_t *index,
+   }
+ }
+ 
+-/** Estimates the number of different key values in a given index, for
+- each n-column prefix of the index where 1 <= n <=
+- dict_index_get_n_unique(index). The estimates are stored in the array
+- index->stat_n_diff_key_vals[] (indexed 0..n_uniq-1) and the number of pages
+- that were sampled is saved in index->stat_n_sample_sizes[]. If
+- innodb_stats_method is nulls_ignored, we also record the number of non-null
+- values for each prefix and stored the estimates in array
+- index->stat_n_non_null_key_vals.
+- @return true if the index is available and we get the estimated numbers,
+- false if the index is unavailable. */
+ bool btr_estimate_number_of_different_key_vals(
+-    dict_index_t *index) /*!< in: index */
+-{
++    dict_index_t *index, dict_index_stats_t *index_stats) {
+   btr_cur_t cursor;
+   page_t *page;
+   rec_t *rec;
+@@ -5580,7 +5569,7 @@ bool btr_estimate_number_of_different_key_vals(
+   included in index->stat_n_leaf_pages) */
+ 
+   for (j = 0; j < n_cols; j++) {
+-    index->stat_n_diff_key_vals[j] = BTR_TABLE_STATS_FROM_SAMPLE(
++    index_stats->n_diff_key_vals[j] = BTR_TABLE_STATS_FROM_SAMPLE(
+         n_diff[j], index, n_sample_pages, total_external_size, not_empty_flag);
+ 
+     /* If the tree is small, smaller than
+@@ -5591,23 +5580,23 @@ bool btr_estimate_number_of_different_key_vals(
+     different key values, or even more. Let us try to approximate
+     that: */
+ 
+-    add_on = index->stat_n_leaf_pages /
++    add_on = index_stats->n_leaf_pages /
+              (10 * (n_sample_pages + total_external_size));
+ 
+     if (add_on > n_sample_pages) {
+       add_on = n_sample_pages;
+     }
+ 
+-    index->stat_n_diff_key_vals[j] += add_on;
++    index_stats->n_diff_key_vals[j] += add_on;
+ 
+-    index->stat_n_sample_sizes[j] = n_sample_pages;
++    index_stats->n_sample_sizes[j] = n_sample_pages;
+ 
+-    /* Update the stat_n_non_null_key_vals[] with our
+-    sampled result. stat_n_non_null_key_vals[] is created
++    /* Update the n_non_null_key_vals[] with our
++    sampled result. n_non_null_key_vals[] is created
+     and initialized to zero in dict_index_add_to_cache(),
+-    along with stat_n_diff_key_vals[] array */
++    along with n_diff_key_vals[] array */
+     if (n_not_null != nullptr) {
+-      index->stat_n_non_null_key_vals[j] =
++      index_stats->n_non_null_key_vals[j] =
+           BTR_TABLE_STATS_FROM_SAMPLE(n_not_null[j], index, n_sample_pages,
+                                       total_external_size, not_empty_flag);
+     }
+diff --git a/storage/innobase/dict/dict0dd.cc b/storage/innobase/dict/dict0dd.cc
+index db451b9ca2fa..14d487b50fa5 100644
+--- a/storage/innobase/dict/dict0dd.cc
++++ b/storage/innobase/dict/dict0dd.cc
+@@ -3297,7 +3297,8 @@ inline int dd_fill_dict_index(const dd::Table &dd_table, const TABLE *m_form,
+     ut_ad(!m_table->is_temporary() ||
+           !dict_table_page_size(m_table).is_compressed());
+     if (!m_table->is_temporary()) {
+-      dict_table_stats_latch_create(m_table, true);
++      dict_table_stats_latch_create_lazy(m_table, true);
++      dict_table_stats_compute_mutex_create_lazy(m_table, true);
+     }
+   } else {
+   dd_error:
+diff --git a/storage/innobase/dict/dict0dict.cc b/storage/innobase/dict/dict0dict.cc
+index e6f72d7dc611..f2d51b8d43dc 100644
+--- a/storage/innobase/dict/dict0dict.cc
++++ b/storage/innobase/dict/dict0dict.cc
+@@ -325,6 +325,20 @@ static void dict_table_stats_latch_alloc(void *table_void) {
+                  LATCH_ID_DICT_TABLE_STATS);
+ }
+ 
++/** Allocate and init a dict_table_t's stats compute mutex.
++This function must not be called concurrently on the same table object.
++@param[in,out]  table_void      table whose stats compute mutex to create */
++static void dict_table_stats_compute_mutex_alloc(void *table_void) {
++  dict_table_t *table = static_cast<dict_table_t *>(table_void);
++
++  table->stats_compute_mutex =
++      ut::new_withkey<ib_mutex_t>(UT_NEW_THIS_FILE_PSI_KEY);
++
++  ut_a(table->stats_compute_mutex != nullptr);
++
++  mutex_create(LATCH_ID_DICT_TABLE_STATS_COMPUTE, table->stats_compute_mutex);
++}
++
+ /** Deinit and free a dict_table_t's stats latch.
+ This function must not be called concurrently on the same table object.
+ @param[in,out]  table   table whose stats latch to free */
+@@ -333,13 +347,21 @@ static void dict_table_stats_latch_free(dict_table_t *table) {
+   ut::free(table->stats_latch);
+ }
+ 
++/** Deinit and free a dict_table_t's stats compute mutex.
++This function must not be called concurrently on the same table object.
++@param[in,out]  table   table whose stats compute mutex to free */
++static void dict_table_stats_compute_mutex_free(dict_table_t *table) {
++  mutex_free(table->stats_compute_mutex);
++  ut::delete_(table->stats_compute_mutex);
++}
++
+ /** Create a dict_table_t's stats latch or delay for lazy creation.
+ This function is only called from either single threaded environment
+ or from a thread that has not shared the table object with other threads.
+ @param[in,out]  table   table whose stats latch to create
+ @param[in]      enabled if false then the latch is disabled
+ and dict_table_stats_lock()/unlock() become noop on this table. */
+-void dict_table_stats_latch_create(dict_table_t *table, bool enabled) {
++void dict_table_stats_latch_create_lazy(dict_table_t *table, bool enabled) {
+   if (!enabled) {
+     table->stats_latch = nullptr;
+     table->stats_latch_created = os_once::DONE;
+@@ -351,6 +373,25 @@ void dict_table_stats_latch_create(dict_table_t *table, bool enabled) {
+   table->stats_latch_created = os_once::NEVER_DONE;
+ }
+ 
++/** Create a dict_table_t's stats compute mutex or delay for lazy creation.
++This function is only called from either single threaded environment
++or from a thread that has not shared the table object with other threads.
++@param[in,out]  table   table whose stats compute mutex to create
++@param[in]      enabled if false then the latch is disabled
++and dict_table_stats_compute_lock()/unlock() become noop on this table. */
++void dict_table_stats_compute_mutex_create_lazy(dict_table_t *table,
++                                                bool enabled) {
++  if (!enabled) {
++    table->stats_compute_mutex = nullptr;
++    table->stats_compute_mutex_created = os_once::DONE;
++    return;
++  }
++
++  /* We create this lazily the first time it is used. */
++  table->stats_compute_mutex = nullptr;
++  table->stats_compute_mutex_created = os_once::NEVER_DONE;
++}
++
+ /** Destroy a dict_table_t's stats latch.
+ This function is only called from either single threaded environment
+ or from a thread that has not shared the table object with other threads.
+@@ -362,6 +403,17 @@ void dict_table_stats_latch_destroy(dict_table_t *table) {
+   }
+ }
+ 
++/** Destroy a dict_table_t's stats compute mutex.
++This function is only called from either single threaded environment
++or from a thread that has not shared the table object with other threads.
++@param[in,out]  table   table whose stats compute mutex to destroy */
++void dict_table_stats_compute_mutex_destroy(dict_table_t *table) {
++  if (table->stats_compute_mutex_created == os_once::DONE &&
++      table->stats_compute_mutex != nullptr) {
++    dict_table_stats_compute_mutex_free(table);
++  }
++}
++
+ /** Lock the appropriate latch to protect a given table's statistics.
+ @param[in]      table           table whose stats to lock
+ @param[in]      latch_mode      RW_S_LATCH or RW_X_LATCH */
+@@ -421,6 +473,37 @@ void dict_table_stats_unlock(dict_table_t *table, ulint latch_mode) {
+   }
+ }
+ 
++void dict_table_stats_compute_lock(dict_table_t *table) {
++  ut_ad(table != nullptr);
++  ut_ad(table->magic_n == DICT_TABLE_MAGIC_N);
++
++  os_once::do_or_wait_for_done(&table->stats_compute_mutex_created,
++                               dict_table_stats_compute_mutex_alloc, table);
++
++  if (table->stats_compute_mutex == nullptr) {
++    /* This is a dummy table object that is private in the current
++    thread and is not shared between multiple threads, thus we
++    skip any locking. */
++    return;
++  }
++
++  mutex_enter(table->stats_compute_mutex);
++}
++
++void dict_table_stats_compute_unlock(dict_table_t *table) {
++  ut_ad(table != nullptr);
++  ut_ad(table->magic_n == DICT_TABLE_MAGIC_N);
++
++  if (table->stats_compute_mutex == nullptr) {
++    /* This is a dummy table object that is private in the current
++    thread and is not shared between multiple threads, thus we
++    skip any locking. */
++    return;
++  }
++
++  mutex_exit(table->stats_compute_mutex);
++}
++
+ /** Try to drop any indexes after an aborted index creation.
+  This can also be after a server kill during DROP INDEX. */
+ static void dict_table_try_drop_aborted(
+diff --git a/storage/innobase/dict/dict0stats.cc b/storage/innobase/dict/dict0stats.cc
+index 2d44d76f5080..3e32886c93e8 100644
+--- a/storage/innobase/dict/dict0stats.cc
++++ b/storage/innobase/dict/dict0stats.cc
+@@ -47,6 +47,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
+ #include "m_string.h"
+ #include "pars0pars.h"
+ #include "row0sel.h"
++#include "sql/debug_sync.h"
+ #include "trx0trx.h"
+ #include "univ.i"
+ #include "ut0new.h"
+@@ -317,9 +318,11 @@ static dict_table_t *dict_stats_table_clone_create(
+   t->name.m_name = mem_heap_strdup(heap, table->name.m_name);
+ 
+   /* This private object "t" is not shared with other threads, so
+-  we do not need the stats_latch (thus we pass false below). The
+-  dict_table_stats_lock()/unlock() routines will do nothing. */
+-  dict_table_stats_latch_create(t, false);
++  we do not need the stats_latch and stats_compute_mutex (thus we pass false
++  below). The dict_table_stats_lock()/unlock()
++  dict_table_stats_compute_lock()/unlock() routines will do nothing. */
++  dict_table_stats_latch_create_lazy(t, false);
++  dict_table_stats_compute_mutex_create_lazy(t, false);
+ 
+   UT_LIST_INIT(t->indexes);
+ 
+@@ -385,6 +388,7 @@ static void dict_stats_table_clone_free(
+     dict_table_t *t) /*!< in: dummy table object to free */
+ {
+   dict_table_stats_latch_destroy(t);
++  dict_table_stats_compute_mutex_destroy(t);
+   mem_heap_free(t->heap);
+ }
+ 
+@@ -423,9 +427,7 @@ static void dict_stats_empty_table(dict_table_t *table) /*!< in/out: table */
+   table->stat_sum_of_other_index_sizes = UT_LIST_GET_LEN(table->indexes) - 1;
+   table->stat_modified_counter = 0;
+ 
+-  dict_index_t *index;
+-
+-  for (index = table->first_index(); index != nullptr; index = index->next()) {
++  for (auto index : table->indexes) {
+     if (index->type & DICT_FTS) {
+       continue;
+     }
+@@ -441,8 +443,9 @@ static void dict_stats_empty_table(dict_table_t *table) /*!< in/out: table */
+ }
+ 
+ /** Check whether index's stats are initialized (assert if they are not). */
++template <typename T>
+ static void dict_stats_assert_initialized_index(
+-    const dict_index_t *index [[maybe_unused]]) /*!< in: index */
++    const T *index [[maybe_unused]]) /*!< in: index */
+ {
+   UNIV_MEM_ASSERT_RW_ABORT(
+       index->stat_n_diff_key_vals,
+@@ -633,13 +636,130 @@ static void dict_stats_snapshot_free(
+   dict_stats_table_clone_free(t);
+ }
+ 
++/** Empty index statistics structure values.
++@param[in,out]  index_stats   index statistics to empty
++@param[in]      index         index to get number of unique fields */
++static void dict_stats_empty_index_stats(dict_index_stats_t *index_stats,
++                                         dict_index_t *index) {
++  ut_ad(!(index->type & DICT_FTS));
++  ut_ad(!(index->type & DICT_IBUF));
++
++  const size_t n_uniq = index->n_uniq;
++
++  for (size_t i = 0; i < n_uniq; i++) {
++    index_stats->n_diff_key_vals[i] = 0;
++    index_stats->n_sample_sizes[i] = 1;
++    index_stats->n_non_null_key_vals[i] = 0;
++  }
++
++  index_stats->index_size = 1;
++  index_stats->n_leaf_pages = 1;
++}
++
++/**
++Calculates the necessary size of heap to store dict_index_stats_t for the
++given index.
++@param[in] index index for which heap calculation needs to be made
++@return Necessary size of heap which will store dict_index_stats_t of index */
++static size_t dict_stats_index_stats_heap_size(const dict_index_t *index) {
++  return sizeof(dict_index_stats_t) +
++         dict_index_get_n_unique(index) *
++             (sizeof(dict_index_stats_t::n_diff_key_vals[0]) +
++              sizeof(dict_index_stats_t::n_sample_sizes[0]) +
++              sizeof(dict_index_stats_t::n_non_null_key_vals[0]));
++}
++
++/** Calculates the size of heap to store all of the index statistics of the
++table. It assumes that statistics are stored in dict_index_stats_t.
++@param[in] table  table for which index statistics heap size needs to be
++calculated
++@return Necessary size of heap. */
++static size_t dict_stats_index_stats_heap_size(const dict_table_t *table) {
++  size_t heap_size = 0;
++
++  for (auto index : table->indexes) {
++    if (dict_stats_should_ignore_index(index)) {
++      continue;
++    }
++
++    ut_ad(!dict_index_is_ibuf(index));
++
++    heap_size += dict_stats_index_stats_heap_size(index);
++  }
++
++  return heap_size;
++}
++
++/** This function creates a dict_index_stats_t object and initializes
++its members based on index. Outside caller should provide heap and assumes
++ownership of the returned dict_index_stats_t object.
++@param[in]  index   template index to create dict_index_stats_t from
++@param[in]  heap    heap to be used by the dict_index_stats_t
++*/
++static dict_index_stats_t *dict_stats_create_index_stats(
++    const dict_index_t *index, mem_heap_t *heap) {
++  ut_a(heap);
++  const size_t n_uniq = dict_index_get_n_unique(index);
++
++  auto index_stats =
++      (dict_index_stats_t *)mem_heap_alloc(heap, sizeof(dict_index_stats_t));
++  index_stats->type = index->type;
++  index_stats->n_uniq = n_uniq;
++
++  auto alloc_n_uniq_elements = [&](auto &arr) {
++    using Element = std::remove_reference_t<decltype(arr[0])>;
++    arr = (Element *)mem_heap_alloc(heap, n_uniq * sizeof(Element));
++  };
++  alloc_n_uniq_elements(index_stats->n_diff_key_vals);
++  alloc_n_uniq_elements(index_stats->n_sample_sizes);
++  alloc_n_uniq_elements(index_stats->n_non_null_key_vals);
++
++  return index_stats;
++}
++
++/** Copy index statistics from dict_index_stats_t to dict_index_t.
++@param[in,out]  dst_idx         destination index
++@param[in]      src_idx_stats   source index stats
++*/
++static void dict_stats_copy_index(dict_index_t *dst_idx,
++                                  const dict_index_stats_t *src_idx_stats) {
++  const size_t n_copy_el = dst_idx->n_uniq;
++  ut_a_eq(dst_idx->n_uniq, src_idx_stats->n_uniq);
++
++  dict_stats_assert_initialized_index(dst_idx);
++
++  memmove(dst_idx->stat_n_diff_key_vals, src_idx_stats->n_diff_key_vals,
++          n_copy_el * sizeof(dst_idx->stat_n_diff_key_vals[0]));
++
++#ifdef UNIV_DEBUG
++  if (!(dst_idx->type & DICT_CLUSTERED)) {
++    DEBUG_SYNC_C("inconsistent_secondary_stats_copy");
++  }
++#endif /* UNIV_DEBUG */
++
++  memmove(dst_idx->stat_n_sample_sizes, src_idx_stats->n_sample_sizes,
++          n_copy_el * sizeof(dst_idx->stat_n_sample_sizes[0]));
++
++  memmove(dst_idx->stat_n_non_null_key_vals, src_idx_stats->n_non_null_key_vals,
++          n_copy_el * sizeof(dst_idx->stat_n_non_null_key_vals[0]));
++
++  dst_idx->stat_index_size = src_idx_stats->index_size;
++
++  dst_idx->stat_n_leaf_pages = src_idx_stats->n_leaf_pages;
++}
++
+ /** Calculates new estimates for index statistics. This function is
+  relatively quick and is used to calculate transient statistics that
+  are not saved on disk. This was the only way to calculate statistics
+  before the Persistent Statistics feature was introduced. */
+ static void dict_stats_update_transient_for_index(
+-    dict_index_t *index) /*!< in/out: index */
++    dict_index_t *index,             /*!< in/out: index */
++    dict_index_stats_t *index_stats) /*!< out: computed index statistics */
+ {
++  ut_ad(index);
++  ut_ad(index->table->stats_compute_mutex_created);
++  ut_ad(mutex_own(index->table->stats_compute_mutex));
++
+   if (srv_force_recovery >= SRV_FORCE_NO_TRX_UNDO &&
+       (srv_force_recovery >= SRV_FORCE_NO_LOG_REDO || !index->is_clustered())) {
+     /* If we have set a high innodb_force_recovery
+@@ -664,8 +784,11 @@ static void dict_stats_update_transient_for_index(
+ 
+     size = btr_get_size(index, BTR_TOTAL_SIZE, &mtr);
+ 
++    DBUG_EXECUTE_IF("dict_stats_simulate_undefined_size",
++                    { size = ULINT_UNDEFINED; });
++
+     if (size != ULINT_UNDEFINED) {
+-      index->stat_index_size = size;
++      index_stats->index_size = size;
+ 
+       size = btr_get_size(index, BTR_N_LEAF_PAGES, &mtr);
+     }
+@@ -674,19 +797,25 @@ static void dict_stats_update_transient_for_index(
+ 
+     switch (size) {
+       case ULINT_UNDEFINED:
+-        dict_stats_empty_index(index);
++
++        /* Size can be ULINT_UNDEFINED in two cases:
++        1. In case of ongoing online ALTER. Statistics are rebuilt at the end of
++        ha_innobase::commit_inplace_alter_table_impl(). So in this case we allow
++        it to do the computation at the end of ALTER instead of blocking it.
++        2. In case of full text indexes for which FIL_NULL is set to page
++        pointer. Which is checked earlier and should not happen. */
+         return;
+       case 0:
+         /* The root node of the tree is a leaf */
+         size = 1;
+     }
+ 
+-    index->stat_n_leaf_pages = size;
++    index_stats->n_leaf_pages = size;
+ 
+     /* We don't handle the return value since it will be false
+     only when some thread is dropping the table and we don't
+     have to empty the statistics of the to be dropped index */
+-    btr_estimate_number_of_different_key_vals(index);
++    btr_estimate_number_of_different_key_vals(index, index_stats);
+   }
+ }
+ 
+@@ -719,39 +848,78 @@ static void dict_stats_update_transient(
+     return;
+   }
+ 
++  /* Create the heap to store temporarily all stats of the table */
++  size_t heap_size = dict_stats_index_stats_heap_size(table);
++  Scoped_heap scoped_heap(heap_size, UT_LOCATION_HERE);
++
++  dict_table_stats_compute_lock(table);
++
++  /* Will store newly calculated stats for all indexes of the table. */
++  std::vector<dict_index_stats_t *> stats{};
++
+   for (; index != nullptr; index = index->next()) {
+     ut_ad(!dict_index_is_ibuf(index));
+ 
+-    if (index->type & DICT_FTS || dict_index_is_spatial(index)) {
++    if (dict_stats_should_ignore_index(index)) {
+       continue;
+     }
+ 
+-    dict_stats_empty_index(index);
+-
+-    if (dict_stats_should_ignore_index(index)) {
+-      continue;
++#ifdef UNIV_DEBUG
++    if (!(index->type & DICT_CLUSTERED)) {
++      DEBUG_SYNC_C("dict_stats_analyze_index_empty_sk");
+     }
++#endif /* UNIV_DEBUG */
+ 
+-    dict_stats_update_transient_for_index(index);
++    dict_index_stats_t *statistics =
++        dict_stats_create_index_stats(index, scoped_heap.get());
++    dict_stats_empty_index_stats(statistics, index);
++    dict_stats_update_transient_for_index(index, statistics);
++    stats.push_back(statistics);
+ 
+-    sum_of_index_sizes += index->stat_index_size;
++    sum_of_index_sizes += statistics->index_size;
+   }
+ 
++  dict_table_stats_lock(table, RW_X_LATCH);
++
++  /* First copy table statistics. */
+   index = table->first_index();
++  dict_index_stats_t *statistics = stats.front();
++
++  ulint n_unique = dict_index_get_n_unique(index);
+ 
+-  table->stat_n_rows =
+-      index->stat_n_diff_key_vals[dict_index_get_n_unique(index) - 1];
++  table->stat_n_rows = statistics->n_diff_key_vals[n_unique - 1];
+ 
+-  table->stat_clustered_index_size = index->stat_index_size;
++  table->stat_clustered_index_size = statistics->index_size;
+ 
+   table->stat_sum_of_other_index_sizes =
+-      sum_of_index_sizes - index->stat_index_size;
++      sum_of_index_sizes - statistics->index_size;
+ 
+   table->stats_last_recalc = std::chrono::steady_clock::now();
+ 
+   table->stat_modified_counter = 0;
+ 
+   table->stat_initialized = true;
++
++  /* Now copy secondary index statistics. */
++  auto stats_it = stats.begin();
++  for (auto index : table->indexes) {
++    if (index->type & DICT_FTS || dict_index_is_spatial(index)) {
++      continue;
++    }
++
++    /* empty the statistics of corrupted, to be dropped and not committed */
++    if (dict_stats_should_ignore_index(index)) {
++      dict_stats_empty_index(index);
++      continue;
++    }
++
++    dict_stats_copy_index(index, *stats_it);
++    stats_it++;
++  }
++
++  dict_table_stats_unlock(table, RW_X_LATCH);
++
++  dict_table_stats_compute_unlock(table);
+ }
+ 
+ /** Confirms long waiters for the index lock exist.
+@@ -1612,17 +1780,18 @@ static bool dict_stats_analyze_index_for_n_prefix(
+   return true;
+ }
+ 
+-/** Set dict_index_t::stat_n_diff_key_vals[] and stat_n_sample_sizes[].
++/** Set dict_index_stats_t::n_diff_key_vals[] and n_sample_sizes[].
+ @param[in]      n_diff_data     input data to use to derive the results
+-@param[in,out]  index           index whose stat_n_diff_key_vals[] to set */
+-static inline void dict_stats_index_set_n_diff(const n_diff_data_t *n_diff_data,
+-                                               dict_index_t *index) {
+-  for (ulint n_prefix = dict_index_get_n_unique(index); n_prefix >= 1;
+-       n_prefix--) {
++@param[in]      index           index associated with index_stats
++@param[in,out]  index_stats     index_stats whose n_diff_key_vals[] to set */
++static inline void dict_stats_index_set_n_diff(
++    const n_diff_data_t *n_diff_data, dict_index_t *index,
++    dict_index_stats_t *index_stats) {
++  for (ulint n_prefix = index->n_uniq; n_prefix >= 1; n_prefix--) {
+     /* n_diff_all_analyzed_pages can be 0 here if
+     all the leaf pages sampled contained only
+     delete-marked records. In this case we should assign
+-    0 to index->stat_n_diff_key_vals[n_prefix - 1], which
++    0 to index_stats->n_diff_key_vals[n_prefix - 1], which
+     the formula below does. */
+ 
+     const n_diff_data_t *data = &n_diff_data[n_prefix - 1];
+@@ -1647,40 +1816,55 @@ static inline void dict_stats_index_set_n_diff(const n_diff_data_t *n_diff_data,
+       that the total number of ordinary leaf pages is
+       T * D / (D + E). */
+       n_ordinary_leaf_pages =
+-          index->stat_n_leaf_pages * data->n_leaf_pages_to_analyze /
++          index_stats->n_leaf_pages * data->n_leaf_pages_to_analyze /
+           (data->n_leaf_pages_to_analyze + data->n_external_pages_sum);
+     }
+ 
+     /* See REF01 for an explanation of the algorithm */
+-    index->stat_n_diff_key_vals[n_prefix - 1] =
++    index_stats->n_diff_key_vals[n_prefix - 1] =
+         n_ordinary_leaf_pages
+ 
+         * data->n_diff_on_level / data->n_recs_on_level
+ 
+         * data->n_diff_all_analyzed_pages / data->n_leaf_pages_to_analyze;
+ 
+-    index->stat_n_sample_sizes[n_prefix - 1] = data->n_leaf_pages_to_analyze;
++    index_stats->n_sample_sizes[n_prefix - 1] = data->n_leaf_pages_to_analyze;
+ 
+     DEBUG_PRINTF(
+         "    %s(): n_diff=" UINT64PF
+         " for n_prefix=%lu"
+         " (%lu"
+         " * " UINT64PF " / " UINT64PF " * " UINT64PF " / " UINT64PF ")\n",
+-        __func__, index->stat_n_diff_key_vals[n_prefix - 1], n_prefix,
+-        index->stat_n_leaf_pages, data->n_diff_on_level, data->n_recs_on_level,
++        __func__, index_stats->n_diff_key_vals[n_prefix - 1], n_prefix,
++        index_stats->n_leaf_pages, data->n_diff_on_level, data->n_recs_on_level,
+         data->n_diff_all_analyzed_pages, data->n_leaf_pages_to_analyze);
+   }
+ }
+ 
+-/** Calculates new statistics for a given index and saves them to the index
+- members stat_n_diff_key_vals[], stat_n_sample_sizes[], stat_index_size and
+- stat_n_leaf_pages, based on the specified n_sample_pages.
+-@param[in,out] n_sample_pages   number of leaf pages to sample. and suggested
+-                next value to retry if aborted.
+-@param[in,out] index            index to analyze.
++/** Calculates new statistics for a given index and saves them to the
++index_stats members n_diff_key_vals[], n_sample_sizes[],
++index_size and n_leaf_pages, based on the specified n_sample_pages.
++
++Allowing only successful updates also prevents abnormal stats
++when the tree has changed beyond recognition or BUG#98132 Analyze table leads
++to empty statistics during online rebuild DDL.
++
++@param[in,out]  n_sample_pages number of leaf pages to
++sample. and suggested next value to retry if aborted.
++@param[in,out]  n_tickets number of tickets to retry without delay
++@param[out]     no_delay retry without delay
++@param[in,out]  simulate_tree_change simulate tree rebuild during stats
++                calculation
++@param[in]      index index to analyze.
++@param[out]     index_stats calculated index statistics
+ @return false if aborted */
+ static bool dict_stats_analyze_index_low(uint64_t &n_sample_pages,
+-                                         dict_index_t *index) {
++                                         uint64_t &n_tickets, bool &no_delay,
++#ifdef UNIV_DEBUG
++                                         bool &simulate_tree_change,
++#endif /* UNIV_DEBUG */
++                                         dict_index_t *index,
++                                         dict_index_stats_t *index_stats) {
+   ulint root_level;
+   ulint level;
+   bool level_is_analyzed;
+@@ -1692,6 +1876,10 @@ static bool dict_stats_analyze_index_low(uint64_t &n_sample_pages,
+   bool succeeded = true;
+   mtr_t mtr;
+   ulint size;
++
++  ut_ad(index_stats);
++  dict_stats_assert_initialized_index(index_stats);
++
+   DBUG_TRACE;
+ 
+   DBUG_PRINT("info", ("index: %s, online status: %d", index->name(),
+@@ -1704,7 +1892,11 @@ static bool dict_stats_analyze_index_low(uint64_t &n_sample_pages,
+ 
+   DEBUG_PRINTF("  %s(index=%s)\n", __func__, index->name());
+ 
+-  dict_stats_empty_index(index);
++#ifdef UNIV_DEBUG
++  if (!(index->type & DICT_CLUSTERED)) {
++    DEBUG_SYNC_C("dict_stats_analyze_index_empty_sk");
++  }
++#endif /* UNIV_DEBUG */
+ 
+   mtr_start(&mtr);
+ 
+@@ -1712,8 +1904,11 @@ static bool dict_stats_analyze_index_low(uint64_t &n_sample_pages,
+ 
+   size = btr_get_size(index, BTR_TOTAL_SIZE, &mtr);
+ 
++  DBUG_EXECUTE_IF("dict_stats_simulate_undefined_size",
++                  { size = ULINT_UNDEFINED; });
++
+   if (size != ULINT_UNDEFINED) {
+-    index->stat_index_size = size;
++    index_stats->index_size = size;
+     size = btr_get_size(index, BTR_N_LEAF_PAGES, &mtr);
+   }
+ 
+@@ -1722,14 +1917,23 @@ static bool dict_stats_analyze_index_low(uint64_t &n_sample_pages,
+ 
+   switch (size) {
+     case ULINT_UNDEFINED:
+-      dict_stats_assert_initialized_index(index);
++
++      DBUG_EXECUTE_IF("dict_stats_simulate_undefined_size",
++                      DBUG_SET("-d,dict_stats_simulate_undefined_size"););
++
++      /* Size can be ULINT_UNDEFINED in two cases:
++      1. In case of ongoing online ALTER. Statistics are rebuilt at the end of
++      ha_innobase::commit_inplace_alter_table_impl(). So in this case we allow
++      it to do the computation at the end of ALTER instead of blocking it.
++      2. In case of full text indexes for which FIL_NULL is set to page pointer.
++      Which is checked earlier and should not happen. */
+       return true;
+     case 0:
+       /* The root node of the tree is a leaf */
+       size = 1;
+   }
+ 
+-  index->stat_n_leaf_pages = size;
++  index_stats->n_leaf_pages = size;
+ 
+   mtr_start(&mtr);
+ 
+@@ -1740,6 +1944,8 @@ static bool dict_stats_analyze_index_low(uint64_t &n_sample_pages,
+ 
+   n_uniq = dict_index_get_n_unique(index);
+ 
++  DBUG_EXECUTE_IF("dict_stats_simulate_tree_change", { ut_a(root_level > 0); });
++
+   /* If the tree has just one level (and one page) or if the user
+   has requested to sample too many pages then do full scan.
+ 
+@@ -1753,9 +1959,8 @@ static bool dict_stats_analyze_index_low(uint64_t &n_sample_pages,
+   (which is needed for scans on level>0) for too long, so we prefer a slower
+   full scan without the SX_LOCK to a faster scan under SX_LOCK over 1e6+ pages.
+   */
+-
+   if (root_level == 0 || n_sample_pages * n_uniq >
+-                             std::min<ulint>(index->stat_n_leaf_pages, 1e6)) {
++                             std::min<ulint>(index_stats->n_leaf_pages, 1e6)) {
+     if (root_level == 0) {
+       DEBUG_PRINTF(
+           "  %s(): just one page,"
+@@ -1772,17 +1977,16 @@ static bool dict_stats_analyze_index_low(uint64_t &n_sample_pages,
+     into the index */
+ 
+     (void)dict_stats_analyze_index_level(
+-        index, 0 /* leaf level */, index->stat_n_diff_key_vals, &total_recs,
++        index, 0 /* leaf level */, index_stats->n_diff_key_vals, &total_recs,
+         &total_pages, nullptr /* boundaries not needed */, wait_start_time,
+         &mtr);
+ 
+     for (ulint i = 0; i < n_uniq; i++) {
+-      index->stat_n_sample_sizes[i] = total_pages;
++      index_stats->n_sample_sizes[i] = total_pages;
+     }
+ 
+     mtr_commit(&mtr);
+ 
+-    dict_stats_assert_initialized_index(index);
+     return true;
+   }
+ 
+@@ -1799,7 +2003,7 @@ static bool dict_stats_analyze_index_low(uint64_t &n_sample_pages,
+       UT_NEW_THIS_FILE_PSI_KEY, ut::Count{n_uniq});
+ 
+   /* For each n-column prefix this array contains the input data that is
+-  used to calculate dict_index_t::stat_n_diff_key_vals[]. */
++  used to calculate dict_index_stats_t::n_diff_key_vals[]. */
+   n_diff_data_t *n_diff_data = ut::new_arr_withkey<n_diff_data_t>(
+       UT_NEW_THIS_FILE_PSI_KEY, ut::Count{n_uniq});
+ 
+@@ -1832,15 +2036,24 @@ static bool dict_stats_analyze_index_low(uint64_t &n_sample_pages,
+     mtr_start(&mtr);
+     mtr_sx_lock(dict_index_get_lock(index), &mtr, UT_LOCATION_HERE);
+     wait_start_time = std::chrono::steady_clock::now();
+-    if (root_level != btr_height_get(index, &mtr)) {
+-      /* Just quit if the tree has changed beyond
++    if (
++#ifdef UNIV_DEBUG
++        simulate_tree_change ||
++#endif /* UNIV_DEBUG */
++        root_level != btr_height_get(index, &mtr)) {
++#ifdef UNIV_DEBUG
++      simulate_tree_change = false;
++#endif /* UNIV_DEBUG */
++      /* Quit if the tree has changed beyond
+       recognition here. The old stats from previous
+       runs will remain in the values that we have
+       not calculated yet. Initially when the index
+       object is created the stats members are given
+       some sensible values so leaving them untouched
+       here even the first time will not cause us to
+-      read uninitialized memory later. */
++      read uninitialized memory. Stats will be
++      recalculated in the next run.*/
++      succeeded = false;
+       break;
+     }
+ 
+@@ -1958,7 +2171,6 @@ static bool dict_stats_analyze_index_low(uint64_t &n_sample_pages,
+ 
+     /* pick some records from this level and dive below them for
+     the given n_prefix */
+-
+     if (!dict_stats_analyze_index_for_n_prefix(index, n_prefix,
+                                                &n_diff_boundaries[n_prefix - 1],
+                                                data, wait_start_time, &mtr)) {
+@@ -1983,15 +2195,19 @@ static bool dict_stats_analyze_index_low(uint64_t &n_sample_pages,
+   /* n_prefix == 0 means that the above loop did not end up prematurely
+   due to tree being changed and so n_diff_data[] is set up. */
+   if (succeeded && n_prefix == 0) {
+-    dict_stats_index_set_n_diff(n_diff_data, index);
++    dict_stats_index_set_n_diff(n_diff_data, index, index_stats);
++  } else if (succeeded) {
++    /* Change of tree height is rare. An immediate retrial
++    should succeed. So consider it as a temporary failure. */
++    if (n_tickets > 0) {
++      n_tickets--;
++      no_delay = true;
++      succeeded = false;
++    }
+   }
+ 
+   ut::delete_arr(n_diff_data);
+ 
+-  if (succeeded) {
+-    dict_stats_assert_initialized_index(index);
+-  }
+-
+   return succeeded;
+ }
+ 
+@@ -1999,11 +2215,35 @@ static bool dict_stats_analyze_index_low(uint64_t &n_sample_pages,
+  members stat_n_diff_key_vals[], stat_n_sample_sizes[], stat_index_size and
+  stat_n_leaf_pages. This function could be slow. */
+ static void dict_stats_analyze_index(
+-    dict_index_t *index) /*!< in/out: index to analyze */
++    dict_index_t *index,             /*!< in/out: index to analyze */
++    dict_index_stats_t *index_stats) /*!< out: computed index statistics */
+ {
++  ut_ad(index);
++  ut_ad(index->table->stats_compute_mutex_created);
++  ut_ad(mutex_own(index->table->stats_compute_mutex));
++
+   uint64_t n_sample_pages = N_SAMPLE_PAGES(index);
+-  while (n_sample_pages > 0 &&
+-         !dict_stats_analyze_index_low(n_sample_pages, index)) {
++  uint64_t n_no_delay_tickets = 1;
++  bool no_delay = false;
++
++#ifdef UNIV_DEBUG
++  bool simulate_tree_change = false;
++  DBUG_EXECUTE_IF("dict_stats_simulate_tree_change",
++                  { simulate_tree_change = true; });
++#endif /* UNIV_DEBUG */
++
++  while (n_sample_pages > 0 && !dict_stats_analyze_index_low(
++                                   n_sample_pages, n_no_delay_tickets, no_delay,
++#ifdef UNIV_DEBUG
++                                   simulate_tree_change,
++#endif /* UNIV_DEBUG */
++                                   index, index_stats)) {
++
++    if (no_delay) {
++      no_delay = false;
++      continue;
++    }
++
+     /* aborted. retrying. */
+     ib::warn(ER_IB_MSG_STATS_SAMPLING_TOO_LARGE)
+         << "Detected too long lock waiting around " << index->table->name << "."
+@@ -2019,32 +2259,70 @@ static void dict_stats_analyze_index(
+ /** Calculates new estimates for table and index statistics. This function
+  is relatively slow and is used to calculate persistent statistics that
+  will be saved on disk.
+- @return DB_SUCCESS or error code */
+-static dberr_t dict_stats_update_persistent(
+-    dict_table_t *table) /*!< in/out: table */
+-{
+-  dict_index_t *index;
+ 
+-  DEBUG_PRINTF("%s(table=%s)\n", __func__, table->name);
++ A local copy is used during analyze. Statistics for the given index will
++ be overwritten by the copy at the end of this function. This is to prevent
++ reading incorrect empty state.
+ 
+-  dict_table_stats_lock(table, RW_X_LATCH);
++ @param[in,out] table   table
+ 
+-  /* analyze the clustered index first */
++ @return DB_SUCCESS or error code */
++static dberr_t dict_stats_update_persistent(dict_table_t *table) {
++  DEBUG_PRINTF("%s(table=%s)\n", __func__, table->name);
+ 
+-  index = table->first_index();
++  /* analyze the clustered index first */
++  auto index = table->first_index();
+ 
+   if (index == nullptr || index->is_corrupted() ||
+       (index->type | DICT_UNIQUE) != (DICT_CLUSTERED | DICT_UNIQUE)) {
+     /* Table definition is corrupt */
+-    dict_table_stats_unlock(table, RW_X_LATCH);
+     dict_stats_empty_table(table);
+ 
+     return (DB_CORRUPTION);
+   }
+ 
++  dict_table_stats_compute_lock(table);
++
+   ut_ad(!dict_index_is_ibuf(index));
+ 
+-  dict_stats_analyze_index(index);
++  /* Create heap to store temporary local statistics of all indexes of the table
++   */
++  size_t heap_size = dict_stats_index_stats_heap_size(table);
++  Scoped_heap scoped_heap(heap_size, UT_LOCATION_HERE);
++
++  /* Will store newly calculated stats for all indexes of the table. */
++  std::vector<dict_index_stats_t *> stats{};
++
++  dict_index_stats_t *statistics =
++      dict_stats_create_index_stats(index, scoped_heap.get());
++  dict_stats_empty_index_stats(statistics, index);
++  dict_stats_analyze_index(index, statistics);
++
++  /* analyze other indexes from the table, if any */
++  for (index = index->next(); index != nullptr; index = index->next()) {
++    ut_ad(!dict_index_is_ibuf(index));
++
++    if (dict_stats_should_ignore_index(index)) {
++      continue;
++    }
++
++    if (!(table->stats_bg_flag & BG_STAT_SHOULD_QUIT)) {
++      dict_index_stats_t *statistics =
++          dict_stats_create_index_stats(index, scoped_heap.get());
++      dict_stats_empty_index_stats(statistics, index);
++      dict_stats_analyze_index(index, statistics);
++      stats.push_back(statistics);
++    }
++  }
++
++  CONDITIONAL_SYNC_POINT_TIMEOUT("completed_stats_computation", 5);
++
++  /* Lock only for quick copying of tables and indexes statistics */
++  dict_table_stats_lock(table, RW_X_LATCH);
++
++  /* Copy table statistics */
++  index = table->first_index();
++  dict_stats_copy_index(index, statistics);
+ 
+   ulint n_unique = dict_index_get_n_unique(index);
+ 
+@@ -2052,10 +2330,13 @@ static dberr_t dict_stats_update_persistent(
+ 
+   table->stat_clustered_index_size = index->stat_index_size;
+ 
+-  /* analyze other indexes from the table, if any */
+-
+   table->stat_sum_of_other_index_sizes = 0;
+ 
++  DEBUG_SYNC_C("partial_stats_copy");
++
++  /* copy statistics of the secondary indexes and update
++   * stat_sum_of_other_index_sizes */
++  auto stats_it = stats.begin();
+   for (index = index->next(); index != nullptr; index = index->next()) {
+     ut_ad(!dict_index_is_ibuf(index));
+ 
+@@ -2063,14 +2344,15 @@ static dberr_t dict_stats_update_persistent(
+       continue;
+     }
+ 
+-    dict_stats_empty_index(index);
+-
++    /* empty the statistics of corrupted, to be dropped and not committed */
+     if (dict_stats_should_ignore_index(index)) {
++      dict_stats_empty_index(index);
+       continue;
+     }
+ 
+     if (!(table->stats_bg_flag & BG_STAT_SHOULD_QUIT)) {
+-      dict_stats_analyze_index(index);
++      dict_stats_copy_index(index, *stats_it);
++      stats_it++;
+     }
+ 
+     table->stat_sum_of_other_index_sizes += index->stat_index_size;
+@@ -2086,6 +2368,8 @@ static dberr_t dict_stats_update_persistent(
+ 
+   dict_table_stats_unlock(table, RW_X_LATCH);
+ 
++  dict_table_stats_compute_unlock(table);
++
+   return (DB_SUCCESS);
+ }
+ 
+@@ -2825,19 +3109,33 @@ void dict_stats_update_for_index(dict_index_t *index) /*!< in/out: index */
+ 
+   ut_ad(!dict_sys_mutex_own());
+ 
++  /* Heap to store index stats */
++  const size_t heap_size = dict_stats_index_stats_heap_size(index);
++  Scoped_heap scoped_heap(heap_size, UT_LOCATION_HERE);
++
++  dict_table_stats_compute_lock(index->table);
++
++  dict_index_stats_t *statistics =
++      dict_stats_create_index_stats(index, scoped_heap.get());
++  dict_stats_empty_index_stats(statistics, index);
++
+   if (dict_stats_is_persistent_enabled(index->table)) {
++    dict_stats_analyze_index(index, statistics);
+     dict_table_stats_lock(index->table, RW_X_LATCH);
+-    dict_stats_analyze_index(index);
++    dict_stats_copy_index(index, statistics);
+     dict_table_stats_unlock(index->table, RW_X_LATCH);
++    dict_table_stats_compute_unlock(index->table);
+     index_id_t index_id(index->space, index->id);
+     const bool silent = false;
+     dict_stats_save(index->table, &index_id, nullptr, silent);
+     return;
+   }
+ 
++  dict_stats_update_transient_for_index(index, statistics);
+   dict_table_stats_lock(index->table, RW_X_LATCH);
+-  dict_stats_update_transient_for_index(index);
++  dict_stats_copy_index(index, statistics);
+   dict_table_stats_unlock(index->table, RW_X_LATCH);
++  dict_table_stats_compute_unlock(index->table);
+ }
+ 
+ dberr_t dict_stats_update_retry(dict_table_t *table,
+@@ -3011,12 +3309,8 @@ dberr_t dict_stats_update(dict_table_t *table,
+       about unhandled enumeration value */
+   }
+ 
+-  dict_table_stats_lock(table, RW_X_LATCH);
+-
+   dict_stats_update_transient(table);
+ 
+-  dict_table_stats_unlock(table, RW_X_LATCH);
+-
+   return (DB_SUCCESS);
+ }
+ 
+diff --git a/storage/innobase/dict/mem.cc b/storage/innobase/dict/mem.cc
+index dcc302d6f8ac..0df15ede61c5 100644
+--- a/storage/innobase/dict/mem.cc
++++ b/storage/innobase/dict/mem.cc
+@@ -113,6 +113,8 @@ void dict_mem_table_free(dict_table_t *table) /*!< in: table */
+ 
+   dict_table_stats_latch_destroy(table);
+ 
++  dict_table_stats_compute_mutex_destroy(table);
++
+   table->foreign_set.~dict_foreign_set();
+   table->referenced_set.~dict_foreign_set();
+ #endif /* !UNIV_LIBRARY */
+@@ -231,7 +233,10 @@ dict_table_t *dict_mem_table_create(const char *name, space_id_t space,
+ 
+   /* true means that the stats latch will be enabled -
+   dict_table_stats_lock() will not be noop. */
+-  dict_table_stats_latch_create(table, true);
++  dict_table_stats_latch_create_lazy(table, true);
++
++  /* mutex is enabled */
++  dict_table_stats_compute_mutex_create_lazy(table, true);
+ 
+   table->autoinc_lock = lock_alloc_from_heap(heap);
+ 
+diff --git a/storage/innobase/handler/ha_innodb.cc b/storage/innobase/handler/ha_innodb.cc
+index 0eab6ca9a0cf..5503b2c4a39e 100644
+--- a/storage/innobase/handler/ha_innodb.cc
++++ b/storage/innobase/handler/ha_innodb.cc
+@@ -791,7 +791,8 @@ static PSI_mutex_info all_innodb_mutexes[] = {
+     PSI_MUTEX_KEY(sync_array_mutex, 0, 0, PSI_DOCUMENT_ME),
+     PSI_MUTEX_KEY(row_drop_list_mutex, 0, 0, PSI_DOCUMENT_ME),
+     PSI_MUTEX_KEY(ahi_enabled_mutex, 0, 0,
+-                  "Mutex used for AHI disabling and enabling.")};
++                  "Mutex used for AHI disabling and enabling."),
++    PSI_MUTEX_KEY(dict_table_stats_compute_mutex, 0, 0, PSI_DOCUMENT_ME)};
+ #endif /* UNIV_PFS_MUTEX */
+ 
+ #ifdef UNIV_PFS_RWLOCK
+@@ -17477,12 +17478,19 @@ inline double index_pct_cached(const dict_index_t *index) {
+ 
+ /** Returns statistics information of the table to the MySQL interpreter, in
+ various fields of the handle object.
+-@param[in]      flag            what information is requested
+-@param[in]      is_analyze      True if called from "::analyze()".
++@param[in]    flag            what information is requested
++                              HA_STATUS_NO_LOCK is supported only for:
++                              ha_statistics::delete_length
++                              it is not supported for others like:
++                              ha_statistics::records
++                              But it will not lock for the duration of stats
++                              calculation. Only during copy to make sure
++                              stats are consistent.
++@param[in]      is_analyze    True if called from "::analyze()".
+ @return HA_ERR_* error code or 0 */
+ int ha_innobase::info_low(uint flag, bool is_analyze) {
+   dict_table_t *ib_table;
+-  uint64_t n_rows;
++  uint64_t n_rows{0};
+ 
+   DBUG_TRACE;
+ 
+@@ -17537,26 +17545,21 @@ int ha_innobase::info_low(uint flag, bool is_analyze) {
+         ib_table->update_time.load());
+   }
+ 
+-  if (flag & HA_STATUS_VARIABLE) {
+-    ulint stat_clustered_index_size;
+-    ulint stat_sum_of_other_index_sizes;
+-
+-    if (!(flag & HA_STATUS_NO_LOCK)) {
+-      dict_table_stats_lock(ib_table, RW_S_LATCH);
+-    }
++  ulint stat_clustered_index_size{0};
++  ulint stat_sum_of_other_index_sizes{0};
+ 
+-    ut_a(ib_table->stat_initialized);
+-
+-    n_rows = ib_table->stat_n_rows;
++  if (flag & (HA_STATUS_VARIABLE | HA_STATUS_CONST)) {
++    dict_table_stats_lock(ib_table, RW_S_LATCH);
+ 
+-    stat_clustered_index_size = ib_table->stat_clustered_index_size;
++    info_low_table_stats(flag, ib_table, n_rows, stat_clustered_index_size,
++                         stat_sum_of_other_index_sizes);
+ 
+-    stat_sum_of_other_index_sizes = ib_table->stat_sum_of_other_index_sizes;
++    info_low_key(flag, ib_table);
+ 
+-    if (!(flag & HA_STATUS_NO_LOCK)) {
+-      dict_table_stats_unlock(ib_table, RW_S_LATCH);
+-    }
++    dict_table_stats_unlock(ib_table, RW_S_LATCH);
++  }
+ 
++  if (flag & HA_STATUS_VARIABLE) {
+     /*
+     The MySQL optimizer seems to assume in a left join that n_rows
+     is an accurate estimate if it is zero. Of course, it is not,
+@@ -17641,21 +17644,57 @@ int ha_innobase::info_low(uint flag, bool is_analyze) {
+                ib_table->name.m_name, num_innodb_index, table->s->keys);
+   }
+ 
+-  if (!(flag & HA_STATUS_NO_LOCK)) {
+-    dict_table_stats_lock(ib_table, RW_S_LATCH);
++  if (srv_force_recovery >= SRV_FORCE_NO_IBUF_MERGE) {
++    goto func_exit;
++
++  } else if (flag & HA_STATUS_ERRKEY) {
++    const dict_index_t *err_index;
++
++    ut_a(m_prebuilt->trx);
++    ut_a(m_prebuilt->trx->magic_n == TRX_MAGIC_N);
++
++    err_index = trx_get_error_index(m_prebuilt->trx);
++
++    if (err_index) {
++      errkey = innobase_get_mysql_key_number_for_index(m_share, table, ib_table,
++                                                       err_index);
++    } else {
++      errkey =
++          (unsigned int)((m_prebuilt->trx->error_key_num == ULINT_UNDEFINED)
++                             ? ~0
++                             : m_prebuilt->trx->error_key_num);
++    }
++  }
++
++  if ((flag & HA_STATUS_AUTO) && table->found_next_number_field) {
++    ulonglong auto_inc_val = innobase_peek_autoinc(ib_table, true);
++    /* Initialize autoinc value if not set. */
++    if (auto_inc_val == 0) {
++      dict_table_autoinc_lock(m_prebuilt->table);
++      innobase_initialize_autoinc();
++      dict_table_autoinc_unlock(m_prebuilt->table);
++
++      auto_inc_val = innobase_peek_autoinc(ib_table, true);
++    }
++    stats.auto_increment_value = auto_inc_val;
+   }
+ 
++func_exit:
++  m_prebuilt->trx->op_info = (char *)"";
++
++  return 0;
++}
++
++void ha_innobase::info_low_key(uint flag, const dict_table_t *ib_table) {
+   ut_a(ib_table->stat_initialized);
+ 
+   const dict_index_t *pk = UT_LIST_GET_FIRST(ib_table->indexes);
+ 
+   for (uint i = 0; i < table->s->keys; i++) {
+-    ulong j;
+-    /* We could get index quickly through internal
+-    index mapping with the index translation table.
+-    The identity of index (match up index name with
+-    that of table->key_info[i]) is already verified in
+-    innobase_get_index().  */
++    DEBUG_SYNC_C("begin_of_index_stats_read");
++    /* We could get index quickly through internal index mapping with the index
++    translation table. The identity of index (match up index name with that of
++    table->key_info[i]) is already verified in innobase_get_index(). */
+     dict_index_t *index = innobase_get_index(i);
+ 
+     if (index == nullptr) {
+@@ -17668,10 +17707,9 @@ int ha_innobase::info_low(uint flag, bool is_analyze) {
+ 
+     double pct_cached;
+ 
+-    /* We do not maintain stats for fulltext or spatial indexes.
+-    Thus, we can't calculate pct_cached below because we need
+-    dict_index_t::stat_n_leaf_pages for that. See
+-    dict_stats_should_ignore_index(). */
++    /* We do not maintain stats for fulltext or spatial indexes. Thus, we can't
++    calculate pct_cached below because we need dict_index_t::stat_n_leaf_pages
++    for that. See dict_stats_should_ignore_index(). */
+     if ((key->flags & HA_FULLTEXT) || (key->flags & HA_SPATIAL)) {
+       pct_cached = IN_MEMORY_ESTIMATE_UNKNOWN;
+     } else {
+@@ -17689,10 +17727,9 @@ int ha_innobase::info_low(uint flag, bool is_analyze) {
+         continue;
+       }
+ 
+-      for (j = 0; j < key->actual_key_parts; j++) {
++      for (ulong j = 0; j < key->actual_key_parts; j++) {
+         if ((key->flags & HA_FULLTEXT) || (key->flags & HA_SPATIAL)) {
+-          /* The record per key does not apply to
+-          FTS or Spatial indexes. */
++          /* The record per key does not apply to FTS or Spatial indexes. */
+           key->set_records_per_key(j, 1.0f);
+           continue;
+         }
+@@ -17704,38 +17741,27 @@ int ha_innobase::info_low(uint flag, bool is_analyze) {
+           break;
+         }
+ 
+-        /* innodb_rec_per_key() will use
+-        index->stat_n_diff_key_vals[] and the value we
+-        pass index->table->stat_n_rows. Both are
+-        calculated by ANALYZE and by the background
+-        stats gathering thread (which kicks in when too
+-        much of the table has been changed). In
+-        addition table->stat_n_rows is adjusted with
+-        each DML (e.g. ++ on row insert). Those
+-        adjustments are not MVCC'ed and not even
+-        reversed on rollback. So,
+-        index->stat_n_diff_key_vals[] and
+-        index->table->stat_n_rows could have been
+-        calculated at different time. This is
+-        acceptable. */
++        /* innodb_rec_per_key() will use index->stat_n_diff_key_vals[] and the
++        value we pass index->table->stat_n_rows. Both are calculated by ANALYZE
++        and by the background stats gathering thread (which kicks in when too
++        much of the table has been changed). In addition, table->stat_n_rows is
++        adjusted with each DML (e.g. ++ on row insert). Those adjustments are
++        not MVCC'ed and not even reversed on rollback.
++        So, index->stat_n_diff_key_vals[] and index->table->stat_n_rows could
++        have been calculated at different time. This is acceptable. */
+         const rec_per_key_t rec_per_key =
+             innodb_rec_per_key(index, (ulint)j, index->table->stat_n_rows);
+ 
+         key->set_records_per_key(j, rec_per_key);
+ 
+-        /* The code below is legacy and should be
+-        removed together with this comment once we
+-        are sure the new floating point rec_per_key,
+-        set via set_records_per_key(), works fine. */
+-
++        /* The code below is legacy and should be removed together with this
++        comment once we are sure the new floating point rec_per_key, set via
++        set_records_per_key(), works fine. */
+         ulong rec_per_key_int = static_cast<ulong>(
+             innodb_rec_per_key(index, (ulint)j, stats.records));
+ 
+-        /* Since MySQL seems to favor table scans
+-        too much over index searches, we pretend
+-        index selectivity is 2 times better than
+-        our estimate: */
+-
++        /* Since MySQL seems to favor table scans too much over index searches,
++        we pretend index selectivity is 2 times better than our estimate: */
+         rec_per_key_int = rec_per_key_int / 2;
+ 
+         if (rec_per_key_int == 0) {
+@@ -17746,50 +17772,19 @@ int ha_innobase::info_low(uint flag, bool is_analyze) {
+       }
+     }
+   }
++}
+ 
+-  if (!(flag & HA_STATUS_NO_LOCK)) {
+-    dict_table_stats_unlock(ib_table, RW_S_LATCH);
+-  }
+-
+-  if (srv_force_recovery >= SRV_FORCE_NO_IBUF_MERGE) {
+-    goto func_exit;
+-
+-  } else if (flag & HA_STATUS_ERRKEY) {
+-    const dict_index_t *err_index;
+-
+-    ut_a(m_prebuilt->trx);
+-    ut_a(m_prebuilt->trx->magic_n == TRX_MAGIC_N);
+-
+-    err_index = trx_get_error_index(m_prebuilt->trx);
+-
+-    if (err_index) {
+-      errkey = innobase_get_mysql_key_number_for_index(m_share, table, ib_table,
+-                                                       err_index);
+-    } else {
+-      errkey =
+-          (unsigned int)((m_prebuilt->trx->error_key_num == ULINT_UNDEFINED)
+-                             ? ~0
+-                             : m_prebuilt->trx->error_key_num);
+-    }
+-  }
+-
+-  if ((flag & HA_STATUS_AUTO) && table->found_next_number_field) {
+-    ulonglong auto_inc_val = innobase_peek_autoinc(ib_table, true);
+-    /* Initialize autoinc value if not set. */
+-    if (auto_inc_val == 0) {
+-      dict_table_autoinc_lock(m_prebuilt->table);
+-      innobase_initialize_autoinc();
+-      dict_table_autoinc_unlock(m_prebuilt->table);
++void ha_innobase::info_low_table_stats(
++    uint flag, const dict_table_t *ib_table, uint64_t &n_rows,
++    ulint &stat_clustered_index_size,
++    ulint &stat_sum_of_other_index_sizes) const {
++  if (flag & HA_STATUS_VARIABLE) {
++    ut_a(ib_table->stat_initialized);
+ 
+-      auto_inc_val = innobase_peek_autoinc(ib_table, true);
+-    }
+-    stats.auto_increment_value = auto_inc_val;
++    n_rows = ib_table->stat_n_rows;
++    stat_clustered_index_size = ib_table->stat_clustered_index_size;
++    stat_sum_of_other_index_sizes = ib_table->stat_sum_of_other_index_sizes;
+   }
+-
+-func_exit:
+-  m_prebuilt->trx->op_info = (char *)"";
+-
+-  return 0;
+ }
+ 
+ /** Returns statistics information of the table to the MySQL interpreter,
+@@ -17985,15 +17980,19 @@ static bool innobase_get_table_statistics(
+   if (stat_flags & HA_STATUS_VARIABLE) {
+     dict_stats_init(ib_table);
+ 
+-    ut_a(ib_table->stat_initialized);
++    dict_table_stats_lock(ib_table, RW_S_LATCH);
+ 
+-    /* Note it may look like ib_table->* arguments are
+-    redundant. If you see the usage of this call in info_low(),
+-    the stats can be retrieved while holding a latch if
+-    !HA_STATUS_NO_LOCK is passed. */
++    ut_a(ib_table->stat_initialized);
++    /* Note it may look like ib_table->* arguments are redundant. If you see
++    the usage of this call in info_low(), the stats can be retrieved while
++    holding a latch if !HA_STATUS_NO_LOCK is passed. This function is for
++    getting table statistics for i.e. INFORMATION_SCHEMA.TABLE table,
++    so no need for adjustment of values like is done in info_low. */
+     calculate_index_size_stats(ib_table, ib_table->stat_n_rows,
+                                ib_table->stat_clustered_index_size,
+                                ib_table->stat_sum_of_other_index_sizes, stats);
++
++    dict_table_stats_unlock(ib_table, RW_S_LATCH);
+   }
+ 
+   dd_table_close(ib_table, thd, &mdl, false);
+diff --git a/storage/innobase/handler/ha_innodb.h b/storage/innobase/handler/ha_innodb.h
+index 0a1eb8978f1f..d05594eaa2c7 100644
+--- a/storage/innobase/handler/ha_innodb.h
++++ b/storage/innobase/handler/ha_innodb.h
+@@ -643,6 +643,13 @@ class ha_innobase : public handler {
+   /** Returns statistics information of the table to the MySQL interpreter, in
+   various fields of the handle object.
+   @param[in]    flag            what information is requested
++                                HA_STATUS_NO_LOCK is supported only for:
++                                ha_statistics::delete_length
++                                it is not supported for others like:
++                                ha_statistics::records
++                                But it will not lock for the duration of stats
++                                calculation. Only during copy to make sure
++                                stats are consistent.
+   @param[in]    is_analyze      True if called from "::analyze()".
+   @return HA_ERR_* error code or 0 */
+   virtual int info_low(uint flag, bool is_analyze);
+@@ -754,6 +761,21 @@ class ha_innobase : public handler {
+ 
+   /** If mysql has locked with external_lock() */
+   bool m_mysql_has_locked;
++
++  /** Get the table stats.
++  @param[in]  flag       flag indicating which statistics to return
++  @param[in]  ib_table   table
++  @param[out] n_rows     estimated number of rows
++  @param[out] stat_clustered_index_size      size of the clustered index
++  @param[out] stat_sum_of_other_index_sizes  total size of all indexes */
++  void info_low_table_stats(uint flag, const dict_table_t *ib_table,
++                            uint64_t &n_rows, ulint &stat_clustered_index_size,
++                            ulint &stat_sum_of_other_index_sizes) const;
++
++  /** Get number of records per key. Save them into array ib_table->key_info.
++  @param[in]      flag      flag indicating which statistics to return
++  @param[in,out]  ib_table  table */
++  void info_low_key(uint flag, const dict_table_t *ib_table);
+ };
+ 
+ struct trx_t;
+diff --git a/storage/innobase/handler/ha_innopart.cc b/storage/innobase/handler/ha_innopart.cc
+index 8290770a198e..afa1bde10a24 100644
+--- a/storage/innobase/handler/ha_innopart.cc
++++ b/storage/innobase/handler/ha_innopart.cc
+@@ -3490,6 +3490,13 @@ static int update_table_stats(dict_table_t *table, bool is_analyze) {
+ Returns statistics information of the table to the MySQL interpreter,
+ in various fields of the handle object.
+ @param[in]      flag            Flags for what to update and return.
++                                HA_STATUS_NO_LOCK is supported only for:
++                                ha_statistics::delete_length
++                                it is not supported for others like:
++                                ha_statistics::records
++                                But it will not lock for the duration of stats
++                                calculation. Only during copy to make sure
++                                stats are consistent.
+ @param[in]      is_analyze      True if called from "::analyze()".
+ @return HA_ERR_* error code or 0. */
+ int ha_innopart::info_low(uint flag, bool is_analyze) {
+@@ -3570,24 +3577,19 @@ int ha_innopart::info_low(uint flag, bool is_analyze) {
+     for (uint i = m_part_info->get_first_used_partition(); i < m_tot_parts;
+          i = m_part_info->get_next_used_partition(i)) {
+       ib_table = m_part_share->get_table_part(i);
+-      if ((flag & HA_STATUS_NO_LOCK) == 0) {
+-        dict_table_stats_lock(ib_table, RW_S_LATCH);
+-      }
+-
+-      ut_ad(ib_table->stat_initialized);
++      uint64_t stat_n_rows{0};
+ 
+-      n_rows += ib_table->stat_n_rows;
+-      if (ib_table->stat_n_rows > max_rows) {
+-        max_rows = ib_table->stat_n_rows;
+-        biggest_partition = i;
+-      }
++      dict_table_stats_lock(ib_table, RW_S_LATCH);
+ 
+-      stat_clustered_index_size += ib_table->stat_clustered_index_size;
++      info_low_table_stats(ib_table, stat_clustered_index_size,
++                           stat_sum_of_other_index_sizes, stat_n_rows);
+ 
+-      stat_sum_of_other_index_sizes += ib_table->stat_sum_of_other_index_sizes;
++      dict_table_stats_unlock(ib_table, RW_S_LATCH);
+ 
+-      if ((flag & HA_STATUS_NO_LOCK) == 0) {
+-        dict_table_stats_unlock(ib_table, RW_S_LATCH);
++      n_rows += stat_n_rows;
++      if (stat_n_rows > max_rows) {
++        max_rows = stat_n_rows;
++        biggest_partition = i;
+       }
+ 
+       if ((flag & HA_STATUS_VARIABLE_EXTRA) != 0 &&
+@@ -3737,72 +3739,11 @@ int ha_innopart::info_low(uint flag, bool is_analyze) {
+           << table->s->keys << " defined in the MySQL";
+     }
+ 
+-    if ((flag & HA_STATUS_NO_LOCK) == 0) {
+-      dict_table_stats_lock(ib_table, RW_S_LATCH);
+-    }
++    dict_table_stats_lock(ib_table, RW_S_LATCH);
+ 
+-    ut_ad(ib_table->stat_initialized);
+-
+-    for (ulong i = 0; i < table->s->keys; i++) {
+-      ulong j;
+-      /* We could get index quickly through internal
+-      index mapping with the index translation table.
+-      The identity of index (match up index name with
+-      that of table->key_info[i]) is already verified in
+-      innopart_get_index(). */
+-      dict_index_t *index = innopart_get_index(biggest_partition, i);
+-
+-      if (index == nullptr) {
+-        ib::error(ER_IB_MSG_596)
+-            << "Table " << ib_table->name
+-            << " contains fewer indexes than expected." << TROUBLESHOOTING_MSG;
+-        break;
+-      }
+-
+-      KEY *key = &table->key_info[i];
+-      for (j = 0; j < key->actual_key_parts; j++) {
+-        if ((key->flags & HA_FULLTEXT) != 0) {
+-          /* The whole concept has no validity
+-          for FTS indexes. */
+-          key->set_records_per_key(j, 1.0f);
+-          continue;
+-        }
+-
+-        if ((j + 1) > index->n_uniq) {
+-          ib::error(ER_IB_MSG_597)
+-              << "Index " << index->name << " of " << ib_table->name << " has "
+-              << index->n_uniq
+-              << " columns unique inside"
+-                 " InnoDB, but MySQL is"
+-                 " asking statistics for "
+-              << j + 1 << " columns." << TROUBLESHOOTING_MSG;
+-          break;
+-        }
+-
+-        /* innodb_rec_per_key() will use
+-        index->stat_n_diff_key_vals[] and the value we
+-        pass index->table->stat_n_rows. Both are
+-        calculated by ANALYZE and by the background
+-        stats gathering thread (which kicks in when too
+-        much of the table has been changed). In
+-        addition table->stat_n_rows is adjusted with
+-        each DML (e.g. ++ on row insert). Those
+-        adjustments are not MVCC'ed and not even
+-        reversed on rollback. So,
+-        index->stat_n_diff_key_vals[] and
+-        index->table->stat_n_rows could have been
+-        calculated at different time. This is
+-        acceptable. */
+-        const rec_per_key_t rec_per_key =
+-            innodb_rec_per_key(index, j, max_rows);
+-
+-        key->set_records_per_key(j, rec_per_key);
+-      }
+-    }
++    info_low_rec_per_key(ib_table, max_rows, biggest_partition);
+ 
+-    if ((flag & HA_STATUS_NO_LOCK) == 0) {
+-      dict_table_stats_unlock(ib_table, RW_S_LATCH);
+-    }
++    dict_table_stats_unlock(ib_table, RW_S_LATCH);
+   }
+ 
+   if (srv_force_recovery >= SRV_FORCE_NO_IBUF_MERGE) {
+@@ -3856,6 +3797,67 @@ int ha_innopart::info_low(uint flag, bool is_analyze) {
+   return error;
+ }
+ 
++void ha_innopart::info_low_rec_per_key(const dict_table_t *ib_table,
++                                       uint64_t max_rows,
++                                       uint biggest_partition) {
++  ut_ad(ib_table->stat_initialized);
++
++  for (ulong i = 0; i < table->s->keys; i++) {
++    /* We could get index quickly through internal index mapping with the index
++    translation table. The identity of index (match up index name with that of
++    table->key_info[i]) is already verified in innopart_get_index(). */
++    dict_index_t *index = innopart_get_index(biggest_partition, i);
++
++    if (index == nullptr) {
++      ib::error(ER_IB_MSG_596)
++          << "Table " << ib_table->name
++          << " contains fewer indexes than expected." << TROUBLESHOOTING_MSG;
++      break;
++    }
++
++    KEY *key = &table->key_info[i];
++    for (ulong j = 0; j < key->actual_key_parts; j++) {
++      if ((key->flags & HA_FULLTEXT) != 0) {
++        /* The whole concept has no validity for FTS indexes. */
++        key->set_records_per_key(j, 1.0f);
++        continue;
++      }
++
++      if ((j + 1) > index->n_uniq) {
++        ib::error(ER_IB_MSG_597) << "Index " << index->name << " of "
++                                 << ib_table->name << " has " << index->n_uniq
++                                 << " columns unique inside"
++                                    " InnoDB, but MySQL is"
++                                    " asking statistics for "
++                                 << j + 1 << " columns." << TROUBLESHOOTING_MSG;
++        break;
++      }
++
++      /* innodb_rec_per_key() will use index->stat_n_diff_key_vals[] and the
++      value we pass index->table->stat_n_rows. Both are calculated by ANALYZE
++      and by the background stats gathering thread (which kicks in when too
++      much of the table has been changed). In addition, table->stat_n_rows is
++      adjusted with each DML (e.g. ++ on row insert). Those adjustments are not
++      MVCC'ed and not even reversed on rollback. So,
++      index->stat_n_diff_key_vals[] and index->table->stat_n_rows could have
++      been calculated at different time. This is acceptable. */
++      const rec_per_key_t rec_per_key = innodb_rec_per_key(index, j, max_rows);
++      key->set_records_per_key(j, rec_per_key);
++    }
++  }
++}
++
++void ha_innopart::info_low_table_stats(const dict_table_t *ib_table,
++                                       ulint &stat_clustered_index_size,
++                                       ulint &stat_sum_of_other_index_sizes,
++                                       uint64_t &stat_n_rows) const {
++  ut_ad(ib_table->stat_initialized);
++
++  stat_n_rows = ib_table->stat_n_rows;
++  stat_clustered_index_size += ib_table->stat_clustered_index_size;
++  stat_sum_of_other_index_sizes += ib_table->stat_sum_of_other_index_sizes;
++}
++
+ int ha_innopart::optimize(THD *, HA_CHECK_OPT *) {
+   return (HA_ADMIN_TRY_ALTER);
+ }
+diff --git a/storage/innobase/handler/ha_innopart.h b/storage/innobase/handler/ha_innopart.h
+index 7f0ae56986ae..762becaac792 100644
+--- a/storage/innobase/handler/ha_innopart.h
++++ b/storage/innobase/handler/ha_innopart.h
+@@ -1163,6 +1163,13 @@ class ha_innopart : public ha_innobase,
+   Returns statistics information of the table to the MySQL interpreter,
+   in various fields of the handle object.
+   @param[in]    flag            Flags for what to update and return.
++                                HA_STATUS_NO_LOCK is supported only for:
++                                ha_statistics::delete_length
++                                it is not supported for others like:
++                                ha_statistics::records
++                                But it will not lock for the duration of stats
++                                calculation. Only during copy to make sure
++                                stats are consistent.
+   @param[in]    is_analyze      True if called from "::analyze()".
+   @return       HA_ERR_* error code or 0. */
+   int info_low(uint flag, bool is_analyze) override;
+@@ -1170,5 +1177,11 @@ class ha_innopart : public ha_innobase,
+   bool can_reuse_mysql_template() const override {
+     return m_reuse_mysql_template;
+   }
++  void info_low_table_stats(const dict_table_t *ib_table,
++                            ulint &stat_clustered_index_size,
++                            ulint &stat_sum_of_other_index_sizes,
++                            uint64_t &stat_n_rows) const;
++  void info_low_rec_per_key(const dict_table_t *ib_table, uint64_t max_rows,
++                            uint biggest_partition);
+ };
+ #endif /* ha_innopart_h */
+diff --git a/storage/innobase/include/btr0cur.h b/storage/innobase/include/btr0cur.h
+index 6680ffa9e28d..ef91dd89f06f 100644
+--- a/storage/innobase/include/btr0cur.h
++++ b/storage/innobase/include/btr0cur.h
+@@ -542,15 +542,20 @@ int64_t btr_estimate_n_rows_in_range(dict_index_t *index,
+ /** Estimates the number of different key values in a given index, for
+  each n-column prefix of the index where 1 <= n <=
+  dict_index_get_n_unique(index). The estimates are stored in the array
+- index->stat_n_diff_key_vals[] (indexed 0..n_uniq-1) and the number of pages
+- that were sampled is saved in index->stat_n_sample_sizes[]. If
++ index_stats->n_diff_key_vals[] (indexed 0..n_uniq-1) and the number of
++ pages that were sampled is saved in index_stats->n_sample_sizes[]. If
+  innodb_stats_method is nulls_ignored, we also record the number of non-null
+  values for each prefix and stored the estimates in array
+- index->stat_n_non_null_key_vals.
++ index_stats->n_non_null_key_vals.
++ @param[in]     index
++                    Index for which statistics will be computed.
++ @param[out]    index_stats
++                    Computed index statistics. Writes are not synchronised.
++                    Object should be exclusively owned by the caller.
+  @return true if the index is available and we get the estimated numbers,
+  false if the index is unavailable. */
+-bool btr_estimate_number_of_different_key_vals(
+-    dict_index_t *index); /*!< in: index */
++bool btr_estimate_number_of_different_key_vals(dict_index_t *index,
++                                               dict_index_stats_t *index_stats);
+ 
+ /** Copies an externally stored field of a record to mem heap.
+ @param[in]      trx             the trx doing the operation.
+diff --git a/storage/innobase/include/dict0dict.h b/storage/innobase/include/dict0dict.h
+index d9174efb54c4..0a1ee806da8b 100644
+--- a/storage/innobase/include/dict0dict.h
++++ b/storage/innobase/include/dict0dict.h
+@@ -893,7 +893,16 @@ or from a thread that has not shared the table object with other threads.
+ @param[in,out]  table   table whose stats latch to create
+ @param[in]      enabled if false then the latch is disabled
+ and dict_table_stats_lock()/unlock() become noop on this table. */
+-void dict_table_stats_latch_create(dict_table_t *table, bool enabled);
++void dict_table_stats_latch_create_lazy(dict_table_t *table, bool enabled);
++
++/** Create a dict_table_t's stats compute mutex or delay for lazy creation.
++This function is only called from either single threaded environment
++or from a thread that has not shared the table object with other threads.
++@param[in,out]  table   table whose stats compute mutex to create
++@param[in]      enabled if false then the latch is disabled
++and dict_table_stats_compute_lock()/unlock() become noop on this table. */
++void dict_table_stats_compute_mutex_create_lazy(dict_table_t *table,
++                                                bool enabled);
+ 
+ /** Destroy a dict_table_t's stats latch.
+ This function is only called from either single threaded environment
+@@ -901,6 +910,12 @@ or from a thread that has not shared the table object with other threads.
+ @param[in,out]  table   table whose stats latch to destroy */
+ void dict_table_stats_latch_destroy(dict_table_t *table);
+ 
++/** Destroy a dict_table_t's stats compute mutex.
++This function is only called from either single threaded environment
++or from a thread that has not shared the table object with other threads.
++@param[in,out]  table   table whose stats compute mutex to destroy */
++void dict_table_stats_compute_mutex_destroy(dict_table_t *table);
++
+ /** Lock the appropriate latch to protect a given table's statistics.
+ @param[in]      table           table whose stats to lock
+ @param[in]      latch_mode      RW_S_LATCH or RW_X_LATCH */
+@@ -911,6 +926,14 @@ void dict_table_stats_lock(dict_table_t *table, ulint latch_mode);
+ @param[in]      latch_mode      RW_S_LATCH or RW_X_LATCH */
+ void dict_table_stats_unlock(dict_table_t *table, ulint latch_mode);
+ 
++/** Acquire table's statistics compute lock.
++@param[in]      table           table whose stats to lock */
++void dict_table_stats_compute_lock(dict_table_t *table);
++
++/** Unlock the lock locked by dict_table_stats_compute_lock().
++@param[in]      table           table whose stats to unlock */
++void dict_table_stats_compute_unlock(dict_table_t *table);
++
+ /** Checks if the database name in two table names is the same.
+  @return true if same db name */
+ [[nodiscard]] bool dict_tables_have_same_db(
+diff --git a/storage/innobase/include/dict0dict.ic b/storage/innobase/include/dict0dict.ic
+index ff2620250471..68ce5be005dc 100644
+--- a/storage/innobase/include/dict0dict.ic
++++ b/storage/innobase/include/dict0dict.ic
+@@ -217,8 +217,8 @@ static inline uint64_t dict_table_get_n_rows(
+ }
+ 
+ /** Increment the number of rows in the table by one.
+- Notice that this operation is not protected by any latch, the number is
+- approximate. */
++Notice that this operation is not protected by any latch, the number is
++approximate. */
+ static inline void dict_table_n_rows_inc(
+     dict_table_t *table) /*!< in/out: table */
+ {
+@@ -231,8 +231,8 @@ static inline void dict_table_n_rows_inc(
+ }
+ 
+ /** Decrement the number of rows in the table by one.
+- Notice that this operation is not protected by any latch, the number is
+- approximate. */
++Notice that this operation is not protected by any latch, the number is
++approximate. */
+ static inline void dict_table_n_rows_dec(
+     dict_table_t *table) /*!< in/out: table */
+ {
+diff --git a/storage/innobase/include/dict0mem.h b/storage/innobase/include/dict0mem.h
+index e01d9da33ece..46ed44340424 100644
+--- a/storage/innobase/include/dict0mem.h
++++ b/storage/innobase/include/dict0mem.h
+@@ -2222,6 +2222,12 @@ struct dict_table_t {
+   performance reasons. */
+   rw_lock_t *stats_latch;
+ 
++  /** Creation state of 'stats_compute_mutex'. */
++  std::atomic<os_once::state_t> stats_compute_mutex_created;
++
++  /** Mutex protecting table and index statistics calculation process. */
++  ib_mutex_t *stats_compute_mutex;
++
+   /** true if statistics have been calculated the first time after
+   database startup or table creation. */
+   unsigned stat_initialized : 1;
+@@ -3104,6 +3110,25 @@ inline bool dict_table_autoinc_own(const dict_table_t *table) {
+ }
+ #endif /* UNIV_DEBUG */
+ 
++/* Data structure storing index statistics. Used as temporary state during
++statistics calculation. The final version of statistics for reading by
++optimizer are stored in dict_index_t.*/
++struct dict_index_stats_t {
++  /*----------------------*/
++  /** Statistics for query optimization */
++  /** @{ */
++  uint64_t *n_diff_key_vals;
++  uint64_t *n_sample_sizes;
++  uint64_t *n_non_null_key_vals;
++  ulint index_size;
++  ulint n_leaf_pages;
++  /** @} */
++
++  unsigned type : DICT_IT_BITS;
++
++  unsigned n_uniq : 10;
++};
++
+ #include "dict0mem.ic"
+ 
+ #endif /* dict0mem_h */
+diff --git a/storage/innobase/include/sync0sync.h b/storage/innobase/include/sync0sync.h
+index b78192d7cf38..8ecb7528cb3d 100644
+--- a/storage/innobase/include/sync0sync.h
++++ b/storage/innobase/include/sync0sync.h
+@@ -182,6 +182,7 @@ extern mysql_pfs_key_t clone_snapshot_mutex_key;
+ extern mysql_pfs_key_t parallel_read_mutex_key;
+ extern mysql_pfs_key_t dblwr_mutex_key;
+ extern mysql_pfs_key_t ahi_enabled_mutex_key;
++extern mysql_pfs_key_t dict_table_stats_compute_mutex_key;
+ #endif /* UNIV_PFS_MUTEX */
+ 
+ #ifdef UNIV_PFS_RWLOCK
+diff --git a/storage/innobase/include/sync0types.h b/storage/innobase/include/sync0types.h
+index b9d39c9f7723..114c358564b8 100644
+--- a/storage/innobase/include/sync0types.h
++++ b/storage/innobase/include/sync0types.h
+@@ -300,6 +300,7 @@ enum latch_level_t {
+   SYNC_TREE_NODE_FROM_HASH,
+   SYNC_TREE_NODE_NEW,
+   SYNC_INDEX_TREE,
++  SYNC_TABLE_STATS_COMPUTE,
+   SYNC_RSEGS,
+   SYNC_UNDO_SPACES,
+ 
+@@ -453,6 +454,7 @@ enum latch_id_t {
+   LATCH_ID_IBUF_INDEX_TREE,
+   LATCH_ID_INDEX_TREE,
+   LATCH_ID_DICT_TABLE_STATS,
++  LATCH_ID_DICT_TABLE_STATS_COMPUTE,
+   LATCH_ID_HASH_TABLE_RW_LOCK,
+   LATCH_ID_BUF_CHUNK_MAP_LATCH,
+   LATCH_ID_SYNC_DEBUG_MUTEX,
+diff --git a/storage/innobase/sync/sync0debug.cc b/storage/innobase/sync/sync0debug.cc
+index 4f3f1dbe5419..ba743f686050 100644
+--- a/storage/innobase/sync/sync0debug.cc
++++ b/storage/innobase/sync/sync0debug.cc
+@@ -524,6 +524,7 @@ LatchDebug::LatchDebug() {
+   LEVEL_MAP_INSERT(SYNC_TREE_NODE_FROM_HASH);
+   LEVEL_MAP_INSERT(SYNC_TREE_NODE_NEW);
+   LEVEL_MAP_INSERT(SYNC_INDEX_TREE);
++  LEVEL_MAP_INSERT(SYNC_TABLE_STATS_COMPUTE);
+   LEVEL_MAP_INSERT(SYNC_PERSIST_DIRTY_TABLES);
+   LEVEL_MAP_INSERT(SYNC_PERSIST_AUTOINC);
+   LEVEL_MAP_INSERT(SYNC_IBUF_PESS_INSERT_MUTEX);
+@@ -768,6 +769,7 @@ Latches *LatchDebug::check_order(const latch_t *latch,
+     case SYNC_AHI_ENABLED:
+     case SYNC_ALTER_STAGE:
+     case SYNC_PAGE_ZIP_STAT:
++    case SYNC_TABLE_STATS_COMPUTE:
+ 
+       /* This is the most typical case, in which we expect requested<held. */
+       assert_requested_is_lower_than_held(level, latches);
+@@ -1463,6 +1465,9 @@ static void sync_latch_meta_init() UNIV_NOTHROW {
+ 
+   LATCH_ADD_RWLOCK(DICT_TABLE_STATS, SYNC_INDEX_TREE, dict_table_stats_key);
+ 
++  LATCH_ADD_MUTEX(DICT_TABLE_STATS_COMPUTE, SYNC_TABLE_STATS_COMPUTE,
++                  dict_table_stats_compute_mutex_key);
++
+   LATCH_ADD_RWLOCK(HASH_TABLE_RW_LOCK, SYNC_BUF_PAGE_HASH,
+                    hash_table_locks_key);
+ 
+diff --git a/storage/innobase/sync/sync0sync.cc b/storage/innobase/sync/sync0sync.cc
+index 681546c6f2f7..34665f89111a 100644
+--- a/storage/innobase/sync/sync0sync.cc
++++ b/storage/innobase/sync/sync0sync.cc
+@@ -149,6 +149,7 @@ mysql_pfs_key_t clone_snapshot_mutex_key;
+ mysql_pfs_key_t parallel_read_mutex_key;
+ mysql_pfs_key_t dblwr_mutex_key;
+ mysql_pfs_key_t ahi_enabled_mutex_key;
++mysql_pfs_key_t dict_table_stats_compute_mutex_key;
+ 
+ #endif /* UNIV_PFS_MUTEX */
+ 
+diff --git a/unittest/gunit/xplugin/xpl/stubs/misc.cc b/unittest/gunit/xplugin/xpl/stubs/misc.cc
+index 1b2c84397f0f..c782bf8bc470 100644
+--- a/unittest/gunit/xplugin/xpl/stubs/misc.cc
++++ b/unittest/gunit/xplugin/xpl/stubs/misc.cc
+@@ -136,7 +136,7 @@ THD *thd_get_current_thd() { return current_thd; }
+ 
+ bool check_address_is_wildcard(const char *, size_t) { return false; }
+ 
+-void conditional_sync_point(std::string) {}
++void conditional_sync_point(std::string, unsigned short) {}
+ 
+ uint opt_debug_sync_timeout;
+ void debug_sync(THD *, char const *, size_t) {}

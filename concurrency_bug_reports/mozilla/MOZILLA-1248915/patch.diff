@@ -1,0 +1,293 @@
+# --- Patch attachment: bug1248915c11.cset (id=8730257) ---
+# HG changeset patch
+# User Julian Seward <jseward@acm.org>
+# Date 1457973632 -3600
+#      Mon Mar 14 17:40:32 2016 +0100
+# Node ID 40eef247cc11a9d2e9285bd4e5e997ed411c915a
+# Parent  839651d124b70dec1177cf4ba4c2b50030ec98bd
+imported patch bug1248915c11.cset
+
+diff --git a/modules/libpref/Preferences.cpp b/modules/libpref/Preferences.cpp
+--- a/modules/libpref/Preferences.cpp
++++ b/modules/libpref/Preferences.cpp
+@@ -1783,16 +1783,41 @@ Preferences::AddUintVarCache(uint32_t* a
+   *aCache = Preferences::GetUint(aPref, aDefault);
+   CacheData* data = new CacheData();
+   data->cacheLocation = aCache;
+   data->defaultValueUint = aDefault;
+   gCacheData->AppendElement(data);
+   return RegisterCallback(UintVarChanged, aPref, data);
+ }
+ 
++static void AtomicUintVarChanged(const char* aPref, void* aClosure)
++{
++  CacheData* cache = static_cast<CacheData*>(aClosure);
++  *((Atomic<uint32_t>*)cache->cacheLocation) =
++    Preferences::GetUint(aPref, cache->defaultValueUint);
++}
++
++// static
++nsresult
++Preferences::AddAtomicUintVarCache(Atomic<uint32_t>* aCache,
++                                   const char* aPref,
++                                   uint32_t aDefault)
++{
++  NS_ASSERTION(aCache, "aCache must not be NULL");
++#ifdef DEBUG
++  AssertNotAlreadyCached("uint", aPref, aCache);
++#endif
++  *aCache = Preferences::GetUint(aPref, aDefault);
++  CacheData* data = new CacheData();
++  data->cacheLocation = aCache;
++  data->defaultValueUint = aDefault;
++  gCacheData->AppendElement(data);
++  return RegisterCallback(AtomicUintVarChanged, aPref, data);
++}
++
+ static void FloatVarChanged(const char* aPref, void* aClosure)
+ {
+   CacheData* cache = static_cast<CacheData*>(aClosure);
+   *((float*)cache->cacheLocation) =
+     Preferences::GetFloat(aPref, cache->defaultValueFloat);
+ }
+ 
+ // static
+diff --git a/modules/libpref/Preferences.h b/modules/libpref/Preferences.h
+--- a/modules/libpref/Preferences.h
++++ b/modules/libpref/Preferences.h
+@@ -269,16 +269,19 @@ public:
+                                   const char* aPref,
+                                   bool aDefault = false);
+   static nsresult AddIntVarCache(int32_t* aVariable,
+                                  const char* aPref,
+                                  int32_t aDefault = 0);
+   static nsresult AddUintVarCache(uint32_t* aVariable,
+                                   const char* aPref,
+                                   uint32_t aDefault = 0);
++  static nsresult AddAtomicUintVarCache(Atomic<uint32_t>* aVariable,
++                                        const char* aPref,
++                                        uint32_t aDefault = 0);
+   static nsresult AddFloatVarCache(float* aVariable,
+                                    const char* aPref,
+                                    float aDefault = 0.0f);
+ 
+   /**
+    * Gets the default bool, int or uint value of the pref.
+    * The result is raw result of nsIPrefBranch::Get*Pref().
+    * If the pref could have any value, you needed to use these methods.
+diff --git a/netwerk/cache2/CacheObserver.cpp b/netwerk/cache2/CacheObserver.cpp
+--- a/netwerk/cache2/CacheObserver.cpp
++++ b/netwerk/cache2/CacheObserver.cpp
+@@ -46,17 +46,17 @@ static uint32_t const kDefaultMetadataMe
+ uint32_t CacheObserver::sMetadataMemoryLimit = kDefaultMetadataMemoryLimit;
+ 
+ static int32_t const kDefaultMemoryCacheCapacity = -1; // autodetect
+ int32_t CacheObserver::sMemoryCacheCapacity = kDefaultMemoryCacheCapacity;
+ // Cache of the calculated memory capacity based on the system memory size
+ int32_t CacheObserver::sAutoMemoryCacheCapacity = -1;
+ 
+ static uint32_t const kDefaultDiskCacheCapacity = 250 * 1024; // 250 MB
+-uint32_t CacheObserver::sDiskCacheCapacity = kDefaultDiskCacheCapacity;
++Atomic<uint32_t> CacheObserver::sDiskCacheCapacity(kDefaultDiskCacheCapacity);
+ 
+ static uint32_t const kDefaultDiskFreeSpaceSoftLimit = 5 * 1024; // 5MB
+ uint32_t CacheObserver::sDiskFreeSpaceSoftLimit = kDefaultDiskFreeSpaceSoftLimit;
+ 
+ static uint32_t const kDefaultDiskFreeSpaceHardLimit = 1024; // 1MB
+ uint32_t CacheObserver::sDiskFreeSpaceHardLimit = kDefaultDiskFreeSpaceHardLimit;
+ 
+ static bool const kDefaultSmartCacheSizeEnabled = false;
+@@ -153,17 +153,17 @@ CacheObserver::AttachToPreferences()
+   mozilla::Preferences::AddBoolVarCache(
+     &sUseDiskCache, "browser.cache.disk.enable", kDefaultUseDiskCache);
+   mozilla::Preferences::AddBoolVarCache(
+     &sUseMemoryCache, "browser.cache.memory.enable", kDefaultUseMemoryCache);
+ 
+   mozilla::Preferences::AddUintVarCache(
+     &sMetadataMemoryLimit, "browser.cache.disk.metadata_memory_limit", kDefaultMetadataMemoryLimit);
+ 
+-  mozilla::Preferences::AddUintVarCache(
++  mozilla::Preferences::AddAtomicUintVarCache(
+     &sDiskCacheCapacity, "browser.cache.disk.capacity", kDefaultDiskCacheCapacity);
+   mozilla::Preferences::AddBoolVarCache(
+     &sSmartCacheSizeEnabled, "browser.cache.disk.smart_size.enabled", kDefaultSmartCacheSizeEnabled);
+   mozilla::Preferences::AddIntVarCache(
+     &sMemoryCacheCapacity, "browser.cache.memory.capacity", kDefaultMemoryCacheCapacity);
+ 
+   mozilla::Preferences::AddUintVarCache(
+     &sDiskFreeSpaceSoftLimit, "browser.cache.disk.free_space_soft_limit", kDefaultDiskFreeSpaceSoftLimit);
+diff --git a/netwerk/cache2/CacheObserver.h b/netwerk/cache2/CacheObserver.h
+--- a/netwerk/cache2/CacheObserver.h
++++ b/netwerk/cache2/CacheObserver.h
+@@ -82,17 +82,17 @@ private:
+   void AttachToPreferences();
+ 
+   static uint32_t sUseNewCache;
+   static bool sUseMemoryCache;
+   static bool sUseDiskCache;
+   static uint32_t sMetadataMemoryLimit;
+   static int32_t sMemoryCacheCapacity;
+   static int32_t sAutoMemoryCacheCapacity;
+-  static uint32_t sDiskCacheCapacity;
++  static Atomic<uint32_t> sDiskCacheCapacity;
+   static uint32_t sDiskFreeSpaceSoftLimit;
+   static uint32_t sDiskFreeSpaceHardLimit;
+   static bool sSmartCacheSizeEnabled;
+   static uint32_t sPreloadChunkCount;
+   static int32_t sMaxMemoryEntrySize;
+   static int32_t sMaxDiskEntrySize;
+   static uint32_t sMaxDiskChunksMemoryUsage;
+   static uint32_t sMaxDiskPriorityChunksMemoryUsage;
+
+
+# --- Patch attachment: bug1248915c13.cset (id=8730771) ---
+# HG changeset patch
+# User Julian Seward <jseward@acm.org>
+# Date 1458056627 -3600
+#      Tue Mar 15 16:43:47 2016 +0100
+# Node ID cf0fd37dcf5bf99390a603cbb334febc737b8680
+# Parent  839651d124b70dec1177cf4ba4c2b50030ec98bd
+imported patch bug1248915c11.cset
+
+diff --git a/modules/libpref/Preferences.cpp b/modules/libpref/Preferences.cpp
+--- a/modules/libpref/Preferences.cpp
++++ b/modules/libpref/Preferences.cpp
+@@ -1783,16 +1783,50 @@ Preferences::AddUintVarCache(uint32_t* a
+   *aCache = Preferences::GetUint(aPref, aDefault);
+   CacheData* data = new CacheData();
+   data->cacheLocation = aCache;
+   data->defaultValueUint = aDefault;
+   gCacheData->AppendElement(data);
+   return RegisterCallback(UintVarChanged, aPref, data);
+ }
+ 
++template <MemoryOrdering order>
++static void AtomicUintVarChanged(const char* aPref, void* aClosure)
++{
++  CacheData* cache = static_cast<CacheData*>(aClosure);
++  *((Atomic<uint32_t,order>*)cache->cacheLocation) =
++    Preferences::GetUint(aPref, cache->defaultValueUint);
++}
++
++template <MemoryOrdering order>
++// static
++nsresult
++Preferences::AddAtomicUintVarCache(Atomic<uint32_t,order>* aCache,
++                                   const char* aPref,
++                                   uint32_t aDefault)
++{
++  NS_ASSERTION(aCache, "aCache must not be NULL");
++#ifdef DEBUG
++  AssertNotAlreadyCached("uint", aPref, aCache);
++#endif
++  *aCache = Preferences::GetUint(aPref, aDefault);
++  CacheData* data = new CacheData();
++  data->cacheLocation = aCache;
++  data->defaultValueUint = aDefault;
++  gCacheData->AppendElement(data);
++  return RegisterCallback(AtomicUintVarChanged<order>, aPref, data);
++}
++
++// Since the definition of this template function is not in a header file,
++// we need to explicitly specify the instantiations that are required.
++// Currently only the order=Relaxed variant is needed.
++template
++nsresult Preferences::AddAtomicUintVarCache(Atomic<uint32_t,Relaxed>*,
++                                            const char*, uint32_t);
++
+ static void FloatVarChanged(const char* aPref, void* aClosure)
+ {
+   CacheData* cache = static_cast<CacheData*>(aClosure);
+   *((float*)cache->cacheLocation) =
+     Preferences::GetFloat(aPref, cache->defaultValueFloat);
+ }
+ 
+ // static
+diff --git a/modules/libpref/Preferences.h b/modules/libpref/Preferences.h
+--- a/modules/libpref/Preferences.h
++++ b/modules/libpref/Preferences.h
+@@ -269,16 +269,20 @@ public:
+                                   const char* aPref,
+                                   bool aDefault = false);
+   static nsresult AddIntVarCache(int32_t* aVariable,
+                                  const char* aPref,
+                                  int32_t aDefault = 0);
+   static nsresult AddUintVarCache(uint32_t* aVariable,
+                                   const char* aPref,
+                                   uint32_t aDefault = 0);
++  template <MemoryOrdering order>
++  static nsresult AddAtomicUintVarCache(Atomic<uint32_t,order>* aVariable,
++                                        const char* aPref,
++                                        uint32_t aDefault = 0);
+   static nsresult AddFloatVarCache(float* aVariable,
+                                    const char* aPref,
+                                    float aDefault = 0.0f);
+ 
+   /**
+    * Gets the default bool, int or uint value of the pref.
+    * The result is raw result of nsIPrefBranch::Get*Pref().
+    * If the pref could have any value, you needed to use these methods.
+diff --git a/netwerk/cache2/CacheObserver.cpp b/netwerk/cache2/CacheObserver.cpp
+--- a/netwerk/cache2/CacheObserver.cpp
++++ b/netwerk/cache2/CacheObserver.cpp
+@@ -46,17 +46,18 @@ static uint32_t const kDefaultMetadataMe
+ uint32_t CacheObserver::sMetadataMemoryLimit = kDefaultMetadataMemoryLimit;
+ 
+ static int32_t const kDefaultMemoryCacheCapacity = -1; // autodetect
+ int32_t CacheObserver::sMemoryCacheCapacity = kDefaultMemoryCacheCapacity;
+ // Cache of the calculated memory capacity based on the system memory size
+ int32_t CacheObserver::sAutoMemoryCacheCapacity = -1;
+ 
+ static uint32_t const kDefaultDiskCacheCapacity = 250 * 1024; // 250 MB
+-uint32_t CacheObserver::sDiskCacheCapacity = kDefaultDiskCacheCapacity;
++Atomic<uint32_t,Relaxed> CacheObserver::sDiskCacheCapacity
++                                           (kDefaultDiskCacheCapacity);
+ 
+ static uint32_t const kDefaultDiskFreeSpaceSoftLimit = 5 * 1024; // 5MB
+ uint32_t CacheObserver::sDiskFreeSpaceSoftLimit = kDefaultDiskFreeSpaceSoftLimit;
+ 
+ static uint32_t const kDefaultDiskFreeSpaceHardLimit = 1024; // 1MB
+ uint32_t CacheObserver::sDiskFreeSpaceHardLimit = kDefaultDiskFreeSpaceHardLimit;
+ 
+ static bool const kDefaultSmartCacheSizeEnabled = false;
+@@ -153,17 +154,17 @@ CacheObserver::AttachToPreferences()
+   mozilla::Preferences::AddBoolVarCache(
+     &sUseDiskCache, "browser.cache.disk.enable", kDefaultUseDiskCache);
+   mozilla::Preferences::AddBoolVarCache(
+     &sUseMemoryCache, "browser.cache.memory.enable", kDefaultUseMemoryCache);
+ 
+   mozilla::Preferences::AddUintVarCache(
+     &sMetadataMemoryLimit, "browser.cache.disk.metadata_memory_limit", kDefaultMetadataMemoryLimit);
+ 
+-  mozilla::Preferences::AddUintVarCache(
++  mozilla::Preferences::AddAtomicUintVarCache(
+     &sDiskCacheCapacity, "browser.cache.disk.capacity", kDefaultDiskCacheCapacity);
+   mozilla::Preferences::AddBoolVarCache(
+     &sSmartCacheSizeEnabled, "browser.cache.disk.smart_size.enabled", kDefaultSmartCacheSizeEnabled);
+   mozilla::Preferences::AddIntVarCache(
+     &sMemoryCacheCapacity, "browser.cache.memory.capacity", kDefaultMemoryCacheCapacity);
+ 
+   mozilla::Preferences::AddUintVarCache(
+     &sDiskFreeSpaceSoftLimit, "browser.cache.disk.free_space_soft_limit", kDefaultDiskFreeSpaceSoftLimit);
+diff --git a/netwerk/cache2/CacheObserver.h b/netwerk/cache2/CacheObserver.h
+--- a/netwerk/cache2/CacheObserver.h
++++ b/netwerk/cache2/CacheObserver.h
+@@ -82,17 +82,17 @@ private:
+   void AttachToPreferences();
+ 
+   static uint32_t sUseNewCache;
+   static bool sUseMemoryCache;
+   static bool sUseDiskCache;
+   static uint32_t sMetadataMemoryLimit;
+   static int32_t sMemoryCacheCapacity;
+   static int32_t sAutoMemoryCacheCapacity;
+-  static uint32_t sDiskCacheCapacity;
++  static Atomic<uint32_t,Relaxed> sDiskCacheCapacity;
+   static uint32_t sDiskFreeSpaceSoftLimit;
+   static uint32_t sDiskFreeSpaceHardLimit;
+   static bool sSmartCacheSizeEnabled;
+   static uint32_t sPreloadChunkCount;
+   static int32_t sMaxMemoryEntrySize;
+   static int32_t sMaxDiskEntrySize;
+   static uint32_t sMaxDiskChunksMemoryUsage;
+   static uint32_t sMaxDiskPriorityChunksMemoryUsage;

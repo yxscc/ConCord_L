@@ -1,0 +1,81 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "fs/btrfs/extent_io.c",
+          "changed_lines": [
+            "-\tbool contig;",
+            "+\tbool contig = false;",
+            "-\tif (bio_ctrl->compress_type != BTRFS_COMPRESS_NONE)",
+            "+",
+            "+\tif (bio->bi_iter.bi_size == 0) {",
+            "+\t\t/* We can always add a page into an empty bio. */",
+            "+\t\tcontig = true;",
+            "+\t} else if (bio_ctrl->compress_type == BTRFS_COMPRESS_NONE) {",
+            "+\t\tstruct bio_vec *bvec = bio_last_bvec_all(bio);",
+            "+",
+            "+\t\t/*",
+            "+\t\t * The contig check requires the following conditions to be met:",
+            "+\t\t * 1) The pages are belonging to the same inode",
+            "+\t\t *    This is implied by the call chain.",
+            "+\t\t *",
+            "+\t\t * 2) The range has adjacent logical bytenr",
+            "+\t\t *",
+            "+\t\t * 3) The range has adjacent file offset",
+            "+\t\t *    This is required for the usage of btrfs_bio->file_offset.",
+            "+\t\t */",
+            "+\t\tif (bio_end_sector(bio) == sector &&",
+            "+\t\t    page_offset(bvec->bv_page) + bvec->bv_offset +",
+            "+\t\t    bvec->bv_len == page_offset(page) + pg_offset)",
+            "+\t\t\tcontig = true;",
+            "+\t} else {",
+            "+\t\t/*",
+            "+\t\t * For compression, all IO should have its logical bytenr",
+            "+\t\t * set to the starting bytenr of the compressed extent.",
+            "+\t\t */",
+            "-\telse",
+            "-\t\tcontig = bio_end_sector(bio) == sector;",
+            "+\t}",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 3233,
+              "new_start": 3233
+            },
+            {
+              "old_start": 3242,
+              "new_start": 3242
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] btrfs: don't merge pages into bio if their page offset is not\n contiguous\n\n[BUG]\nZygo reported on latest development branch, he could hit\nASSERT()/BUG_ON() caused crash when doing RAID5 recovery (intentionally\ncorrupt one disk, and let btrfs to recover the data during read/scrub).\n\nAnd The following minimal reproducer can cause extent state leakage at\nrmmod time:\n\n  mkfs.btrfs -f -d raid5 -m raid5 $dev1 $dev2 $dev3 -b 1G > /dev/null\n  mount $dev1 $mnt\n  fsstress -w -d $mnt -n 25 -s 1660807876\n  sync\n  fssum -A -f -w /tmp/fssum.saved $mnt\n  umount $mnt\n\n  # Wipe the dev1 but keeps its super block\n  xfs_io -c \"pwrite -S 0x0 1m 1023m\" $dev1\n  mount $dev1 $mnt\n  fssum -r /tmp/fssum.saved $mnt > /dev/null\n  umount $mnt\n  rmmod btrfs\n\nThis will lead to the following extent states leakage:\n\n  BTRFS: state leak: start 499712 end 503807 state 5 in tree 1 refs 1\n  BTRFS: state leak: start 495616 end 499711 state 5 in tree 1 refs 1\n  BTRFS: state leak: start 491520 end 495615 state 5 in tree 1 refs 1\n  BTRFS: state leak: start 487424 end 491519 state 5 in tree 1 refs 1\n  BTRFS: state leak: start 483328 end 487423 state 5 in tree 1 refs 1\n  BTRFS: state leak: start 479232 end 483327 state 5 in tree 1 refs 1\n  BTRFS: state leak: start 475136 end 479231 state 5 in tree 1 refs 1\n  BTRFS: state leak: start 471040 end 475135 state 5 in tree 1 refs 1\n\n[CAUSE]\nSince commit 7aa51232e204 (\"btrfs: pass a btrfs_bio to\nbtrfs_repair_one_sector\"), we always use btrfs_bio->file_offset to\ndetermine the file offset of a page.\n\nBut that usage assume that, one bio has all its page having a continuous\npage offsets.\n\nUnfortunately that's not true, btrfs only requires the logical bytenr\ncontiguous when assembling its bios.\n\nFrom above script, we have one bio looks like this:\n\n  fssum-27671  submit_one_bio: bio logical=217739264 len=36864\n  fssum-27671  submit_one_bio:   r/i=5/261 page_offset=466944 <<<\n  fssum-27671  submit_one_bio:   r/i=5/261 page_offset=724992 <<<\n  fssum-27671  submit_on",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=4a445b7b6178d88956192c0202463063f52e8667"
+    },
+    {
+      "files": [
+        {
+          "path": "fs/nfsd/nfsctl.c",
+          "changed_lines": [
+            "-\t\tgoto out_drc_error;",
+            "+\t\tgoto out_cache_error;",
+            "+out_cache_error:",
+            "+\tnfsd4_leases_net_shutdown(nn);"
+          ],
+          "hunks": [
+            {
+              "old_start": 1458,
+              "new_start": 1458
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] NFSD: unregister shrinker when nfsd_init_net() fails\n\nsyzbot is reporting UAF read at register_shrinker_prepared() [1], for\ncommit 7746b32f467b3813 (\"NFSD: add shrinker to reap courtesy clients on\nlow memory condition\") missed that nfsd4_leases_net_shutdown() from\nnfsd_exit_net() is called only when nfsd_init_net() succeeded.\nIf nfsd_init_net() fails due to nfsd_reply_cache_init() failure,\nregister_shrinker() from nfsd4_init_leases_net() has to be undone\nbefore nfsd_init_net() returns.\n\nLink: https://syzkaller.appspot.com/bug?extid=ff796f04613b4c84ad89 [1]\nReported-by: syzbot <syzbot+ff796f04613b4c84ad89@syzkaller.appspotmail.com>\nSigned-off-by: Tetsuo Handa <penguin-kernel@I-love.SAKURA.ne.jp>\nFixes: 7746b32f467b3813 (\"NFSD: add shrinker to reap courtesy clients on low memory condition\")\nReviewed-by: Jeff Layton <jlayton@kernel.org>\nSigned-off-by: Chuck Lever <chuck.lever@oracle.com>\n---\n fs/nfsd/nfsctl.c | 4 +++-\n 1 file changed, 3 insertions(+), 1 deletion(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=bd86c69dae65de30f6d47249418ba7889809e31a"
+    }
+  ]
+}

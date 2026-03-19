@@ -1,0 +1,403 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/aca82cfa843222311d68e91482adf6fd7bc54f37 ---
+
+From aca82cfa843222311d68e91482adf6fd7bc54f37 Mon Sep 17 00:00:00 2001
+From: Jimmy Yang <jimmy.yang@oracle.com>
+Date: Fri, 15 Jul 2011 05:05:29 -0700
+Subject: [PATCH] A couple of fixes to address issues found by Michael: 1)
+ Initialized local variable "new_primary" in add_index() as error condition
+ could jump before its value was assigned. 2) Enhance synchronization at the
+ last step FTS cache sync at server shutdown time
+
+---
+ .../innodb_fts/r/innodb-fts-stopword.result   |  6 +-
+ .../innodb_fts/t/innodb-fts-stopword.test     |  6 +-
+ mysql-test/suite/sys_vars/r/all_vars.result   |  8 +--
+ storage/innobase/fut/fts0opt.c                | 17 +++++-
+ storage/innobase/fut/fut0fut.c                | 59 ++++++++++++-------
+ storage/innobase/handler/ha_innodb.cc         | 22 +++----
+ storage/innobase/handler/handler0alter.cc     | 12 ++--
+ storage/innobase/include/sync0sync.h          |  4 +-
+ 8 files changed, 81 insertions(+), 53 deletions(-)
+
+diff --git a/mysql-test/suite/innodb_fts/r/innodb-fts-stopword.result b/mysql-test/suite/innodb_fts/r/innodb-fts-stopword.result
+index 11e266c20974..8f48ebffb006 100644
+--- a/mysql-test/suite/innodb_fts/r/innodb-fts-stopword.result
++++ b/mysql-test/suite/innodb_fts/r/innodb-fts-stopword.result
+@@ -55,8 +55,8 @@ id	title	body
+ select @@innodb_server_stopword_table;
+ @@innodb_server_stopword_table
+ NULL
+-select @@innodb_use_stopword;
+-@@innodb_use_stopword
++select @@innodb_ft_enable_stopword;
++@@innodb_ft_enable_stopword
+ 1
+ select @@innodb_user_stopword_table;
+ @@innodb_user_stopword_table
+@@ -113,5 +113,5 @@ drop table articles_3;
+ drop table articles_4;
+ drop table user_stopword;
+ drop table user_stopword_session;
+-SET GLOBAL innodb_use_stopword=1;
++SET GLOBAL innodb_ft_enable_stopword=1;
+ SET GLOBAL innodb_server_stopword_table=default;
+diff --git a/mysql-test/suite/innodb_fts/t/innodb-fts-stopword.test b/mysql-test/suite/innodb_fts/t/innodb-fts-stopword.test
+index c853b6cd5fe7..9fcf6e7dc484 100644
+--- a/mysql-test/suite/innodb_fts/t/innodb-fts-stopword.test
++++ b/mysql-test/suite/innodb_fts/t/innodb-fts-stopword.test
+@@ -27,11 +27,11 @@ SELECT * FROM articles WHERE MATCH (title,body)
+         AGAINST ('the' IN NATURAL LANGUAGE MODE);
+ 
+ let $innodb_server_stopword_table_orig=`select @@innodb_server_stopword_table`;
+-let $innodb_use_stopword_orig=`select @@innodb_use_stopword`;
++let $innodb_ft_enable_stopword_orig=`select @@innodb_ft_enable_stopword`;
+ let $innodb_user_stopword_table_orig=`select @@innodb_user_stopword_table`;
+ 
+ select @@innodb_server_stopword_table;
+-select @@innodb_use_stopword;
++select @@innodb_ft_enable_stopword;
+ select @@innodb_user_stopword_table;
+ 
+ # Provide user defined stopword table, if not (correctly) defined,
+@@ -113,6 +113,6 @@ drop table articles_4;
+ drop table user_stopword;
+ drop table user_stopword_session;
+ 
+-eval SET GLOBAL innodb_use_stopword=$innodb_use_stopword_orig;
++eval SET GLOBAL innodb_ft_enable_stopword=$innodb_ft_enable_stopword_orig;
+ eval SET GLOBAL innodb_server_stopword_table=default;
+ 
+diff --git a/mysql-test/suite/sys_vars/r/all_vars.result b/mysql-test/suite/sys_vars/r/all_vars.result
+index 258454f3117b..74d297ecd9a7 100644
+--- a/mysql-test/suite/sys_vars/r/all_vars.result
++++ b/mysql-test/suite/sys_vars/r/all_vars.result
+@@ -16,10 +16,12 @@ INNODB_ANALYZE_IS_PERSISTENT
+ INNODB_ANALYZE_IS_PERSISTENT
+ INNODB_FILE_FORMAT_MAX
+ INNODB_FILE_FORMAT_MAX
+-INNODB_FTS_INTERNAL_TBL_NAME
+-INNODB_FTS_INTERNAL_TBL_NAME
++INNODB_FT_AUX_TABLE
++INNODB_FT_AUX_TABLE
+ INNODB_FT_CACHE_SIZE
+ INNODB_FT_CACHE_SIZE
++INNODB_FT_ENABLE_STOPWORD
++INNODB_FT_ENABLE_STOPWORD
+ INNODB_FT_MAX_TOKEN_SIZE
+ INNODB_FT_MAX_TOKEN_SIZE
+ INNODB_FT_MIN_TOKEN_SIZE
+@@ -56,7 +58,5 @@ INNODB_SYNC_ARRAY_SIZE
+ INNODB_SYNC_ARRAY_SIZE
+ INNODB_USER_STOPWORD_TABLE
+ INNODB_USER_STOPWORD_TABLE
+-INNODB_USE_STOPWORD
+-INNODB_USE_STOPWORD
+ drop table t1;
+ drop table t2;
+diff --git a/storage/innobase/fut/fts0opt.c b/storage/innobase/fut/fts0opt.c
+index 8dbeeeb09a61..d44f85a1aace 100644
+--- a/storage/innobase/fut/fts0opt.c
++++ b/storage/innobase/fut/fts0opt.c
+@@ -2929,16 +2929,27 @@ fts_optimize_thread(
+ 	}
+ 
+ 
++	/* Lock dict_operation_lock to make sure no DDL happening */
++	rw_lock_x_lock(&dict_operation_lock);
+ 	if (n_tables > 0) {
+-		for (i = 0; i < ib_vector_size(tables);
+-		     i++) {
++		for (i = 0; i < ib_vector_size(tables); i++) {
+ 			slot = ib_vector_get(tables, i);
+ 
+ 			if (slot->state != FTS_STATE_EMPTY) {
+-				fts_sync_table(slot->table);
++				dict_table_t*	table;
++
++			        table = dict_table_open_on_name_no_stats(
++					slot->table->name, FALSE,
++					DICT_ERR_IGNORE_INDEX_ROOT);
++
++				if (table) {
++					fts_sync_table(table);
++					dict_table_close(table, FALSE);
++				}
+ 			}
+ 		}
+ 	}
++	rw_lock_x_unlock(&dict_operation_lock);
+ 
+ 	ib_vector_free(tables);
+ 
+diff --git a/storage/innobase/fut/fut0fut.c b/storage/innobase/fut/fut0fut.c
+index 4189e74e56e2..0313d1691270 100644
+--- a/storage/innobase/fut/fut0fut.c
++++ b/storage/innobase/fut/fut0fut.c
+@@ -6110,15 +6110,19 @@ fts_init_recover_doc(
+ 	ulint		field_no = 0;
+ 	fts_get_doc_t*  get_doc;
+ 	doc_id_t	doc_id;
++	ibool		has_fts = TRUE;
+ 
+ 	len = 0;
+ 
+-	fts_doc_init(&doc);
+-	doc.found = TRUE;
+-
+ 	exp = node->select_list;
+ 
+-	get_doc = ib_vector_get(cache->get_docs, 0);
++	if (ib_vector_is_empty(cache->get_docs)) {
++		has_fts = FALSE;	
++	} else {
++		get_doc = ib_vector_get(cache->get_docs, 0);
++		fts_doc_init(&doc);
++		doc.found = TRUE;
++	}
+ 
+ 	exp = node->select_list;
+ 	doc_len = 0;
+@@ -6134,11 +6138,19 @@ fts_init_recover_doc(
+ 
+ 			ut_a(dtype_get_mtype(type) == DATA_INT);
+ 			doc_id = (doc_id_t) mach_read_from_8(data);
++
++			/* Just need to fetch the Doc ID */
++			if (!has_fts) {
++				goto func_exit;
++			}
++
+ 			field_no++;
+ 			exp = que_node_get_next(exp);
+ 			continue;
+ 		}
+ 
++		ut_a(has_fts);
++
+ 		if (len == UNIV_SQL_NULL) {
+ 			exp = que_node_get_next(exp);
+ 			continue;
+@@ -6182,14 +6194,15 @@ fts_init_recover_doc(
+ 
+ 	fts_cache_add_doc(cache, get_doc->index_cache, doc_id, doc.tokens);
+ 
+-	if (doc_id >= cache->next_doc_id) {
+-		cache->next_doc_id = doc_id + 1;
+-	}
+-
+ 	fts_doc_free(&doc);
+ 
+ 	cache->added++;
+ 
++func_exit:
++	if (doc_id >= cache->next_doc_id) {
++		cache->next_doc_id = doc_id + 1;
++	}
++
+ 	return(TRUE);
+ }
+ 
+@@ -6213,6 +6226,7 @@ fts_init_index(
+ 	fts_get_doc_t*  get_doc;
+ 	dict_index_t*   index;
+ 	fts_doc_t	doc;
++	ibool		has_fts = TRUE;
+ 
+ 	/* First check cache->get_docs is initialized */
+ 	if (!has_cache_lock) {
+@@ -6240,27 +6254,30 @@ fts_init_index(
+ 	dropped, and we re-initialize the Doc ID system for subsequent
+ 	insertion */
+ 	if (ib_vector_is_empty(cache->get_docs)) {
+-		goto func_exit;
+-	}
+-
+-	/* We only have one FTS index per table */
+-	get_doc = ib_vector_get(cache->get_docs, 0);
++		index = dict_table_get_first_index(table);
++		has_fts = FALSE;
++	} else {
++		/* We only have one FTS index per table */
++		get_doc = ib_vector_get(cache->get_docs, 0);
+ 
+-	index = get_doc->index_cache->index;
++		index = get_doc->index_cache->index;
++	}
+ 
+ 	fts_doc_fetch_by_doc_id(NULL, start_doc, index,
+ 				FTS_FETCH_DOC_BY_ID_LARGE,
+ 				fts_init_recover_doc, cache);
+ 
+-	fts_cache_add_doc(cache, get_doc->index_cache, start_doc, doc.tokens);
++	if (has_fts) {
++		fts_cache_add_doc(cache, get_doc->index_cache,
++				  start_doc, doc.tokens);
+ 
+-	if (error == DB_SUCCESS
+-	    && (table->fts->cache->stopword_info.status & STOPWORD_NOT_INIT)) {
+-		fts_load_stopword(table, NULL, NULL, TRUE, FALSE);
+-	}
++		if (table->fts->cache->stopword_info.status & STOPWORD_NOT_INIT) {
++			fts_load_stopword(table, NULL, NULL, TRUE, FALSE);
++		}
+ 
+-	/* Register the table with the optimize thread. */
+-	fts_optimize_add_table(table);
++		/* Register the table with the optimize thread. */
++		fts_optimize_add_table(table);
++	}
+ 
+ 	table->fts->fts_status |= ADDED_TABLE_SYNCED;
+ 
+diff --git a/storage/innobase/handler/ha_innodb.cc b/storage/innobase/handler/ha_innodb.cc
+index eadee7b39e1e..9348eea82104 100644
+--- a/storage/innobase/handler/ha_innodb.cc
++++ b/storage/innobase/handler/ha_innodb.cc
+@@ -429,7 +429,7 @@ static MYSQL_THDVAR_BOOL(strict_mode, PLUGIN_VAR_OPCMDARG,
+   "Use strict mode when evaluating create options.",
+   NULL, NULL, FALSE);
+ 
+-static MYSQL_THDVAR_BOOL(use_stopword, PLUGIN_VAR_OPCMDARG,
++static MYSQL_THDVAR_BOOL(ft_enable_stopword, PLUGIN_VAR_OPCMDARG,
+   "Create FTS index with stopword.",
+   NULL, NULL,
+   /* default */ TRUE);
+@@ -7859,7 +7859,7 @@ innobase_fts_load_stopword(
+ 	fts_load_stopword(table,
+ 			  fts_server_stopword_table,
+ 			  THDVAR(thd, user_stopword_table),
+-			  THDVAR(thd, use_stopword), FALSE);
++			  THDVAR(thd, ft_enable_stopword), FALSE);
+ }
+ /*****************************************************************//**
+ Creates a new table to an InnoDB database.
+@@ -8279,7 +8279,7 @@ ha_innobase::create(
+ 		fts_load_stopword(innobase_table,
+ 				  fts_server_stopword_table,
+ 				  THDVAR(thd, user_stopword_table),
+-				  THDVAR(thd, use_stopword), FALSE);
++				  THDVAR(thd, ft_enable_stopword), FALSE);
+ 	}
+ 
+ 	/* Note: We can't call update_thd() as prebuilt will not be
+@@ -13322,12 +13322,6 @@ static MYSQL_SYSVAR_STR(server_stopword_table, innobase_server_stopword_table,
+   innodb_stopword_table_update,
+   NULL);
+ 
+-static MYSQL_SYSVAR_STR(fts_internal_tbl_name, fts_internal_tbl_name,
+-  PLUGIN_VAR_NOCMDARG,
+-  "FTS internal auxiliary table to be checked",
+-  innodb_internal_table_validate, 
+-  innodb_internal_table_update, NULL);
+-
+ static MYSQL_SYSVAR_ULONG(flush_log_at_trx_commit, srv_flush_log_at_trx_commit,
+   PLUGIN_VAR_OPCMDARG,
+   "Set to 0 (write and flush once per second),"
+@@ -13497,6 +13491,12 @@ static MYSQL_SYSVAR_LONG(file_io_threads, innobase_file_io_threads,
+   "Number of file I/O threads in InnoDB.",
+   NULL, NULL, 4, 4, 64, 0);
+ 
++static MYSQL_SYSVAR_STR(ft_aux_table, fts_internal_tbl_name,
++  PLUGIN_VAR_NOCMDARG,
++  "FTS internal auxiliary table to be checked",
++  innodb_internal_table_validate, 
++  innodb_internal_table_update, NULL);
++
+ static MYSQL_SYSVAR_ULONG(ft_cache_size, fts_max_cache_size,
+   PLUGIN_VAR_RQCMDARG | PLUGIN_VAR_READONLY,
+   "InnoDB Fulltext search cache size in bytes",
+@@ -13723,6 +13723,7 @@ static struct st_mysql_sys_var* innobase_system_variables[]= {
+   MYSQL_SYSVAR(flush_method),
+   MYSQL_SYSVAR(force_recovery),
+   MYSQL_SYSVAR(ft_cache_size),
++  MYSQL_SYSVAR(ft_enable_stopword),
+   MYSQL_SYSVAR(ft_max_token_size),
+   MYSQL_SYSVAR(ft_min_token_size),
+   MYSQL_SYSVAR(ft_sort_pll_degree),
+@@ -13747,7 +13748,7 @@ static struct st_mysql_sys_var* innobase_system_variables[]= {
+   MYSQL_SYSVAR(optimize_fulltext_only),
+   MYSQL_SYSVAR(rollback_on_timeout),
+   MYSQL_SYSVAR(server_stopword_table),
+-  MYSQL_SYSVAR(fts_internal_tbl_name),
++  MYSQL_SYSVAR(ft_aux_table),
+   MYSQL_SYSVAR(stats_on_metadata),
+   MYSQL_SYSVAR(stats_sample_pages),
+   MYSQL_SYSVAR(stats_transient_sample_pages),
+@@ -13767,7 +13768,6 @@ static struct st_mysql_sys_var* innobase_system_variables[]= {
+   MYSQL_SYSVAR(thread_sleep_delay),
+   MYSQL_SYSVAR(autoinc_lock_mode),
+   MYSQL_SYSVAR(version),
+-  MYSQL_SYSVAR(use_stopword),
+   MYSQL_SYSVAR(user_stopword_table),
+   MYSQL_SYSVAR(use_sys_malloc),
+   MYSQL_SYSVAR(use_native_aio),
+diff --git a/storage/innobase/handler/handler0alter.cc b/storage/innobase/handler/handler0alter.cc
+index 7b19eb8ae1b4..9c00c3a24aeb 100644
+--- a/storage/innobase/handler/handler0alter.cc
++++ b/storage/innobase/handler/handler0alter.cc
+@@ -915,10 +915,10 @@ ha_innobase::add_index(
+ 	ulint		num_of_idx;
+ 	ulint		num_created	= 0;
+ 	ibool		dict_locked	= FALSE;
+-	ulint		new_primary;
++	ulint		new_primary	= 0;
+ 	int		error;
+ 	ulint		num_fts_index	= 0;
+-	ulint		num_idx_create;
++	ulint		num_idx_create	= 0;
+ 	ibool		fts_add_doc_id	= FALSE;
+ 	ibool		fts_add_doc_idx	= FALSE;
+ 
+@@ -1006,7 +1006,7 @@ ha_innobase::add_index(
+ 
+ 	if (!index_defs) {
+ 		error = DB_UNSUPPORTED;
+-		goto error;
++		goto error_exit;
+ 	}
+ 
+ 	/* We do not support create more than one FT index on the
+@@ -1016,7 +1016,7 @@ ha_innobase::add_index(
+ 	    || num_fts_index > 1) {
+ 		error = DB_UNSUPPORTED;
+ 		my_error(ER_INNODB_FT_LIMIT, MYF(0));
+-		goto error;
++		goto error_exit;
+ 	}
+ 
+ 	new_primary = DICT_CLUSTERED & index_defs[0].ind_type;
+@@ -1193,12 +1193,12 @@ ha_innobase::add_index(
+ 
+ 	case DB_TOO_BIG_RECORD:
+ 		my_error(HA_ERR_TO_BIG_ROW, MYF(0));
+-		goto error;
++		goto error_exit;
+ 	case DB_PRIMARY_KEY_IS_NULL:
+ 		my_error(ER_PRIMARY_CANT_HAVE_NULL, MYF(0));
+ 		/* fall through */
+ 	case DB_DUPLICATE_KEY:
+-error:
++error_exit:
+ 		prebuilt->trx->error_info = NULL;
+ 		/* fall through */
+ 	default:
+diff --git a/storage/innobase/include/sync0sync.h b/storage/innobase/include/sync0sync.h
+index dfea5d7fd93f..6045f2746651 100644
+--- a/storage/innobase/include/sync0sync.h
++++ b/storage/innobase/include/sync0sync.h
+@@ -654,11 +654,11 @@ or row lock! */
+ 					trx_i_s_cache_t::last_read_mutex */
+ #define SYNC_FILE_FORMAT_TAG	1200	/* Used to serialize access to the
+ 					file format tag */
+-#define SYNC_FTS_CACHE		1100	/* FTS cache rwlock */
+-#define	SYNC_DICT_OPERATION	1001	/* table create, drop, etc. reserve
++#define	SYNC_DICT_OPERATION	1010	/* table create, drop, etc. reserve
+ 					this in X-mode; implicit or backround
+ 					operations purge, rollback, foreign
+ 					key checks reserve this in S-mode */
++#define SYNC_FTS_CACHE		1005	/* FTS cache rwlock */
+ #define SYNC_DICT		1000
+ #define SYNC_DICT_AUTOINC_MUTEX	999
+ #define SYNC_DICT_HEADER	995

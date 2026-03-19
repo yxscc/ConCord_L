@@ -1,0 +1,991 @@
+# --- Patch attachment: base-5d506abe39de (id=8914528) ---
+# HG changeset patch
+# User Steve Fink <sfink@mozilla.com>
+# Date 1506982324 25200
+#      Mon Oct 02 15:12:04 2017 -0700
+# Node ID 5d506abe39dea69f9cd26cfb3e1bf17b899f90c4
+# Parent  aa4ade721898b8412d0a2ae7cc45ea1bede542a8
+Remove race on TypeString() char buffers
+
+diff --git a/js/src/jit/OptimizationTracking.cpp b/js/src/jit/OptimizationTracking.cpp
+--- a/js/src/jit/OptimizationTracking.cpp
++++ b/js/src/jit/OptimizationTracking.cpp
+@@ -137,22 +137,23 @@ JS::TrackedTypeSiteString(TrackedTypeSit
+ void
+ SpewTempOptimizationTypeInfoVector(JitSpewChannel channel,
+                                    const TempOptimizationTypeInfoVector* types,
+                                    const char* indent = nullptr)
+ {
+ #ifdef JS_JITSPEW
+     for (const OptimizationTypeInfo* t = types->begin(); t != types->end(); t++) {
+         JitSpewStart(channel, "   %s%s of type %s, type set",
+                      indent ? indent : "",
+                      TrackedTypeSiteString(t->site()), StringFromMIRType(t->mirType()));
++        char buf[100];
+         for (uint32_t i = 0; i < t->types().length(); i++)
+-            JitSpewCont(channel, " %s", TypeSet::TypeString(t->types()[i]));
++            JitSpewCont(channel, " %s", TypeSet::TypeString(t->types()[i], buf, sizeof(buf)));
+         JitSpewFin(channel);
+     }
+ #endif
+ }
+ 
+ void
+ SpewTempOptimizationAttemptsVector(JitSpewChannel channel,
+                                    const TempOptimizationAttemptsVector* attempts,
+                                    const char* indent = nullptr)
+ {
+@@ -863,50 +864,52 @@ InterpretedFunctionFilenameAndLineNumber
+     } else {
+         *filename = "(self-hosted builtin)";
+         *lineno = Nothing();
+     }
+ }
+ 
+ static void
+ SpewConstructor(TypeSet::Type ty, JSFunction* constructor)
+ {
+ #ifdef JS_JITSPEW
++    char buf[512];
+     if (!constructor->isInterpreted()) {
+         JitSpew(JitSpew_OptimizationTrackingExtended, "   Unique type %s has native constructor",
+-                TypeSet::TypeString(ty));
++                TypeSet::TypeString(ty, buf, sizeof(buf)));
+         return;
+     }
+ 
+-    char buf[512];
+     if (constructor->displayAtom())
+         PutEscapedString(buf, 512, constructor->displayAtom(), 0);
+     else
+         snprintf(buf, mozilla::ArrayLength(buf), "??");
+ 
+     const char* filename;
+     Maybe<unsigned> lineno;
+     InterpretedFunctionFilenameAndLineNumber(constructor, &filename, &lineno);
+ 
++    char buf2[100];
+     JitSpew(JitSpew_OptimizationTrackingExtended, "   Unique type %s has constructor %s (%s:%u)",
+-            TypeSet::TypeString(ty), buf, filename, lineno.isSome() ? *lineno : 0);
++            TypeSet::TypeString(ty, buf2, sizeof(buf2)), buf, filename, lineno.isSome() ? *lineno : 0);
+ #endif
+ }
+ 
+ static void
+ SpewAllocationSite(TypeSet::Type ty, JSScript* script, uint32_t offset)
+ {
+ #ifdef JS_JITSPEW
+     if (!JitSpewEnabled(JitSpew_OptimizationTrackingExtended))
+         return;
+ 
++    char buf[100];
+     JitSpew(JitSpew_OptimizationTrackingExtended, "   Unique type %s has alloc site %s:%u",
+-            TypeSet::TypeString(ty), script->filename(),
++            TypeSet::TypeString(ty, buf, sizeof(buf)), script->filename(),
+             PCToLineNumber(script, script->offsetToPC(offset)));
+ #endif
+ }
+ 
+ bool
+ jit::WriteIonTrackedOptimizationsTable(JSContext* cx, CompactBufferWriter& writer,
+                                        const NativeToTrackedOptimizations* start,
+                                        const NativeToTrackedOptimizations* end,
+                                        const UniqueTrackedOptimizations& unique,
+                                        uint32_t* numRegions,
+diff --git a/js/src/vm/TypeInference-inl.h b/js/src/vm/TypeInference-inl.h
+--- a/js/src/vm/TypeInference-inl.h
++++ b/js/src/vm/TypeInference-inl.h
+@@ -638,22 +638,23 @@ TypeScript::SetThis(JSContext* cx, JSScr
+ {
+     assertSameCompartment(cx, script, type);
+ 
+     StackTypeSet* types = ThisTypes(script);
+     if (!types)
+         return;
+ 
+     if (!types->hasType(type)) {
+         AutoEnterAnalysis enter(cx);
+ 
++        char buf[100];
+         InferSpew(ISpewOps, "externalType: setThis %p: %s",
+-                  script, TypeSet::TypeString(type));
++                  script, TypeSet::TypeString(type, buf, sizeof(buf)));
+         types->addType(cx, type);
+     }
+ }
+ 
+ /* static */ inline void
+ TypeScript::SetThis(JSContext* cx, JSScript* script, const js::Value& value)
+ {
+     SetThis(cx, script, TypeSet::GetValueType(value));
+ }
+ 
+@@ -662,22 +663,23 @@ TypeScript::SetArgument(JSContext* cx, J
+ {
+     assertSameCompartment(cx, script, type);
+ 
+     StackTypeSet* types = ArgTypes(script, arg);
+     if (!types)
+         return;
+ 
+     if (!types->hasType(type)) {
+         AutoEnterAnalysis enter(cx);
+ 
++        char buf[100];
+         InferSpew(ISpewOps, "externalType: setArg %p %u: %s",
+-                  script, arg, TypeSet::TypeString(type));
++                  script, arg, TypeSet::TypeString(type, buf, sizeof(buf)));
+         types->addType(cx, type);
+     }
+ }
+ 
+ /* static */ inline void
+ TypeScript::SetArgument(JSContext* cx, JSScript* script, unsigned arg, const js::Value& value)
+ {
+     SetArgument(cx, script, arg, TypeSet::GetValueType(value));
+ }
+ 
+diff --git a/js/src/vm/TypeInference.cpp b/js/src/vm/TypeInference.cpp
+--- a/js/src/vm/TypeInference.cpp
++++ b/js/src/vm/TypeInference.cpp
+@@ -118,44 +118,39 @@ TypeSet::NonObjectTypeString(TypeSet::Ty
+         }
+     }
+     if (type.isUnknown())
+         return "unknown";
+ 
+     MOZ_ASSERT(type.isAnyObject());
+     return "object";
+ }
+ 
+ /* static */ const char*
+-TypeSet::TypeString(TypeSet::Type type)
++TypeSet::TypeString(TypeSet::Type type, char* buf, size_t len)
+ {
+     if (type.isPrimitive() || type.isUnknown() || type.isAnyObject())
+         return NonObjectTypeString(type);
+ 
+-    static char bufs[4][40];
+-    static unsigned which = 0;
+-    which = (which + 1) & 3;
+-
+     if (type.isSingleton()) {
+         JSObject* singleton = type.singletonNoBarrier();
+-        snprintf(bufs[which], 40, "<%s %#" PRIxPTR ">",
+-                 singleton->getClass()->name, uintptr_t(singleton));
++        snprintf(buf, len, "<%s %#" PRIxPTR ">", singleton->getClass()->name, uintptr_t(singleton));
+     } else {
+-        snprintf(bufs[which], 40, "[%s * %#" PRIxPTR "]", type.groupNoBarrier()->clasp()->name, uintptr_t(type.groupNoBarrier()));
++        snprintf(buf, len, "[%s * %#" PRIxPTR "]", type.groupNoBarrier()->clasp()->name, uintptr_t(type.groupNoBarrier()));
+     }
+ 
+-    return bufs[which];
++    return buf;
+ }
+ 
+ /* static */ const char*
+-TypeSet::ObjectGroupString(ObjectGroup* group)
++TypeSet::ObjectGroupString(ObjectGroup* group, char* buf, size_t len)
+ {
+-    return TypeString(TypeSet::ObjectType(group));
++    return TypeString(TypeSet::ObjectType(group), buf, len);
+ }
+ 
+ #ifdef DEBUG
+ 
+ bool
+ js::InferSpewActive(SpewChannel channel)
+ {
+     static bool active[SPEW_COUNT];
+     static bool checked = false;
+     if (!checked) {
+@@ -295,23 +290,25 @@ js::ObjectGroupHasProperty(JSContext* cx
+                     if (key->unknownProperties())
+                         return true;
+                 }
+             }
+             JSObject* obj = &value.toObject();
+             if (!obj->hasLazyGroup() && obj->group()->maybeOriginalUnboxedGroup())
+                 return true;
+         }
+ 
+         if (!types->hasType(type)) {
++            char buf[100];
++            char buf2[100];
+             TypeFailure(cx, "Missing type in object %s %s: %s",
+-                        TypeSet::ObjectGroupString(group), TypeIdString(id),
+-                        TypeSet::TypeString(type));
++                        TypeSet::ObjectGroupString(group, buf, sizeof(buf)), TypeIdString(id),
++                        TypeSet::TypeString(type, buf2, sizeof(buf2)));
+         }
+     }
+     return true;
+ }
+ 
+ #endif
+ 
+ 
+ /////////////////////////////////////////////////////////////////////
+ // TypeSet
+@@ -695,23 +692,24 @@ ConstraintTypeSet::addType(JSContext* cx
+     if (hasType(type))
+         return;
+ 
+     TypeSet::addType(type, &cx->typeLifoAlloc());
+ 
+     if (type.isObjectUnchecked() && unknownObject())
+         type = AnyObjectType();
+ 
+     postWriteBarrier(cx, type);
+ 
++    char buf[100];
+     InferSpew(ISpewOps, "addType: %sT%p%s %s",
+               InferSpewColor(this), this, InferSpewColorReset(),
+-              TypeString(type));
++              TypeString(type, buf, sizeof(buf)));
+ 
+     /* Propagate the type to all constraints. */
+     if (!cx->helperThread()) {
+         TypeConstraint* constraint = constraintList();
+         while (constraint) {
+             constraint->newType(cx, this, type);
+             constraint = constraint->next();
+         }
+     } else {
+         MOZ_ASSERT(!constraintList_);
+@@ -761,22 +759,24 @@ TypeSet::print(FILE* fp)
+     if (flags & TYPE_FLAG_LAZYARGS)
+         fprintf(fp, " lazyargs");
+ 
+     uint32_t objectCount = baseObjectCount();
+     if (objectCount) {
+         fprintf(fp, " object[%u]", objectCount);
+ 
+         unsigned count = getObjectCount();
+         for (unsigned i = 0; i < count; i++) {
+             ObjectKey* key = getObject(i);
+-            if (key)
+-                fprintf(fp, " %s", TypeString(ObjectType(key)));
++            if (key) {
++                char buf[100];
++                fprintf(fp, " %s", TypeString(ObjectType(key), buf, sizeof(buf)));
++            }
+         }
+     }
+ 
+     if (fromDebugger)
+         fprintf(fp, "\n");
+ }
+ 
+ /* static */ void
+ TypeSet::readBarrier(const TypeSet* types)
+ {
+@@ -2670,33 +2670,36 @@ UpdatePropertyType(JSContext* cx, HeapTy
+             !TypeSet::IsUntrackedValue(value))
+         {
+             TypeSet::Type type = TypeSet::GetValueType(value);
+             types->TypeSet::addType(type, &cx->typeLifoAlloc());
+             types->postWriteBarrier(cx, type);
+         }
+ 
+         if (indexed || shape->hadOverwrite()) {
+             types->setNonConstantProperty(cx);
+         } else {
++            char buf[100];
+             InferSpew(ISpewOps, "typeSet: %sT%p%s property %s %s - setConstant",
+                       InferSpewColor(types), types, InferSpewColorReset(),
+-                      TypeSet::ObjectGroupString(obj->group()), TypeIdString(shape->propid()));
++                      TypeSet::ObjectGroupString(obj->group(), buf, sizeof(buf)),
++                      TypeIdString(shape->propid()));
+         }
+     }
+ }
+ 
+ void
+ ObjectGroup::updateNewPropertyTypes(JSContext* cx, JSObject* objArg, jsid id, HeapTypeSet* types)
+ {
++    char buf[100];
+     InferSpew(ISpewOps, "typeSet: %sT%p%s property %s %s",
+               InferSpewColor(types), types, InferSpewColorReset(),
+-              TypeSet::ObjectGroupString(this), TypeIdString(id));
++              TypeSet::ObjectGroupString(this, buf, sizeof(buf)), TypeIdString(id));
+ 
+     MOZ_ASSERT_IF(objArg, objArg->group() == this);
+     MOZ_ASSERT_IF(singleton(), objArg);
+ 
+     if (!singleton() || !objArg->isNative()) {
+         types->setNonConstantProperty(cx);
+         return;
+     }
+ 
+     NativeObject* obj = &objArg->as<NativeObject>();
+@@ -2804,32 +2807,37 @@ js::AddTypePropertyId(JSContext* cx, Obj
+ 
+     if (group->unknownProperties())
+         return;
+ 
+     AutoEnterAnalysis enter(cx);
+ 
+     HeapTypeSet* types = group->getProperty(cx, obj, id);
+     if (!types)
+         return;
+ 
++    char spewbuf[100];
++
+     // Clear any constant flag if it exists.
+     if (!types->empty() && !types->nonConstantProperty()) {
+         InferSpew(ISpewOps, "constantMutated: %sT%p%s %s",
+-                  InferSpewColor(types), types, InferSpewColorReset(), TypeSet::TypeString(type));
++                  InferSpewColor(types), types, InferSpewColorReset(),
++                  TypeSet::TypeString(type, spewbuf, sizeof(spewbuf)));
+         types->setNonConstantProperty(cx);
+     }
+ 
+     if (types->hasType(type))
+         return;
+ 
++    char spewbuf2[100];
+     InferSpew(ISpewOps, "externalType: property %s %s: %s",
+-              TypeSet::ObjectGroupString(group), TypeIdString(id), TypeSet::TypeString(type));
++              TypeSet::ObjectGroupString(group, spewbuf, sizeof(spewbuf)), TypeIdString(id),
++              TypeSet::TypeString(type, spewbuf2, sizeof(spewbuf2)));
+     types->addType(cx, type);
+ 
+     // If this addType caused the type set to be marked as containing any
+     // object, make sure that is reflected in other type sets the addType is
+     // propagated to below.
+     if (type.isObjectUnchecked() && types->unknownObject())
+         type = TypeSet::AnyObjectType();
+ 
+     // Propagate new types from partially initialized groups to fully
+     // initialized groups for the acquired properties analysis. Note that we
+@@ -2906,21 +2914,22 @@ ObjectGroup::setFlags(JSContext* cx, Obj
+     MOZ_ASSERT(!(flags & OBJECT_FLAG_UNKNOWN_PROPERTIES),
+                "Should use markUnknown to set unknownProperties");
+ 
+     if (hasAllFlags(flags))
+         return;
+ 
+     AutoEnterAnalysis enter(cx);
+ 
+     addFlags(flags);
+ 
+-    InferSpew(ISpewOps, "%s: setFlags 0x%x", TypeSet::ObjectGroupString(this), flags);
++    char buf[100];
++    InferSpew(ISpewOps, "%s: setFlags 0x%x", TypeSet::ObjectGroupString(this, buf, sizeof(buf)), flags);
+ 
+     ObjectStateChange(cx, this, false);
+ 
+     // Propagate flag changes from partially to fully initialized groups for the
+     // acquired properties analysis.
+     if (newScript() && newScript()->initializedGroup())
+         newScript()->initializedGroup()->setFlags(cx, flags);
+ 
+     // Propagate flag changes between unboxed and corresponding native groups.
+     if (maybeUnboxedLayout() && maybeUnboxedLayout()->nativeGroup())
+@@ -2930,21 +2939,22 @@ ObjectGroup::setFlags(JSContext* cx, Obj
+ }
+ 
+ void
+ ObjectGroup::markUnknown(JSContext* cx)
+ {
+     AutoEnterAnalysis enter(cx);
+ 
+     MOZ_ASSERT(cx->zone()->types.activeAnalysis);
+     MOZ_ASSERT(!unknownProperties());
+ 
+-    InferSpew(ISpewOps, "UnknownProperties: %s", TypeSet::ObjectGroupString(this));
++    char buf[100];
++    InferSpew(ISpewOps, "UnknownProperties: %s", TypeSet::ObjectGroupString(this, buf, sizeof(buf)));
+ 
+     clearNewScript(cx);
+     ObjectStateChange(cx, this, true);
+ 
+     /*
+      * Existing constraints may have already been added to this object, which we need
+      * to do the right thing for. We can't ensure that we will mark all unknown
+      * objects before they have been accessed, as the __proto__ of a known object
+      * could be dynamically set to an unknown object, and we can decide to ignore
+      * properties of an object during analysis (i.e. hashmaps). Adding unknown for
+@@ -3076,24 +3086,26 @@ ObjectGroup::clearNewScript(JSContext* c
+     }
+ 
+     js_delete(newScript);
+     markStateChange(cx);
+ }
+ 
+ void
+ ObjectGroup::print()
+ {
+     TaggedProto tagged(proto());
++    char buf[100];
++    char buf2[100];
+     fprintf(stderr, "%s : %s",
+-            TypeSet::ObjectGroupString(this),
++            TypeSet::ObjectGroupString(this, buf, sizeof(buf)),
+             tagged.isObject()
+-            ? TypeSet::TypeString(TypeSet::ObjectType(tagged.toObject()))
++            ? TypeSet::TypeString(TypeSet::ObjectType(tagged.toObject()), buf2, sizeof(buf2))
+             : tagged.isDynamic()
+             ? "(dynamic)"
+             : "(null)");
+ 
+     if (unknownProperties()) {
+         fprintf(stderr, " unknown");
+     } else {
+         if (!hasAnyFlags(OBJECT_FLAG_SPARSE_INDEXES))
+             fprintf(stderr, " dense");
+         if (!hasAnyFlags(OBJECT_FLAG_NON_PACKED))
+@@ -3331,38 +3343,40 @@ void
+ js::TypeMonitorResult(JSContext* cx, JSScript* script, jsbytecode* pc, TypeSet::Type type)
+ {
+     assertSameCompartment(cx, script, type);
+ 
+     AutoEnterAnalysis enter(cx);
+ 
+     StackTypeSet* types = TypeScript::BytecodeTypes(script, pc);
+     if (types->hasType(type))
+         return;
+ 
++    char buf[100];
+     InferSpew(ISpewOps, "bytecodeType: %p %05zu: %s",
+-              script, script->pcToOffset(pc), TypeSet::TypeString(type));
++              script, script->pcToOffset(pc), TypeSet::TypeString(type, buf, sizeof(buf)));
+     types->addType(cx, type);
+ }
+ 
+ void
+ js::TypeMonitorResult(JSContext* cx, JSScript* script, jsbytecode* pc, StackTypeSet* types,
+                       TypeSet::Type type)
+ {
+     assertSameCompartment(cx, script, type);
+ 
+     AutoEnterAnalysis enter(cx);
+ 
+     MOZ_ASSERT(types == TypeScript::BytecodeTypes(script, pc));
+     MOZ_ASSERT(!types->hasType(type));
+ 
++    char buf[100];
+     InferSpew(ISpewOps, "bytecodeType: %p %05zu: %s",
+-              script, script->pcToOffset(pc), TypeSet::TypeString(type));
++              script, script->pcToOffset(pc), TypeSet::TypeString(type, buf, sizeof(buf)));
+     types->addType(cx, type);
+ }
+ 
+ void
+ js::TypeMonitorResult(JSContext* cx, JSScript* script, jsbytecode* pc, const js::Value& rval)
+ {
+     /* Allow the non-TYPESET scenario to simplify stubs used in compound opcodes. */
+     if (!(CodeSpec[*pc].format & JOF_TYPESET))
+         return;
+ 
+diff --git a/js/src/vm/TypeInference.h b/js/src/vm/TypeInference.h
+--- a/js/src/vm/TypeInference.h
++++ b/js/src/vm/TypeInference.h
+@@ -375,22 +375,22 @@ class TypeSet
+         MOZ_ASSERT(type < JSVAL_TYPE_UNKNOWN);
+         return Type(type);
+     }
+ 
+     static inline Type ObjectType(JSObject* obj);
+     static inline Type ObjectType(ObjectGroup* group);
+     static inline Type ObjectType(ObjectKey* key);
+ 
+     static const char* NonObjectTypeString(Type type);
+ 
+-    static const char* TypeString(Type type);
+-    static const char* ObjectGroupString(ObjectGroup* group);
++    static const char* TypeString(Type type, char* buf, size_t len);
++    static const char* ObjectGroupString(ObjectGroup* group, char* buf, size_t len);
+ 
+   protected:
+     /* Flags for this type set. */
+     TypeFlags flags;
+ 
+     /* Possible objects this type set can represent. */
+     ObjectKey** objectSet;
+ 
+   public:
+ 
+
+
+# --- Patch attachment: base-5d506abe39de (id=8915252) ---
+# HG changeset patch
+# User Steve Fink <sfink@mozilla.com>
+# Date 1506982324 25200
+#      Mon Oct 02 15:12:04 2017 -0700
+# Node ID 8fbe17226bda61ce234a02d964a06afae34072f9
+# Parent  cfc4cd4444a4576dcffd36dee2dd53eb3b851e6a
+Bug 1305005 - Remove race on TypeString() char buffers
+
+diff --git a/js/src/jit/OptimizationTracking.cpp b/js/src/jit/OptimizationTracking.cpp
+--- a/js/src/jit/OptimizationTracking.cpp
++++ b/js/src/jit/OptimizationTracking.cpp
+@@ -138,21 +138,21 @@ void
+ SpewTempOptimizationTypeInfoVector(JitSpewChannel channel,
+                                    const TempOptimizationTypeInfoVector* types,
+                                    const char* indent = nullptr)
+ {
+ #ifdef JS_JITSPEW
+     for (const OptimizationTypeInfo* t = types->begin(); t != types->end(); t++) {
+         JitSpewStart(channel, "   %s%s of type %s, type set",
+                      indent ? indent : "",
+                      TrackedTypeSiteString(t->site()), StringFromMIRType(t->mirType()));
+         for (uint32_t i = 0; i < t->types().length(); i++)
+-            JitSpewCont(channel, " %s", TypeSet::TypeString(t->types()[i]));
++            JitSpewCont(channel, " %s", TypeSet::TypeString(t->types()[i]).get());
+         JitSpewFin(channel);
+     }
+ #endif
+ }
+ 
+ void
+ SpewTempOptimizationAttemptsVector(JitSpewChannel channel,
+                                    const TempOptimizationAttemptsVector* attempts,
+                                    const char* indent = nullptr)
+ {
+@@ -865,48 +865,48 @@ InterpretedFunctionFilenameAndLineNumber
+         *lineno = Nothing();
+     }
+ }
+ 
+ static void
+ SpewConstructor(TypeSet::Type ty, JSFunction* constructor)
+ {
+ #ifdef JS_JITSPEW
+     if (!constructor->isInterpreted()) {
+         JitSpew(JitSpew_OptimizationTrackingExtended, "   Unique type %s has native constructor",
+-                TypeSet::TypeString(ty));
++                TypeSet::TypeString(ty).get());
+         return;
+     }
+ 
+     char buf[512];
+     if (constructor->displayAtom())
+         PutEscapedString(buf, 512, constructor->displayAtom(), 0);
+     else
+         snprintf(buf, mozilla::ArrayLength(buf), "??");
+ 
+     const char* filename;
+     Maybe<unsigned> lineno;
+     InterpretedFunctionFilenameAndLineNumber(constructor, &filename, &lineno);
+ 
+     JitSpew(JitSpew_OptimizationTrackingExtended, "   Unique type %s has constructor %s (%s:%u)",
+-            TypeSet::TypeString(ty), buf, filename, lineno.isSome() ? *lineno : 0);
++            TypeSet::TypeString(ty).get(), buf, filename, lineno.isSome() ? *lineno : 0);
+ #endif
+ }
+ 
+ static void
+ SpewAllocationSite(TypeSet::Type ty, JSScript* script, uint32_t offset)
+ {
+ #ifdef JS_JITSPEW
+     if (!JitSpewEnabled(JitSpew_OptimizationTrackingExtended))
+         return;
+ 
+     JitSpew(JitSpew_OptimizationTrackingExtended, "   Unique type %s has alloc site %s:%u",
+-            TypeSet::TypeString(ty), script->filename(),
++            TypeSet::TypeString(ty).get(), script->filename(),
+             PCToLineNumber(script, script->offsetToPC(offset)));
+ #endif
+ }
+ 
+ bool
+ jit::WriteIonTrackedOptimizationsTable(JSContext* cx, CompactBufferWriter& writer,
+                                        const NativeToTrackedOptimizations* start,
+                                        const NativeToTrackedOptimizations* end,
+                                        const UniqueTrackedOptimizations& unique,
+                                        uint32_t* numRegions,
+diff --git a/js/src/vm/TypeInference-inl.h b/js/src/vm/TypeInference-inl.h
+--- a/js/src/vm/TypeInference-inl.h
++++ b/js/src/vm/TypeInference-inl.h
+@@ -639,21 +639,21 @@ TypeScript::SetThis(JSContext* cx, JSScr
+     assertSameCompartment(cx, script, type);
+ 
+     StackTypeSet* types = ThisTypes(script);
+     if (!types)
+         return;
+ 
+     if (!types->hasType(type)) {
+         AutoEnterAnalysis enter(cx);
+ 
+         InferSpew(ISpewOps, "externalType: setThis %p: %s",
+-                  script, TypeSet::TypeString(type));
++                  script, TypeSet::TypeString(type).get());
+         types->addType(cx, type);
+     }
+ }
+ 
+ /* static */ inline void
+ TypeScript::SetThis(JSContext* cx, JSScript* script, const js::Value& value)
+ {
+     SetThis(cx, script, TypeSet::GetValueType(value));
+ }
+ 
+@@ -663,21 +663,21 @@ TypeScript::SetArgument(JSContext* cx, J
+     assertSameCompartment(cx, script, type);
+ 
+     StackTypeSet* types = ArgTypes(script, arg);
+     if (!types)
+         return;
+ 
+     if (!types->hasType(type)) {
+         AutoEnterAnalysis enter(cx);
+ 
+         InferSpew(ISpewOps, "externalType: setArg %p %u: %s",
+-                  script, arg, TypeSet::TypeString(type));
++                  script, arg, TypeSet::TypeString(type).get());
+         types->addType(cx, type);
+     }
+ }
+ 
+ /* static */ inline void
+ TypeScript::SetArgument(JSContext* cx, JSScript* script, unsigned arg, const js::Value& value)
+ {
+     SetArgument(cx, script, arg, TypeSet::GetValueType(value));
+ }
+ 
+diff --git a/js/src/vm/TypeInference.cpp b/js/src/vm/TypeInference.cpp
+--- a/js/src/vm/TypeInference.cpp
++++ b/js/src/vm/TypeInference.cpp
+@@ -117,42 +117,47 @@ TypeSet::NonObjectTypeString(TypeSet::Ty
+             MOZ_CRASH("Bad type");
+         }
+     }
+     if (type.isUnknown())
+         return "unknown";
+ 
+     MOZ_ASSERT(type.isAnyObject());
+     return "object";
+ }
+ 
+-/* static */ const char*
++static UniqueChars MakeStringCopy(const char* s)
++{
++    AutoEnterOOMUnsafeRegion oomUnsafe;
++    char* copy = strdup(s);
++    if (!copy)
++        oomUnsafe.crash("Could not copy string");
++    return UniqueChars(copy);
++}
++
++/* static */ UniqueChars
+ TypeSet::TypeString(TypeSet::Type type)
+ {
+     if (type.isPrimitive() || type.isUnknown() || type.isAnyObject())
+-        return NonObjectTypeString(type);
+-
+-    static char bufs[4][40];
+-    static unsigned which = 0;
+-    which = (which + 1) & 3;
+-
++        return MakeStringCopy(NonObjectTypeString(type));
++
++    char buf[100];
+     if (type.isSingleton()) {
+         JSObject* singleton = type.singletonNoBarrier();
+-        snprintf(bufs[which], 40, "<%s %#" PRIxPTR ">",
+-                 singleton->getClass()->name, uintptr_t(singleton));
++        snprintf(buf, sizeof(buf), "<%s %#" PRIxPTR ">", singleton->getClass()->name, uintptr_t(singleton));
+     } else {
+-        snprintf(bufs[which], 40, "[%s * %#" PRIxPTR "]", type.groupNoBarrier()->clasp()->name, uintptr_t(type.groupNoBarrier()));
++        snprintf(buf, sizeof(buf), "[%s * %#" PRIxPTR "]", type.groupNoBarrier()->clasp()->name, uintptr_t(type.groupNoBarrier()));
+     }
+ 
+-    return bufs[which];
++    return MakeStringCopy(buf);
+ }
+ 
+-/* static */ const char*
++/* static */ UniqueChars
+ TypeSet::ObjectGroupString(ObjectGroup* group)
+ {
+     return TypeString(TypeSet::ObjectType(group));
+ }
+ 
+ #ifdef DEBUG
+ 
+ bool
+ js::InferSpewActive(SpewChannel channel)
+ {
+@@ -296,22 +301,22 @@ js::ObjectGroupHasProperty(JSContext* cx
+                         return true;
+                 }
+             }
+             JSObject* obj = &value.toObject();
+             if (!obj->hasLazyGroup() && obj->group()->maybeOriginalUnboxedGroup())
+                 return true;
+         }
+ 
+         if (!types->hasType(type)) {
+             TypeFailure(cx, "Missing type in object %s %s: %s",
+-                        TypeSet::ObjectGroupString(group), TypeIdString(id),
+-                        TypeSet::TypeString(type));
++                        TypeSet::ObjectGroupString(group).get(), TypeIdString(id),
++                        TypeSet::TypeString(type).get());
+         }
+     }
+     return true;
+ }
+ 
+ #endif
+ 
+ 
+ /////////////////////////////////////////////////////////////////////
+ // TypeSet
+@@ -697,21 +702,21 @@ ConstraintTypeSet::addType(JSContext* cx
+ 
+     TypeSet::addType(type, &cx->typeLifoAlloc());
+ 
+     if (type.isObjectUnchecked() && unknownObject())
+         type = AnyObjectType();
+ 
+     postWriteBarrier(cx, type);
+ 
+     InferSpew(ISpewOps, "addType: %sT%p%s %s",
+               InferSpewColor(this), this, InferSpewColorReset(),
+-              TypeString(type));
++              TypeString(type).get());
+ 
+     /* Propagate the type to all constraints. */
+     if (!cx->helperThread()) {
+         TypeConstraint* constraint = constraintList();
+         while (constraint) {
+             constraint->newType(cx, this, type);
+             constraint = constraint->next();
+         }
+     } else {
+         MOZ_ASSERT(!constraintList_);
+@@ -762,21 +767,21 @@ TypeSet::print(FILE* fp)
+         fprintf(fp, " lazyargs");
+ 
+     uint32_t objectCount = baseObjectCount();
+     if (objectCount) {
+         fprintf(fp, " object[%u]", objectCount);
+ 
+         unsigned count = getObjectCount();
+         for (unsigned i = 0; i < count; i++) {
+             ObjectKey* key = getObject(i);
+             if (key)
+-                fprintf(fp, " %s", TypeString(ObjectType(key)));
++                fprintf(fp, " %s", TypeString(ObjectType(key)).get());
+         }
+     }
+ 
+     if (fromDebugger)
+         fprintf(fp, "\n");
+ }
+ 
+ /* static */ void
+ TypeSet::readBarrier(const TypeSet* types)
+ {
+@@ -2658,31 +2663,32 @@ UpdatePropertyType(JSContext* cx, HeapTy
+             TypeSet::Type type = TypeSet::GetValueType(value);
+             types->TypeSet::addType(type, &cx->typeLifoAlloc());
+             types->postWriteBarrier(cx, type);
+         }
+ 
+         if (indexed || shape->hadOverwrite()) {
+             types->setNonConstantProperty(cx);
+         } else {
+             InferSpew(ISpewOps, "typeSet: %sT%p%s property %s %s - setConstant",
+                       InferSpewColor(types), types, InferSpewColorReset(),
+-                      TypeSet::ObjectGroupString(obj->group()), TypeIdString(shape->propid()));
++                      TypeSet::ObjectGroupString(obj->group()).get(),
++                      TypeIdString(shape->propid()));
+         }
+     }
+ }
+ 
+ void
+ ObjectGroup::updateNewPropertyTypes(JSContext* cx, JSObject* objArg, jsid id, HeapTypeSet* types)
+ {
+     InferSpew(ISpewOps, "typeSet: %sT%p%s property %s %s",
+               InferSpewColor(types), types, InferSpewColorReset(),
+-              TypeSet::ObjectGroupString(this), TypeIdString(id));
++              TypeSet::ObjectGroupString(this).get(), TypeIdString(id));
+ 
+     MOZ_ASSERT_IF(objArg, objArg->group() == this);
+     MOZ_ASSERT_IF(singleton(), objArg);
+ 
+     if (!singleton() || !objArg->isNative()) {
+         types->setNonConstantProperty(cx);
+         return;
+     }
+ 
+     NativeObject* obj = &objArg->as<NativeObject>();
+@@ -2793,29 +2799,32 @@ js::AddTypePropertyId(JSContext* cx, Obj
+ 
+     AutoEnterAnalysis enter(cx);
+ 
+     HeapTypeSet* types = group->getProperty(cx, obj, id);
+     if (!types)
+         return;
+ 
+     // Clear any constant flag if it exists.
+     if (!types->empty() && !types->nonConstantProperty()) {
+         InferSpew(ISpewOps, "constantMutated: %sT%p%s %s",
+-                  InferSpewColor(types), types, InferSpewColorReset(), TypeSet::TypeString(type));
++                  InferSpewColor(types), types, InferSpewColorReset(),
++                  TypeSet::TypeString(type).get());
+         types->setNonConstantProperty(cx);
+     }
+ 
+     if (types->hasType(type))
+         return;
+ 
+     InferSpew(ISpewOps, "externalType: property %s %s: %s",
+-              TypeSet::ObjectGroupString(group), TypeIdString(id), TypeSet::TypeString(type));
++              TypeSet::ObjectGroupString(group).get(),
++              TypeIdString(id),
++              TypeSet::TypeString(type).get());
+     types->addType(cx, type);
+ 
+     // If this addType caused the type set to be marked as containing any
+     // object, make sure that is reflected in other type sets the addType is
+     // propagated to below.
+     if (type.isObjectUnchecked() && types->unknownObject())
+         type = TypeSet::AnyObjectType();
+ 
+     // Propagate new types from partially initialized groups to fully
+     // initialized groups for the acquired properties analysis. Note that we
+@@ -2892,21 +2901,21 @@ ObjectGroup::setFlags(JSContext* cx, Obj
+     MOZ_ASSERT(!(flags & OBJECT_FLAG_UNKNOWN_PROPERTIES),
+                "Should use markUnknown to set unknownProperties");
+ 
+     if (hasAllFlags(flags))
+         return;
+ 
+     AutoEnterAnalysis enter(cx);
+ 
+     addFlags(flags);
+ 
+-    InferSpew(ISpewOps, "%s: setFlags 0x%x", TypeSet::ObjectGroupString(this), flags);
++    InferSpew(ISpewOps, "%s: setFlags 0x%x", TypeSet::ObjectGroupString(this).get(), flags);
+ 
+     ObjectStateChange(cx, this, false);
+ 
+     // Propagate flag changes from partially to fully initialized groups for the
+     // acquired properties analysis.
+     if (newScript() && newScript()->initializedGroup())
+         newScript()->initializedGroup()->setFlags(cx, flags);
+ 
+     // Propagate flag changes between unboxed and corresponding native groups.
+     if (maybeUnboxedLayout() && maybeUnboxedLayout()->nativeGroup())
+@@ -2916,21 +2925,21 @@ ObjectGroup::setFlags(JSContext* cx, Obj
+ }
+ 
+ void
+ ObjectGroup::markUnknown(JSContext* cx)
+ {
+     AutoEnterAnalysis enter(cx);
+ 
+     MOZ_ASSERT(cx->zone()->types.activeAnalysis);
+     MOZ_ASSERT(!unknownProperties());
+ 
+-    InferSpew(ISpewOps, "UnknownProperties: %s", TypeSet::ObjectGroupString(this));
++    InferSpew(ISpewOps, "UnknownProperties: %s", TypeSet::ObjectGroupString(this).get());
+ 
+     clearNewScript(cx);
+     ObjectStateChange(cx, this, true);
+ 
+     /*
+      * Existing constraints may have already been added to this object, which we need
+      * to do the right thing for. We can't ensure that we will mark all unknown
+      * objects before they have been accessed, as the __proto__ of a known object
+      * could be dynamically set to an unknown object, and we can decide to ignore
+      * properties of an object during analysis (i.e. hashmaps). Adding unknown for
+@@ -3063,23 +3072,23 @@ ObjectGroup::clearNewScript(JSContext* c
+ 
+     js_delete(newScript);
+     markStateChange(cx);
+ }
+ 
+ void
+ ObjectGroup::print()
+ {
+     TaggedProto tagged(proto());
+     fprintf(stderr, "%s : %s",
+-            TypeSet::ObjectGroupString(this),
++            TypeSet::ObjectGroupString(this).get(),
+             tagged.isObject()
+-            ? TypeSet::TypeString(TypeSet::ObjectType(tagged.toObject()))
++            ? TypeSet::TypeString(TypeSet::ObjectType(tagged.toObject())).get()
+             : tagged.isDynamic()
+             ? "(dynamic)"
+             : "(null)");
+ 
+     if (unknownProperties()) {
+         fprintf(stderr, " unknown");
+     } else {
+         if (!hasAnyFlags(OBJECT_FLAG_SPARSE_INDEXES))
+             fprintf(stderr, " dense");
+         if (!hasAnyFlags(OBJECT_FLAG_NON_PACKED))
+@@ -3318,37 +3327,37 @@ js::TypeMonitorResult(JSContext* cx, JSS
+ {
+     assertSameCompartment(cx, script, type);
+ 
+     AutoEnterAnalysis enter(cx);
+ 
+     StackTypeSet* types = TypeScript::BytecodeTypes(script, pc);
+     if (types->hasType(type))
+         return;
+ 
+     InferSpew(ISpewOps, "bytecodeType: %p %05zu: %s",
+-              script, script->pcToOffset(pc), TypeSet::TypeString(type));
++              script, script->pcToOffset(pc), TypeSet::TypeString(type).get());
+     types->addType(cx, type);
+ }
+ 
+ void
+ js::TypeMonitorResult(JSContext* cx, JSScript* script, jsbytecode* pc, StackTypeSet* types,
+                       TypeSet::Type type)
+ {
+     assertSameCompartment(cx, script, type);
+ 
+     AutoEnterAnalysis enter(cx);
+ 
+     MOZ_ASSERT(types == TypeScript::BytecodeTypes(script, pc));
+     MOZ_ASSERT(!types->hasType(type));
+ 
+     InferSpew(ISpewOps, "bytecodeType: %p %05zu: %s",
+-              script, script->pcToOffset(pc), TypeSet::TypeString(type));
++              script, script->pcToOffset(pc), TypeSet::TypeString(type).get());
+     types->addType(cx, type);
+ }
+ 
+ void
+ js::TypeMonitorResult(JSContext* cx, JSScript* script, jsbytecode* pc, const js::Value& rval)
+ {
+     /* Allow the non-TYPESET scenario to simplify stubs used in compound opcodes. */
+     if (!(CodeSpec[*pc].format & JOF_TYPESET))
+         return;
+ 
+diff --git a/js/src/vm/TypeInference.h b/js/src/vm/TypeInference.h
+--- a/js/src/vm/TypeInference.h
++++ b/js/src/vm/TypeInference.h
+@@ -375,22 +375,22 @@ class TypeSet
+         MOZ_ASSERT(type < JSVAL_TYPE_UNKNOWN);
+         return Type(type);
+     }
+ 
+     static inline Type ObjectType(JSObject* obj);
+     static inline Type ObjectType(ObjectGroup* group);
+     static inline Type ObjectType(ObjectKey* key);
+ 
+     static const char* NonObjectTypeString(Type type);
+ 
+-    static const char* TypeString(Type type);
+-    static const char* ObjectGroupString(ObjectGroup* group);
++    static UniqueChars TypeString(Type type);
++    static UniqueChars ObjectGroupString(ObjectGroup* group);
+ 
+   protected:
+     /* Flags for this type set. */
+     TypeFlags flags;
+ 
+     /* Possible objects this type set can represent. */
+     ObjectKey** objectSet;
+ 
+   public:
+ 

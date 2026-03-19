@@ -1,0 +1,187 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf-next.git/commit/?id=997acaf6b4b59c6a9c259740312a69ea549cc684 ---
+
+From 997acaf6b4b59c6a9c259740312a69ea549cc684 Mon Sep 17 00:00:00 2001
+From: Mark Rutland <mark.rutland@arm.com>
+Date: Mon, 11 Jan 2021 15:37:07 +0000
+Subject: [PATCH] lockdep: report broken irq restoration
+
+We generally expect local_irq_save() and local_irq_restore() to be
+paired and sanely nested, and so local_irq_restore() expects to be
+called with irqs disabled. Thus, within local_irq_restore() we only
+trace irq flag changes when unmasking irqs.
+
+This means that a sequence such as:
+
+| local_irq_disable();
+| local_irq_save(flags);
+| local_irq_enable();
+| local_irq_restore(flags);
+
+... is liable to break things, as the local_irq_restore() would mask
+irqs without tracing this change. Similar problems may exist for
+architectures whose arch_irq_restore() function depends on being called
+with irqs disabled.
+
+We don't consider such sequences to be a good idea, so let's define
+those as forbidden, and add tooling to detect such broken cases.
+
+This patch adds debug code to WARN() when raw_local_irq_restore() is
+called with irqs enabled. As raw_local_irq_restore() is expected to pair
+with raw_local_irq_save(), it should never be called with irqs enabled.
+
+To avoid the possibility of circular header dependencies between
+irqflags.h and bug.h, the warning is handled in a separate C file.
+
+The new code is all conditional on a new CONFIG_DEBUG_IRQFLAGS symbol
+which is independent of CONFIG_TRACE_IRQFLAGS. As noted above such cases
+will confuse lockdep, so CONFIG_DEBUG_LOCKDEP now selects
+CONFIG_DEBUG_IRQFLAGS.
+
+Signed-off-by: Mark Rutland <mark.rutland@arm.com>
+Signed-off-by: Peter Zijlstra (Intel) <peterz@infradead.org>
+Link: https://lkml.kernel.org/r/20210111153707.10071-1-mark.rutland@arm.com
+---
+ include/linux/irqflags.h       | 12 ++++++++++++
+ kernel/locking/Makefile        |  1 +
+ kernel/locking/irqflag-debug.c | 11 +++++++++++
+ lib/Kconfig.debug              |  8 ++++++++
+ 4 files changed, 32 insertions(+)
+ create mode 100644 kernel/locking/irqflag-debug.c
+
+diff --git a/include/linux/irqflags.h b/include/linux/irqflags.h
+index 8de0e1373de70c..600c10da321a7c 100644
+--- a/include/linux/irqflags.h
++++ b/include/linux/irqflags.h
+@@ -149,6 +149,17 @@ do {						\
+ # define start_critical_timings() do { } while (0)
+ #endif
+ 
++#ifdef CONFIG_DEBUG_IRQFLAGS
++extern void warn_bogus_irq_restore(void);
++#define raw_check_bogus_irq_restore()			\
++	do {						\
++		if (unlikely(!arch_irqs_disabled()))	\
++			warn_bogus_irq_restore();	\
++	} while (0)
++#else
++#define raw_check_bogus_irq_restore() do { } while (0)
++#endif
++
+ /*
+  * Wrap the arch provided IRQ routines to provide appropriate checks.
+  */
+@@ -162,6 +173,7 @@ do {						\
+ #define raw_local_irq_restore(flags)			\
+ 	do {						\
+ 		typecheck(unsigned long, flags);	\
++		raw_check_bogus_irq_restore();		\
+ 		arch_local_irq_restore(flags);		\
+ 	} while (0)
+ #define raw_local_save_flags(flags)			\
+diff --git a/kernel/locking/Makefile b/kernel/locking/Makefile
+index 6d11cfb9b41f28..8838f1d7c4a2e8 100644
+--- a/kernel/locking/Makefile
++++ b/kernel/locking/Makefile
+@@ -15,6 +15,7 @@ CFLAGS_REMOVE_mutex-debug.o = $(CC_FLAGS_FTRACE)
+ CFLAGS_REMOVE_rtmutex-debug.o = $(CC_FLAGS_FTRACE)
+ endif
+ 
++obj-$(CONFIG_DEBUG_IRQFLAGS) += irqflag-debug.o
+ obj-$(CONFIG_DEBUG_MUTEXES) += mutex-debug.o
+ obj-$(CONFIG_LOCKDEP) += lockdep.o
+ ifeq ($(CONFIG_PROC_FS),y)
+diff --git a/kernel/locking/irqflag-debug.c b/kernel/locking/irqflag-debug.c
+new file mode 100644
+index 00000000000000..9603d207a4ca96
+--- /dev/null
++++ b/kernel/locking/irqflag-debug.c
+@@ -0,0 +1,11 @@
++// SPDX-License-Identifier: GPL-2.0-only
++
++#include <linux/bug.h>
++#include <linux/export.h>
++#include <linux/irqflags.h>
++
++void warn_bogus_irq_restore(void)
++{
++	WARN_ONCE(1, "raw_local_irq_restore() called with IRQs enabled\n");
++}
++EXPORT_SYMBOL(warn_bogus_irq_restore);
+diff --git a/lib/Kconfig.debug b/lib/Kconfig.debug
+index e6e58b26e8881b..78eadf615df8e5 100644
+--- a/lib/Kconfig.debug
++++ b/lib/Kconfig.debug
+@@ -1343,6 +1343,7 @@ config LOCKDEP_SMALL
+ config DEBUG_LOCKDEP
+ 	bool "Lock dependency engine debugging"
+ 	depends on DEBUG_KERNEL && LOCKDEP
++	select DEBUG_IRQFLAGS
+ 	help
+ 	  If you say Y here, the lock dependency engine will do
+ 	  additional runtime checks to debug itself, at the price
+@@ -1431,6 +1432,13 @@ config TRACE_IRQFLAGS_NMI
+ 	depends on TRACE_IRQFLAGS
+ 	depends on TRACE_IRQFLAGS_NMI_SUPPORT
+ 
++config DEBUG_IRQFLAGS
++	bool "Debug IRQ flag manipulation"
++	help
++	  Enables checks for potentially unsafe enabling or disabling of
++	  interrupts, such as calling raw_local_irq_restore() when interrupts
++	  are enabled.
++
+ config STACKTRACE
+ 	bool "Stack backtrace support"
+ 	depends on STACKTRACE_SUPPORT
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=aadb2bb83ff789de63b48b4edeab7329423a50d3 ---
+
+From aadb2bb83ff789de63b48b4edeab7329423a50d3 Mon Sep 17 00:00:00 2001
+From: Cong Wang <cong.wang@bytedance.com>
+Date: Wed, 7 Apr 2021 20:05:56 -0700
+Subject: [PATCH] sock_map: Fix a potential use-after-free in sock_map_close()
+
+The last refcnt of the psock can be gone right after
+sock_map_remove_links(), so sk_psock_stop() could trigger a UAF.
+The reason why I placed sk_psock_stop() there is to avoid RCU read
+critical section, and more importantly, some callee of
+sock_map_remove_links() is supposed to be called with RCU read lock,
+we can not simply get rid of RCU read lock here. Therefore, the only
+choice we have is to grab an additional refcnt with sk_psock_get()
+and put it back after sk_psock_stop().
+
+Fixes: 799aa7f98d53 ("skmsg: Avoid lock_sock() in sk_psock_backlog()")
+Reported-by: syzbot+7b6548ae483d6f4c64ae@syzkaller.appspotmail.com
+Signed-off-by: Cong Wang <cong.wang@bytedance.com>
+Signed-off-by: Daniel Borkmann <daniel@iogearbox.net>
+Acked-by: John Fastabend <john.fastabend@gmail.com>
+Acked-by: Jakub Sitnicki <jakub@cloudflare.com>
+Link: https://lore.kernel.org/bpf/20210408030556.45134-1-xiyou.wangcong@gmail.com
+---
+ net/core/sock_map.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/net/core/sock_map.c b/net/core/sock_map.c
+index f473c51cbc4b76..6f1b82b8ad49a5 100644
+--- a/net/core/sock_map.c
++++ b/net/core/sock_map.c
+@@ -1521,7 +1521,7 @@ void sock_map_close(struct sock *sk, long timeout)
+ 
+ 	lock_sock(sk);
+ 	rcu_read_lock();
+-	psock = sk_psock(sk);
++	psock = sk_psock_get(sk);
+ 	if (unlikely(!psock)) {
+ 		rcu_read_unlock();
+ 		release_sock(sk);
+@@ -1532,6 +1532,7 @@ void sock_map_close(struct sock *sk, long timeout)
+ 	sock_map_remove_links(sk, psock);
+ 	rcu_read_unlock();
+ 	sk_psock_stop(psock, true);
++	sk_psock_put(sk, psock);
+ 	release_sock(sk);
+ 	saved_close(sk, timeout);
+ }

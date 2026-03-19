@@ -1,0 +1,2105 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=77d34a4683b053108ecd466cc7c4193b45805528 ---
+
+From d619f90fae23a31eda3a06e762a17dcdc7fbd4e8 Mon Sep 17 00:00:00 2001
+From: "Russell King (Oracle)" <rmk+kernel@armlinux.org.uk>
+Date: Thu, 13 May 2021 11:53:17 +0100
+Subject: [PATCH 01/29] ARM: update __swp_entry_to_pte() to use PTE_TYPE_FAULT
+
+Swap entries use a faulting PTE which have the least two significant
+bits as zero. Due to this, the use of PTE_TYPE_FAULT was overlooked,
+but really should have been included in __swp_entry_to_pte().
+
+Convert this macro to use PTE_TYPE_FAULT to properly document what is
+going on here, and use __pte() to convert the swp_entry_t to a pte_t.
+
+This results in no change to the resulting kernel image.
+
+Reviewed-by: Anshuman Khandual <anshuman.khandual@arm.com>
+Signed-off-by: Russell King (Oracle) <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/include/asm/pgtable.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm/include/asm/pgtable.h b/arch/arm/include/asm/pgtable.h
+index d63a5bb6bd0c14..cd1f84bb40aea0 100644
+--- a/arch/arm/include/asm/pgtable.h
++++ b/arch/arm/include/asm/pgtable.h
+@@ -306,7 +306,7 @@ static inline pte_t pte_modify(pte_t pte, pgprot_t newprot)
+ #define __swp_entry(type,offset) ((swp_entry_t) { ((type) << __SWP_TYPE_SHIFT) | ((offset) << __SWP_OFFSET_SHIFT) })
+ 
+ #define __pte_to_swp_entry(pte)	((swp_entry_t) { pte_val(pte) })
+-#define __swp_entry_to_pte(swp)	((pte_t) { (swp).val })
++#define __swp_entry_to_pte(swp)	__pte((swp).val | PTE_TYPE_FAULT)
+ 
+ /*
+  * It is an error for the kernel to have more swap files than we can
+
+From 01bb34852bf3b3e25455340fa3fedf9fc4ba38d6 Mon Sep 17 00:00:00 2001
+From: "Russell King (Oracle)" <rmk+kernel@armlinux.org.uk>
+Date: Tue, 18 May 2021 12:37:41 +0100
+Subject: [PATCH 02/29] ARM: change vmalloc_min to be unsigned long
+
+vmalloc_min is currently a void pointer, but everywhere its used
+contains a cast - either to a void pointer when setting or back to
+an integer type when being used. Eliminate these casts by changing
+its type to unsigned long.
+
+Reviewed-by: Linus Walleij <linus.walleij@linaro.org>
+Reviewed-by: Yanfei Xu <yanfei.xu@windriver.com>
+Signed-off-by: Russell King (Oracle) <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/mm/mmu.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm/mm/mmu.c b/arch/arm/mm/mmu.c
+index c1e12aab67b8e3..ec57d4a44b898e 100644
+--- a/arch/arm/mm/mmu.c
++++ b/arch/arm/mm/mmu.c
+@@ -1121,8 +1121,8 @@ void __init debug_ll_io_init(void)
+ }
+ #endif
+ 
+-static void * __initdata vmalloc_min =
+-	(void *)(VMALLOC_END - (240 << 20) - VMALLOC_OFFSET);
++static unsigned long __initdata vmalloc_min =
++	VMALLOC_END - (240 << 20) - VMALLOC_OFFSET;
+ 
+ /*
+  * vmalloc=size forces the vmalloc area to be exactly 'size'
+@@ -1145,7 +1145,7 @@ static int __init early_vmalloc(char *arg)
+ 			vmalloc_reserve >> 20);
+ 	}
+ 
+-	vmalloc_min = (void *)(VMALLOC_END - vmalloc_reserve);
++	vmalloc_min = VMALLOC_END - vmalloc_reserve;
+ 	return 0;
+ }
+ early_param("vmalloc", early_vmalloc);
+@@ -1165,7 +1165,7 @@ void __init adjust_lowmem_bounds(void)
+ 	 * and may itself be outside the valid range for which phys_addr_t
+ 	 * and therefore __pa() is defined.
+ 	 */
+-	vmalloc_limit = (u64)(uintptr_t)vmalloc_min - PAGE_OFFSET + PHYS_OFFSET;
++	vmalloc_limit = (u64)vmalloc_min - PAGE_OFFSET + PHYS_OFFSET;
+ 
+ 	/*
+ 	 * The first usable region must be PMD aligned. Mark its start
+
+From 4f706b078fd50a8eed9543a8d3fc64f1e840b7d2 Mon Sep 17 00:00:00 2001
+From: "Russell King (Oracle)" <rmk+kernel@armlinux.org.uk>
+Date: Tue, 18 May 2021 12:40:21 +0100
+Subject: [PATCH 03/29] ARM: use a temporary variable to hold maximum vmalloc
+ size
+
+We calculate the maximum size of the vmalloc space twice in
+early_vmalloc(). Use a temporary variable to hold this value.
+
+Reviewed-by: Linus Walleij <linus.walleij@linaro.org>
+Reviewed-by: Yanfei Xu <yanfei.xu@windriver.com>
+Signed-off-by: Russell King (Oracle) <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/mm/mmu.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/mm/mmu.c b/arch/arm/mm/mmu.c
+index ec57d4a44b898e..532b489a306c48 100644
+--- a/arch/arm/mm/mmu.c
++++ b/arch/arm/mm/mmu.c
+@@ -1132,6 +1132,7 @@ static unsigned long __initdata vmalloc_min =
+ static int __init early_vmalloc(char *arg)
+ {
+ 	unsigned long vmalloc_reserve = memparse(arg, NULL);
++	unsigned long vmalloc_max;
+ 
+ 	if (vmalloc_reserve < SZ_16M) {
+ 		vmalloc_reserve = SZ_16M;
+@@ -1139,8 +1140,9 @@ static int __init early_vmalloc(char *arg)
+ 			vmalloc_reserve >> 20);
+ 	}
+ 
+-	if (vmalloc_reserve > VMALLOC_END - (PAGE_OFFSET + SZ_32M)) {
+-		vmalloc_reserve = VMALLOC_END - (PAGE_OFFSET + SZ_32M);
++	vmalloc_max = VMALLOC_END - (PAGE_OFFSET + SZ_32M);
++	if (vmalloc_reserve > vmalloc_max) {
++		vmalloc_reserve = vmalloc_max;
+ 		pr_warn("vmalloc area is too big, limiting to %luMB\n",
+ 			vmalloc_reserve >> 20);
+ 	}
+
+From f572f5cb3926fb436cf4f55c84685f2ff7425e57 Mon Sep 17 00:00:00 2001
+From: "Russell King (Oracle)" <rmk+kernel@armlinux.org.uk>
+Date: Tue, 18 May 2021 12:53:30 +0100
+Subject: [PATCH 04/29] ARM: change vmalloc_min to vmalloc_start
+
+Change the current vmalloc_min, which is supposed to be the lowest
+address of vmalloc space including the VMALLOC_OFFSET, to vmalloc_start
+which does not include VMALLOC_OFFSET.
+
+Reviewed-by: Linus Walleij <linus.walleij@linaro.org>
+Reviewed-by: Yanfei Xu <yanfei.xu@windriver.com>
+Signed-off-by: Russell King (Oracle) <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/mm/mmu.c | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm/mm/mmu.c b/arch/arm/mm/mmu.c
+index 532b489a306c48..a1d1a431340fde 100644
+--- a/arch/arm/mm/mmu.c
++++ b/arch/arm/mm/mmu.c
+@@ -1121,8 +1121,7 @@ void __init debug_ll_io_init(void)
+ }
+ #endif
+ 
+-static unsigned long __initdata vmalloc_min =
+-	VMALLOC_END - (240 << 20) - VMALLOC_OFFSET;
++static unsigned long __initdata vmalloc_start = VMALLOC_END - (240 << 20);
+ 
+ /*
+  * vmalloc=size forces the vmalloc area to be exactly 'size'
+@@ -1140,14 +1139,14 @@ static int __init early_vmalloc(char *arg)
+ 			vmalloc_reserve >> 20);
+ 	}
+ 
+-	vmalloc_max = VMALLOC_END - (PAGE_OFFSET + SZ_32M);
++	vmalloc_max = VMALLOC_END - (PAGE_OFFSET + SZ_32M + VMALLOC_OFFSET);
+ 	if (vmalloc_reserve > vmalloc_max) {
+ 		vmalloc_reserve = vmalloc_max;
+ 		pr_warn("vmalloc area is too big, limiting to %luMB\n",
+ 			vmalloc_reserve >> 20);
+ 	}
+ 
+-	vmalloc_min = VMALLOC_END - vmalloc_reserve;
++	vmalloc_start = VMALLOC_END - vmalloc_reserve;
+ 	return 0;
+ }
+ early_param("vmalloc", early_vmalloc);
+@@ -1167,7 +1166,8 @@ void __init adjust_lowmem_bounds(void)
+ 	 * and may itself be outside the valid range for which phys_addr_t
+ 	 * and therefore __pa() is defined.
+ 	 */
+-	vmalloc_limit = (u64)vmalloc_min - PAGE_OFFSET + PHYS_OFFSET;
++	vmalloc_limit = (u64)vmalloc_start - VMALLOC_OFFSET -
++			PAGE_OFFSET + PHYS_OFFSET;
+ 
+ 	/*
+ 	 * The first usable region must be PMD aligned. Mark its start
+
+From 4c1b7a7616086a95cb6983f7b68b8d85b2f9bcc6 Mon Sep 17 00:00:00 2001
+From: "Russell King (Oracle)" <rmk+kernel@armlinux.org.uk>
+Date: Tue, 18 May 2021 12:58:34 +0100
+Subject: [PATCH 05/29] ARM: change vmalloc_start to vmalloc_size
+
+Rather than storing the start of vmalloc space, store the size, and
+move the calculation into adjust_lowmem_limit(). We now have one single
+place where this calculation takes place.
+
+Reviewed-by: Linus Walleij <linus.walleij@linaro.org>
+Reviewed-by: Yanfei Xu <yanfei.xu@windriver.com>
+Signed-off-by: Russell King (Oracle) <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/mm/mmu.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/mm/mmu.c b/arch/arm/mm/mmu.c
+index a1d1a431340fde..c4616b06830800 100644
+--- a/arch/arm/mm/mmu.c
++++ b/arch/arm/mm/mmu.c
+@@ -1121,7 +1121,7 @@ void __init debug_ll_io_init(void)
+ }
+ #endif
+ 
+-static unsigned long __initdata vmalloc_start = VMALLOC_END - (240 << 20);
++static unsigned long __initdata vmalloc_size = 240 << 20;
+ 
+ /*
+  * vmalloc=size forces the vmalloc area to be exactly 'size'
+@@ -1146,7 +1146,7 @@ static int __init early_vmalloc(char *arg)
+ 			vmalloc_reserve >> 20);
+ 	}
+ 
+-	vmalloc_start = VMALLOC_END - vmalloc_reserve;
++	vmalloc_size = vmalloc_reserve;
+ 	return 0;
+ }
+ early_param("vmalloc", early_vmalloc);
+@@ -1166,7 +1166,7 @@ void __init adjust_lowmem_bounds(void)
+ 	 * and may itself be outside the valid range for which phys_addr_t
+ 	 * and therefore __pa() is defined.
+ 	 */
+-	vmalloc_limit = (u64)vmalloc_start - VMALLOC_OFFSET -
++	vmalloc_limit = (u64)VMALLOC_END - vmalloc_size - VMALLOC_OFFSET -
+ 			PAGE_OFFSET + PHYS_OFFSET;
+ 
+ 	/*
+
+From 08b842400ff555d372d9584af13fe0195ef0ac1b Mon Sep 17 00:00:00 2001
+From: "Russell King (Oracle)" <rmk+kernel@armlinux.org.uk>
+Date: Fri, 28 May 2021 11:01:40 +0100
+Subject: [PATCH 06/29] ARM: use "* SZ_1M" rather than "<< 20"
+
+Make the default vmalloc size clearer by using a more natural
+multiplication by SZ_1M rather than a shift left by 20 bits.
+
+Reviewed-by: Linus Walleij <linus.walleij@linaro.org>
+Reviewed-by: Yanfei Xu <yanfei.xu@windriver.com>
+Signed-off-by: Russell King (Oracle) <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/mm/mmu.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm/mm/mmu.c b/arch/arm/mm/mmu.c
+index c4616b06830800..f2741cfc3951fb 100644
+--- a/arch/arm/mm/mmu.c
++++ b/arch/arm/mm/mmu.c
+@@ -1121,7 +1121,7 @@ void __init debug_ll_io_init(void)
+ }
+ #endif
+ 
+-static unsigned long __initdata vmalloc_size = 240 << 20;
++static unsigned long __initdata vmalloc_size = 240 * SZ_1M;
+ 
+ /*
+  * vmalloc=size forces the vmalloc area to be exactly 'size'
+
+From c01914efeaa9732c0e3dfbb19c8d03826c11431d Mon Sep 17 00:00:00 2001
+From: "Russell King (Oracle)" <rmk+kernel@armlinux.org.uk>
+Date: Fri, 28 May 2021 11:03:58 +0100
+Subject: [PATCH 07/29] ARM: use MiB for vmalloc sizes
+
+Rather than using "m" (which is the unit of metres, or milli), and
+"MB" in the printk statements, use MiB to make it clear that we are
+talking about the power-of-2 megabytes, aka mebibytes.
+
+Reviewed-by: Linus Walleij <linus.walleij@linaro.org>
+Reviewed-by: Yanfei Xu <yanfei.xu@windriver.com>
+Signed-off-by: Russell King (Oracle) <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/mm/mmu.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/mm/mmu.c b/arch/arm/mm/mmu.c
+index f2741cfc3951fb..09ac15c6d98499 100644
+--- a/arch/arm/mm/mmu.c
++++ b/arch/arm/mm/mmu.c
+@@ -1126,7 +1126,7 @@ static unsigned long __initdata vmalloc_size = 240 * SZ_1M;
+ /*
+  * vmalloc=size forces the vmalloc area to be exactly 'size'
+  * bytes. This can be used to increase (or decrease) the vmalloc
+- * area - the default is 240m.
++ * area - the default is 240MiB.
+  */
+ static int __init early_vmalloc(char *arg)
+ {
+@@ -1135,14 +1135,14 @@ static int __init early_vmalloc(char *arg)
+ 
+ 	if (vmalloc_reserve < SZ_16M) {
+ 		vmalloc_reserve = SZ_16M;
+-		pr_warn("vmalloc area too small, limiting to %luMB\n",
++		pr_warn("vmalloc area is too small, limiting to %luMiB\n",
+ 			vmalloc_reserve >> 20);
+ 	}
+ 
+ 	vmalloc_max = VMALLOC_END - (PAGE_OFFSET + SZ_32M + VMALLOC_OFFSET);
+ 	if (vmalloc_reserve > vmalloc_max) {
+ 		vmalloc_reserve = vmalloc_max;
+-		pr_warn("vmalloc area is too big, limiting to %luMB\n",
++		pr_warn("vmalloc area is too big, limiting to %luMiB\n",
+ 			vmalloc_reserve >> 20);
+ 	}
+ 
+
+From 7411cfc3c91a08a884463bbc7623087ecc2efdd8 Mon Sep 17 00:00:00 2001
+From: Nathan Chancellor <nathan@kernel.org>
+Date: Thu, 25 Mar 2021 21:04:40 +0100
+Subject: [PATCH 08/29] ARM: 9070/1: Make UNWINDER_ARM depend on ld.bfd or
+ ld.lld 11.0.0+
+
+When linking aspeed_g5_defconfig with ld.lld 10.0.1, the following error
+occurs:
+
+ld.lld: error: .tmp_vmlinux.kallsyms1:(.ARM.exidx+0x34D98): relocation
+R_ARM_PREL31 out of range: 2135538592 is not in [-1073741824,
+1073741823]
+
+This was resolved in ld.lld 11.0.0 but the minimum supported version of
+ld.lld for the kernel is 10.0.1. Prevent CONFIG_UNWINDER_ARM from being
+selected in this case so that the problematic sections cannot be
+created.
+
+Link: https://github.com/ClangBuiltLinux/linux/issues/732
+Link: https://github.com/llvm/llvm-project/commit/48aebfc908ba7b9372aaa478a9c200789491096e
+
+Suggested-by: Nick Desaulniers <ndesaulniers@google.com>
+Signed-off-by: Nathan Chancellor <nathan@kernel.org>
+Reviewed-by: Nick Desaulniers <ndesaulniers@google.com>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/Kconfig.debug | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/arch/arm/Kconfig.debug b/arch/arm/Kconfig.debug
+index 36016497b1b3fc..7902bc2096e0c4 100644
+--- a/arch/arm/Kconfig.debug
++++ b/arch/arm/Kconfig.debug
+@@ -66,6 +66,8 @@ config UNWINDER_FRAME_POINTER
+ config UNWINDER_ARM
+ 	bool "ARM EABI stack unwinder"
+ 	depends on AEABI && !FUNCTION_GRAPH_TRACER
++	# https://github.com/ClangBuiltLinux/linux/issues/732
++	depends on !LD_IS_LLD || LLD_VERSION >= 110000
+ 	select ARM_UNWIND
+ 	help
+ 	  This option enables stack unwinding support in the kernel
+
+From 331f5f63c30c725ee3e7109c2e6173d5244b6079 Mon Sep 17 00:00:00 2001
+From: Masahiro Yamada <masahiroy@kernel.org>
+Date: Sat, 24 Apr 2021 17:00:07 +0100
+Subject: [PATCH 09/29] ARM: 9076/1: boot: remove redundant piggy_data from
+ clean-files
+
+Kbuild cleans up files listed in 'targets'.
+
+'piggy_data' is already added to 'targets' a few lines above.
+
+Adding it to 'clean-files' is redundant.
+
+Signed-off-by: Masahiro Yamada <masahiroy@kernel.org>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/boot/compressed/Makefile | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/compressed/Makefile b/arch/arm/boot/compressed/Makefile
+index 8eb70c1febce33..9d91ae1091b0b4 100644
+--- a/arch/arm/boot/compressed/Makefile
++++ b/arch/arm/boot/compressed/Makefile
+@@ -100,7 +100,7 @@ targets       := vmlinux vmlinux.lds piggy_data piggy.o \
+ 		 lib1funcs.o ashldi3.o bswapsdi2.o \
+ 		 head.o $(OBJS)
+ 
+-clean-files += piggy_data lib1funcs.S ashldi3.S bswapsdi2.S hyp-stub.S
++clean-files += lib1funcs.S ashldi3.S bswapsdi2.S hyp-stub.S
+ 
+ KBUILD_CFLAGS += -DDISABLE_BRANCH_PROFILING
+ 
+
+From 4e271701c17dee70c6e1351c4d7d42e70405c6a9 Mon Sep 17 00:00:00 2001
+From: Alex Sverdlin <alexander.sverdlin@nokia.com>
+Date: Wed, 5 May 2021 07:56:30 +0100
+Subject: [PATCH 10/29] ARM: 9077/1: PLT: Move struct plt_entries definition to
+ header
+
+No functional change, later it will be re-used in several files.
+
+Signed-off-by: Alexander Sverdlin <alexander.sverdlin@nokia.com>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/include/asm/module.h | 9 +++++++++
+ arch/arm/kernel/module-plts.c | 9 ---------
+ 2 files changed, 9 insertions(+), 9 deletions(-)
+
+diff --git a/arch/arm/include/asm/module.h b/arch/arm/include/asm/module.h
+index 4b0df09cbe678d..09b9ad55b83dc3 100644
+--- a/arch/arm/include/asm/module.h
++++ b/arch/arm/include/asm/module.h
+@@ -19,6 +19,15 @@ enum {
+ };
+ #endif
+ 
++#define PLT_ENT_STRIDE		L1_CACHE_BYTES
++#define PLT_ENT_COUNT		(PLT_ENT_STRIDE / sizeof(u32))
++#define PLT_ENT_SIZE		(sizeof(struct plt_entries) / PLT_ENT_COUNT)
++
++struct plt_entries {
++	u32	ldr[PLT_ENT_COUNT];
++	u32	lit[PLT_ENT_COUNT];
++};
++
+ struct mod_plt_sec {
+ 	struct elf32_shdr	*plt;
+ 	int			plt_count;
+diff --git a/arch/arm/kernel/module-plts.c b/arch/arm/kernel/module-plts.c
+index 6e626abaefc54e..d330e9ec2de38a 100644
+--- a/arch/arm/kernel/module-plts.c
++++ b/arch/arm/kernel/module-plts.c
+@@ -12,10 +12,6 @@
+ #include <asm/cache.h>
+ #include <asm/opcodes.h>
+ 
+-#define PLT_ENT_STRIDE		L1_CACHE_BYTES
+-#define PLT_ENT_COUNT		(PLT_ENT_STRIDE / sizeof(u32))
+-#define PLT_ENT_SIZE		(sizeof(struct plt_entries) / PLT_ENT_COUNT)
+-
+ #ifdef CONFIG_THUMB2_KERNEL
+ #define PLT_ENT_LDR		__opcode_to_mem_thumb32(0xf8dff000 | \
+ 							(PLT_ENT_STRIDE - 4))
+@@ -24,11 +20,6 @@
+ 						    (PLT_ENT_STRIDE - 8))
+ #endif
+ 
+-struct plt_entries {
+-	u32	ldr[PLT_ENT_COUNT];
+-	u32	lit[PLT_ENT_COUNT];
+-};
+-
+ static bool in_init(const struct module *mod, unsigned long loc)
+ {
+ 	return loc - (u32)mod->init_layout.base < mod->init_layout.size;
+
+From 890cb057a46d323fd8c77ebecb6485476614cd21 Mon Sep 17 00:00:00 2001
+From: Alex Sverdlin <alexander.sverdlin@nokia.com>
+Date: Wed, 5 May 2021 07:58:01 +0100
+Subject: [PATCH 11/29] ARM: 9078/1: Add warn suppress parameter to
+ arm_gen_branch_link()
+
+Will be used in the following patch. No functional change.
+
+Signed-off-by: Alexander Sverdlin <alexander.sverdlin@nokia.com>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/include/asm/insn.h |  8 ++++----
+ arch/arm/kernel/ftrace.c    |  2 +-
+ arch/arm/kernel/insn.c      | 19 ++++++++++---------
+ 3 files changed, 15 insertions(+), 14 deletions(-)
+
+diff --git a/arch/arm/include/asm/insn.h b/arch/arm/include/asm/insn.h
+index f20e08ac85aeb9..5475cbf9fb6b42 100644
+--- a/arch/arm/include/asm/insn.h
++++ b/arch/arm/include/asm/insn.h
+@@ -13,18 +13,18 @@ arm_gen_nop(void)
+ }
+ 
+ unsigned long
+-__arm_gen_branch(unsigned long pc, unsigned long addr, bool link);
++__arm_gen_branch(unsigned long pc, unsigned long addr, bool link, bool warn);
+ 
+ static inline unsigned long
+ arm_gen_branch(unsigned long pc, unsigned long addr)
+ {
+-	return __arm_gen_branch(pc, addr, false);
++	return __arm_gen_branch(pc, addr, false, true);
+ }
+ 
+ static inline unsigned long
+-arm_gen_branch_link(unsigned long pc, unsigned long addr)
++arm_gen_branch_link(unsigned long pc, unsigned long addr, bool warn)
+ {
+-	return __arm_gen_branch(pc, addr, true);
++	return __arm_gen_branch(pc, addr, true, warn);
+ }
+ 
+ #endif
+diff --git a/arch/arm/kernel/ftrace.c b/arch/arm/kernel/ftrace.c
+index 9a79ef6b1876ce..61de8172a04410 100644
+--- a/arch/arm/kernel/ftrace.c
++++ b/arch/arm/kernel/ftrace.c
+@@ -70,7 +70,7 @@ int ftrace_arch_code_modify_post_process(void)
+ 
+ static unsigned long ftrace_call_replace(unsigned long pc, unsigned long addr)
+ {
+-	return arm_gen_branch_link(pc, addr);
++	return arm_gen_branch_link(pc, addr, true);
+ }
+ 
+ static int ftrace_modify_code(unsigned long pc, unsigned long old,
+diff --git a/arch/arm/kernel/insn.c b/arch/arm/kernel/insn.c
+index 2e844b70386b38..db0acbb7d7a02f 100644
+--- a/arch/arm/kernel/insn.c
++++ b/arch/arm/kernel/insn.c
+@@ -3,8 +3,9 @@
+ #include <linux/kernel.h>
+ #include <asm/opcodes.h>
+ 
+-static unsigned long
+-__arm_gen_branch_thumb2(unsigned long pc, unsigned long addr, bool link)
++static unsigned long __arm_gen_branch_thumb2(unsigned long pc,
++					     unsigned long addr, bool link,
++					     bool warn)
+ {
+ 	unsigned long s, j1, j2, i1, i2, imm10, imm11;
+ 	unsigned long first, second;
+@@ -12,7 +13,7 @@ __arm_gen_branch_thumb2(unsigned long pc, unsigned long addr, bool link)
+ 
+ 	offset = (long)addr - (long)(pc + 4);
+ 	if (offset < -16777216 || offset > 16777214) {
+-		WARN_ON_ONCE(1);
++		WARN_ON_ONCE(warn);
+ 		return 0;
+ 	}
+ 
+@@ -33,8 +34,8 @@ __arm_gen_branch_thumb2(unsigned long pc, unsigned long addr, bool link)
+ 	return __opcode_thumb32_compose(first, second);
+ }
+ 
+-static unsigned long
+-__arm_gen_branch_arm(unsigned long pc, unsigned long addr, bool link)
++static unsigned long __arm_gen_branch_arm(unsigned long pc, unsigned long addr,
++					  bool link, bool warn)
+ {
+ 	unsigned long opcode = 0xea000000;
+ 	long offset;
+@@ -44,7 +45,7 @@ __arm_gen_branch_arm(unsigned long pc, unsigned long addr, bool link)
+ 
+ 	offset = (long)addr - (long)(pc + 8);
+ 	if (unlikely(offset < -33554432 || offset > 33554428)) {
+-		WARN_ON_ONCE(1);
++		WARN_ON_ONCE(warn);
+ 		return 0;
+ 	}
+ 
+@@ -54,10 +55,10 @@ __arm_gen_branch_arm(unsigned long pc, unsigned long addr, bool link)
+ }
+ 
+ unsigned long
+-__arm_gen_branch(unsigned long pc, unsigned long addr, bool link)
++__arm_gen_branch(unsigned long pc, unsigned long addr, bool link, bool warn)
+ {
+ 	if (IS_ENABLED(CONFIG_THUMB2_KERNEL))
+-		return __arm_gen_branch_thumb2(pc, addr, link);
++		return __arm_gen_branch_thumb2(pc, addr, link, warn);
+ 	else
+-		return __arm_gen_branch_arm(pc, addr, link);
++		return __arm_gen_branch_arm(pc, addr, link, warn);
+ }
+
+From 79f32b221b18c15a98507b101ef4beb52444cc6f Mon Sep 17 00:00:00 2001
+From: Alex Sverdlin <alexander.sverdlin@nokia.com>
+Date: Wed, 5 May 2021 07:59:04 +0100
+Subject: [PATCH 12/29] ARM: 9079/1: ftrace: Add MODULE_PLTS support
+
+Teach ftrace_make_call() and ftrace_make_nop() about PLTs.
+Teach PLT code about FTRACE and all its callbacks.
+Otherwise the following might happen:
+
+------------[ cut here ]------------
+WARNING: CPU: 14 PID: 2265 at .../arch/arm/kernel/insn.c:14 __arm_gen_branch+0x83/0x8c()
+...
+Hardware name: LSI Axxia AXM55XX
+[<c0314a49>] (unwind_backtrace) from [<c03115e9>] (show_stack+0x11/0x14)
+[<c03115e9>] (show_stack) from [<c0519f51>] (dump_stack+0x81/0xa8)
+[<c0519f51>] (dump_stack) from [<c032185d>] (warn_slowpath_common+0x69/0x90)
+[<c032185d>] (warn_slowpath_common) from [<c03218f3>] (warn_slowpath_null+0x17/0x1c)
+[<c03218f3>] (warn_slowpath_null) from [<c03143cf>] (__arm_gen_branch+0x83/0x8c)
+[<c03143cf>] (__arm_gen_branch) from [<c0314337>] (ftrace_make_nop+0xf/0x24)
+[<c0314337>] (ftrace_make_nop) from [<c038ebcb>] (ftrace_process_locs+0x27b/0x3e8)
+[<c038ebcb>] (ftrace_process_locs) from [<c0378d79>] (load_module+0x11e9/0x1a44)
+[<c0378d79>] (load_module) from [<c037974d>] (SyS_finit_module+0x59/0x84)
+[<c037974d>] (SyS_finit_module) from [<c030e981>] (ret_fast_syscall+0x1/0x18)
+---[ end trace e1b64ced7a89adcc ]---
+------------[ cut here ]------------
+WARNING: CPU: 14 PID: 2265 at .../kernel/trace/ftrace.c:1979 ftrace_bug+0x1b1/0x234()
+...
+Hardware name: LSI Axxia AXM55XX
+[<c0314a49>] (unwind_backtrace) from [<c03115e9>] (show_stack+0x11/0x14)
+[<c03115e9>] (show_stack) from [<c0519f51>] (dump_stack+0x81/0xa8)
+[<c0519f51>] (dump_stack) from [<c032185d>] (warn_slowpath_common+0x69/0x90)
+[<c032185d>] (warn_slowpath_common) from [<c03218f3>] (warn_slowpath_null+0x17/0x1c)
+[<c03218f3>] (warn_slowpath_null) from [<c038e87d>] (ftrace_bug+0x1b1/0x234)
+[<c038e87d>] (ftrace_bug) from [<c038ebd5>] (ftrace_process_locs+0x285/0x3e8)
+[<c038ebd5>] (ftrace_process_locs) from [<c0378d79>] (load_module+0x11e9/0x1a44)
+[<c0378d79>] (load_module) from [<c037974d>] (SyS_finit_module+0x59/0x84)
+[<c037974d>] (SyS_finit_module) from [<c030e981>] (ret_fast_syscall+0x1/0x18)
+---[ end trace e1b64ced7a89adcd ]---
+ftrace failed to modify [<e9ef7006>] 0xe9ef7006
+actual: 02:f0:3b:fa
+ftrace record flags: 0
+(0) expected tramp: c0314265
+
+Signed-off-by: Alexander Sverdlin <alexander.sverdlin@nokia.com>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/include/asm/ftrace.h |  3 +++
+ arch/arm/include/asm/module.h |  1 +
+ arch/arm/kernel/ftrace.c      | 46 +++++++++++++++++++++++++++++------
+ arch/arm/kernel/module-plts.c | 44 ++++++++++++++++++++++++++++++---
+ 4 files changed, 82 insertions(+), 12 deletions(-)
+
+diff --git a/arch/arm/include/asm/ftrace.h b/arch/arm/include/asm/ftrace.h
+index 48ec1d0337da71..a4dbac07e4ef05 100644
+--- a/arch/arm/include/asm/ftrace.h
++++ b/arch/arm/include/asm/ftrace.h
+@@ -15,6 +15,9 @@ extern void __gnu_mcount_nc(void);
+ 
+ #ifdef CONFIG_DYNAMIC_FTRACE
+ struct dyn_arch_ftrace {
++#ifdef CONFIG_ARM_MODULE_PLTS
++	struct module *mod;
++#endif
+ };
+ 
+ static inline unsigned long ftrace_call_adjust(unsigned long addr)
+diff --git a/arch/arm/include/asm/module.h b/arch/arm/include/asm/module.h
+index 09b9ad55b83dc3..cfffae67c04ee0 100644
+--- a/arch/arm/include/asm/module.h
++++ b/arch/arm/include/asm/module.h
+@@ -30,6 +30,7 @@ struct plt_entries {
+ 
+ struct mod_plt_sec {
+ 	struct elf32_shdr	*plt;
++	struct plt_entries	*plt_ent;
+ 	int			plt_count;
+ };
+ 
+diff --git a/arch/arm/kernel/ftrace.c b/arch/arm/kernel/ftrace.c
+index 61de8172a04410..3c83b5d2969790 100644
+--- a/arch/arm/kernel/ftrace.c
++++ b/arch/arm/kernel/ftrace.c
+@@ -68,9 +68,10 @@ int ftrace_arch_code_modify_post_process(void)
+ 	return 0;
+ }
+ 
+-static unsigned long ftrace_call_replace(unsigned long pc, unsigned long addr)
++static unsigned long ftrace_call_replace(unsigned long pc, unsigned long addr,
++					 bool warn)
+ {
+-	return arm_gen_branch_link(pc, addr, true);
++	return arm_gen_branch_link(pc, addr, warn);
+ }
+ 
+ static int ftrace_modify_code(unsigned long pc, unsigned long old,
+@@ -104,14 +105,14 @@ int ftrace_update_ftrace_func(ftrace_func_t func)
+ 	int ret;
+ 
+ 	pc = (unsigned long)&ftrace_call;
+-	new = ftrace_call_replace(pc, (unsigned long)func);
++	new = ftrace_call_replace(pc, (unsigned long)func, true);
+ 
+ 	ret = ftrace_modify_code(pc, 0, new, false);
+ 
+ #ifdef CONFIG_DYNAMIC_FTRACE_WITH_REGS
+ 	if (!ret) {
+ 		pc = (unsigned long)&ftrace_regs_call;
+-		new = ftrace_call_replace(pc, (unsigned long)func);
++		new = ftrace_call_replace(pc, (unsigned long)func, true);
+ 
+ 		ret = ftrace_modify_code(pc, 0, new, false);
+ 	}
+@@ -124,10 +125,22 @@ int ftrace_make_call(struct dyn_ftrace *rec, unsigned long addr)
+ {
+ 	unsigned long new, old;
+ 	unsigned long ip = rec->ip;
++	unsigned long aaddr = adjust_address(rec, addr);
++	struct module *mod = NULL;
++
++#ifdef CONFIG_ARM_MODULE_PLTS
++	mod = rec->arch.mod;
++#endif
+ 
+ 	old = ftrace_nop_replace(rec);
+ 
+-	new = ftrace_call_replace(ip, adjust_address(rec, addr));
++	new = ftrace_call_replace(ip, aaddr, !mod);
++#ifdef CONFIG_ARM_MODULE_PLTS
++	if (!new && mod) {
++		aaddr = get_module_plt(mod, ip, aaddr);
++		new = ftrace_call_replace(ip, aaddr, true);
++	}
++#endif
+ 
+ 	return ftrace_modify_code(rec->ip, old, new, true);
+ }
+@@ -140,9 +153,9 @@ int ftrace_modify_call(struct dyn_ftrace *rec, unsigned long old_addr,
+ 	unsigned long new, old;
+ 	unsigned long ip = rec->ip;
+ 
+-	old = ftrace_call_replace(ip, adjust_address(rec, old_addr));
++	old = ftrace_call_replace(ip, adjust_address(rec, old_addr), true);
+ 
+-	new = ftrace_call_replace(ip, adjust_address(rec, addr));
++	new = ftrace_call_replace(ip, adjust_address(rec, addr), true);
+ 
+ 	return ftrace_modify_code(rec->ip, old, new, true);
+ }
+@@ -152,12 +165,29 @@ int ftrace_modify_call(struct dyn_ftrace *rec, unsigned long old_addr,
+ int ftrace_make_nop(struct module *mod,
+ 		    struct dyn_ftrace *rec, unsigned long addr)
+ {
++	unsigned long aaddr = adjust_address(rec, addr);
+ 	unsigned long ip = rec->ip;
+ 	unsigned long old;
+ 	unsigned long new;
+ 	int ret;
+ 
+-	old = ftrace_call_replace(ip, adjust_address(rec, addr));
++#ifdef CONFIG_ARM_MODULE_PLTS
++	/* mod is only supplied during module loading */
++	if (!mod)
++		mod = rec->arch.mod;
++	else
++		rec->arch.mod = mod;
++#endif
++
++	old = ftrace_call_replace(ip, aaddr,
++				  !IS_ENABLED(CONFIG_ARM_MODULE_PLTS) || !mod);
++#ifdef CONFIG_ARM_MODULE_PLTS
++	if (!old && mod) {
++		aaddr = get_module_plt(mod, ip, aaddr);
++		old = ftrace_call_replace(ip, aaddr, true);
++	}
++#endif
++
+ 	new = ftrace_nop_replace(rec);
+ 	ret = ftrace_modify_code(ip, old, new, true);
+ 
+diff --git a/arch/arm/kernel/module-plts.c b/arch/arm/kernel/module-plts.c
+index d330e9ec2de38a..a0524ad84e4d0a 100644
+--- a/arch/arm/kernel/module-plts.c
++++ b/arch/arm/kernel/module-plts.c
+@@ -4,6 +4,7 @@
+  */
+ 
+ #include <linux/elf.h>
++#include <linux/ftrace.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/sort.h>
+@@ -20,19 +21,52 @@
+ 						    (PLT_ENT_STRIDE - 8))
+ #endif
+ 
++static const u32 fixed_plts[] = {
++#ifdef CONFIG_FUNCTION_TRACER
++	FTRACE_ADDR,
++	MCOUNT_ADDR,
++#endif
++};
++
+ static bool in_init(const struct module *mod, unsigned long loc)
+ {
+ 	return loc - (u32)mod->init_layout.base < mod->init_layout.size;
+ }
+ 
++static void prealloc_fixed(struct mod_plt_sec *pltsec, struct plt_entries *plt)
++{
++	int i;
++
++	if (!ARRAY_SIZE(fixed_plts) || pltsec->plt_count)
++		return;
++	pltsec->plt_count = ARRAY_SIZE(fixed_plts);
++
++	for (i = 0; i < ARRAY_SIZE(plt->ldr); ++i)
++		plt->ldr[i] = PLT_ENT_LDR;
++
++	BUILD_BUG_ON(sizeof(fixed_plts) > sizeof(plt->lit));
++	memcpy(plt->lit, fixed_plts, sizeof(fixed_plts));
++}
++
+ u32 get_module_plt(struct module *mod, unsigned long loc, Elf32_Addr val)
+ {
+ 	struct mod_plt_sec *pltsec = !in_init(mod, loc) ? &mod->arch.core :
+ 							  &mod->arch.init;
++	struct plt_entries *plt;
++	int idx;
++
++	/* cache the address, ELF header is available only during module load */
++	if (!pltsec->plt_ent)
++		pltsec->plt_ent = (struct plt_entries *)pltsec->plt->sh_addr;
++	plt = pltsec->plt_ent;
+ 
+-	struct plt_entries *plt = (struct plt_entries *)pltsec->plt->sh_addr;
+-	int idx = 0;
++	prealloc_fixed(pltsec, plt);
++
++	for (idx = 0; idx < ARRAY_SIZE(fixed_plts); ++idx)
++		if (plt->lit[idx] == val)
++			return (u32)&plt->ldr[idx];
+ 
++	idx = 0;
+ 	/*
+ 	 * Look for an existing entry pointing to 'val'. Given that the
+ 	 * relocations are sorted, this will be the last entry we allocated.
+@@ -180,8 +214,8 @@ static unsigned int count_plts(const Elf32_Sym *syms, Elf32_Addr base,
+ int module_frob_arch_sections(Elf_Ehdr *ehdr, Elf_Shdr *sechdrs,
+ 			      char *secstrings, struct module *mod)
+ {
+-	unsigned long core_plts = 0;
+-	unsigned long init_plts = 0;
++	unsigned long core_plts = ARRAY_SIZE(fixed_plts);
++	unsigned long init_plts = ARRAY_SIZE(fixed_plts);
+ 	Elf32_Shdr *s, *sechdrs_end = sechdrs + ehdr->e_shnum;
+ 	Elf32_Sym *syms = NULL;
+ 
+@@ -236,6 +270,7 @@ int module_frob_arch_sections(Elf_Ehdr *ehdr, Elf_Shdr *sechdrs,
+ 	mod->arch.core.plt->sh_size = round_up(core_plts * PLT_ENT_SIZE,
+ 					       sizeof(struct plt_entries));
+ 	mod->arch.core.plt_count = 0;
++	mod->arch.core.plt_ent = NULL;
+ 
+ 	mod->arch.init.plt->sh_type = SHT_NOBITS;
+ 	mod->arch.init.plt->sh_flags = SHF_EXECINSTR | SHF_ALLOC;
+@@ -243,6 +278,7 @@ int module_frob_arch_sections(Elf_Ehdr *ehdr, Elf_Shdr *sechdrs,
+ 	mod->arch.init.plt->sh_size = round_up(init_plts * PLT_ENT_SIZE,
+ 					       sizeof(struct plt_entries));
+ 	mod->arch.init.plt_count = 0;
++	mod->arch.init.plt_ent = NULL;
+ 
+ 	pr_debug("%s: plt=%x, init.plt=%x\n", __func__,
+ 		 mod->arch.core.plt->sh_size, mod->arch.init.plt->sh_size);
+
+From ae7ba7614601e8ab3a7f9815af522894ae044d65 Mon Sep 17 00:00:00 2001
+From: Arnd Bergmann <arnd@arndb.de>
+Date: Fri, 14 May 2021 11:26:38 +0100
+Subject: [PATCH 13/29] ARM: 9082/1: [v2] mark prepare_page_table as __init
+
+In some configurations when building with gcc-11, prepare_page_table
+does not get inline, which causes a build time warning for a section
+mismatch:
+
+WARNING: modpost: vmlinux.o(.text.unlikely+0xce8): Section mismatch in reference from the function prepare_page_table() to the (unknown reference) .init.data:(unknown)
+The function prepare_page_table() references
+the (unknown reference) __initdata (unknown).
+This is often because prepare_page_table lacks a __initdata
+annotation or the annotation of (unknown) is wrong.
+
+Mark the function as __init to avoid the warning regardless of the
+inlining, and remove the 'inline' keyword. The compiler is
+free to ignore the 'inline' here and it doesn't result in better
+object code or more readable source.
+
+Signed-off-by: Arnd Bergmann <arnd@arndb.de>
+Acked-by: Ard Biesheuvel <ardb@kernel.org>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/mm/mmu.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm/mm/mmu.c b/arch/arm/mm/mmu.c
+index 09ac15c6d98499..ebdc1314806531 100644
+--- a/arch/arm/mm/mmu.c
++++ b/arch/arm/mm/mmu.c
+@@ -1248,7 +1248,7 @@ void __init adjust_lowmem_bounds(void)
+ 	memblock_set_current_limit(memblock_limit);
+ }
+ 
+-static inline void prepare_page_table(void)
++static __init void prepare_page_table(void)
+ {
+ 	unsigned long addr;
+ 	phys_addr_t end;
+
+From 4716e2e34a22a8ca840ded659893666a75b25057 Mon Sep 17 00:00:00 2001
+From: Geert Uytterhoeven <geert+renesas@glider.be>
+Date: Wed, 19 May 2021 14:14:42 +0100
+Subject: [PATCH 14/29] ARM: 9083/1: uncompress: atags_to_fdt: Spelling
+ s/REturn/Return/
+
+Fix a capitalization typo.
+
+Signed-off-by: Geert Uytterhoeven <geert+renesas@glider.be>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/boot/compressed/atags_to_fdt.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm/boot/compressed/atags_to_fdt.c b/arch/arm/boot/compressed/atags_to_fdt.c
+index 31927d2fe29728..1feb6b0f7a1fda 100644
+--- a/arch/arm/boot/compressed/atags_to_fdt.c
++++ b/arch/arm/boot/compressed/atags_to_fdt.c
+@@ -121,7 +121,7 @@ static void hex_str(char *out, uint32_t value)
+ /*
+  * Convert and fold provided ATAGs into the provided FDT.
+  *
+- * REturn values:
++ * Return values:
+  *    = 0 -> pretend success
+  *    = 1 -> bad ATAG (may retry with another possible ATAG pointer)
+  *    < 0 -> error from libfdt
+
+From 6073882cc1a8a0bcff840d6754f2f8205ba42342 Mon Sep 17 00:00:00 2001
+From: Masahiro Yamada <masahiroy@kernel.org>
+Date: Fri, 28 May 2021 04:52:09 +0100
+Subject: [PATCH 15/29] ARM: 9084/1: simplify the build rule of mach-types.h
+
+The directory of mach-types.h is created a couple of lines above:
+
+  _dummy := $(shell [ -d '$(kapi)' ] || mkdir -p '$(kapi)') \
+
+The 'mkdir -p' command is redundant.
+
+scripts/Kbuild.include defines real-prereqs as a shorthand for
+$(filter-out $(PHONY),$^). Let's use it to simplify the code.
+
+Signed-off-by: Masahiro Yamada <masahiroy@kernel.org>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/tools/Makefile | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/arch/arm/tools/Makefile b/arch/arm/tools/Makefile
+index 87de1f63f64964..057639019059e0 100644
+--- a/arch/arm/tools/Makefile
++++ b/arch/arm/tools/Makefile
+@@ -33,8 +33,7 @@ _dummy := $(shell [ -d '$(kapi)' ] || mkdir -p '$(kapi)') \
+           $(shell [ -d '$(uapi)' ] || mkdir -p '$(uapi)')
+ 
+ quiet_cmd_gen_mach = GEN     $@
+-      cmd_gen_mach = mkdir -p $(dir $@) && \
+-		     $(AWK) -f $(filter-out $(PHONY),$^) > $@
++      cmd_gen_mach = $(AWK) -f $(real-prereqs) > $@
+ 
+ $(kapi)/mach-types.h: $(src)/gen-mach-types $(src)/mach-types FORCE
+ 	$(call if_changed,gen_mach)
+
+From b34b98204ca44f6a0fdd5edd51d332f7d6c581fd Mon Sep 17 00:00:00 2001
+From: Masahiro Yamada <masahiroy@kernel.org>
+Date: Fri, 28 May 2021 05:00:14 +0100
+Subject: [PATCH 16/29] ARM: 9085/1: remove unneeded abi parameter to
+ syscallnr.sh
+
+You do not need to pass the abi parameter to syscallnr.sh because it
+parses all the lines of syscall.tbl except comments anyway.
+
+Simplify the code. Also, remove unneeded single-quoting.
+
+Signed-off-by: Masahiro Yamada <masahiroy@kernel.org>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/tools/Makefile     | 4 +---
+ arch/arm/tools/syscallnr.sh | 3 +--
+ 2 files changed, 2 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm/tools/Makefile b/arch/arm/tools/Makefile
+index 057639019059e0..3f254456a830f7 100644
+--- a/arch/arm/tools/Makefile
++++ b/arch/arm/tools/Makefile
+@@ -46,8 +46,7 @@ quiet_cmd_systbl = SYSTBL  $@
+       cmd_systbl = $(CONFIG_SHELL) $(systbl) --abis $(abis) $< $@
+ 
+ quiet_cmd_sysnr  = SYSNR   $@
+-      cmd_sysnr  = $(CONFIG_SHELL) '$(sysnr)' '$<' '$@' \
+-		   '$(syshdr_abi_$(basetarget))'
++      cmd_sysnr  = $(CONFIG_SHELL) $(sysnr) $< $@
+ 
+ $(uapi)/unistd-oabi.h: abis := common,oabi
+ $(uapi)/unistd-oabi.h: $(syscall) $(syshdr) FORCE
+@@ -57,7 +56,6 @@ $(uapi)/unistd-eabi.h: abis := common,eabi
+ $(uapi)/unistd-eabi.h: $(syscall) $(syshdr) FORCE
+ 	$(call if_changed,syshdr)
+ 
+-sysnr_abi_unistd-nr := common,oabi,eabi,compat
+ $(kapi)/unistd-nr.h: $(syscall) $(sysnr) FORCE
+ 	$(call if_changed,sysnr)
+ 
+diff --git a/arch/arm/tools/syscallnr.sh b/arch/arm/tools/syscallnr.sh
+index df3ccd0ca831fc..9e386770b6b39e 100644
+--- a/arch/arm/tools/syscallnr.sh
++++ b/arch/arm/tools/syscallnr.sh
+@@ -2,14 +2,13 @@
+ # SPDX-License-Identifier: GPL-2.0
+ in="$1"
+ out="$2"
+-my_abis=`echo "($3)" | tr ',' '|'`
+ align=1
+ 
+ fileguard=_ASM_ARM_`basename "$out" | sed \
+     -e 'y/abcdefghijklmnopqrstuvwxyz/ABCDEFGHIJKLMNOPQRSTUVWXYZ/' \
+     -e 's/[^A-Z0-9_]/_/g' -e 's/__/_/g'`
+ 
+-grep -E "^[0-9A-Fa-fXx]+[[:space:]]+${my_abis}" "$in" | sort -n | tail -n1 | (
++grep -E "^[0-9A-Fa-fXx]+[[:space:]]+" "$in" | sort -n | tail -n1 | (
+     echo "#ifndef ${fileguard}
+ #define ${fileguard} 1
+ 
+
+From ad05f676525aefbf3d9123a525c8a58e05b2c88e Mon Sep 17 00:00:00 2001
+From: Masahiro Yamada <masahiroy@kernel.org>
+Date: Fri, 28 May 2021 05:05:42 +0100
+Subject: [PATCH 17/29] ARM: 9086/1: syscalls: use pattern rules to generate
+ syscall headers
+
+Use pattern rules to unify similar build rules between OABI and EABI.
+
+Signed-off-by: Masahiro Yamada <masahiroy@kernel.org>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/tools/Makefile | 18 ++++--------------
+ 1 file changed, 4 insertions(+), 14 deletions(-)
+
+diff --git a/arch/arm/tools/Makefile b/arch/arm/tools/Makefile
+index 3f254456a830f7..4a5c50f67ceddd 100644
+--- a/arch/arm/tools/Makefile
++++ b/arch/arm/tools/Makefile
+@@ -39,30 +39,20 @@ $(kapi)/mach-types.h: $(src)/gen-mach-types $(src)/mach-types FORCE
+ 	$(call if_changed,gen_mach)
+ 
+ quiet_cmd_syshdr = SYSHDR  $@
+-      cmd_syshdr = $(CONFIG_SHELL) $(syshdr) --abis $(abis) \
++      cmd_syshdr = $(CONFIG_SHELL) $(syshdr) --abis common,$* \
+ 		   --offset __NR_SYSCALL_BASE $< $@
+ 
+ quiet_cmd_systbl = SYSTBL  $@
+-      cmd_systbl = $(CONFIG_SHELL) $(systbl) --abis $(abis) $< $@
++      cmd_systbl = $(CONFIG_SHELL) $(systbl) --abis common,$* $< $@
+ 
+ quiet_cmd_sysnr  = SYSNR   $@
+       cmd_sysnr  = $(CONFIG_SHELL) $(sysnr) $< $@
+ 
+-$(uapi)/unistd-oabi.h: abis := common,oabi
+-$(uapi)/unistd-oabi.h: $(syscall) $(syshdr) FORCE
+-	$(call if_changed,syshdr)
+-
+-$(uapi)/unistd-eabi.h: abis := common,eabi
+-$(uapi)/unistd-eabi.h: $(syscall) $(syshdr) FORCE
++$(uapi)/unistd-%.h: $(syscall) $(syshdr) FORCE
+ 	$(call if_changed,syshdr)
+ 
+ $(kapi)/unistd-nr.h: $(syscall) $(sysnr) FORCE
+ 	$(call if_changed,sysnr)
+ 
+-$(gen)/calls-oabi.S: abis := common,oabi
+-$(gen)/calls-oabi.S: $(syscall) $(systbl) FORCE
+-	$(call if_changed,systbl)
+-
+-$(gen)/calls-eabi.S: abis := common,eabi
+-$(gen)/calls-eabi.S: $(syscall) $(systbl) FORCE
++$(gen)/calls-%.S: $(syscall) $(systbl) FORCE
+ 	$(call if_changed,systbl)
+
+From 8b95a7d90ce8160ac5cffd5bace6e2eba01a871e Mon Sep 17 00:00:00 2001
+From: Nick Desaulniers <ndesaulniers@google.com>
+Date: Tue, 1 Jun 2021 20:29:26 +0100
+Subject: [PATCH 18/29] ARM: 9087/1: kprobes: test-thumb: fix for LLVM_IAS=1
+
+There's a few instructions that GAS infers operands but Clang doesn't;
+from what I can tell the Arm ARM doesn't say these are optional.
+
+F5.1.257 TBB, TBH T1 Halfword variant
+F5.1.238 STREXD T1 variant
+F5.1.84 LDREXD T1 variant
+
+Link: https://github.com/ClangBuiltLinux/linux/issues/1309
+
+Signed-off-by: Nick Desaulniers <ndesaulniers@google.com>
+Reviewed-by: Jian Cai <jiancai@google.com>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/probes/kprobes/test-thumb.c | 10 +++++-----
+ 1 file changed, 5 insertions(+), 5 deletions(-)
+
+diff --git a/arch/arm/probes/kprobes/test-thumb.c b/arch/arm/probes/kprobes/test-thumb.c
+index 456c181a7bfe8c..4e11f0b760f89e 100644
+--- a/arch/arm/probes/kprobes/test-thumb.c
++++ b/arch/arm/probes/kprobes/test-thumb.c
+@@ -441,21 +441,21 @@ void kprobe_thumb32_test_cases(void)
+ 		"3:	mvn	r0, r0	\n\t"
+ 		"2:	nop		\n\t")
+ 
+-	TEST_RX("tbh	[pc, r",7, (9f-(1f+4))>>1,"]",
++	TEST_RX("tbh	[pc, r",7, (9f-(1f+4))>>1,", lsl #1]",
+ 		"9:			\n\t"
+ 		".short	(2f-1b-4)>>1	\n\t"
+ 		".short	(3f-1b-4)>>1	\n\t"
+ 		"3:	mvn	r0, r0	\n\t"
+ 		"2:	nop		\n\t")
+ 
+-	TEST_RX("tbh	[pc, r",12, ((9f-(1f+4))>>1)+1,"]",
++	TEST_RX("tbh	[pc, r",12, ((9f-(1f+4))>>1)+1,", lsl #1]",
+ 		"9:			\n\t"
+ 		".short	(2f-1b-4)>>1	\n\t"
+ 		".short	(3f-1b-4)>>1	\n\t"
+ 		"3:	mvn	r0, r0	\n\t"
+ 		"2:	nop		\n\t")
+ 
+-	TEST_RRX("tbh	[r",1,9f, ", r",14,1,"]",
++	TEST_RRX("tbh	[r",1,9f, ", r",14,1,", lsl #1]",
+ 		"9:			\n\t"
+ 		".short	(2f-1b-4)>>1	\n\t"
+ 		".short	(3f-1b-4)>>1	\n\t"
+@@ -468,10 +468,10 @@ void kprobe_thumb32_test_cases(void)
+ 
+ 	TEST_UNSUPPORTED("strexb	r0, r1, [r2]")
+ 	TEST_UNSUPPORTED("strexh	r0, r1, [r2]")
+-	TEST_UNSUPPORTED("strexd	r0, r1, [r2]")
++	TEST_UNSUPPORTED("strexd	r0, r1, r2, [r2]")
+ 	TEST_UNSUPPORTED("ldrexb	r0, [r1]")
+ 	TEST_UNSUPPORTED("ldrexh	r0, [r1]")
+-	TEST_UNSUPPORTED("ldrexd	r0, [r1]")
++	TEST_UNSUPPORTED("ldrexd	r0, r1, [r1]")
+ 
+ 	TEST_GROUP("Data-processing (shifted register) and (modified immediate)")
+ 
+
+From b78f63f4439bbfd02bfc628114ed0f63460e5570 Mon Sep 17 00:00:00 2001
+From: Linus Walleij <linus.walleij@linaro.org>
+Date: Thu, 3 Jun 2021 09:50:16 +0100
+Subject: [PATCH 19/29] ARM: 9088/1: Split KERNEL_OFFSET from PAGE_OFFSET
+
+We want to be able to compile the kernel into an address different
+from PAGE_OFFSET (start of lowmem) + TEXT_OFFSET, so start to pry
+apart the address of where the kernel is located from the address
+where the lowmem is located by defining and using KERNEL_OFFSET in
+a few key places.
+
+Signed-off-by: Linus Walleij <linus.walleij@linaro.org>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/include/asm/memory.h | 8 +++++++-
+ arch/arm/kernel/head.S        | 3 +--
+ arch/arm/kernel/vmlinux.lds.S | 2 +-
+ 3 files changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/arch/arm/include/asm/memory.h b/arch/arm/include/asm/memory.h
+index a711322d9f402d..a5f1d1826a98ba 100644
+--- a/arch/arm/include/asm/memory.h
++++ b/arch/arm/include/asm/memory.h
+@@ -20,8 +20,14 @@
+ #endif
+ #include <asm/kasan_def.h>
+ 
+-/* PAGE_OFFSET - the virtual address of the start of the kernel image */
++/*
++ * PAGE_OFFSET: the virtual address of the start of lowmem, memory above
++ *   the virtual address range for userspace.
++ * KERNEL_OFFSET: the virtual address of the start of the kernel image.
++ *   we may further offset this with TEXT_OFFSET in practice.
++ */
+ #define PAGE_OFFSET		UL(CONFIG_PAGE_OFFSET)
++#define KERNEL_OFFSET		(PAGE_OFFSET)
+ 
+ #ifdef CONFIG_MMU
+ 
+diff --git a/arch/arm/kernel/head.S b/arch/arm/kernel/head.S
+index 7f62c5eccdf35d..4e2daaa7636aa3 100644
+--- a/arch/arm/kernel/head.S
++++ b/arch/arm/kernel/head.S
+@@ -23,7 +23,6 @@
+ #if defined(CONFIG_DEBUG_LL) && !defined(CONFIG_DEBUG_SEMIHOSTING)
+ #include CONFIG_DEBUG_LL_INCLUDE
+ #endif
+-
+ /*
+  * swapper_pg_dir is the virtual address of the initial page table.
+  * We place the page tables 16K below KERNEL_RAM_VADDR.  Therefore, we must
+@@ -31,7 +30,7 @@
+  * the least significant 16 bits to be 0x8000, but we could probably
+  * relax this restriction to KERNEL_RAM_VADDR >= PAGE_OFFSET + 0x4000.
+  */
+-#define KERNEL_RAM_VADDR	(PAGE_OFFSET + TEXT_OFFSET)
++#define KERNEL_RAM_VADDR	(KERNEL_OFFSET + TEXT_OFFSET)
+ #if (KERNEL_RAM_VADDR & 0xffff) != 0x8000
+ #error KERNEL_RAM_VADDR must start at 0xXXXX8000
+ #endif
+diff --git a/arch/arm/kernel/vmlinux.lds.S b/arch/arm/kernel/vmlinux.lds.S
+index f7f4620d59c3af..20c4f6d20c7a4d 100644
+--- a/arch/arm/kernel/vmlinux.lds.S
++++ b/arch/arm/kernel/vmlinux.lds.S
+@@ -47,7 +47,7 @@ SECTIONS
+ #endif
+ 	}
+ 
+-	. = PAGE_OFFSET + TEXT_OFFSET;
++	. = KERNEL_OFFSET + TEXT_OFFSET;
+ 	.head.text : {
+ 		_text = .;
+ 		HEAD_TEXT
+
+From a91da54570856e3d3af4ba2884db71fbce06f70b Mon Sep 17 00:00:00 2001
+From: Linus Walleij <linus.walleij@linaro.org>
+Date: Thu, 3 Jun 2021 09:51:21 +0100
+Subject: [PATCH 20/29] ARM: 9089/1: Define kernel physical section start and
+ end
+
+When we are mapping the initial sections in head.S we
+know very well where the start and end of the kernel image
+in physical memory is placed. Later on it gets hard
+to determine this.
+
+Save the information into two variables named
+kernel_sec_start and kernel_sec_end for convenience
+for later work involving the physical start and end
+of the kernel. These variables are section-aligned
+corresponding to the early section mappings set up
+in head.S.
+
+Signed-off-by: Linus Walleij <linus.walleij@linaro.org>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/include/asm/memory.h |  7 +++++++
+ arch/arm/kernel/head.S        | 27 ++++++++++++++++++++++++---
+ 2 files changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/arch/arm/include/asm/memory.h b/arch/arm/include/asm/memory.h
+index a5f1d1826a98ba..ca213d7d095f46 100644
+--- a/arch/arm/include/asm/memory.h
++++ b/arch/arm/include/asm/memory.h
+@@ -158,6 +158,13 @@ extern unsigned long vectors_base;
+ 
+ #ifndef __ASSEMBLY__
+ 
++/*
++ * Physical start and end address of the kernel sections. These addresses are
++ * 2MB-aligned to match the section mappings placed over the kernel.
++ */
++extern phys_addr_t kernel_sec_start;
++extern phys_addr_t kernel_sec_end;
++
+ /*
+  * Physical vs virtual RAM address space conversion.  These are
+  * private definitions which should NOT be used outside memory.h
+diff --git a/arch/arm/kernel/head.S b/arch/arm/kernel/head.S
+index 4e2daaa7636aa3..9eb0b4dbcc12ce 100644
+--- a/arch/arm/kernel/head.S
++++ b/arch/arm/kernel/head.S
+@@ -47,6 +47,20 @@
+ 	.globl	swapper_pg_dir
+ 	.equ	swapper_pg_dir, KERNEL_RAM_VADDR - PG_DIR_SIZE
+ 
++	/*
++	 * This needs to be assigned at runtime when the linker symbols are
++	 * resolved.
++	 */
++	.pushsection .data
++	.align	2
++	.globl	kernel_sec_start
++	.globl	kernel_sec_end
++kernel_sec_start:
++	.long	0
++kernel_sec_end:
++	.long	0
++	.popsection
++
+ 	.macro	pgtbl, rd, phys
+ 	add	\rd, \phys, #TEXT_OFFSET
+ 	sub	\rd, \rd, #PG_DIR_SIZE
+@@ -229,16 +243,23 @@ __create_page_tables:
+ 	blo	1b
+ 
+ 	/*
+-	 * Map our RAM from the start to the end of the kernel .bss section.
++	 * The main matter: map in the kernel using section mappings, and
++	 * set two variables to indicate the physical start and end of the
++	 * kernel.
+ 	 */
+-	add	r0, r4, #PAGE_OFFSET >> (SECTION_SHIFT - PMD_ORDER)
++	add	r0, r4, #KERNEL_OFFSET >> (SECTION_SHIFT - PMD_ORDER)
+ 	ldr	r6, =(_end - 1)
+-	orr	r3, r8, r7
++	adr_l	r5, kernel_sec_start		@ _pa(kernel_sec_start)
++	str	r8, [r5]			@ Save physical start of kernel
++	orr	r3, r8, r7			@ Add the MMU flags
+ 	add	r6, r4, r6, lsr #(SECTION_SHIFT - PMD_ORDER)
+ 1:	str	r3, [r0], #1 << PMD_ORDER
+ 	add	r3, r3, #1 << SECTION_SHIFT
+ 	cmp	r0, r6
+ 	bls	1b
++	eor	r3, r3, r7			@ Remove the MMU flags
++	adr_l	r5, kernel_sec_end		@ _pa(kernel_sec_end)
++	str	r3, [r5]			@ Save physical end of kernel
+ 
+ #ifdef CONFIG_XIP_KERNEL
+ 	/*
+
+From 6e121df14ccd5ca5142a21759beda7f12db0002b Mon Sep 17 00:00:00 2001
+From: Linus Walleij <linus.walleij@linaro.org>
+Date: Thu, 3 Jun 2021 09:52:02 +0100
+Subject: [PATCH 21/29] ARM: 9090/1: Map the lowmem and kernel separately
+
+Using our knowledge of where the physical kernel sections start
+and end we can split mapping of lowmem and kernel apart.
+
+This is helpful when you want to place the kernel independently
+from lowmem and not be limited to putting it into lowmem only,
+but also into places such as the VMALLOC area.
+
+We extensively rewrite the lowmem mapping code to account for
+all cases where the kernel image overlaps with the lowmem in
+different ways. This is helpful to handle situations which
+occur when the kernel is loaded in different places and makes
+it possible to place the kernel in a more random manner
+which is done with e.g. KASLR.
+
+We sprinkle some comments with illustrations and pr_debug()
+over it so it is also very evident to readers what is happening.
+
+We now use the kernel_sec_start and kernel_sec_end instead
+of relying on __pa() (phys_to_virt) to provide this. This
+is helpful if we want to resolve physical-to-virtual and
+virtual-to-physical mappings at runtime rather than
+compiletime, especially if we are not using patch phys to
+virt.
+
+Signed-off-by: Linus Walleij <linus.walleij@linaro.org>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/mm/mmu.c | 144 +++++++++++++++++++++++++++++++++++-----------
+ 1 file changed, 111 insertions(+), 33 deletions(-)
+
+diff --git a/arch/arm/mm/mmu.c b/arch/arm/mm/mmu.c
+index ebdc1314806531..7583bda5ea7dba 100644
+--- a/arch/arm/mm/mmu.c
++++ b/arch/arm/mm/mmu.c
+@@ -1459,8 +1459,6 @@ static void __init kmap_init(void)
+ 
+ static void __init map_lowmem(void)
+ {
+-	phys_addr_t kernel_x_start = round_down(__pa(KERNEL_START), SECTION_SIZE);
+-	phys_addr_t kernel_x_end = round_up(__pa(__init_end), SECTION_SIZE);
+ 	phys_addr_t start, end;
+ 	u64 i;
+ 
+@@ -1468,55 +1466,126 @@ static void __init map_lowmem(void)
+ 	for_each_mem_range(i, &start, &end) {
+ 		struct map_desc map;
+ 
++		pr_debug("map lowmem start: 0x%08llx, end: 0x%08llx\n",
++			 (long long)start, (long long)end);
+ 		if (end > arm_lowmem_limit)
+ 			end = arm_lowmem_limit;
+ 		if (start >= end)
+ 			break;
+ 
+-		if (end < kernel_x_start) {
+-			map.pfn = __phys_to_pfn(start);
+-			map.virtual = __phys_to_virt(start);
+-			map.length = end - start;
+-			map.type = MT_MEMORY_RWX;
++		/*
++		 * If our kernel image is in the VMALLOC area we need to remove
++		 * the kernel physical memory from lowmem since the kernel will
++		 * be mapped separately.
++		 *
++		 * The kernel will typically be at the very start of lowmem,
++		 * but any placement relative to memory ranges is possible.
++		 *
++		 * If the memblock contains the kernel, we have to chisel out
++		 * the kernel memory from it and map each part separately. We
++		 * get 6 different theoretical cases:
++		 *
++		 *                            +--------+ +--------+
++		 *  +-- start --+  +--------+ | Kernel | | Kernel |
++		 *  |           |  | Kernel | | case 2 | | case 5 |
++		 *  |           |  | case 1 | +--------+ |        | +--------+
++		 *  |  Memory   |  +--------+            |        | | Kernel |
++		 *  |  range    |  +--------+            |        | | case 6 |
++		 *  |           |  | Kernel | +--------+ |        | +--------+
++		 *  |           |  | case 3 | | Kernel | |        |
++		 *  +-- end ----+  +--------+ | case 4 | |        |
++		 *                            +--------+ +--------+
++		 */
+ 
+-			create_mapping(&map);
+-		} else if (start >= kernel_x_end) {
+-			map.pfn = __phys_to_pfn(start);
+-			map.virtual = __phys_to_virt(start);
+-			map.length = end - start;
+-			map.type = MT_MEMORY_RW;
++		/* Case 5: kernel covers range, don't map anything, should be rare */
++		if ((start > kernel_sec_start) && (end < kernel_sec_end))
++			break;
+ 
+-			create_mapping(&map);
+-		} else {
+-			/* This better cover the entire kernel */
+-			if (start < kernel_x_start) {
++		/* Cases where the kernel is starting inside the range */
++		if ((kernel_sec_start >= start) && (kernel_sec_start <= end)) {
++			/* Case 6: kernel is embedded in the range, we need two mappings */
++			if ((start < kernel_sec_start) && (end > kernel_sec_end)) {
++				/* Map memory below the kernel */
+ 				map.pfn = __phys_to_pfn(start);
+ 				map.virtual = __phys_to_virt(start);
+-				map.length = kernel_x_start - start;
++				map.length = kernel_sec_start - start;
+ 				map.type = MT_MEMORY_RW;
+-
+ 				create_mapping(&map);
+-			}
+-
+-			map.pfn = __phys_to_pfn(kernel_x_start);
+-			map.virtual = __phys_to_virt(kernel_x_start);
+-			map.length = kernel_x_end - kernel_x_start;
+-			map.type = MT_MEMORY_RWX;
+-
+-			create_mapping(&map);
+-
+-			if (kernel_x_end < end) {
+-				map.pfn = __phys_to_pfn(kernel_x_end);
+-				map.virtual = __phys_to_virt(kernel_x_end);
+-				map.length = end - kernel_x_end;
++				/* Map memory above the kernel */
++				map.pfn = __phys_to_pfn(kernel_sec_end);
++				map.virtual = __phys_to_virt(kernel_sec_end);
++				map.length = end - kernel_sec_end;
+ 				map.type = MT_MEMORY_RW;
+-
+ 				create_mapping(&map);
++				break;
+ 			}
++			/* Case 1: kernel and range start at the same address, should be common */
++			if (kernel_sec_start == start)
++				start = kernel_sec_end;
++			/* Case 3: kernel and range end at the same address, should be rare */
++			if (kernel_sec_end == end)
++				end = kernel_sec_start;
++		} else if ((kernel_sec_start < start) && (kernel_sec_end > start) && (kernel_sec_end < end)) {
++			/* Case 2: kernel ends inside range, starts below it */
++			start = kernel_sec_end;
++		} else if ((kernel_sec_start > start) && (kernel_sec_start < end) && (kernel_sec_end > end)) {
++			/* Case 4: kernel starts inside range, ends above it */
++			end = kernel_sec_start;
+ 		}
++		map.pfn = __phys_to_pfn(start);
++		map.virtual = __phys_to_virt(start);
++		map.length = end - start;
++		map.type = MT_MEMORY_RW;
++		create_mapping(&map);
+ 	}
+ }
+ 
++static void __init map_kernel(void)
++{
++	/*
++	 * We use the well known kernel section start and end and split the area in the
++	 * middle like this:
++	 *  .                .
++	 *  | RW memory      |
++	 *  +----------------+ kernel_x_start
++	 *  | Executable     |
++	 *  | kernel memory  |
++	 *  +----------------+ kernel_x_end / kernel_nx_start
++	 *  | Non-executable |
++	 *  | kernel memory  |
++	 *  +----------------+ kernel_nx_end
++	 *  | RW memory      |
++	 *  .                .
++	 *
++	 * Notice that we are dealing with section sized mappings here so all of this
++	 * will be bumped to the closest section boundary. This means that some of the
++	 * non-executable part of the kernel memory is actually mapped as executable.
++	 * This will only persist until we turn on proper memory management later on
++	 * and we remap the whole kernel with page granularity.
++	 */
++	phys_addr_t kernel_x_start = kernel_sec_start;
++	phys_addr_t kernel_x_end = round_up(__pa(__init_end), SECTION_SIZE);
++	phys_addr_t kernel_nx_start = kernel_x_end;
++	phys_addr_t kernel_nx_end = kernel_sec_end;
++	struct map_desc map;
++
++	map.pfn = __phys_to_pfn(kernel_x_start);
++	map.virtual = __phys_to_virt(kernel_x_start);
++	map.length = kernel_x_end - kernel_x_start;
++	map.type = MT_MEMORY_RWX;
++	create_mapping(&map);
++
++	/* If the nx part is small it may end up covered by the tail of the RWX section */
++	if (kernel_x_end == kernel_nx_end)
++		return;
++
++	map.pfn = __phys_to_pfn(kernel_nx_start);
++	map.virtual = __phys_to_virt(kernel_nx_start);
++	map.length = kernel_nx_end - kernel_nx_start;
++	map.type = MT_MEMORY_RW;
++	create_mapping(&map);
++}
++
+ #ifdef CONFIG_ARM_PV_FIXUP
+ typedef void pgtables_remap(long long offset, unsigned long pgd);
+ pgtables_remap lpae_pgtables_remap_asm;
+@@ -1647,9 +1716,18 @@ void __init paging_init(const struct machine_desc *mdesc)
+ {
+ 	void *zero_page;
+ 
++	pr_debug("physical kernel sections: 0x%08x-0x%08x\n",
++		 kernel_sec_start, kernel_sec_end);
++
+ 	prepare_page_table();
+ 	map_lowmem();
+ 	memblock_set_current_limit(arm_lowmem_limit);
++	pr_debug("lowmem limit is %08llx\n", (long long)arm_lowmem_limit);
++	/*
++	 * After this point early_alloc(), i.e. the memblock allocator, can
++	 * be used
++	 */
++	map_kernel();
+ 	dma_contiguous_remap();
+ 	early_fixmap_shutdown();
+ 	devicemaps_init(mdesc);
+
+From 89a0b011fa7258e44b5e720c4057f47c84c1d0c6 Mon Sep 17 00:00:00 2001
+From: Wang Kefeng <wangkefeng.wang@huawei.com>
+Date: Thu, 3 Jun 2021 13:27:35 +0100
+Subject: [PATCH 22/29] ARM: 9091/1: Revert "mm: qsd8x50: Fix incorrect
+ permission faults"
+
+This reverts commit e220ba60223a9d63e70217e5b112160df8c21cea.
+
+The VERIFY_PERMISSION_FAULT is introduced since 2009 but no
+one use it, just revert it and clean unused comment.
+
+Signed-off-by: Kefeng Wang <wangkefeng.wang@huawei.com>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/mm/Kconfig     |  2 --
+ arch/arm/mm/abort-ev7.S | 26 --------------------------
+ 2 files changed, 28 deletions(-)
+
+diff --git a/arch/arm/mm/Kconfig b/arch/arm/mm/Kconfig
+index 35f43d0aa056a2..8355c38958942b 100644
+--- a/arch/arm/mm/Kconfig
++++ b/arch/arm/mm/Kconfig
+@@ -601,8 +601,6 @@ config CPU_TLB_V6
+ config CPU_TLB_V7
+ 	bool
+ 
+-config VERIFY_PERMISSION_FAULT
+-	bool
+ endif
+ 
+ config CPU_HAS_ASID
+diff --git a/arch/arm/mm/abort-ev7.S b/arch/arm/mm/abort-ev7.S
+index f7cc5d68444b56..f81bceacc66093 100644
+--- a/arch/arm/mm/abort-ev7.S
++++ b/arch/arm/mm/abort-ev7.S
+@@ -17,31 +17,5 @@ ENTRY(v7_early_abort)
+ 	mrc	p15, 0, r1, c5, c0, 0		@ get FSR
+ 	mrc	p15, 0, r0, c6, c0, 0		@ get FAR
+ 	uaccess_disable ip			@ disable userspace access
+-
+-	/*
+-	 * V6 code adjusts the returned DFSR.
+-	 * New designs should not need to patch up faults.
+-	 */
+-
+-#if defined(CONFIG_VERIFY_PERMISSION_FAULT)
+-	/*
+-	 * Detect erroneous permission failures and fix
+-	 */
+-	ldr	r3, =0x40d			@ On permission fault
+-	and	r3, r1, r3
+-	cmp	r3, #0x0d
+-	bne	do_DataAbort
+-
+-	mcr	p15, 0, r0, c7, c8, 0   	@ Retranslate FAR
+-	isb
+-	mrc	p15, 0, ip, c7, c4, 0   	@ Read the PAR
+-	and	r3, ip, #0x7b   		@ On translation fault
+-	cmp	r3, #0x0b
+-	bne	do_DataAbort
+-	bic	r1, r1, #0xf			@ Fix up FSR FS[5:0]
+-	and	ip, ip, #0x7e
+-	orr	r1, r1, ip, LSR #1
+-#endif
+-
+ 	b	do_DataAbort
+ ENDPROC(v7_early_abort)
+
+From cfca563bc1d851a2bd6361ee0710c9b4ac71f44b Mon Sep 17 00:00:00 2001
+From: Guenter Roeck <linux@roeck-us.net>
+Date: Fri, 4 Jun 2021 15:07:33 +0100
+Subject: [PATCH 23/29] ARM: 9092/1: xen: Register with kernel restart handler
+
+Register with kernel restart handler instead of setting arm_pm_restart
+directly.
+
+Select a high priority of 192 to ensure that default restart handlers
+are replaced if Xen is running.
+
+Acked-by: Arnd Bergmann <arnd@arndb.de>
+Reviewed-by: Wolfram Sang <wsa+renesas@sang-engineering.com>
+Reviewed-by: Stefano Stabellini <stefano.stabellini@eu.citrix.com>
+Signed-off-by: Guenter Roeck <linux@roeck-us.net>
+Signed-off-by: Thierry Reding <treding@nvidia.com>
+Signed-off-by: Lee Jones <lee.jones@linaro.org>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/xen/enlighten.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/xen/enlighten.c b/arch/arm/xen/enlighten.c
+index 8ad576ecd0f1db..7f1c106b746f84 100644
+--- a/arch/arm/xen/enlighten.c
++++ b/arch/arm/xen/enlighten.c
+@@ -29,6 +29,7 @@
+ #include <linux/cpu.h>
+ #include <linux/console.h>
+ #include <linux/pvclock_gtod.h>
++#include <linux/reboot.h>
+ #include <linux/time64.h>
+ #include <linux/timekeeping.h>
+ #include <linux/timekeeper_internal.h>
+@@ -181,11 +182,18 @@ void xen_reboot(int reason)
+ 	BUG_ON(rc);
+ }
+ 
+-static void xen_restart(enum reboot_mode reboot_mode, const char *cmd)
++static int xen_restart(struct notifier_block *nb, unsigned long action,
++		       void *data)
+ {
+ 	xen_reboot(SHUTDOWN_reboot);
++
++	return NOTIFY_DONE;
+ }
+ 
++static struct notifier_block xen_restart_nb = {
++	.notifier_call = xen_restart,
++	.priority = 192,
++};
+ 
+ static void xen_power_off(void)
+ {
+@@ -404,7 +412,7 @@ static int __init xen_pm_init(void)
+ 		return -ENODEV;
+ 
+ 	pm_power_off = xen_power_off;
+-	arm_pm_restart = xen_restart;
++	register_restart_handler(&xen_restart_nb);
+ 	if (!xen_initial_domain()) {
+ 		struct timespec64 ts;
+ 		xen_read_wallclock(&ts);
+
+From 2bb565bbdc0358b6042e3076416c4ba32bd56bfc Mon Sep 17 00:00:00 2001
+From: Guenter Roeck <linux@roeck-us.net>
+Date: Fri, 4 Jun 2021 15:07:34 +0100
+Subject: [PATCH 24/29] ARM: 9093/1: drivers: firmwapsci: Register with kernel
+ restart handler
+
+Register with kernel restart handler instead of setting arm_pm_restart
+directly. This enables support for replacing the PSCI restart handler
+with a different handler if necessary for a specific board.
+
+Select a priority of 129 to indicate a higher than default priority, but
+keep it as low as possible since PSCI reset is known to fail on some
+boards.
+
+Acked-by: Arnd Bergmann <arnd@arndb.de>
+Reviewed-by: Wolfram Sang <wsa+renesas@sang-engineering.com>
+Tested-by: Wolfram Sang <wsa+renesas@sang-engineering.com>
+Signed-off-by: Guenter Roeck <linux@roeck-us.net>
+Acked-by: Lorenzo Pieralisi <lorenzo.pieralisi@arm.com>
+Signed-off-by: Thierry Reding <treding@nvidia.com>
+Signed-off-by: Lee Jones <lee.jones@linaro.org>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ drivers/firmware/psci/psci.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/firmware/psci/psci.c b/drivers/firmware/psci/psci.c
+index 3c1c5daf6df2ec..18a47c9d5b02ba 100644
+--- a/drivers/firmware/psci/psci.c
++++ b/drivers/firmware/psci/psci.c
+@@ -296,7 +296,8 @@ static int get_set_conduit_method(struct device_node *np)
+ 	return 0;
+ }
+ 
+-static void psci_sys_reset(enum reboot_mode reboot_mode, const char *cmd)
++static int psci_sys_reset(struct notifier_block *nb, unsigned long action,
++			  void *data)
+ {
+ 	if ((reboot_mode == REBOOT_WARM || reboot_mode == REBOOT_SOFT) &&
+ 	    psci_system_reset2_supported) {
+@@ -309,8 +310,15 @@ static void psci_sys_reset(enum reboot_mode reboot_mode, const char *cmd)
+ 	} else {
+ 		invoke_psci_fn(PSCI_0_2_FN_SYSTEM_RESET, 0, 0, 0);
+ 	}
++
++	return NOTIFY_DONE;
+ }
+ 
++static struct notifier_block psci_sys_reset_nb = {
++	.notifier_call = psci_sys_reset,
++	.priority = 129,
++};
++
+ static void psci_sys_poweroff(void)
+ {
+ 	invoke_psci_fn(PSCI_0_2_FN_SYSTEM_OFF, 0, 0, 0);
+@@ -472,7 +480,7 @@ static void __init psci_0_2_set_functions(void)
+ 		.migrate_info_type = psci_migrate_info_type,
+ 	};
+ 
+-	arm_pm_restart = psci_sys_reset;
++	register_restart_handler(&psci_sys_reset_nb);
+ 
+ 	pm_power_off = psci_sys_poweroff;
+ }
+
+From ce8f1ccbc027ecc7720e30fa79c6a829c555e1b6 Mon Sep 17 00:00:00 2001
+From: Guenter Roeck <linux@roeck-us.net>
+Date: Fri, 4 Jun 2021 15:07:35 +0100
+Subject: [PATCH 25/29] ARM: 9094/1: Register with kernel restart handler
+
+By making use of the kernel restart handler, board specific restart
+handlers can be prioritized amongst available mechanisms for a particular
+board or system.
+
+Select the default priority of 128 to indicate that the restart callback
+in the machine description is the default restart mechanism.
+
+Acked-by: Arnd Bergmann <arnd@arndb.de>
+Reviewed-by: Wolfram Sang <wsa+renesas@sang-engineering.com>
+Signed-off-by: Guenter Roeck <linux@roeck-us.net>
+Signed-off-by: Thierry Reding <treding@nvidia.com>
+Signed-off-by: Lee Jones <lee.jones@linaro.org>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/kernel/setup.c | 20 ++++++++++++++++++--
+ 1 file changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/kernel/setup.c b/arch/arm/kernel/setup.c
+index 1a5edf562e85ef..08c5676477d707 100644
+--- a/arch/arm/kernel/setup.c
++++ b/arch/arm/kernel/setup.c
+@@ -1081,6 +1081,20 @@ void __init hyp_mode_check(void)
+ #endif
+ }
+ 
++static void (*__arm_pm_restart)(enum reboot_mode reboot_mode, const char *cmd);
++
++static int arm_restart(struct notifier_block *nb, unsigned long action,
++		       void *data)
++{
++	__arm_pm_restart(action, data);
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block arm_restart_nb = {
++	.notifier_call = arm_restart,
++	.priority = 128,
++};
++
+ void __init setup_arch(char **cmdline_p)
+ {
+ 	const struct machine_desc *mdesc = NULL;
+@@ -1149,8 +1163,10 @@ void __init setup_arch(char **cmdline_p)
+ 	kasan_init();
+ 	request_standard_resources(mdesc);
+ 
+-	if (mdesc->restart)
+-		arm_pm_restart = mdesc->restart;
++	if (mdesc->restart) {
++		__arm_pm_restart = mdesc->restart;
++		register_restart_handler(&arm_restart_nb);
++	}
+ 
+ 	unflatten_device_tree();
+ 
+
+From ab6cef1d14475f1af33da99a6774626f73d278b6 Mon Sep 17 00:00:00 2001
+From: Guenter Roeck <linux@roeck-us.net>
+Date: Fri, 4 Jun 2021 15:07:36 +0100
+Subject: [PATCH 26/29] ARM: 9095/1: ARM64: Remove arm_pm_restart()
+
+All users of arm_pm_restart() have been converted to use the kernel
+restart handler.
+
+Acked-by: Arnd Bergmann <arnd@arndb.de>
+Reviewed-by: Wolfram Sang <wsa+renesas@sang-engineering.com>
+Tested-by: Wolfram Sang <wsa+renesas@sang-engineering.com>
+Acked-by: Catalin Marinas <catalin.marinas@arm.com>
+Signed-off-by: Guenter Roeck <linux@roeck-us.net>
+Signed-off-by: Thierry Reding <treding@nvidia.com>
+Signed-off-by: Lee Jones <lee.jones@linaro.org>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm64/include/asm/system_misc.h | 2 --
+ arch/arm64/kernel/process.c          | 7 +------
+ 2 files changed, 1 insertion(+), 8 deletions(-)
+
+diff --git a/arch/arm64/include/asm/system_misc.h b/arch/arm64/include/asm/system_misc.h
+index 673be2d1263c49..305a7157c6a6a0 100644
+--- a/arch/arm64/include/asm/system_misc.h
++++ b/arch/arm64/include/asm/system_misc.h
+@@ -32,8 +32,6 @@ void hook_debug_fault_code(int nr, int (*fn)(unsigned long, unsigned int,
+ struct mm_struct;
+ extern void __show_regs(struct pt_regs *);
+ 
+-extern void (*arm_pm_restart)(enum reboot_mode reboot_mode, const char *cmd);
+-
+ #endif	/* __ASSEMBLY__ */
+ 
+ #endif	/* __ASM_SYSTEM_MISC_H */
+diff --git a/arch/arm64/kernel/process.c b/arch/arm64/kernel/process.c
+index b4bb67f17a2cab..5591725cebcccf 100644
+--- a/arch/arm64/kernel/process.c
++++ b/arch/arm64/kernel/process.c
+@@ -72,8 +72,6 @@ EXPORT_SYMBOL(__stack_chk_guard);
+ void (*pm_power_off)(void);
+ EXPORT_SYMBOL_GPL(pm_power_off);
+ 
+-void (*arm_pm_restart)(enum reboot_mode reboot_mode, const char *cmd);
+-
+ static void noinstr __cpu_do_idle(void)
+ {
+ 	dsb(sy);
+@@ -201,10 +199,7 @@ void machine_restart(char *cmd)
+ 		efi_reboot(reboot_mode, NULL);
+ 
+ 	/* Now call the architecture specific reboot code. */
+-	if (arm_pm_restart)
+-		arm_pm_restart(reboot_mode, cmd);
+-	else
+-		do_kernel_restart(cmd);
++	do_kernel_restart(cmd);
+ 
+ 	/*
+ 	 * Whoops - the architecture was unable to reboot.
+
+From 33f087577ed3a048e65e7b50c92704e2f43bd1f7 Mon Sep 17 00:00:00 2001
+From: Guenter Roeck <linux@roeck-us.net>
+Date: Fri, 4 Jun 2021 15:07:37 +0100
+Subject: [PATCH 27/29] ARM: 9096/1: Remove arm_pm_restart()
+
+All users of arm_pm_restart() have been converted to use the kernel
+restart handler.
+
+Acked-by: Arnd Bergmann <arnd@arndb.de>
+Reviewed-by: Wolfram Sang <wsa+renesas@sang-engineering.com>
+Signed-off-by: Guenter Roeck <linux@roeck-us.net>
+Signed-off-by: Thierry Reding <treding@nvidia.com>
+Signed-off-by: Lee Jones <lee.jones@linaro.org>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/include/asm/system_misc.h | 1 -
+ arch/arm/kernel/reboot.c           | 6 +-----
+ 2 files changed, 1 insertion(+), 6 deletions(-)
+
+diff --git a/arch/arm/include/asm/system_misc.h b/arch/arm/include/asm/system_misc.h
+index 66f6a3ae68d273..98b37340376bcc 100644
+--- a/arch/arm/include/asm/system_misc.h
++++ b/arch/arm/include/asm/system_misc.h
+@@ -13,7 +13,6 @@
+ extern void cpu_init(void);
+ 
+ void soft_restart(unsigned long);
+-extern void (*arm_pm_restart)(enum reboot_mode reboot_mode, const char *cmd);
+ extern void (*arm_pm_idle)(void);
+ 
+ #ifdef CONFIG_HARDEN_BRANCH_PREDICTOR
+diff --git a/arch/arm/kernel/reboot.c b/arch/arm/kernel/reboot.c
+index 0ce388f1542264..3044fcb8d07362 100644
+--- a/arch/arm/kernel/reboot.c
++++ b/arch/arm/kernel/reboot.c
+@@ -18,7 +18,6 @@ typedef void (*phys_reset_t)(unsigned long, bool);
+ /*
+  * Function pointers to optional machine specific functions
+  */
+-void (*arm_pm_restart)(enum reboot_mode reboot_mode, const char *cmd);
+ void (*pm_power_off)(void);
+ EXPORT_SYMBOL(pm_power_off);
+ 
+@@ -138,10 +137,7 @@ void machine_restart(char *cmd)
+ 	local_irq_disable();
+ 	smp_send_stop();
+ 
+-	if (arm_pm_restart)
+-		arm_pm_restart(reboot_mode, cmd);
+-	else
+-		do_kernel_restart(cmd);
++	do_kernel_restart(cmd);
+ 
+ 	/* Give a grace period for failure to restart of 1s */
+ 	mdelay(1000);
+
+From e17362d683fb6bcda0e419ec0ad7cabb8252c509 Mon Sep 17 00:00:00 2001
+From: Linus Walleij <linus.walleij@linaro.org>
+Date: Thu, 17 Jun 2021 11:50:49 +0100
+Subject: [PATCH 28/29] ARM: 9097/1: mmu: Declare section start/end correctly
+
+The kernel test robot reported an interesting bug:
+
+A debug print was using %08x with kernel_sec_start and kernel_sec_end
+being phys_addr_t which can be either u32 or u64 (possibly more).
+
+Actually these should just be declared as u32 to begin with: they are
+declared as such in the assembly in head.S and the kernel definitely
+boots in a 32 bit physical address space. Redeclare the kernel_sec_start
+and kernel_sec_end to rid the bug.
+
+Reported-by: kernel test robot <lkp@intel.com>
+Fixes: 6e121df14ccd ("ARM: 9090/1: Map the lowmem and kernel separately")
+Signed-off-by: Linus Walleij <linus.walleij@linaro.org>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/include/asm/memory.h | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm/include/asm/memory.h b/arch/arm/include/asm/memory.h
+index ca213d7d095f46..cfc9dfd70aad29 100644
+--- a/arch/arm/include/asm/memory.h
++++ b/arch/arm/include/asm/memory.h
+@@ -162,8 +162,8 @@ extern unsigned long vectors_base;
+  * Physical start and end address of the kernel sections. These addresses are
+  * 2MB-aligned to match the section mappings placed over the kernel.
+  */
+-extern phys_addr_t kernel_sec_start;
+-extern phys_addr_t kernel_sec_end;
++extern u32 kernel_sec_start;
++extern u32 kernel_sec_end;
+ 
+ /*
+  * Physical vs virtual RAM address space conversion.  These are
+
+From 6fa630bf473827aee48cbf0efbbdf6f03134e890 Mon Sep 17 00:00:00 2001
+From: Alex Sverdlin <alexander.sverdlin@nokia.com>
+Date: Thu, 1 Jul 2021 16:20:28 +0100
+Subject: [PATCH 29/29] ARM: 9098/1: ftrace: MODULE_PLT: Fix build problem
+ without DYNAMIC_FTRACE
+
+FTRACE_ADDR is only defined when CONFIG_DYNAMIC_FTRACE is defined, the
+latter is even stronger requirement than CONFIG_FUNCTION_TRACER (which is
+enough for MCOUNT_ADDR).
+
+Link: https://lists.01.org/hyperkitty/list/kbuild-all@lists.01.org/thread/ZUVCQBHDMFVR7CCB7JPESLJEWERZDJ3T/
+
+Fixes: 1f12fb25c5c5d22f ("ARM: 9079/1: ftrace: Add MODULE_PLTS support")
+Reported-by: kernel test robot <lkp@intel.com>
+Signed-off-by: Alexander Sverdlin <alexander.sverdlin@nokia.com>
+Signed-off-by: Russell King <rmk+kernel@armlinux.org.uk>
+---
+ arch/arm/kernel/module-plts.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm/kernel/module-plts.c b/arch/arm/kernel/module-plts.c
+index a0524ad84e4d0a..1fc309b41f9449 100644
+--- a/arch/arm/kernel/module-plts.c
++++ b/arch/arm/kernel/module-plts.c
+@@ -22,7 +22,7 @@
+ #endif
+ 
+ static const u32 fixed_plts[] = {
+-#ifdef CONFIG_FUNCTION_TRACER
++#ifdef CONFIG_DYNAMIC_FTRACE
+ 	FTRACE_ADDR,
+ 	MCOUNT_ADDR,
+ #endif
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=187ad460b8413e863c951998cb321a117a717868 ---
+
+From 187ad460b8413e863c951998cb321a117a717868 Mon Sep 17 00:00:00 2001
+From: Mel Gorman <mgorman@techsingularity.net>
+Date: Wed, 14 Jul 2021 21:26:46 -0700
+Subject: [PATCH] mm/page_alloc: avoid page allocator recursion with
+ pagesets.lock held
+
+Syzbot is reporting potential deadlocks due to pagesets.lock when
+PAGE_OWNER is enabled.  One example from Desmond Cheong Zhi Xi is as
+follows
+
+  __alloc_pages_bulk()
+    local_lock_irqsave(&pagesets.lock, flags) <---- outer lock here
+    prep_new_page():
+      post_alloc_hook():
+        set_page_owner():
+          __set_page_owner():
+            save_stack():
+              stack_depot_save():
+                alloc_pages():
+                  alloc_page_interleave():
+                    __alloc_pages():
+                      get_page_from_freelist():
+                        rm_queue():
+                          rm_queue_pcplist():
+                            local_lock_irqsave(&pagesets.lock, flags);
+                            *** DEADLOCK ***
+
+Zhang, Qiang also reported
+
+  BUG: sleeping function called from invalid context at mm/page_alloc.c:5179
+  in_atomic(): 0, irqs_disabled(): 1, non_block: 0, pid: 1, name: swapper/0
+  .....
+  __dump_stack lib/dump_stack.c:79 [inline]
+  dump_stack_lvl+0xcd/0x134 lib/dump_stack.c:96
+  ___might_sleep.cold+0x1f1/0x237 kernel/sched/core.c:9153
+  prepare_alloc_pages+0x3da/0x580 mm/page_alloc.c:5179
+  __alloc_pages+0x12f/0x500 mm/page_alloc.c:5375
+  alloc_page_interleave+0x1e/0x200 mm/mempolicy.c:2147
+  alloc_pages+0x238/0x2a0 mm/mempolicy.c:2270
+  stack_depot_save+0x39d/0x4e0 lib/stackdepot.c:303
+  save_stack+0x15e/0x1e0 mm/page_owner.c:120
+  __set_page_owner+0x50/0x290 mm/page_owner.c:181
+  prep_new_page mm/page_alloc.c:2445 [inline]
+  __alloc_pages_bulk+0x8b9/0x1870 mm/page_alloc.c:5313
+  alloc_pages_bulk_array_node include/linux/gfp.h:557 [inline]
+  vm_area_alloc_pages mm/vmalloc.c:2775 [inline]
+  __vmalloc_area_node mm/vmalloc.c:2845 [inline]
+  __vmalloc_node_range+0x39d/0x960 mm/vmalloc.c:2947
+  __vmalloc_node mm/vmalloc.c:2996 [inline]
+  vzalloc+0x67/0x80 mm/vmalloc.c:3066
+
+There are a number of ways it could be fixed.  The page owner code could
+be audited to strip GFP flags that allow sleeping but it'll impair the
+functionality of PAGE_OWNER if allocations fail.  The bulk allocator could
+add a special case to release/reacquire the lock for prep_new_page and
+lookup PCP after the lock is reacquired at the cost of performance.  The
+pages requiring prep could be tracked using the least significant bit and
+looping through the array although it is more complicated for the list
+interface.  The options are relatively complex and the second one still
+incurs a performance penalty when PAGE_OWNER is active so this patch takes
+the simple approach -- disable bulk allocation of PAGE_OWNER is active.
+The caller will be forced to allocate one page at a time incurring a
+performance penalty but PAGE_OWNER is already a performance penalty.
+
+Link: https://lkml.kernel.org/r/20210708081434.GV3840@techsingularity.net
+Fixes: dbbee9d5cd83 ("mm/page_alloc: convert per-cpu list protection to local_lock")
+Signed-off-by: Mel Gorman <mgorman@techsingularity.net>
+Reported-by: Desmond Cheong Zhi Xi <desmondcheongzx@gmail.com>
+Reported-by: "Zhang, Qiang" <Qiang.Zhang@windriver.com>
+Reported-by: syzbot+127fd7828d6eeb611703@syzkaller.appspotmail.com
+Tested-by: syzbot+127fd7828d6eeb611703@syzkaller.appspotmail.com
+Acked-by: Rafael Aquini <aquini@redhat.com>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ mm/page_alloc.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index bf3117bb1e162e..84609716bab56a 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -5239,6 +5239,18 @@ unsigned long __alloc_pages_bulk(gfp_t gfp, int preferred_nid,
+ 	if (nr_pages - nr_populated == 1)
+ 		goto failed;
+ 
++#ifdef CONFIG_PAGE_OWNER
++	/*
++	 * PAGE_OWNER may recurse into the allocator to allocate space to
++	 * save the stack with pagesets.lock held. Releasing/reacquiring
++	 * removes much of the performance benefit of bulk allocation so
++	 * force the caller to allocate one page at a time as it'll have
++	 * similar performance to added complexity to the bulk allocator.
++	 */
++	if (static_branch_unlikely(&page_owner_inited))
++		goto failed;
++#endif
++
+ 	/* May set ALLOC_NOFRAGMENT, fragmentation will return 1 page. */
+ 	gfp &= gfp_allowed_mask;
+ 	alloc_gfp = gfp;
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=8215d5b7f15f8643bf12fe005b2bc0cc322aff62 ---
+
+From 8215d5b7f15f8643bf12fe005b2bc0cc322aff62 Mon Sep 17 00:00:00 2001
+From: Chao Yu <chao@kernel.org>
+Date: Sun, 27 Jun 2021 21:32:29 +0800
+Subject: [PATCH] MAINTAINERS: erofs: update my email address
+
+Old email address will be invalid after a few days, update it
+to kernel.org one.
+
+Link: https://lore.kernel.org/r/20210627133229.8025-1-chao@kernel.org
+Signed-off-by: Chao Yu <chao@kernel.org>
+Acked-by: Gao Xiang <xiang@kernel.org>
+Signed-off-by: Gao Xiang <xiang@kernel.org>
+---
+ MAINTAINERS | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index b706dd20ff2bf2..efcae0848559d9 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -6771,7 +6771,7 @@ F:	include/video/s1d13xxxfb.h
+ 
+ EROFS FILE SYSTEM
+ M:	Gao Xiang <xiang@kernel.org>
+-M:	Chao Yu <yuchao0@huawei.com>
++M:	Chao Yu <chao@kernel.org>
+ L:	linux-erofs@lists.ozlabs.org
+ S:	Maintained
+ T:	git git://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs.git

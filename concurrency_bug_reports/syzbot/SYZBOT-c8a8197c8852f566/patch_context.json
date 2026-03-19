@@ -1,0 +1,203 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "mm/shmem.c",
+          "changed_lines": [
+            "-\tspin_lock_irq(&info->lock);",
+            "+\t/*",
+            "+\t * What serializes the accesses to info->flags?",
+            "+\t * ipc_lock_object() when called from shmctl_do_lock(),",
+            "+\t * no serialization needed when called from shm_destroy().",
+            "+\t */",
+            "-\tspin_unlock_irq(&info->lock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 2179,
+              "new_start": 2179
+            },
+            {
+              "old_start": 2194,
+              "new_start": 2198
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] shmem: fix possible deadlocks on shmlock_user_lock\n\nRecent commit 71725ed10c40 (\"mm: huge tmpfs: try to split_huge_page()\nwhen punching hole\") has allowed syzkaller to probe deeper, uncovering a\nlong-standing lockdep issue between the irq-unsafe shmlock_user_lock,\nthe irq-safe xa_lock on mapping->i_pages, and shmem inode's info->lock\nwhich nests inside xa_lock (or tree_lock) since 4.8's shmem_uncharge().\n\nuser_shm_lock(), servicing SysV shmctl(SHM_LOCK), wants\nshmlock_user_lock while its caller shmem_lock() holds info->lock with\ninterrupts disabled; but hugetlbfs_file_setup() calls user_shm_lock()\nwith interrupts enabled, and might be interrupted by a writeback endio\nwanting xa_lock on i_pages.\n\nThis may not risk an actual deadlock, since shmem inodes do not take\npart in writeback accounting, but there are several easy ways to avoid\nit.\n\nRequiring interrupts disabled for shmlock_user_lock would be easy, but\nit's a high-level global lock for which that seems inappropriate.\nInstead, recall that the use of info->lock to guard info->flags in\nshmem_lock() dates from pre-3.1 days, when races with SHMEM_PAGEIN and\nSHMEM_TRUNCATE could occur: nowadays it serves no purpose, the only flag\nadded or removed is VM_LOCKED itself, and calls to shmem_lock() an inode\nare already serialized by the caller.\n\nTake info->lock out of the chain and the possibility of deadlock or\nlockdep warning goes away.\n\nFixes: 4595ef88d136 (\"shmem: make shmem_inode_info::lock irq-safe\")\nReported-by: syzbot+c8a8197c8852f566b9d9@syzkaller.appspotmail.com\nReported-by: syzbot+40b71e145e73f78f81ad@syzkaller.appspotmail.com\nSigned-off-by: Hugh Dickins <hughd@google.com>\nSigned-off-by: Andrew Morton <akpm@linux-foundation.org>\nAcked-by: Yang Shi <yang.shi@linux.alibaba.com>\nCc: Yang Shi <yang.shi@linux.alibaba.com>\nLink: http://lkml.kernel.org/r/alpine.LSU.2.11.2004161707410.16322@eggly.anvils\nLink: https://lore.kernel.org/lkml/000000000000e5838c05a3152f53@google.com/\nLink: https://lore.kernel.org/lkml",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=ea0dfeb4209b4eab954d6e00ed136bc6b48b380d"
+    },
+    {
+      "files": [
+        {
+          "path": "mm/filemap.c",
+          "changed_lines": [
+            "+ * If it finds a Transparent Huge Page, head or tail, find_get_entries()",
+            "+ * stops at that page: the caller is likely to have a better way to handle",
+            "+ * the compound page as a whole, and then skip its extent, than repeatedly",
+            "+ * calling find_get_entries() to return all its tails.",
+            "+ *",
+            "-\t\tpage = find_subpage(page, xas.xa_index);",
+            "+\t\t/*",
+            "+\t\t * Terminate early on finding a THP, to allow the caller to",
+            "+\t\t * handle it all at once; but continue if this is hugetlbfs.",
+            "+\t\t */",
+            "+\t\tif (PageTransHuge(page) && !PageHuge(page)) {",
+            "+\t\t\tpage = find_subpage(page, xas.xa_index);",
+            "+\t\t\tnr_entries = ret + 1;",
+            "+\t\t}"
+          ],
+          "hunks": [
+            {
+              "old_start": 1693,
+              "new_start": 1693
+            },
+            {
+              "old_start": 1724,
+              "new_start": 1729
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "mm/shmem.c",
+          "changed_lines": [
+            "+/*",
+            "+ * Check whether a hole-punch or truncation needs to split a huge page,",
+            "+ * returning true if no split was required, or the split has been successful.",
+            "+ *",
+            "+ * Eviction (or truncation to 0 size) should never need to split a huge page;",
+            "+ * but in rare cases might do so, if shmem_undo_range() failed to trylock on",
+            "+ * head, and then succeeded to trylock on tail.",
+            "+ *",
+            "+ * A split can only succeed when there are no additional references on the",
+            "+ * huge page: so the split below relies upon find_get_entries() having stopped",
+            "+ * when it found a subpage of the huge page, without getting further references.",
+            "+ */",
+            "+static bool shmem_punch_compound(struct page *page, pgoff_t start, pgoff_t end)",
+            "+{",
+            "+\tif (!PageTransCompound(page))",
+            "+\t\treturn true;",
+            "+",
+            "+\t/* Just proceed to delete a huge page wholly within the range punched */",
+            "+\tif (PageHead(page) &&",
+            "+\t    page->index >= start && page->index + HPAGE_PMD_NR <= end)",
+            "+\t\treturn true;",
+            "+",
+            "+\t/* Try to split huge page, so we can truly punch the hole or truncate */",
+            "+\treturn split_huge_page(page) >= 0;",
+            "+}",
+            "+",
+            "-\t\t\tif (PageTransTail(page)) {",
+            "-\t\t\t\t/* Middle of THP: zero out the page */",
+            "-\t\t\t\tclear_highpage(page);",
+            "-\t\t\t\tunlock_page(page);",
+            "-\t\t\t\tcontinue;",
+            "-\t\t\t} else if (PageTransHuge(page)) {",
+            "-\t\t\t\tif (index == round_down(end, HPAGE_PMD_NR)) {",
+            "-\t\t\t\t\t/*",
+            "-\t\t\t\t\t * Range ends in the middle of THP:",
+            "-\t\t\t\t\t * zero out the page",
+            "-\t\t\t\t\t */",
+            "-\t\t\t\t\tclear_highpage(page);",
+            "-\t\t\t\t\tunlock_page(page);",
+            "-\t\t\t\t\tcontinue;",
+            "-\t\t\t\t}",
+            "-\t\t\t\tindex += HPAGE_PMD_NR - 1;",
+            "-\t\t\t\ti += HPAGE_PMD_NR - 1;",
+            "-\t\t\t}",
+            "-",
+            "-\t\t\tif (!unfalloc || !PageUptodate(page)) {",
+            "-\t\t\t\tVM_BUG_ON_PAGE(PageTail(page), page);",
+            "-\t\t\t\tif (page_mapping(page) == mapping) {",
+            "-\t\t\t\t\tVM_BUG_ON_PAGE(PageWriteback(page), page);",
+            "+\t\t\tif ((!unfalloc || !PageUptodate(page)) &&",
+            "+\t\t\t    page_mapping(page) == mapping) {",
+            "+\t\t\t\tVM_BUG_ON_PAGE(PageWriteback(page), page);",
+            "+\t\t\t\tif (shmem_punch_compound(page, start, end))",
+            "-\t\t\t\t}",
+            "-\t\t\tif (PageTransTail(page)) {",
+            "-\t\t\t\t/* Middle of THP: zero out the page */",
+            "-\t\t\t\tclear_highpage(page);",
+            "-\t\t\t\tunlock_page(page);",
+            "-\t\t\t\t/*",
+            "-\t\t\t\t * Partial thp truncate due 'start' in middle",
+            "-\t\t\t\t * of THP: don't need to look on these pages",
+            "-\t\t\t\t * again on !pvec.nr restart.",
+            "-\t\t\t\t */",
+            "-\t\t\t\tif (index != round_down(end, HPAGE_PMD_NR))",
+            "-\t\t\t\t\tstart++;",
+            "-\t\t\t\tcontinue;",
+            "-\t\t\t} else if (PageTransHuge(page)) {",
+            "-\t\t\t\tif (index == round_down(end, HPAGE_PMD_NR)) {",
+            "-\t\t\t\t\t/*",
+            "-\t\t\t\t\t * Range ends in the middle of THP:",
+            "-\t\t\t\t\t * zero out the page",
+            "-\t\t\t\t\t */",
+            "-\t\t\t\t\tclear_highpage(page);",
+            "-\t\t\t\t\tunlock_page(page);",
+            "-\t\t\t\t\tcontinue;",
+            "-\t\t\t\t}",
+            "-\t\t\t\tindex += HPAGE_PMD_NR - 1;",
+            "-\t\t\t\ti += HPAGE_PMD_NR - 1;",
+            "-\t\t\t}",
+            "-",
+            "-\t\t\t\tVM_BUG_ON_PAGE(PageTail(page), page);",
+            "-\t\t\t\tif (page_mapping(page) == mapping) {",
+            "-\t\t\t\t\tVM_BUG_ON_PAGE(PageWriteback(page), page);",
+            "-\t\t\t\t\ttruncate_inode_page(mapping, page);",
+            "-\t\t\t\t} else {",
+            "+\t\t\t\tif (page_mapping(page) != mapping) {",
+            "+\t\t\t\tVM_BUG_ON_PAGE(PageWriteback(page), page);",
+            "+\t\t\t\tif (shmem_punch_compound(page, start, end))",
+            "+\t\t\t\t\ttruncate_inode_page(mapping, page);",
+            "+\t\t\t\telse {",
+            "+\t\t\t\t\t/* Wipe the page and don't get stuck */",
+            "+\t\t\t\t\tclear_highpage(page);",
+            "+\t\t\t\t\tflush_dcache_page(page);",
+            "+\t\t\t\t\tset_page_dirty(page);",
+            "+\t\t\t\t\tif (index <",
+            "+\t\t\t\t\t    round_up(start, HPAGE_PMD_NR))",
+            "+\t\t\t\t\t\tstart = index + 1;",
+            "+\t\t\t\t}"
+          ],
+          "hunks": [
+            {
+              "old_start": 788,
+              "new_start": 788
+            },
+            {
+              "old_start": 838,
+              "new_start": 864
+            },
+            {
+              "old_start": 936,
+              "new_start": 942
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "mm/swap.c",
+          "changed_lines": [
+            "+ * Only one subpage of a Transparent Huge Page is returned in one call:",
+            "+ * allowing truncate_inode_pages_range() to evict the whole THP without",
+            "+ * cycling through a pagevec of extra references.",
+            "+ *"
+          ],
+          "hunks": [
+            {
+              "old_start": 1004,
+              "new_start": 1004
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] mm: huge tmpfs: try to split_huge_page() when punching hole\n\nYang Shi writes:\n\nCurrently, when truncating a shmem file, if the range is partly in a THP\n(start or end is in the middle of THP), the pages actually will just get\ncleared rather than being freed, unless the range covers the whole THP.\nEven though all the subpages are truncated (randomly or sequentially), the\nTHP may still be kept in page cache.\n\nThis might be fine for some usecases which prefer preserving THP, but\nballoon inflation is handled in base page size.  So when using shmem THP\nas memory backend, QEMU inflation actually doesn't work as expected since\nit doesn't free memory.  But the inflation usecase really needs to get the\nmemory freed.  (Anonymous THP will also not get freed right away, but will\nbe freed eventually when all subpages are unmapped: whereas shmem THP\nstill stays in page cache.)\n\nSplit THP right away when doing partial hole punch, and if split fails\njust clear the page so that read of the punched area will return zeroes.\n\nHugh Dickins adds:\n\nOur earlier \"team of pages\" huge tmpfs implementation worked in the way\nthat Yang Shi proposes; and we have been using this patch to continue to\nsplit the huge page when hole-punched or truncated, since converting over\nto the compound page implementation.  Although huge tmpfs gives out huge\npages when available, if the user specifically asks to truncate or punch a\nhole (perhaps to free memory, perhaps to reduce the memcg charge), then\nthe filesystem should do so as best it can, splitting the huge page.\n\nThat is not always possible: any additional reference to the huge page\nprevents split_huge_page() from succeeding, so the result can be flaky.\nBut in practice it works successfully enough that we've not seen any\nproblem from that.\n\nAdd shmem_punch_compound() to encapsulate the decision of when a split is\nneeded, and doing the split if so.  Using this simplifies the flow in\nshmem_undo_range(); and the first (trylock) pass does not need to ",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=71725ed10c40696dc6bdccf8e225815dcef24dba"
+    }
+  ]
+}

@@ -1,0 +1,445 @@
+# --- Patch attachment: cairo-freed-pool-private.txt (id=8723270) ---
+diff --git a/src/cairo-freed-pool-private.h b/src/cairo-freed-pool-private.h
+index 0ec6de3..b48d517 100644
+--- a/src/cairo-freed-pool-private.h
++++ b/src/cairo-freed-pool-private.h
+@@ -45,13 +45,21 @@ CAIRO_BEGIN_DECLS
+ #define DISABLE_FREED_POOLS 0
+ 
+ #if HAS_ATOMIC_OPS && ! DISABLE_FREED_POOLS
++
++/* Define ATOMIC as the C11 _Atomic keyword if available. */
++#if __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
++#define ATOMIC _Atomic
++#else
++#define ATOMIC
++#endif
++
+ /* Keep a stash of recently freed clip_paths, since we need to
+  * reallocate them frequently.
+  */
+ #define MAX_FREED_POOL_SIZE 16
+ typedef struct {
+     void *pool[MAX_FREED_POOL_SIZE];
+-    int top;
++    ATOMIC int top;
+ } freed_pool_t;
+ 
+ static cairo_always_inline void *
+
+
+# --- Patch attachment: cairo-freed-pool-relaxed.txt (id=8723302) ---
+diff --git a/src/cairo-freed-pool-private.h b/src/cairo-freed-pool-private.h
+index 0ec6de3..52a55df 100644
+--- a/src/cairo-freed-pool-private.h
++++ b/src/cairo-freed-pool-private.h
+@@ -45,13 +45,30 @@ CAIRO_BEGIN_DECLS
+ #define DISABLE_FREED_POOLS 0
+ 
+ #if HAS_ATOMIC_OPS && ! DISABLE_FREED_POOLS
++
++/* Load and store a variable atomically without a memory barrier.
++ * Use C11 atomics if available.
++ */
++#if __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_ATOMICS__)
++#include <stdatomic.h>
++#define ATOMIC _Atomic
++#define ATOMIC_LOAD_RELAXED(x) \
++    atomic_load_explicit((x), memory_order_relaxed)
++#define ATOMIC_STORE_RELAXED(x, i) \
++    atomic_store_explicit((x), (i), memory_order_relaxed)
++#else
++#define ATOMIC
++#define ATOMIC_LOAD_RELAXED(x) *(x)
++#define ATOMIC_STORE_RELAXED(x, i) *(x) = (i)
++#endif
++
+ /* Keep a stash of recently freed clip_paths, since we need to
+  * reallocate them frequently.
+  */
+ #define MAX_FREED_POOL_SIZE 16
+ typedef struct {
+     void *pool[MAX_FREED_POOL_SIZE];
+-    int top;
++    ATOMIC int top;
+ } freed_pool_t;
+ 
+ static cairo_always_inline void *
+@@ -81,13 +98,13 @@ _freed_pool_get (freed_pool_t *pool)
+     void *ptr;
+     int i;
+ 
+-    i = pool->top - 1;
++    i = ATOMIC_LOAD_RELAXED(&pool->top) - 1;
+     if (i < 0)
+ 	i = 0;
+ 
+     ptr = _atomic_fetch (&pool->pool[i]);
+     if (likely (ptr != NULL)) {
+-	pool->top = i;
++	ATOMIC_STORE_RELAXED(&pool->top, i);
+ 	return ptr;
+     }
+ 
+@@ -103,11 +120,11 @@ _freed_pool_put (freed_pool_t *pool, void *ptr)
+ {
+     int i;
+ 
+-    i = pool->top;
++    i = ATOMIC_LOAD_RELAXED(&pool->top);
+     if (likely (i < ARRAY_LENGTH (pool->pool) &&
+ 		_atomic_store (&pool->pool[i], ptr)))
+     {
+-	pool->top = i + 1;
++	ATOMIC_STORE_RELAXED(&pool->top, i + 1);
+ 	return;
+     }
+ 
+diff --git a/src/cairo-freed-pool.c b/src/cairo-freed-pool.c
+index cfdc8e9..68a9493 100644
+--- a/src/cairo-freed-pool.c
++++ b/src/cairo-freed-pool.c
+@@ -50,13 +50,13 @@ _freed_pool_get_search (freed_pool_t *pool)
+     for (i = ARRAY_LENGTH (pool->pool); i--;) {
+ 	ptr = _atomic_fetch (&pool->pool[i]);
+ 	if (ptr != NULL) {
+-	    pool->top = i;
++	    ATOMIC_STORE_RELAXED(&pool->top, i);
+ 	    return ptr;
+ 	}
+     }
+ 
+     /* empty */
+-    pool->top = 0;
++    ATOMIC_STORE_RELAXED(&pool->top, 0);
+     return NULL;
+ }
+ 
+@@ -67,13 +67,13 @@ _freed_pool_put_search (freed_pool_t *pool, void *ptr)
+ 
+     for (i = 0; i < ARRAY_LENGTH (pool->pool); i++) {
+ 	if (_atomic_store (&pool->pool[i], ptr)) {
+-	    pool->top = i + 1;
++	    ATOMIC_STORE_RELAXED(&pool->top, i + 1);
+ 	    return;
+ 	}
+     }
+ 
+     /* full */
+-    pool->top = i;
++    ATOMIC_STORE_RELAXED(&pool->top, i);
+     free (ptr);
+ }
+ 
+@@ -87,7 +87,7 @@ _freed_pool_reset (freed_pool_t *pool)
+ 	pool->pool[i] = NULL;
+     }
+ 
+-    pool->top = 0;
++    ATOMIC_STORE_RELAXED(&pool->top, 0);
+ }
+ 
+ #endif
+
+
+# --- Patch attachment: cairo-atomic-int-relaxed.diff (id=8743277) ---
+# HG changeset patch
+# User Lee Salzman <lsalzman@mozilla.com>
+# Date 1461161997 14400
+#      Wed Apr 20 10:19:57 2016 -0400
+# Node ID 45d2eafbe1b86756fc97bc8edfc1ba0970375019
+# Parent  6066850740cd4711ee5502fda89f422440b7c2cc
+backport upstream fix for race in Cairo freed_pool
+
+diff --git a/gfx/cairo/cairo/src/cairo-atomic-private.h b/gfx/cairo/cairo/src/cairo-atomic-private.h
+--- a/gfx/cairo/cairo/src/cairo-atomic-private.h
++++ b/gfx/cairo/cairo/src/cairo-atomic-private.h
+@@ -74,16 +74,28 @@ CAIRO_BEGIN_DECLS
+ typedef int cairo_atomic_int_t;
+ 
+ static cairo_always_inline cairo_atomic_int_t
+ _cairo_atomic_int_get (cairo_atomic_int_t *x)
+ {
+     return __atomic_load_n(x, __ATOMIC_SEQ_CST);
+ }
+ 
++static cairo_always_inline cairo_atomic_int_t
++_cairo_atomic_int_get_relaxed (cairo_atomic_int_t *x)
++{
++    return __atomic_load_n(x, __ATOMIC_RELAXED);
++}
++
++static cairo_always_inline void
++_cairo_atomic_int_set_relaxed (cairo_atomic_int_t *x, cairo_atomic_int_t val)
++{
++    __atomic_store_n(x, val, __ATOMIC_RELAXED);
++}
++
+ static cairo_always_inline void *
+ _cairo_atomic_ptr_get (void **x)
+ {
+     return __atomic_load_n(x, __ATOMIC_SEQ_CST);
+ }
+ 
+ # define _cairo_atomic_int_inc(x) ((void) __atomic_fetch_add(x, 1, __ATOMIC_SEQ_CST))
+ # define _cairo_atomic_int_dec(x) ((void) __atomic_fetch_sub(x, 1, __ATOMIC_SEQ_CST))
+@@ -178,24 +190,38 @@ typedef int cairo_atomic_int_t;
+ #ifdef ATOMIC_OP_NEEDS_MEMORY_BARRIER
+ static cairo_always_inline cairo_atomic_int_t
+ _cairo_atomic_int_get (cairo_atomic_int_t *x)
+ {
+     __sync_synchronize ();
+     return *x;
+ }
+ 
++static cairo_always_inline cairo_atomic_int_t
++_cairo_atomic_int_get_relaxed (cairo_atomic_int_t *x)
++{
++    return *x;
++}
++
++static cairo_always_inline void
++_cairo_atomic_int_set_relaxed (cairo_atomic_int_t *x, cairo_atomic_int_t val)
++{
++    *x = val;
++}
++
+ static cairo_always_inline void *
+ _cairo_atomic_ptr_get (void **x)
+ {
+     __sync_synchronize ();
+     return *x;
+ }
+ #else
+ # define _cairo_atomic_int_get(x) (*x)
++# define _cairo_atomic_int_get_relaxed(x) (*x)
++# define _cairo_atomic_int_set_relaxed(x, val) (*x) = (val)
+ # define _cairo_atomic_ptr_get(x) (*x)
+ #endif
+ 
+ # define _cairo_atomic_int_inc(x) ((void) __sync_fetch_and_add(x, 1))
+ # define _cairo_atomic_int_dec_and_test(x) (__sync_fetch_and_add(x, -1) == 1)
+ # define _cairo_atomic_int_cmpxchg(x, oldv, newv) __sync_bool_compare_and_swap (x, oldv, newv)
+ # define _cairo_atomic_int_cmpxchg_return_old(x, oldv, newv) __sync_val_compare_and_swap (x, oldv, newv)
+ 
+@@ -220,16 +246,18 @@ typedef long long cairo_atomic_intptr_t;
+ #if HAVE_LIB_ATOMIC_OPS
+ #include <atomic_ops.h>
+ 
+ #define HAS_ATOMIC_OPS 1
+ 
+ typedef  AO_t cairo_atomic_int_t;
+ 
+ # define _cairo_atomic_int_get(x) (AO_load_full (x))
++# define _cairo_atomic_int_get_relaxed(x) (AO_load_full (x))
++# define _cairo_atomic_int_set_relaxed(x, val) (AO_store_full ((x), (val)))
+ 
+ # define _cairo_atomic_int_inc(x) ((void) AO_fetch_and_add1_full(x))
+ # define _cairo_atomic_int_dec_and_test(x) (AO_fetch_and_sub1_full(x) == 1)
+ # define _cairo_atomic_int_cmpxchg(x, oldv, newv) AO_compare_and_swap_full(x, oldv, newv)
+ 
+ #if SIZEOF_VOID_P==SIZEOF_INT
+ typedef unsigned int cairo_atomic_intptr_t;
+ #elif SIZEOF_VOID_P==SIZEOF_LONG
+@@ -249,16 +277,18 @@ typedef unsigned long long cairo_atomic_
+ #if HAVE_OS_ATOMIC_OPS
+ #include <libkern/OSAtomic.h>
+ 
+ #define HAS_ATOMIC_OPS 1
+ 
+ typedef int32_t cairo_atomic_int_t;
+ 
+ # define _cairo_atomic_int_get(x) (OSMemoryBarrier(), *(x))
++# define _cairo_atomic_int_get_relaxed(x) (*(x))
++# define _cairo_atomic_int_set_relaxed(x, val) (*(x) = (val))
+ 
+ # define _cairo_atomic_int_inc(x) ((void) OSAtomicIncrement32Barrier (x))
+ # define _cairo_atomic_int_dec_and_test(x) (OSAtomicDecrement32Barrier (x) == 0)
+ # define _cairo_atomic_int_cmpxchg(x, oldv, newv) OSAtomicCompareAndSwap32Barrier(oldv, newv, x)
+ 
+ #if SIZEOF_VOID_P==4
+ typedef int32_t cairo_atomic_intptr_t;
+ # define _cairo_atomic_ptr_cmpxchg(x, oldv, newv) \
+@@ -304,19 +334,25 @@ cairo_private void *
+ _cairo_atomic_ptr_cmpxchg_return_old_impl (void **x, void *oldv, void *newv);
+ 
+ #define _cairo_atomic_int_cmpxchg_return_old(x, oldv, newv) _cairo_atomic_int_cmpxchg_return_old_impl (x, oldv, newv)
+ #define _cairo_atomic_ptr_cmpxchg_return_old(x, oldv, newv) _cairo_atomic_ptr_cmpxchg_return_old_impl (x, oldv, newv)
+ 
+ #ifdef ATOMIC_OP_NEEDS_MEMORY_BARRIER
+ cairo_private cairo_atomic_int_t
+ _cairo_atomic_int_get (cairo_atomic_int_t *x);
++cairo_private cairo_atomic_int_t
++_cairo_atomic_int_get_relaxed (cairo_atomic_int_t *x);
++void
++_cairo_atomic_int_set_relaxed (cairo_atomic_int_t *x, cairo_atomic_int_t val);
+ # define _cairo_atomic_ptr_get(x) (void *) _cairo_atomic_int_get((cairo_atomic_int_t *) x)
+ #else
+ # define _cairo_atomic_int_get(x) (*x)
++# define _cairo_atomic_int_get_relaxed(x) (*x)
++# define _cairo_atomic_int_set_relaxed(x, val) ((*x) = (val))
+ # define _cairo_atomic_ptr_get(x) (*x)
+ #endif
+ 
+ #else
+ 
+ /* Workaround GCC complaining about casts */
+ static cairo_always_inline void *
+ _cairo_atomic_intptr_to_voidptr (cairo_atomic_intptr_t x)
+diff --git a/gfx/cairo/cairo/src/cairo-atomic.c b/gfx/cairo/cairo/src/cairo-atomic.c
+--- a/gfx/cairo/cairo/src/cairo-atomic.c
++++ b/gfx/cairo/cairo/src/cairo-atomic.c
+@@ -96,11 +96,25 @@ cairo_atomic_intptr_t
+     cairo_atomic_intptr_t ret;
+ 
+     CAIRO_MUTEX_LOCK (_cairo_atomic_mutex);
+     ret = *x;
+     CAIRO_MUTEX_UNLOCK (_cairo_atomic_mutex);
+ 
+     return ret;
+ }
++
++cairo_atomic_intptr_t
++_cairo_atomic_int_get_relaxed (cairo_atomic_intptr_t *x)
++{
++    return _cairo_atomic_int_get (x);
++}
++
++void
++_cairo_atomic_int_set_relaxed (cairo_atomic_intptr_t *x, cairo_atomic_intptr_t val)
++{
++    CAIRO_MUTEX_LOCK (_cairo_atomic_mutex);
++    *x = val;
++    CAIRO_MUTEX_UNLOCK (_cairo_atomic_mutex);
++}
+ #endif
+ 
+ #endif
+diff --git a/gfx/cairo/cairo/src/cairo-freed-pool-private.h b/gfx/cairo/cairo/src/cairo-freed-pool-private.h
+--- a/gfx/cairo/cairo/src/cairo-freed-pool-private.h
++++ b/gfx/cairo/cairo/src/cairo-freed-pool-private.h
+@@ -42,17 +42,17 @@
+ 
+ #if HAS_ATOMIC_OPS
+ /* Keep a stash of recently freed clip_paths, since we need to
+  * reallocate them frequently.
+  */
+ #define MAX_FREED_POOL_SIZE 4
+ typedef struct {
+     void *pool[MAX_FREED_POOL_SIZE];
+-    int top;
++    cairo_atomic_int_t top;
+ } freed_pool_t;
+ 
+ static cairo_always_inline void *
+ _atomic_fetch (void **slot)
+ {
+     void *ptr;
+ 
+     do {
+@@ -72,43 +72,43 @@ cairo_private void *
+ _freed_pool_get_search (freed_pool_t *pool);
+ 
+ static inline void *
+ _freed_pool_get (freed_pool_t *pool)
+ {
+     void *ptr;
+     int i;
+ 
+-    i = pool->top - 1;
++    i = _cairo_atomic_int_get_relaxed (&pool->top) - 1;
+     if (i < 0)
+ 	i = 0;
+ 
+     ptr = _atomic_fetch (&pool->pool[i]);
+     if (likely (ptr != NULL)) {
+-	pool->top = i;
++	_cairo_atomic_int_set_relaxed (&pool->top, i);
+ 	return ptr;
+     }
+ 
+     /* either empty or contended */
+     return _freed_pool_get_search (pool);
+ }
+ 
+ cairo_private void
+ _freed_pool_put_search (freed_pool_t *pool, void *ptr);
+ 
+ static inline void
+ _freed_pool_put (freed_pool_t *pool, void *ptr)
+ {
+     int i;
+ 
+-    i = pool->top;
++    i = _cairo_atomic_int_get_relaxed (&pool->top);
+     if (likely (i < ARRAY_LENGTH (pool->pool) &&
+ 		_atomic_store (&pool->pool[i], ptr)))
+     {
+-	pool->top = i + 1;
++	_cairo_atomic_int_set_relaxed (&pool->top, i + 1);
+ 	return;
+     }
+ 
+     /* either full or contended */
+     _freed_pool_put_search (pool, ptr);
+ }
+ 
+ cairo_private void
+diff --git a/gfx/cairo/cairo/src/cairo-freed-pool.c b/gfx/cairo/cairo/src/cairo-freed-pool.c
+--- a/gfx/cairo/cairo/src/cairo-freed-pool.c
++++ b/gfx/cairo/cairo/src/cairo-freed-pool.c
+@@ -45,49 +45,49 @@ void *
+ _freed_pool_get_search (freed_pool_t *pool)
+ {
+     void *ptr;
+     int i;
+ 
+     for (i = ARRAY_LENGTH (pool->pool); i--;) {
+ 	ptr = _atomic_fetch (&pool->pool[i]);
+ 	if (ptr != NULL) {
+-	    pool->top = i;
++	    _cairo_atomic_int_set_relaxed (&pool->top, i);
+ 	    return ptr;
+ 	}
+     }
+ 
+     /* empty */
+-    pool->top = 0;
++    _cairo_atomic_int_set_relaxed (&pool->top, 0);
+     return NULL;
+ }
+ 
+ void
+ _freed_pool_put_search (freed_pool_t *pool, void *ptr)
+ {
+     int i;
+ 
+     for (i = 0; i < ARRAY_LENGTH (pool->pool); i++) {
+ 	if (_atomic_store (&pool->pool[i], ptr)) {
+-	    pool->top = i + 1;
++	    _cairo_atomic_int_set_relaxed (&pool->top, i + 1);
+ 	    return;
+ 	}
+     }
+ 
+     /* full */
+-    pool->top = i;
++    _cairo_atomic_int_set_relaxed (&pool->top, i);
+     free (ptr);
+ }
+ 
+ void
+ _freed_pool_reset (freed_pool_t *pool)
+ {
+     int i;
+ 
+     for (i = 0; i < ARRAY_LENGTH (pool->pool); i++) {
+ 	free (pool->pool[i]);
+ 	pool->pool[i] = NULL;
+     }
+ 
+-    pool->top = 0;
++    _cairo_atomic_int_set_relaxed (&pool->top, 0);
+ }
+ 
+ #endif

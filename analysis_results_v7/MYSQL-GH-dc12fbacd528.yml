@@ -1,0 +1,55 @@
+bug_id: MYSQL-GH-dc12fbacd528
+concurrent_entities:
+- 'Page cleaner threads (up to 64): reserving IO slots via AIO::reserve_slot'
+- 'IO completer threads (4): releasing IO slots via AIO::release'
+fix_detail: Replaced the mutex-protected slot counter with a lock-free counting semaphore
+  using atomic fetch_add and compare_exchange_weak for the fast path, and atomic wait/notify_one
+  for the slow path, eliminating unnecessary serialization and thundering herd wakeups.
+fix_strategy: Refactor
+fix_year: '2024'
+interleaving_scenario: '# Page Cleaner Thread (x64): calls AIO::reserve_slot()
+
+  #   -> acquires AIO::m_mutex
+
+  #   -> decrements slot counter
+
+  #   -> if no slots available, waits on os_event (broadcast wakes ALL waiters)
+
+  #   -> releases AIO::m_mutex
+
+  # IO Completer Thread (x4): calls AIO::release(slot)
+
+  #   -> tries to acquire AIO::m_mutex but blocked by numerous page cleaners
+
+  #   -> eventually acquires mutex, increments slot counter
+
+  #   -> broadcasts os_event, waking ALL waiting page cleaners (thundering herd)
+
+  #   -> releases AIO::m_mutex
+
+  # Result: IO completers starved by page cleaners competing for mutex;
+
+  #   broadcast wakeups cause thundering herd where only one thread can proceed.'
+label_confidence: high
+primitive_category: Atomic_Op
+publish_year: '2024'
+severity:
+  cvss_base_score: Unknown
+  cvss_severity: Unknown
+shared_resource: AIO::m_slots array and associated slot availability counter protected
+  by AIO::m_mutex
+source: mysql_github
+sync_error: Inadequate_Lock
+sync_error_detail: AIO::m_mutex serialized all slot reserve/release operations with
+  coarse-grained mutual exclusion, and os_event broadcast woke all waiting threads
+  (thundering herd), causing severe contention between 64 page cleaner threads and
+  4 IO completer threads.
+sync_primitives_involved:
+- atomic_fetch_add
+- atomic_compare_exchange_weak
+- atomic_wait
+- atomic_notify_one
+- counting_semaphore
+system: MySQL
+violation_form: DataRace
+vulnerability_type: Incorrect-Synchronization

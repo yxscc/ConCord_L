@@ -1,0 +1,70 @@
+# SYZBOT-0cc629f19ccb8534 - Syzbot Bug Report
+
+## Title
+KASAN: use-after-free Read in batadv_iv_ogm_queue_add
+
+- **Crash Type**: KASAN
+- **Subsystem**: 
+- **Reproducer**: 19
+- **Bisect**: 
+- **Crash Count**: 
+
+## References
+- Syzbot: https://syzkaller.appspot.com/bug?extid=0cc629f19ccb8534935b
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=40e220b4218bb3d278e5e8cc04ccdfd1c7ff8307 (batman-adv: Avoid free/alloc race when handling OGM buffer)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/string.h?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n378 (include/linux/string.h:378)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/batman-adv/bat_iv_ogm.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n544 (net/batman-adv/bat_iv_ogm.c:544)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/batman-adv/bat_iv_ogm.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n640 (net/batman-adv/bat_iv_ogm.c:640)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/dump_stack.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n77 (lib/dump_stack.c:77)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/dump_stack.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n113 (lib/dump_stack.c:113)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/report.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n374 (mm/kasan/report.c:374)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/report.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n506 (mm/kasan/report.c:506)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n634 (mm/kasan/common.c:634)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/generic.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n185 (mm/kasan/generic.c:185)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/generic.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n192 (mm/kasan/generic.c:192)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n122 (mm/kasan/common.c:122)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/string.h?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n378 (include/linux/string.h:378)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/batman-adv/bat_iv_ogm.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n544 (net/batman-adv/bat_iv_ogm.c:544)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/batman-adv/bat_iv_ogm.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n640 (net/batman-adv/bat_iv_ogm.c:640)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/batman-adv/bat_iv_ogm.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n813 (net/batman-adv/bat_iv_ogm.c:813)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/batman-adv/bat_iv_ogm.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n1675 (net/batman-adv/bat_iv_ogm.c:1675)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/workqueue.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n2269 (kernel/workqueue.c:2269)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/workqueue.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n2415 (kernel/workqueue.c:2415)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/kthread.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n255 (kernel/kthread.c:255)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/entry_64.S?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n352 (arch/x86/entry/entry_64.S:352)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n69 (mm/kasan/common.c:69)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n77 (mm/kasan/common.c:77)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n510 (mm/kasan/common.c:510)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n483 (mm/kasan/common.c:483)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n524 (mm/kasan/common.c:524)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slab.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n3655 (mm/slab.c:3655)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slab.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n3664 (mm/slab.c:3664)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/slab.h?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n561 (include/linux/slab.h:561)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/batman-adv/tvlv.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n277 (net/batman-adv/tvlv.c:277)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/batman-adv/tvlv.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n318 (net/batman-adv/tvlv.c:318)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/batman-adv/bat_iv_ogm.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n776 (net/batman-adv/bat_iv_ogm.c:776)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/batman-adv/bat_iv_ogm.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n1675 (net/batman-adv/bat_iv_ogm.c:1675)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/workqueue.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n2269 (kernel/workqueue.c:2269)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/workqueue.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n2415 (kernel/workqueue.c:2415)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/kthread.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n255 (kernel/kthread.c:255)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/entry_64.S?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n352 (arch/x86/entry/entry_64.S:352)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n69 (mm/kasan/common.c:69)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n77 (mm/kasan/common.c:77)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n332 (mm/kasan/common.c:332)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n471 (mm/kasan/common.c:471)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n480 (mm/kasan/common.c:480)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slab.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n3425 (mm/slab.c:3425)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slab.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n3756 (mm/slab.c:3756)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/batman-adv/bat_iv_ogm.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n220 (net/batman-adv/bat_iv_ogm.c:220)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/batman-adv/hard-interface.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n875 (net/batman-adv/hard-interface.c:875)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/batman-adv/soft-interface.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n1146 (net/batman-adv/soft-interface.c:1146)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/dev.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n9830 (net/core/dev.c:9830)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/net_namespace.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n175 (net/core/net_namespace.c:175)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/net_namespace.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n595 (net/core/net_namespace.c:595)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/workqueue.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n2269 (kernel/workqueue.c:2269)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/workqueue.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n2415 (kernel/workqueue.c:2415)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/kthread.c?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n255 (kernel/kthread.c:255)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/entry_64.S?id=e472c64aa4fa6150c6076fd36d101d667d71c30a#n352 (arch/x86/entry/entry_64.S:352)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=e472c64aa4fa6150c6076fd36d101d667d71c30a (e472c64aa4fa)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=0e2adab6cf285c41e825b6c74a3aa61324d1132c (0e2adab6cf28)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net.git/log/?id=faeacb6ddb13b7a020b50b9246fe098653cfbd6e (faeacb6ddb13)

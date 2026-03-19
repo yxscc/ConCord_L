@@ -1,0 +1,167 @@
+# --- Patch attachment: base-a03be5a7d8ff (id=8988625) ---
+# HG changeset patch
+# User Eric Rahm <erahm@mozilla.com>
+# Date 1530225280 25200
+#      Thu Jun 28 15:34:40 2018 -0700
+# Node ID a03be5a7d8ff916eec94637c62343d03ee754b19
+# Parent  7c3cb5ca851f45291a01f52fd27a6bdd1a851fc6
+Bug 1472018 - Limit the lock scope in WebCryptoThreadPool::Shutdown. r=bz
+
+In bug 1364624 we switched over to SRWLock on Windows for our internal
+implementation of mozilla::Mutex. This doesn't allow for re-entrancy. The
+WebCryptThreadPool shutdown code has potential for re-entrancy due to the
+spinning of the main thread event loop while shutting down the worker threads.
+
+By limiting the scope of the lock protecting mPool during shutdown we can avoid
+the re-entrancy.
+
+diff --git a/dom/crypto/WebCryptoThreadPool.cpp b/dom/crypto/WebCryptoThreadPool.cpp
+--- a/dom/crypto/WebCryptoThreadPool.cpp
++++ b/dom/crypto/WebCryptoThreadPool.cpp
+@@ -80,20 +80,27 @@ WebCryptoThreadPool::DispatchInternal(ns
+ 
+   return mPool->Dispatch(aRunnable, NS_DISPATCH_NORMAL);
+ }
+ 
+ void
+ WebCryptoThreadPool::Shutdown()
+ {
+   MOZ_ASSERT(NS_IsMainThread(), "Wrong thread!");
+-  MutexAutoLock lock(mMutex);
+ 
+-  if (mPool) {
+-    mPool->Shutdown();
++  // Limit the scope of locking to avoid deadlocking if DispatchInternal ends
++  // up getting called during shutdown event processing.
++  nsCOMPtr<nsIThreadPool> pool;
++  {
++    MutexAutoLock lock(mMutex);
++    pool = mPool;
++  }
++
++  if (pool) {
++    pool->Shutdown();
+   }
+ 
+   nsCOMPtr<nsIObserverService> obs = mozilla::services::GetObserverService();
+   NS_WARNING_ASSERTION(obs, "Failed to retrieve observer service!");
+ 
+   if (obs) {
+     if (NS_FAILED(obs->RemoveObserver(this,
+                                       NS_XPCOM_SHUTDOWN_THREADS_OBSERVER_ID))) {
+
+
+# --- Patch attachment: base-a03be5a7d8ff (id=8988851) ---
+# HG changeset patch
+# User Eric Rahm <erahm@mozilla.com>
+# Date 1530225280 25200
+#      Thu Jun 28 15:34:40 2018 -0700
+# Node ID eaa5ce153d09acaf0e99011ce66f7b9965306825
+# Parent  d5c47460a4ae17c96bc32bfacaec647ceeefbdd8
+Bug 1472018 - Limit the lock scope in WebCryptoThreadPool::Shutdown. r=bz
+
+In bug 1364624 we switched over to SRWLock on Windows for our internal
+implementation of mozilla::Mutex. This doesn't allow for re-entrancy. The
+WebCryptoThreadPool shutdown code has potential for re-entrancy due to the
+spinning of the main thread event loop while shutting down the worker threads.
+
+By limiting the scope of the lock protecting mPool during shutdown we can avoid
+the re-entrancy. Addtionally we track the shutdown status to avoid dispatching
+events once shutdown has started.
+
+diff --git a/dom/crypto/WebCryptoThreadPool.cpp b/dom/crypto/WebCryptoThreadPool.cpp
+--- a/dom/crypto/WebCryptoThreadPool.cpp
++++ b/dom/crypto/WebCryptoThreadPool.cpp
+@@ -61,16 +61,20 @@ WebCryptoThreadPool::Init()
+   return obs->AddObserver(this, NS_XPCOM_SHUTDOWN_THREADS_OBSERVER_ID, false);
+ }
+ 
+ nsresult
+ WebCryptoThreadPool::DispatchInternal(nsIRunnable* aRunnable)
+ {
+   MutexAutoLock lock(mMutex);
+ 
++  if (mShutdown) {
++    return NS_ERROR_FAILURE;
++  }
++
+   if (!mPool) {
+     NS_ENSURE_TRUE(EnsureNSSInitializedChromeOrContent(), NS_ERROR_FAILURE);
+ 
+     nsCOMPtr<nsIThreadPool> pool(do_CreateInstance(NS_THREADPOOL_CONTRACTID));
+     NS_ENSURE_TRUE(pool, NS_ERROR_FAILURE);
+ 
+     nsresult rv = pool->SetName(NS_LITERAL_CSTRING("SubtleCrypto"));
+     NS_ENSURE_SUCCESS(rv, rv);
+@@ -80,20 +84,31 @@ WebCryptoThreadPool::DispatchInternal(ns
+ 
+   return mPool->Dispatch(aRunnable, NS_DISPATCH_NORMAL);
+ }
+ 
+ void
+ WebCryptoThreadPool::Shutdown()
+ {
+   MOZ_ASSERT(NS_IsMainThread(), "Wrong thread!");
+-  MutexAutoLock lock(mMutex);
+ 
+-  if (mPool) {
+-    mPool->Shutdown();
++  // Limit the scope of locking to avoid deadlocking if DispatchInternal ends
++  // up getting called during shutdown event processing.
++  nsCOMPtr<nsIThreadPool> pool;
++  {
++    MutexAutoLock lock(mMutex);
++    if (mShutdown) {
++      return;
++    }
++    pool = mPool;
++    mShutdown = true;
++  }
++
++  if (pool) {
++    pool->Shutdown();
+   }
+ 
+   nsCOMPtr<nsIObserverService> obs = mozilla::services::GetObserverService();
+   NS_WARNING_ASSERTION(obs, "Failed to retrieve observer service!");
+ 
+   if (obs) {
+     if (NS_FAILED(obs->RemoveObserver(this,
+                                       NS_XPCOM_SHUTDOWN_THREADS_OBSERVER_ID))) {
+diff --git a/dom/crypto/WebCryptoThreadPool.h b/dom/crypto/WebCryptoThreadPool.h
+--- a/dom/crypto/WebCryptoThreadPool.h
++++ b/dom/crypto/WebCryptoThreadPool.h
+@@ -24,16 +24,17 @@ public:
+ 
+   static nsresult
+   Dispatch(nsIRunnable* aRunnable);
+ 
+ private:
+   WebCryptoThreadPool()
+     : mMutex("WebCryptoThreadPool::mMutex")
+     , mPool(nullptr)
++    , mShutdown(false)
+   { }
+   virtual ~WebCryptoThreadPool()
+   { }
+ 
+   nsresult
+   Init();
+ 
+   nsresult
+@@ -43,14 +44,15 @@ private:
+   Shutdown();
+ 
+   NS_IMETHOD Observe(nsISupports* aSubject,
+                      const char* aTopic,
+                      const char16_t* aData) override;
+ 
+   mozilla::Mutex mMutex;
+   nsCOMPtr<nsIThreadPool> mPool;
++  bool mShutdown;
+ };
+ 
+ } // namespace dom
+ } // namespace mozilla
+ 
+ #endif // mozilla_dom_WebCryptoThreadPool_h

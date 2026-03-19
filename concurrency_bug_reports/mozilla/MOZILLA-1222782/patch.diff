@@ -1,0 +1,238 @@
+# --- Patch attachment: bug1222782-1.diff (id=8684638) ---
+diff --git a/netwerk/cache2/CacheIOThread.cpp b/netwerk/cache2/CacheIOThread.cpp
+--- a/netwerk/cache2/CacheIOThread.cpp
++++ b/netwerk/cache2/CacheIOThread.cpp
+@@ -140,20 +140,20 @@ nsresult CacheIOThread::Shutdown()
+ 
+   return NS_OK;
+ }
+ 
+ already_AddRefed<nsIEventTarget> CacheIOThread::Target()
+ {
+   nsCOMPtr<nsIEventTarget> target;
+ 
++  MonitorAutoLock lock(mMonitor);
+   target = mXPCOMThread;
+   if (!target && mThread)
+   {
+-    MonitorAutoLock lock(mMonitor);
+     if (!mXPCOMThread)
+       lock.Wait();
+ 
+     target = mXPCOMThread;
+   }
+ 
+   return target.forget();
+ }
+
+
+# --- Patch attachment: diff-bug1222782-v1.patch (id=8686347) ---
+# HG changeset patch
+# User Michal Novotny <michal.novotny@gmail.com>
+# Parent  baa8a3802f2f8cc5c5b5e240d3a54c10fa889f60
+
+diff --git a/netwerk/cache2/CacheIOThread.cpp b/netwerk/cache2/CacheIOThread.cpp
+--- a/netwerk/cache2/CacheIOThread.cpp
++++ b/netwerk/cache2/CacheIOThread.cpp
+@@ -16,28 +16,33 @@ namespace net {
+ 
+ CacheIOThread* CacheIOThread::sSelf = nullptr;
+ 
+ NS_IMPL_ISUPPORTS(CacheIOThread, nsIThreadObserver)
+ 
+ CacheIOThread::CacheIOThread()
+ : mMonitor("CacheIOThread")
+ , mThread(nullptr)
++, mXPCOMThread(nullptr)
+ , mLowestLevelWaiting(LAST_LEVEL)
+ , mCurrentlyExecutingLevel(0)
+ , mHasXPCOMEvents(false)
+ , mRerunCurrentEvent(false)
+ , mShutdown(false)
+ , mInsideLoop(true)
+ {
+   sSelf = this;
+ }
+ 
+ CacheIOThread::~CacheIOThread()
+ {
++  if (mXPCOMThread) {
++    ((nsIThread *)mXPCOMThread)->Release();
++  }
++
+   sSelf = nullptr;
+ #ifdef DEBUG
+   for (uint32_t level = 0; level < LAST_LEVEL; ++level) {
+     MOZ_ASSERT(!mEventQueue[level].Length());
+   }
+ #endif
+ }
+ 
+@@ -177,17 +182,17 @@ void CacheIOThread::ThreadFunc()
+ 
+     // This creates nsThread for this PRThread
+     nsCOMPtr<nsIThread> xpcomThread = NS_GetCurrentThread();
+ 
+     threadInternal = do_QueryInterface(xpcomThread);
+     if (threadInternal)
+       threadInternal->SetObserver(this);
+ 
+-    mXPCOMThread.swap(xpcomThread);
++    mXPCOMThread = xpcomThread.forget().take();
+ 
+     lock.NotifyAll();
+ 
+     do {
+ loopStart:
+       // Reset the lowest level now, so that we can detect a new event on
+       // a lower level (i.e. higher priority) has been scheduled while
+       // executing any previously scheduled event.
+@@ -198,17 +203,18 @@ loopStart:
+         mHasXPCOMEvents = false;
+         mCurrentlyExecutingLevel = XPCOM_LEVEL;
+ 
+         MonitorAutoUnlock unlock(mMonitor);
+ 
+         bool processedEvent;
+         nsresult rv;
+         do {
+-          rv = mXPCOMThread->ProcessNextEvent(false, &processedEvent);
++          rv = ((nsIThread *)mXPCOMThread)->ProcessNextEvent(false,
++                                                             &processedEvent);
+         } while (NS_SUCCEEDED(rv) && processedEvent);
+       }
+ 
+       uint32_t level;
+       for (level = 0; level < LAST_LEVEL; ++level) {
+         if (!mEventQueue[level].Length()) {
+           // no events on this level, go to the next level
+           continue;
+diff --git a/netwerk/cache2/CacheIOThread.h b/netwerk/cache2/CacheIOThread.h
+--- a/netwerk/cache2/CacheIOThread.h
++++ b/netwerk/cache2/CacheIOThread.h
+@@ -83,17 +83,17 @@ private:
+   bool EventsPending(uint32_t aLastLevel = LAST_LEVEL);
+   nsresult DispatchInternal(nsIRunnable* aRunnable, uint32_t aLevel);
+   bool YieldInternal();
+ 
+   static CacheIOThread* sSelf;
+ 
+   mozilla::Monitor mMonitor;
+   PRThread* mThread;
+-  nsCOMPtr<nsIThread> mXPCOMThread;
++  Atomic<nsIThread *> mXPCOMThread;
+   Atomic<uint32_t, Relaxed> mLowestLevelWaiting;
+   uint32_t mCurrentlyExecutingLevel;
+   nsTArray<nsCOMPtr<nsIRunnable> > mEventQueue[LAST_LEVEL];
+ 
+   Atomic<bool, Relaxed> mHasXPCOMEvents;
+   bool mRerunCurrentEvent;
+   bool mShutdown;
+   DebugOnly<bool> mInsideLoop;
+
+
+# --- Patch attachment: diff-bug1222782-v2.patch (id=8687296) ---
+# HG changeset patch
+# User Michal Novotny <michal.novotny@gmail.com>
+# Parent  6ab5b8056202fa1b1efcd0faf03fa9c16d8403a6
+Bug 1222782 - TSan: data race netwerk/cache2/CacheIOThread.cpp:148 Target (race on mXPCOMThread), r=jseward
+
+diff --git a/netwerk/cache2/CacheIOThread.cpp b/netwerk/cache2/CacheIOThread.cpp
+--- a/netwerk/cache2/CacheIOThread.cpp
++++ b/netwerk/cache2/CacheIOThread.cpp
+@@ -16,28 +16,34 @@ namespace net {
+ 
+ CacheIOThread* CacheIOThread::sSelf = nullptr;
+ 
+ NS_IMPL_ISUPPORTS(CacheIOThread, nsIThreadObserver)
+ 
+ CacheIOThread::CacheIOThread()
+ : mMonitor("CacheIOThread")
+ , mThread(nullptr)
++, mXPCOMThread(nullptr)
+ , mLowestLevelWaiting(LAST_LEVEL)
+ , mCurrentlyExecutingLevel(0)
+ , mHasXPCOMEvents(false)
+ , mRerunCurrentEvent(false)
+ , mShutdown(false)
+ , mInsideLoop(true)
+ {
+   sSelf = this;
+ }
+ 
+ CacheIOThread::~CacheIOThread()
+ {
++  if (mXPCOMThread) {
++    nsIThread *thread = mXPCOMThread;
++    thread->Release();
++  }
++
+   sSelf = nullptr;
+ #ifdef DEBUG
+   for (uint32_t level = 0; level < LAST_LEVEL; ++level) {
+     MOZ_ASSERT(!mEventQueue[level].Length());
+   }
+ #endif
+ }
+ 
+@@ -177,17 +183,17 @@ void CacheIOThread::ThreadFunc()
+ 
+     // This creates nsThread for this PRThread
+     nsCOMPtr<nsIThread> xpcomThread = NS_GetCurrentThread();
+ 
+     threadInternal = do_QueryInterface(xpcomThread);
+     if (threadInternal)
+       threadInternal->SetObserver(this);
+ 
+-    mXPCOMThread.swap(xpcomThread);
++    mXPCOMThread = xpcomThread.forget().take();
+ 
+     lock.NotifyAll();
+ 
+     do {
+ loopStart:
+       // Reset the lowest level now, so that we can detect a new event on
+       // a lower level (i.e. higher priority) has been scheduled while
+       // executing any previously scheduled event.
+@@ -198,17 +204,18 @@ loopStart:
+         mHasXPCOMEvents = false;
+         mCurrentlyExecutingLevel = XPCOM_LEVEL;
+ 
+         MonitorAutoUnlock unlock(mMonitor);
+ 
+         bool processedEvent;
+         nsresult rv;
+         do {
+-          rv = mXPCOMThread->ProcessNextEvent(false, &processedEvent);
++          nsIThread *thread = mXPCOMThread;
++          rv = thread->ProcessNextEvent(false, &processedEvent);
+         } while (NS_SUCCEEDED(rv) && processedEvent);
+       }
+ 
+       uint32_t level;
+       for (level = 0; level < LAST_LEVEL; ++level) {
+         if (!mEventQueue[level].Length()) {
+           // no events on this level, go to the next level
+           continue;
+diff --git a/netwerk/cache2/CacheIOThread.h b/netwerk/cache2/CacheIOThread.h
+--- a/netwerk/cache2/CacheIOThread.h
++++ b/netwerk/cache2/CacheIOThread.h
+@@ -83,17 +83,17 @@ private:
+   bool EventsPending(uint32_t aLastLevel = LAST_LEVEL);
+   nsresult DispatchInternal(nsIRunnable* aRunnable, uint32_t aLevel);
+   bool YieldInternal();
+ 
+   static CacheIOThread* sSelf;
+ 
+   mozilla::Monitor mMonitor;
+   PRThread* mThread;
+-  nsCOMPtr<nsIThread> mXPCOMThread;
++  Atomic<nsIThread *> mXPCOMThread;
+   Atomic<uint32_t, Relaxed> mLowestLevelWaiting;
+   uint32_t mCurrentlyExecutingLevel;
+   nsTArray<nsCOMPtr<nsIRunnable> > mEventQueue[LAST_LEVEL];
+ 
+   Atomic<bool, Relaxed> mHasXPCOMEvents;
+   bool mRerunCurrentEvent;
+   bool mShutdown;
+   DebugOnly<bool> mInsideLoop;

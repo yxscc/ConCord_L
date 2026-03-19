@@ -1,0 +1,35 @@
+# --- Patch attachment: diff-bug886791-v1.patch (id=767174) ---
+# HG changeset patch
+# Parent 5769b3e238ff554e8d5fa9a5e53cdb4ee4daed11
+Bug 886791 - Deadlock can occur if nsThreadPool::Dispatch() is called under lock
+
+diff --git a/xpcom/threads/nsThreadPool.cpp b/xpcom/threads/nsThreadPool.cpp
+--- a/xpcom/threads/nsThreadPool.cpp
++++ b/xpcom/threads/nsThreadPool.cpp
+@@ -95,17 +95,25 @@ nsThreadPool::PutEvent(nsIRunnable *even
+     if (mThreads.Count() < (int32_t) mThreadLimit) {
+       mThreads.AppendObject(thread);
+     } else {
+       killThread = true;  // okay, we don't need this thread anymore
+     }
+   }
+   LOG(("THRD-P(%p) put [%p kill=%d]\n", this, thread.get(), killThread));
+   if (killThread) {
+-    thread->Shutdown();
++    // Pending events are processed on the current thread during
++    // nsIThread::Shutdown() execution, so if nsThreadPool::Dispatch() is called
++    // under caller's lock then deadlock could occur. This happens e.g. in case
++    // of nsStreamCopier. To prevent this situation, dispatch a shutdown event
++    // to the current thread instead of calling nsIThread::Shutdown() directly.
++
++    nsRefPtr<nsIRunnable> r = NS_NewRunnableMethod(thread,
++                                                   &nsIThread::Shutdown);
++    NS_DispatchToCurrentThread(r);
+   } else {
+     thread->Dispatch(this, NS_DISPATCH_NORMAL);
+   }
+ 
+   return NS_OK;
+ }
+ 
+ void

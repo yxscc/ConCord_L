@@ -1,0 +1,44 @@
+bug_id: SYZBOT-40b71e145e73f78f
+concurrent_entities:
+- 'Thread A: shmctl(SHM_LOCK) calling shmem_lock() -> user_shm_lock()'
+- 'Thread B: hugetlbfs_file_setup() calling user_shm_lock(), potentially interrupted
+  by writeback endio needing xa_lock'
+fix_detail: Removed the unnecessary spin_lock_irq(&info->lock)/spin_unlock_irq(&info->lock)
+  around info->flags access in shmem_lock(), since callers already serialize via ipc_lock_object(),
+  thereby breaking the lock dependency chain that caused the potential deadlock.
+fix_strategy: Refactor
+fix_year: '2020'
+interleaving_scenario: 'Thread A: shmem_lock() acquires spin_lock_irq(&info->lock)
+  [IRQs disabled]
+
+  Thread A: shmem_lock() calls user_shm_lock() which tries to acquire shmlock_user_lock
+
+  Thread B: hugetlbfs_file_setup() acquires shmlock_user_lock [IRQs enabled]
+
+  Thread B: interrupted by writeback endio which tries to acquire xa_lock on i_pages
+
+  # info->lock nests inside xa_lock (since shmem_uncharge), creating circular dependency:
+
+  # info->lock -> shmlock_user_lock (Thread A)
+
+  # shmlock_user_lock -> [IRQ] -> xa_lock -> info->lock (Thread B + IRQ)'
+label_confidence: high
+primitive_category: Explicit_Lock
+publish_year: '2020'
+severity:
+  cvss_base_score: Unknown
+  cvss_severity: Unknown
+shared_resource: shmlock_user_lock, info->lock, xa_lock on mapping->i_pages
+source: syzbot
+sync_error: Lock_Order_Violation
+sync_error_detail: 'Inconsistent lock ordering between irq-unsafe shmlock_user_lock,
+  irq-safe xa_lock (i_pages), and info->lock: shmem_lock() held info->lock with IRQs
+  disabled then called user_shm_lock() taking shmlock_user_lock, while hugetlbfs_file_setup()
+  took shmlock_user_lock with IRQs enabled and could be interrupted by writeback needing
+  xa_lock, creating an AB-BA deadlock chain.'
+sync_primitives_involved:
+- spin_lock_irq
+- ipc_lock_object
+system: Linux
+violation_form: Deadlock
+vulnerability_type: Deadlock

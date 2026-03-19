@@ -1,0 +1,580 @@
+# --- Patch attachment: Bug-1159747---release-assert-non-reentrancy-of-sts.patch (id=8612467) ---
+# HG changeset patch
+# User Nicholas Hurley <hurley@todesschaf.org>
+
+Bug 1159747 - release assert non-reentrancy of sts lock acquisition. r?honzab
+
+diff --git a/netwerk/base/nsSocketTransportService2.cpp b/netwerk/base/nsSocketTransportService2.cpp
+index 0c4d4b9..65731dc 100644
+--- a/netwerk/base/nsSocketTransportService2.cpp
++++ b/netwerk/base/nsSocketTransportService2.cpp
+@@ -44,16 +44,48 @@ PRThread                 *gSocketThread           = nullptr;
+ #define BLIP_INTERVAL_PREF "network.activity.blipIntervalMilliseconds"
+ #define SERVE_MULTIPLE_EVENTS_PREF "network.sts.serve_multiple_events_per_poll_iteration"
+ #define MAX_TIME_BETWEEN_TWO_POLLS "network.sts.max_time_for_events_between_two_polls"
+ #define TELEMETRY_PREF "toolkit.telemetry.enabled"
+ 
+ uint32_t nsSocketTransportService::gMaxCount;
+ PRCallOnceType nsSocketTransportService::gMaxCountInitOnce;
+ 
++class DebugMutexAutoLock
++{
++public:
++    explicit DebugMutexAutoLock(Mutex& mutex);
++    ~DebugMutexAutoLock();
++
++private:
++    Mutex *mLock;
++    static PRThread *sDebugOwningThread;
++};
++
++PRThread *DebugMutexAutoLock::sDebugOwningThread = nullptr;
++
++DebugMutexAutoLock::DebugMutexAutoLock(Mutex& mutex)
++    :mLock(&mutex)
++{
++  PRThread *currentThread = PR_GetCurrentThread();
++  MOZ_RELEASE_ASSERT(sDebugOwningThread != currentThread);
++  sDebugOwningThread = currentThread;
++  SOCKET_LOG(("Acquiring lock on thread %p", currentThread));
++  mLock->Lock();
++  SOCKET_LOG(("Acquired lock on thread %p", currentThread));
++}
++
++DebugMutexAutoLock::~DebugMutexAutoLock()
++{
++  sDebugOwningThread = nullptr;
++  mLock->Unlock();
++  mLock = nullptr;
++  SOCKET_LOG(("Released lock on thread %p", PR_GetCurrentThread()));
++}
++
+ //-----------------------------------------------------------------------------
+ // ctor/dtor (called on the main/UI thread by the service manager)
+ 
+ nsSocketTransportService::nsSocketTransportService()
+     : mThread(nullptr)
+     , mThreadEvent(nullptr)
+     , mAutodialEnabled(false)
+     , mLock("nsSocketTransportService::mLock")
+@@ -109,17 +141,17 @@ nsSocketTransportService::~nsSocketTransportService()
+ }
+ 
+ //-----------------------------------------------------------------------------
+ // event queue (any thread)
+ 
+ already_AddRefed<nsIThread>
+ nsSocketTransportService::GetThreadSafely()
+ {
+-    MutexAutoLock lock(mLock);
++    DebugMutexAutoLock lock(mLock);
+     nsCOMPtr<nsIThread> result = mThread;
+     return result.forget();
+ }
+ 
+ NS_IMETHODIMP
+ nsSocketTransportService::Dispatch(nsIRunnable *event, uint32_t flags)
+ {
+     SOCKET_LOG(("STS dispatch [%p]\n", event));
+@@ -483,17 +515,17 @@ nsSocketTransportService::Init()
+         }
+     }
+ 
+     nsCOMPtr<nsIThread> thread;
+     nsresult rv = NS_NewThread(getter_AddRefs(thread), this);
+     if (NS_FAILED(rv)) return rv;
+     
+     {
+-        MutexAutoLock lock(mLock);
++        DebugMutexAutoLock lock(mLock);
+         // Install our mThread, protecting against concurrent readers
+         thread.swap(mThread);
+     }
+ 
+     nsCOMPtr<nsIPrefBranch> tmpPrefService = do_GetService(NS_PREFSERVICE_CONTRACTID);
+     if (tmpPrefService) {
+         tmpPrefService->AddObserver(SEND_BUFFER_PREF, this, false);
+         tmpPrefService->AddObserver(KEEPALIVE_ENABLED_PREF, this, false);
+@@ -526,30 +558,30 @@ nsSocketTransportService::Shutdown()
+ 
+     if (!mInitialized)
+         return NS_OK;
+ 
+     if (mShuttingDown)
+         return NS_ERROR_UNEXPECTED;
+ 
+     {
+-        MutexAutoLock lock(mLock);
++        DebugMutexAutoLock lock(mLock);
+ 
+         // signal the socket thread to shutdown
+         mShuttingDown = true;
+ 
+         if (mThreadEvent)
+             PR_SetPollableEvent(mThreadEvent);
+         // else wait for Poll timeout
+     }
+ 
+     // join with thread
+     mThread->Shutdown();
+     {
+-        MutexAutoLock lock(mLock);
++        DebugMutexAutoLock lock(mLock);
+         // Drop our reference to mThread and make sure that any concurrent
+         // readers are excluded
+         mThread = nullptr;
+     }
+ 
+     nsCOMPtr<nsIPrefBranch> tmpPrefService = do_GetService(NS_PREFSERVICE_CONTRACTID);
+     if (tmpPrefService) 
+         tmpPrefService->RemoveObserver(SEND_BUFFER_PREF, this);
+@@ -575,17 +607,17 @@ nsSocketTransportService::GetOffline(bool *offline)
+ {
+     *offline = mOffline;
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsSocketTransportService::SetOffline(bool offline)
+ {
+-    MutexAutoLock lock(mLock);
++    DebugMutexAutoLock lock(mLock);
+     if (!mOffline && offline) {
+         // signal the socket thread to go offline, so it will detach sockets
+         mGoingOffline = true;
+         mOffline = true;
+     }
+     else if (mOffline && !offline) {
+         mOffline = false;
+     }
+@@ -708,17 +740,17 @@ nsSocketTransportService::SetAutodialEnabled(bool value)
+ {
+     mAutodialEnabled = value;
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsSocketTransportService::OnDispatchedEvent(nsIThreadInternal *thread)
+ {
+-    MutexAutoLock lock(mLock);
++    DebugMutexAutoLock lock(mLock);
+     if (mThreadEvent)
+         PR_SetPollableEvent(mThreadEvent);
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsSocketTransportService::OnProcessNextEvent(nsIThreadInternal *thread,
+                                              bool mayWait, uint32_t depth)
+@@ -889,17 +921,17 @@ nsSocketTransportService::Run()
+                     thread->HasPendingEvents(&pendingEvents);
+                 }
+             }
+         } while (pendingEvents);
+ 
+         bool goingOffline = false;
+         // now that our event queue is empty, check to see if we should exit
+         {
+-            MutexAutoLock lock(mLock);
++            DebugMutexAutoLock lock(mLock);
+             if (mShuttingDown) {
+                 if (mTelemetryEnabledPref &&
+                     !startOfCycleForLastCycleCalc.IsNull()) {
+                     Telemetry::Accumulate(
+                         Telemetry::STS_NUMBER_OF_PENDING_EVENTS_IN_THE_LAST_CYCLE,
+                         numberOfPendingEventsLastCycle);
+                     Telemetry::AccumulateTimeDelta(
+                         Telemetry::STS_POLL_AND_EVENT_THE_LAST_CYCLE,
+@@ -1086,17 +1118,17 @@ nsSocketTransportService::DoPollIteration(bool wait, TimeDuration *pollDuration)
+             if (PR_WaitForPollableEvent(mThreadEvent) != PR_SUCCESS) {
+                 // On Windows, the TCP loopback connection in the
+                 // pollable event may become broken when a laptop
+                 // switches between wired and wireless networks or
+                 // wakes up from hibernation.  We try to create a
+                 // new pollable event.  If that fails, we fall back
+                 // on "busy wait".
+                 {
+-                    MutexAutoLock lock(mLock);
++                    DebugMutexAutoLock lock(mLock);
+                     PR_DestroyPollableEvent(mThreadEvent);
+                     mThreadEvent = PR_NewPollableEvent();
+                 }
+                 if (!mThreadEvent) {
+                     NS_WARNING("running socket transport thread without "
+                                "a pollable event");
+                     SOCKET_LOG(("running socket transport thread without "
+                          "a pollable event"));
+
+
+# --- Patch attachment: revert-lock-change.patch (id=8636087) ---
+# HG changeset patch
+# User Nicholas Hurley <hurley@todesschaf.org>
+
+Bug 1152048 - Revert debugging changes to nsSocketTransportService lock. r=mcmanus
+
+diff --git a/netwerk/base/nsSocketTransportService2.cpp b/netwerk/base/nsSocketTransportService2.cpp
+index 83b34d5..f42457e 100644
+--- a/netwerk/base/nsSocketTransportService2.cpp
++++ b/netwerk/base/nsSocketTransportService2.cpp
+@@ -45,48 +45,16 @@ PRThread                 *gSocketThread           = nullptr;
+ #define BLIP_INTERVAL_PREF "network.activity.blipIntervalMilliseconds"
+ #define SERVE_MULTIPLE_EVENTS_PREF "network.sts.serve_multiple_events_per_poll_iteration"
+ #define MAX_TIME_BETWEEN_TWO_POLLS "network.sts.max_time_for_events_between_two_polls"
+ #define TELEMETRY_PREF "toolkit.telemetry.enabled"
+ 
+ uint32_t nsSocketTransportService::gMaxCount;
+ PRCallOnceType nsSocketTransportService::gMaxCountInitOnce;
+ 
+-class DebugMutexAutoLock
+-{
+-public:
+-    explicit DebugMutexAutoLock(Mutex& mutex);
+-    ~DebugMutexAutoLock();
+-
+-private:
+-    Mutex *mLock;
+-    static PRThread *sDebugOwningThread;
+-};
+-
+-PRThread *DebugMutexAutoLock::sDebugOwningThread = nullptr;
+-
+-DebugMutexAutoLock::DebugMutexAutoLock(Mutex& mutex)
+-    :mLock(&mutex)
+-{
+-  PRThread *currentThread = PR_GetCurrentThread();
+-  MOZ_RELEASE_ASSERT(sDebugOwningThread != currentThread);
+-  SOCKET_LOG(("Acquiring lock on thread %p", currentThread));
+-  mLock->Lock();
+-  sDebugOwningThread = currentThread;
+-  SOCKET_LOG(("Acquired lock on thread %p", currentThread));
+-}
+-
+-DebugMutexAutoLock::~DebugMutexAutoLock()
+-{
+-  sDebugOwningThread = nullptr;
+-  mLock->Unlock();
+-  mLock = nullptr;
+-  SOCKET_LOG(("Released lock on thread %p", PR_GetCurrentThread()));
+-}
+-
+ //-----------------------------------------------------------------------------
+ // ctor/dtor (called on the main/UI thread by the service manager)
+ 
+ nsSocketTransportService::nsSocketTransportService()
+     : mThread(nullptr)
+     , mThreadEvent(nullptr)
+     , mAutodialEnabled(false)
+     , mLock("nsSocketTransportService::mLock")
+@@ -143,17 +111,17 @@ nsSocketTransportService::~nsSocketTransportService()
+ }
+ 
+ //-----------------------------------------------------------------------------
+ // event queue (any thread)
+ 
+ already_AddRefed<nsIThread>
+ nsSocketTransportService::GetThreadSafely()
+ {
+-    DebugMutexAutoLock lock(mLock);
++    MutexAutoLock lock(mLock);
+     nsCOMPtr<nsIThread> result = mThread;
+     return result.forget();
+ }
+ 
+ NS_IMETHODIMP
+ nsSocketTransportService::Dispatch(nsIRunnable *event, uint32_t flags)
+ {
+     SOCKET_LOG(("STS dispatch [%p]\n", event));
+@@ -517,17 +485,17 @@ nsSocketTransportService::Init()
+         }
+     }
+ 
+     nsCOMPtr<nsIThread> thread;
+     nsresult rv = NS_NewThread(getter_AddRefs(thread), this);
+     if (NS_FAILED(rv)) return rv;
+     
+     {
+-        DebugMutexAutoLock lock(mLock);
++        MutexAutoLock lock(mLock);
+         // Install our mThread, protecting against concurrent readers
+         thread.swap(mThread);
+     }
+ 
+     nsCOMPtr<nsIPrefBranch> tmpPrefService = do_GetService(NS_PREFSERVICE_CONTRACTID);
+     if (tmpPrefService) {
+         tmpPrefService->AddObserver(SEND_BUFFER_PREF, this, false);
+         tmpPrefService->AddObserver(KEEPALIVE_ENABLED_PREF, this, false);
+@@ -560,30 +528,30 @@ nsSocketTransportService::Shutdown()
+ 
+     if (!mInitialized)
+         return NS_OK;
+ 
+     if (mShuttingDown)
+         return NS_ERROR_UNEXPECTED;
+ 
+     {
+-        DebugMutexAutoLock lock(mLock);
++        MutexAutoLock lock(mLock);
+ 
+         // signal the socket thread to shutdown
+         mShuttingDown = true;
+ 
+         if (mThreadEvent)
+             PR_SetPollableEvent(mThreadEvent);
+         // else wait for Poll timeout
+     }
+ 
+     // join with thread
+     mThread->Shutdown();
+     {
+-        DebugMutexAutoLock lock(mLock);
++        MutexAutoLock lock(mLock);
+         // Drop our reference to mThread and make sure that any concurrent
+         // readers are excluded
+         mThread = nullptr;
+     }
+ 
+     nsCOMPtr<nsIPrefBranch> tmpPrefService = do_GetService(NS_PREFSERVICE_CONTRACTID);
+     if (tmpPrefService) 
+         tmpPrefService->RemoveObserver(SEND_BUFFER_PREF, this);
+@@ -609,17 +577,17 @@ nsSocketTransportService::GetOffline(bool *offline)
+ {
+     *offline = mOffline;
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsSocketTransportService::SetOffline(bool offline)
+ {
+-    DebugMutexAutoLock lock(mLock);
++    MutexAutoLock lock(mLock);
+     if (!mOffline && offline) {
+         // signal the socket thread to go offline, so it will detach sockets
+         mGoingOffline = true;
+         mOffline = true;
+     }
+     else if (mOffline && !offline) {
+         mOffline = false;
+     }
+@@ -742,17 +710,17 @@ nsSocketTransportService::SetAutodialEnabled(bool value)
+ {
+     mAutodialEnabled = value;
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsSocketTransportService::OnDispatchedEvent(nsIThreadInternal *thread)
+ {
+-    DebugMutexAutoLock lock(mLock);
++    MutexAutoLock lock(mLock);
+     if (mThreadEvent)
+         PR_SetPollableEvent(mThreadEvent);
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsSocketTransportService::OnProcessNextEvent(nsIThreadInternal *thread,
+                                              bool mayWait, uint32_t depth)
+@@ -922,17 +890,17 @@ nsSocketTransportService::Run()
+                     thread->HasPendingEvents(&pendingEvents);
+                 }
+             }
+         } while (pendingEvents);
+ 
+         bool goingOffline = false;
+         // now that our event queue is empty, check to see if we should exit
+         {
+-            DebugMutexAutoLock lock(mLock);
++            MutexAutoLock lock(mLock);
+             if (mShuttingDown) {
+                 if (mTelemetryEnabledPref &&
+                     !startOfCycleForLastCycleCalc.IsNull()) {
+                     Telemetry::Accumulate(
+                         Telemetry::STS_NUMBER_OF_PENDING_EVENTS_IN_THE_LAST_CYCLE,
+                         numberOfPendingEventsLastCycle);
+                     Telemetry::AccumulateTimeDelta(
+                         Telemetry::STS_POLL_AND_EVENT_THE_LAST_CYCLE,
+@@ -1119,17 +1087,17 @@ nsSocketTransportService::DoPollIteration(bool wait, TimeDuration *pollDuration)
+             if (PR_WaitForPollableEvent(mThreadEvent) != PR_SUCCESS) {
+                 // On Windows, the TCP loopback connection in the
+                 // pollable event may become broken when a laptop
+                 // switches between wired and wireless networks or
+                 // wakes up from hibernation.  We try to create a
+                 // new pollable event.  If that fails, we fall back
+                 // on "busy wait".
+                 {
+-                    DebugMutexAutoLock lock(mLock);
++                    MutexAutoLock lock(mLock);
+                     PR_DestroyPollableEvent(mThreadEvent);
+                     mThreadEvent = PR_NewPollableEvent();
+                 }
+                 if (!mThreadEvent) {
+                     NS_WARNING("running socket transport thread without "
+                                "a pollable event");
+                     SOCKET_LOG(("running socket transport thread without "
+                          "a pollable event"));
+
+
+# --- Patch attachment: async-wakeup-notify.patch (id=8636088) ---
+# HG changeset patch
+# User Nicholas Hurley <hurley@todesschaf.org>
+
+Bug 1152048 - Send wakeup notifications asynchronously to avoid reentrancy issues. r=mcmanus
+
+diff --git a/netwerk/base/nsIIOService.idl b/netwerk/base/nsIIOService.idl
+index 4e386b1..c9d762e 100644
+--- a/netwerk/base/nsIIOService.idl
++++ b/netwerk/base/nsIIOService.idl
+@@ -270,18 +270,24 @@ interface nsIAppOfflineInfo : nsISupports
+ 
+ /**
+  * When network:app-offline-status-changed is fired,
+  * the 'Subject' argument is a nsIOfflineAppInfo.
+  */
+ #define NS_IOSERVICE_APP_OFFLINE_STATUS_TOPIC "network:app-offline-status-changed"
+ %}
+ 
+-[builtinclass, uuid(cd66ffef-3bc3-40de-841a-e2dcbea213a2)]
++[builtinclass, uuid(6633c0bf-d97a-428f-8ece-cb6a655fb95a)]
+ interface nsIIOServiceInternal : nsISupports
+ {
+     /**
+      * This is an internal method that should only be called from ContentChild
+      * in order to pass the connectivity state from the chrome process to the
+      * content process. It throws if called outside the content process.
+      */
+     void SetConnectivity(in boolean connectivity);
++
++    /**
++     * An internal method to asynchronously run our notifications that happen
++     * when we wake from sleep
++     */
++    void NotifyWakeup();
+ };
+diff --git a/netwerk/base/nsIOService.cpp b/netwerk/base/nsIOService.cpp
+index 9043566..f601923 100644
+--- a/netwerk/base/nsIOService.cpp
++++ b/netwerk/base/nsIOService.cpp
+@@ -1343,16 +1343,56 @@ nsIOService::EnumerateWifiAppsChangingState(const unsigned int &aKey,
+ {
+     EnumeratorParams *params = reinterpret_cast<EnumeratorParams*>(aUserArg);
+     if (aValue == nsIAppOfflineInfo::WIFI_ONLY) {
+         params->service->NotifyAppOfflineStatus(aKey, params->status);
+     }
+     return PL_DHASH_NEXT;
+ }
+ 
++class
++nsWakeupNotifier : public nsRunnable
++{
++public:
++    explicit nsWakeupNotifier(nsIIOServiceInternal *ioService)
++        :mIOService(ioService)
++    { }
++
++    NS_IMETHOD Run()
++    {
++        return mIOService->NotifyWakeup();
++    }
++
++private:
++    virtual ~nsWakeupNotifier() { }
++    nsCOMPtr<nsIIOServiceInternal> mIOService;
++};
++
++NS_IMETHODIMP
++nsIOService::NotifyWakeup()
++{
++    nsCOMPtr<nsIObserverService> observerService =
++        mozilla::services::GetObserverService();
++
++    NS_ASSERTION(observerService, "The observer service should not be null");
++
++    if (observerService && mNetworkNotifyChanged) {
++        (void)observerService->
++            NotifyObservers(nullptr,
++                            NS_NETWORK_LINK_TOPIC,
++                            MOZ_UTF16(NS_NETWORK_LINK_DATA_CHANGED));
++    }
++
++    if (mCaptivePortalService) {
++        mCaptivePortalService->RecheckCaptivePortal();
++    }
++
++    return NS_OK;
++}
++
+ // nsIObserver interface
+ NS_IMETHODIMP
+ nsIOService::Observe(nsISupports *subject,
+                      const char *topic,
+                      const char16_t *data)
+ {
+     if (!strcmp(topic, NS_PREFBRANCH_PREFCHANGE_TOPIC_ID)) {
+         nsCOMPtr<nsIPrefBranch> prefBranch = do_QueryInterface(subject);
+@@ -1397,31 +1437,20 @@ nsIOService::Observe(nsISupports *subject,
+         }
+ 
+         // Break circular reference.
+         mProxyService = nullptr;
+     } else if (!strcmp(topic, NS_NETWORK_LINK_TOPIC)) {
+         OnNetworkLinkEvent(NS_ConvertUTF16toUTF8(data).get());
+     } else if (!strcmp(topic, NS_WIDGET_WAKE_OBSERVER_TOPIC)) {
+         // coming back alive from sleep
+-        nsCOMPtr<nsIObserverService> observerService =
+-            mozilla::services::GetObserverService();
+-
+-        NS_ASSERTION(observerService, "The observer service should not be null");
+-
+-        if (observerService && mNetworkNotifyChanged) {
+-            (void)observerService->
+-                NotifyObservers(nullptr,
+-                                NS_NETWORK_LINK_TOPIC,
+-                                MOZ_UTF16(NS_NETWORK_LINK_DATA_CHANGED));
+-        }
+-
+-        if (mCaptivePortalService) {
+-            mCaptivePortalService->RecheckCaptivePortal();
+-        }
++        // this indirection brought to you by:
++        // https://bugzilla.mozilla.org/show_bug.cgi?id=1152048#c19
++        nsCOMPtr<nsIRunnable> wakeupNotifier = new nsWakeupNotifier(this);
++        NS_DispatchToMainThread(wakeupNotifier);
+     } else if (!strcmp(topic, kNetworkActiveChanged)) {
+ #ifdef MOZ_WIDGET_GONK
+         if (IsNeckoChild()) {
+           return NS_OK;
+         }
+         nsCOMPtr<nsINetworkInterface> interface = do_QueryInterface(subject);
+         if (!interface) {
+             return NS_ERROR_FAILURE;
+
+
+# --- Patch attachment: diagnostic-assert-lock.patch (id=8636658) ---
+# HG changeset patch
+# User Nicholas Hurley <hurley@todesschaf.org>
+
+Bug 1152048 - Make the RELEASE_ASSERT on the sts lock a DIAGNOSTIC_ASSERT. r=mcmanus
+
+diff --git a/netwerk/base/nsSocketTransportService2.cpp b/netwerk/base/nsSocketTransportService2.cpp
+index 83b34d5..962ea9c 100644
+--- a/netwerk/base/nsSocketTransportService2.cpp
++++ b/netwerk/base/nsSocketTransportService2.cpp
+@@ -62,17 +62,17 @@ private:
+ };
+ 
+ PRThread *DebugMutexAutoLock::sDebugOwningThread = nullptr;
+ 
+ DebugMutexAutoLock::DebugMutexAutoLock(Mutex& mutex)
+     :mLock(&mutex)
+ {
+   PRThread *currentThread = PR_GetCurrentThread();
+-  MOZ_RELEASE_ASSERT(sDebugOwningThread != currentThread);
++  MOZ_DIAGNOSTIC_ASSERT(sDebugOwningThread != currentThread);
+   SOCKET_LOG(("Acquiring lock on thread %p", currentThread));
+   mLock->Lock();
+   sDebugOwningThread = currentThread;
+   SOCKET_LOG(("Acquired lock on thread %p", currentThread));
+ }
+ 
+ DebugMutexAutoLock::~DebugMutexAutoLock()
+ {

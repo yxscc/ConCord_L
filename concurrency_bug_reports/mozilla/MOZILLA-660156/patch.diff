@@ -1,0 +1,1569 @@
+# --- Patch attachment: searchIndexFix (id=535574) ---
+# HG changeset patch
+# Parent 7d2a3d61a3779a45b7780264bb19969fac791b68
+
+diff --git a/toolkit/components/autocomplete/nsAutoCompleteController.cpp b/toolkit/components/autocomplete/nsAutoCompleteController.cpp
+--- a/toolkit/components/autocomplete/nsAutoCompleteController.cpp
++++ b/toolkit/components/autocomplete/nsAutoCompleteController.cpp
+@@ -1255,16 +1255,19 @@ nsAutoCompleteController::ProcessResult(
+   if (aResult)
+     aResult->GetMatchCount(&matchCount);
+ 
+   PRInt32 oldIndex = mResults.IndexOf(aResult);
+   if (oldIndex == -1) {
+     // cache the result
+     mResults.AppendObject(aResult);
+     mMatchCounts.AppendElement(matchCount);
++    // This result is now at the end of the array, so make sure
++    // we update the index
++    aSearchIndex = mResults.Count() - 1;
+   }
+   else {
+     // replace the cached result
+     mResults.ReplaceObjectAt(aResult, oldIndex);
+     oldMatchCount = mMatchCounts[aSearchIndex];
+     mMatchCounts[oldIndex] = matchCount;
+   }
+ 
+diff --git a/toolkit/components/autocomplete/tests/unit/test_660156.js b/toolkit/components/autocomplete/tests/unit/test_660156.js
+new file mode 100644
+--- /dev/null
++++ b/toolkit/components/autocomplete/tests/unit/test_660156.js
+@@ -0,0 +1,269 @@
++/* Any copyright is dedicated to the Public Domain.
++   http://creativecommons.org/publicdomain/zero/1.0/ */
++
++Components.utils.import("resource://gre/modules/XPCOMUtils.jsm");
++
++const Cc = Components.classes;
++const Ci = Components.interfaces;
++
++/**
++ * Dummy nsIAutoCompleteInput source that returns
++ * the given list of AutoCompleteSearch names. 
++ * 
++ * Implements only the methods needed for this test.
++ */
++function AutoCompleteInput(aSearches) {
++  this.searches = aSearches;
++}
++AutoCompleteInput.prototype = {
++  constructor: AutoCompleteInput, 
++  
++  // Array of AutoCompleteSearch names
++  searches: null,
++  
++  minResultsForPopup: 0,
++  timeout: 10,
++  searchParam: "",
++  textValue: "",
++  disableAutoComplete: false,  
++  completeDefaultIndex: true,
++
++  // Text selection range
++  selStart: 0,
++  selEnd: 0,
++  get selectionStart() {
++    return selStart;
++  },
++  get selectionEnd() {
++    return selEnd;
++  },
++  selectTextRange: function(aStart, aEnd) {
++    selStart = aStart;
++    selEnd = aEnd;
++  },
++  
++  get searchCount() {
++    return this.searches.length;
++  },
++  
++  getSearchAt: function(aIndex) {
++    return this.searches[aIndex];
++  },
++  
++  onSearchBegin: function() {},
++  onSearchComplete: function() {},
++  
++  popupOpen: false,  
++  
++  popup: { 
++    setSelectedIndex: function(aIndex) {},
++    invalidate: function() {},
++
++    // nsISupports implementation
++    QueryInterface: XPCOMUtils.generateQI([Ci.nsISupports,
++                                           Ci.nsIAutoCompletePopup])   
++  },
++    
++  // nsISupports implementation
++  QueryInterface: XPCOMUtils.generateQI([Ci.nsISupports,
++                                         Ci.nsIAutoCompleteInput])
++}
++
++
++
++/** 
++ * nsIAutoCompleteResult implementation
++ */
++function AutoCompleteResult(aValues, aIsSync) {
++  this._values = aValues;
++  this.defaultIndex = (aIsSync ? 0 : -1);
++}
++AutoCompleteResult.prototype = {
++  constructor: AutoCompleteResult,
++  
++  // Arrays
++  _values: null,
++  _comments: [],
++  _styles: [],
++  
++  searchString: "",
++  searchResult: null,
++  
++  defaultIndex: 0,
++
++  get matchCount() {
++    return this._values.length;
++  },
++
++  getValueAt: function(aIndex) {
++    return this._values[aIndex];
++  },
++
++  getLabelAt: function(aIndex) {
++    return this.getValueAt(aIndex);
++  },
++  
++  getCommentAt: function(aIndex) {
++    return this._comments[aIndex];
++  },
++  
++  getStyleAt: function(aIndex) {
++    return this._styles[aIndex];
++  },
++  
++  getImageAt: function(aIndex) {
++    return "";
++  },
++
++  removeValueAt: function (aRowIndex, aRemoveFromDb) {},
++
++  // nsISupports implementation
++  QueryInterface: XPCOMUtils.generateQI([Ci.nsISupports,
++                                         Ci.nsIAutoCompleteResult])
++}
++
++
++
++/** 
++ * nsIAutoCompleteSearch implementation that always returns
++ * the same result set.
++ */
++function AutoCompleteSearch(aName, aResult, aIsSync) {
++  this.name = aName;
++  this._result = aResult;
++  this._sync = aIsSync;
++}
++AutoCompleteSearch.prototype = {
++  constructor: AutoCompleteSearch,
++  
++  // Search name. Used by AutoCompleteController
++  name: null,
++
++  // AutoCompleteResult
++  _result: null,  
++
++  // Should we immediately return the results (sync) or nothing (async)
++  _sync: false,
++  
++  
++  /**
++   * Return the same result set for every search
++   */
++  startSearch: function(aSearchString, 
++                        aSearchParam, 
++                        aPreviousResult, 
++                        aListener) 
++  {
++    if (this._sync) {
++      this._returnResults(aListener);
++    } else {
++      setTimeout(500, this._returnResults, aListener);
++    }
++  },
++
++  _returnResults: function(aListener)
++  {
++    var result = this._result;
++
++    result.searchResult = Ci.nsIAutoCompleteResult.RESULT_SUCCESS;
++    aListener.onSearchResult(this, result);
++  },
++  
++  stopSearch: function() {},
++
++  // nsISupports implementation
++  QueryInterface: XPCOMUtils.generateQI([Ci.nsISupports,
++                                         Ci.nsIFactory,
++                                         Ci.nsIAutoCompleteSearch]),
++  
++  // nsIFactory implementation
++  createInstance: function(outer, iid) {
++    return this.QueryInterface(iid);
++  }
++}
++
++
++
++/** 
++ * Helper to register an AutoCompleteSearch with the given name.
++ * Allows the AutoCompleteController to find the search.
++ */
++function registerAutoCompleteSearch(aSearch) {
++  var name = "@mozilla.org/autocomplete/search;1?name=" + aSearch.name;
++
++  var uuidGenerator = Cc["@mozilla.org/uuid-generator;1"].
++                      getService(Ci.nsIUUIDGenerator);
++  var cid = uuidGenerator.generateUUID();
++
++  var desc = "Test AutoCompleteSearch";
++  
++  var componentManager = Components.manager
++                                   .QueryInterface(Ci.nsIComponentRegistrar);
++  componentManager.registerFactory(cid, desc, name, aSearch);
++
++  // Keep the id on the object so we can unregister later
++  aSearch.cid = cid; 
++}
++
++
++
++/** 
++ * Helper to unregister an AutoCompleteSearch. 
++ */
++function unregisterAutoCompleteSearch(aSearch) {
++  var componentManager = Components.manager
++                                   .QueryInterface(Ci.nsIComponentRegistrar);  
++  componentManager.unregisterFactory(aSearch.cid, aSearch);
++}
++
++
++
++/** 
++ * Test AutoComplete with multiple AutoCompleteSearch sources, with one of them
++ * (index != 0) returning before the rest.
++ */
++function run_test() {
++  var results = ["mozillaTest"];
++  var inputStr = "moz";
++
++  // Async search
++  var search1 = new AutoCompleteSearch("search1", 
++                             new AutoCompleteResult(results, false),
++                             false);
++  // Sync search
++  var search2 = new AutoCompleteSearch("search2",
++                             new AutoCompleteResult(results, true),
++                             true);
++  
++  // Register searches so AutoCompleteController can find them
++  registerAutoCompleteSearch(search1);
++  registerAutoCompleteSearch(search2);
++    
++  var controller = Cc["@mozilla.org/autocomplete/controller;1"].
++                   getService(Ci.nsIAutoCompleteController);  
++  
++  // Make an AutoCompleteInput that uses our searches
++  // and confirms results on search complete.
++  // Async search MUST be FIRST to trigger the bug this tests.
++  var input = new AutoCompleteInput([search1.name, search2.name]);
++  input.textValue = inputStr;
++
++  // Caret must be at the end. Autofill doesn't happen unless you're typing
++  // characters at the end.
++  var strLen = inputStr.length;
++  input.selectTextRange(strLen, strLen);
++
++  controller.input = input;
++  controller.startSearch(inputStr);
++
++  input.onSearchComplete = function() {
++    do_check_eq(input.textValue, results[0]);
++
++    // Unregister searches
++    unregisterAutoCompleteSearch(search1);
++    unregisterAutoCompleteSearch(search2);
++    do_test_finished();
++  };
++
++  do_test_pending();
++}
+diff --git a/toolkit/components/autocomplete/tests/unit/xpcshell.ini b/toolkit/components/autocomplete/tests/unit/xpcshell.ini
+--- a/toolkit/components/autocomplete/tests/unit/xpcshell.ini
++++ b/toolkit/components/autocomplete/tests/unit/xpcshell.ini
+@@ -1,11 +1,12 @@
+ [DEFAULT]
+ head = 
+ tail = 
+ 
+ [test_330578.js]
+ [test_378079.js]
+ [test_393191.js]
+ [test_463023.js]
++[test_660156.js]
+ [test_autocomplete_multiple.js]
+ [test_previousResult.js]
+ [test_stopSearch.js]
+
+
+# --- Patch attachment: searchIndexFix (id=535621) ---
+# HG changeset patch
+# Parent 7d2a3d61a3779a45b7780264bb19969fac791b68
+
+diff --git a/toolkit/components/autocomplete/nsAutoCompleteController.cpp b/toolkit/components/autocomplete/nsAutoCompleteController.cpp
+--- a/toolkit/components/autocomplete/nsAutoCompleteController.cpp
++++ b/toolkit/components/autocomplete/nsAutoCompleteController.cpp
+@@ -1250,27 +1250,28 @@ nsAutoCompleteController::ProcessResult(
+     --mSearchesOngoing;
+   }
+ 
+   PRUint32 oldMatchCount = 0;
+   PRUint32 matchCount = 0;
+   if (aResult)
+     aResult->GetMatchCount(&matchCount);
+ 
+-  PRInt32 oldIndex = mResults.IndexOf(aResult);
+-  if (oldIndex == -1) {
++  PRInt32 resultIndex = mResults.IndexOf(aResult);
++  if (resultIndex == -1) {
+     // cache the result
+     mResults.AppendObject(aResult);
+     mMatchCounts.AppendElement(matchCount);
++    resultIndex = mResults.Count() - 1;
+   }
+   else {
+     // replace the cached result
+-    mResults.ReplaceObjectAt(aResult, oldIndex);
++    mResults.ReplaceObjectAt(aResult, resultIndex);
+     oldMatchCount = mMatchCounts[aSearchIndex];
+-    mMatchCounts[oldIndex] = matchCount;
++    mMatchCounts[resultIndex] = matchCount;
+   }
+ 
+   PRUint32 oldRowCount = mRowCount;
+   // If the search failed, increase the match count
+   // to include the error description
+   if (result == nsIAutoCompleteResult::RESULT_FAILURE) {
+     nsAutoString error;
+     aResult->GetErrorDescription(error);
+@@ -1283,17 +1284,17 @@ nsAutoCompleteController::ProcessResult(
+              result == nsIAutoCompleteResult::RESULT_SUCCESS_ONGOING) {
+     // Increase the match count for all matches in this result
+     mRowCount += matchCount - oldMatchCount;
+ 
+     if (mTree)
+       mTree->RowCountChanged(oldRowCount, matchCount - oldMatchCount);
+ 
+     // Try to autocomplete the default index for this search
+-    CompleteDefaultIndex(aSearchIndex);
++    CompleteDefaultIndex(resultIndex);
+   }
+ 
+   // Refresh the popup view to display the new search results
+   nsCOMPtr<nsIAutoCompletePopup> popup;
+   input->GetPopup(getter_AddRefs(popup));
+   NS_ENSURE_TRUE(popup != nsnull, NS_ERROR_FAILURE);
+   popup->Invalidate();
+ 
+@@ -1358,17 +1359,17 @@ nsAutoCompleteController::ClearResults()
+       // we need to clear the selection manually.
+       popup->SetSelectedIndex(-1);
+     }
+   }
+   return NS_OK;
+ }
+ 
+ nsresult
+-nsAutoCompleteController::CompleteDefaultIndex(PRInt32 aSearchIndex)
++nsAutoCompleteController::CompleteDefaultIndex(PRInt32 aResultIndex)
+ {
+   if (mDefaultIndexCompleted || mBackspaced || mRowCount == 0 || mSearchString.Length() == 0)
+     return NS_OK;
+ 
+   PRInt32 selectionStart;
+   mInput->GetSelectionStart(&selectionStart);
+   PRInt32 selectionEnd;
+   mInput->GetSelectionEnd(&selectionEnd);
+@@ -1380,31 +1381,31 @@ nsAutoCompleteController::CompleteDefaul
+     return NS_OK;
+ 
+   PRBool shouldComplete;
+   mInput->GetCompleteDefaultIndex(&shouldComplete);
+   if (!shouldComplete)
+     return NS_OK;
+ 
+   nsAutoString resultValue;
+-  if (NS_SUCCEEDED(GetDefaultCompleteValue(aSearchIndex, PR_TRUE, resultValue)))
++  if (NS_SUCCEEDED(GetDefaultCompleteValue(aResultIndex, PR_TRUE, resultValue)))
+     CompleteValue(resultValue);
+ 
+   mDefaultIndexCompleted = PR_TRUE;
+ 
+   return NS_OK;
+ }
+ 
+ nsresult
+-nsAutoCompleteController::GetDefaultCompleteValue(PRInt32 aSearchIndex,
++nsAutoCompleteController::GetDefaultCompleteValue(PRInt32 aResultIndex,
+                                                   PRBool aPreserveCasing,
+                                                   nsAString &_retval)
+ {
+   PRInt32 defaultIndex = -1;
+-  PRInt32 index = aSearchIndex;
++  PRInt32 index = aResultIndex;
+   if (index < 0) {
+     PRUint32 count = mResults.Count();
+     for (PRUint32 i = 0; i < count; ++i) {
+       nsIAutoCompleteResult *result = mResults[i];
+       if (result && NS_SUCCEEDED(result->GetDefaultIndex(&defaultIndex)) &&
+           defaultIndex >= 0) {
+         index = i;
+         break;
+diff --git a/toolkit/components/autocomplete/nsAutoCompleteController.h b/toolkit/components/autocomplete/nsAutoCompleteController.h
+--- a/toolkit/components/autocomplete/nsAutoCompleteController.h
++++ b/toolkit/components/autocomplete/nsAutoCompleteController.h
+@@ -80,30 +80,30 @@ protected:
+   nsresult ClearSearchTimer();
+ 
+   nsresult ProcessResult(PRInt32 aSearchIndex, nsIAutoCompleteResult *aResult);
+   nsresult PostSearchCleanup();
+ 
+   nsresult EnterMatch(PRBool aIsPopupSelection);
+   nsresult RevertTextValue();
+ 
+-  nsresult CompleteDefaultIndex(PRInt32 aSearchIndex);
++  nsresult CompleteDefaultIndex(PRInt32 aResultIndex);
+   nsresult CompleteValue(nsString &aValue);
+ 
+   nsresult GetResultAt(PRInt32 aIndex, nsIAutoCompleteResult** aResult,
+                        PRInt32* aRowIndex);
+   nsresult GetResultValueAt(PRInt32 aIndex, PRBool aValueOnly,
+                             nsAString & _retval);
+   nsresult GetResultLabelAt(PRInt32 aIndex, PRBool aValueOnly,
+                             nsAString & _retval);
+ private:
+   nsresult GetResultValueLabelAt(PRInt32 aIndex, PRBool aValueOnly,
+                                  PRBool aGetValue, nsAString & _retval);
+ protected:
+-  nsresult GetDefaultCompleteValue(PRInt32 aSearchIndex, PRBool aPreserveCasing,
++  nsresult GetDefaultCompleteValue(PRInt32 aResultIndex, PRBool aPreserveCasing,
+                                    nsAString &_retval);
+   nsresult ClearResults();
+   
+   nsresult RowIndexToSearch(PRInt32 aRowIndex,
+                             PRInt32 *aSearchIndex, PRInt32 *aItemIndex);
+ 
+   // members //////////////////////////////////////////
+   
+diff --git a/toolkit/components/autocomplete/tests/unit/test_660156.js b/toolkit/components/autocomplete/tests/unit/test_660156.js
+new file mode 100644
+--- /dev/null
++++ b/toolkit/components/autocomplete/tests/unit/test_660156.js
+@@ -0,0 +1,269 @@
++/* Any copyright is dedicated to the Public Domain.
++   http://creativecommons.org/publicdomain/zero/1.0/ */
++
++Components.utils.import("resource://gre/modules/XPCOMUtils.jsm");
++
++const Cc = Components.classes;
++const Ci = Components.interfaces;
++
++/**
++ * Dummy nsIAutoCompleteInput source that returns
++ * the given list of AutoCompleteSearch names. 
++ * 
++ * Implements only the methods needed for this test.
++ */
++function AutoCompleteInput(aSearches) {
++  this.searches = aSearches;
++}
++AutoCompleteInput.prototype = {
++  constructor: AutoCompleteInput, 
++  
++  // Array of AutoCompleteSearch names
++  searches: null,
++  
++  minResultsForPopup: 0,
++  timeout: 10,
++  searchParam: "",
++  textValue: "",
++  disableAutoComplete: false,  
++  completeDefaultIndex: true,
++
++  // Text selection range
++  selStart: 0,
++  selEnd: 0,
++  get selectionStart() {
++    return selStart;
++  },
++  get selectionEnd() {
++    return selEnd;
++  },
++  selectTextRange: function(aStart, aEnd) {
++    selStart = aStart;
++    selEnd = aEnd;
++  },
++  
++  get searchCount() {
++    return this.searches.length;
++  },
++  
++  getSearchAt: function(aIndex) {
++    return this.searches[aIndex];
++  },
++  
++  onSearchBegin: function() {},
++  onSearchComplete: function() {},
++  
++  popupOpen: false,  
++  
++  popup: { 
++    setSelectedIndex: function(aIndex) {},
++    invalidate: function() {},
++
++    // nsISupports implementation
++    QueryInterface: XPCOMUtils.generateQI([Ci.nsISupports,
++                                           Ci.nsIAutoCompletePopup])   
++  },
++    
++  // nsISupports implementation
++  QueryInterface: XPCOMUtils.generateQI([Ci.nsISupports,
++                                         Ci.nsIAutoCompleteInput])
++}
++
++
++
++/** 
++ * nsIAutoCompleteResult implementation
++ */
++function AutoCompleteResult(aValues, aIsSync) {
++  this._values = aValues;
++  this.defaultIndex = (aIsSync ? 0 : -1);
++}
++AutoCompleteResult.prototype = {
++  constructor: AutoCompleteResult,
++  
++  // Arrays
++  _values: null,
++  _comments: [],
++  _styles: [],
++  
++  searchString: "",
++  searchResult: null,
++  
++  defaultIndex: 0,
++
++  get matchCount() {
++    return this._values.length;
++  },
++
++  getValueAt: function(aIndex) {
++    return this._values[aIndex];
++  },
++
++  getLabelAt: function(aIndex) {
++    return this.getValueAt(aIndex);
++  },
++  
++  getCommentAt: function(aIndex) {
++    return this._comments[aIndex];
++  },
++  
++  getStyleAt: function(aIndex) {
++    return this._styles[aIndex];
++  },
++  
++  getImageAt: function(aIndex) {
++    return "";
++  },
++
++  removeValueAt: function (aRowIndex, aRemoveFromDb) {},
++
++  // nsISupports implementation
++  QueryInterface: XPCOMUtils.generateQI([Ci.nsISupports,
++                                         Ci.nsIAutoCompleteResult])
++}
++
++
++
++/** 
++ * nsIAutoCompleteSearch implementation that always returns
++ * the same result set.
++ */
++function AutoCompleteSearch(aName, aResult, aIsSync) {
++  this.name = aName;
++  this._result = aResult;
++  this._sync = aIsSync;
++}
++AutoCompleteSearch.prototype = {
++  constructor: AutoCompleteSearch,
++  
++  // Search name. Used by AutoCompleteController
++  name: null,
++
++  // AutoCompleteResult
++  _result: null,  
++
++  // Should we immediately return the results (sync) or nothing (async)
++  _sync: false,
++  
++  
++  /**
++   * Return the same result set for every search
++   */
++  startSearch: function(aSearchString, 
++                        aSearchParam, 
++                        aPreviousResult, 
++                        aListener) 
++  {
++    if (this._sync) {
++      this._returnResults(aListener);
++    } else {
++      setTimeout(500, this._returnResults, aListener);
++    }
++  },
++
++  _returnResults: function(aListener)
++  {
++    var result = this._result;
++
++    result.searchResult = Ci.nsIAutoCompleteResult.RESULT_SUCCESS;
++    aListener.onSearchResult(this, result);
++  },
++  
++  stopSearch: function() {},
++
++  // nsISupports implementation
++  QueryInterface: XPCOMUtils.generateQI([Ci.nsISupports,
++                                         Ci.nsIFactory,
++                                         Ci.nsIAutoCompleteSearch]),
++  
++  // nsIFactory implementation
++  createInstance: function(outer, iid) {
++    return this.QueryInterface(iid);
++  }
++}
++
++
++
++/** 
++ * Helper to register an AutoCompleteSearch with the given name.
++ * Allows the AutoCompleteController to find the search.
++ */
++function registerAutoCompleteSearch(aSearch) {
++  var name = "@mozilla.org/autocomplete/search;1?name=" + aSearch.name;
++
++  var uuidGenerator = Cc["@mozilla.org/uuid-generator;1"].
++                      getService(Ci.nsIUUIDGenerator);
++  var cid = uuidGenerator.generateUUID();
++
++  var desc = "Test AutoCompleteSearch";
++  
++  var componentManager = Components.manager
++                                   .QueryInterface(Ci.nsIComponentRegistrar);
++  componentManager.registerFactory(cid, desc, name, aSearch);
++
++  // Keep the id on the object so we can unregister later
++  aSearch.cid = cid; 
++}
++
++
++
++/** 
++ * Helper to unregister an AutoCompleteSearch. 
++ */
++function unregisterAutoCompleteSearch(aSearch) {
++  var componentManager = Components.manager
++                                   .QueryInterface(Ci.nsIComponentRegistrar);  
++  componentManager.unregisterFactory(aSearch.cid, aSearch);
++}
++
++
++
++/** 
++ * Test AutoComplete with multiple AutoCompleteSearch sources, with one of them
++ * (index != 0) returning before the rest.
++ */
++function run_test() {
++  var results = ["mozillaTest"];
++  var inputStr = "moz";
++
++  // Async search
++  var search1 = new AutoCompleteSearch("search1", 
++                             new AutoCompleteResult(results, false),
++                             false);
++  // Sync search
++  var search2 = new AutoCompleteSearch("search2",
++                             new AutoCompleteResult(results, true),
++                             true);
++  
++  // Register searches so AutoCompleteController can find them
++  registerAutoCompleteSearch(search1);
++  registerAutoCompleteSearch(search2);
++    
++  var controller = Cc["@mozilla.org/autocomplete/controller;1"].
++                   getService(Ci.nsIAutoCompleteController);  
++  
++  // Make an AutoCompleteInput that uses our searches
++  // and confirms results on search complete.
++  // Async search MUST be FIRST to trigger the bug this tests.
++  var input = new AutoCompleteInput([search1.name, search2.name]);
++  input.textValue = inputStr;
++
++  // Caret must be at the end. Autofill doesn't happen unless you're typing
++  // characters at the end.
++  var strLen = inputStr.length;
++  input.selectTextRange(strLen, strLen);
++
++  controller.input = input;
++  controller.startSearch(inputStr);
++
++  input.onSearchComplete = function() {
++    do_check_eq(input.textValue, results[0]);
++
++    // Unregister searches
++    unregisterAutoCompleteSearch(search1);
++    unregisterAutoCompleteSearch(search2);
++    do_test_finished();
++  };
++
++  do_test_pending();
++}
+diff --git a/toolkit/components/autocomplete/tests/unit/xpcshell.ini b/toolkit/components/autocomplete/tests/unit/xpcshell.ini
+--- a/toolkit/components/autocomplete/tests/unit/xpcshell.ini
++++ b/toolkit/components/autocomplete/tests/unit/xpcshell.ini
+@@ -1,11 +1,12 @@
+ [DEFAULT]
+ head = 
+ tail = 
+ 
+ [test_330578.js]
+ [test_378079.js]
+ [test_393191.js]
+ [test_463023.js]
++[test_660156.js]
+ [test_autocomplete_multiple.js]
+ [test_previousResult.js]
+ [test_stopSearch.js]
+
+
+# --- Patch attachment: syncResult-660156 (id=541616) ---
+# HG changeset patch
+# Parent 82e2e863b29741381d457e17c9dbf56c9dd52df7
+
+diff --git a/toolkit/components/autocomplete/nsAutoCompleteController.cpp b/toolkit/components/autocomplete/nsAutoCompleteController.cpp
+--- a/toolkit/components/autocomplete/nsAutoCompleteController.cpp
++++ b/toolkit/components/autocomplete/nsAutoCompleteController.cpp
+@@ -1251,27 +1251,26 @@ nsAutoCompleteController::ProcessResult(
+     --mSearchesOngoing;
+   }
+ 
+   PRUint32 oldMatchCount = 0;
+   PRUint32 matchCount = 0;
+   if (aResult)
+     aResult->GetMatchCount(&matchCount);
+ 
+-  PRInt32 oldIndex = mResults.IndexOf(aResult);
+-  if (oldIndex == -1) {
++  PRInt32 resultIndex = mResults.IndexOf(aResult);
++  if (resultIndex == -1) {
+     // cache the result
+     mResults.AppendObject(aResult);
+     mMatchCounts.AppendElement(matchCount);
++    resultIndex = mResults.Count() - 1;
+   }
+   else {
+-    // replace the cached result
+-    mResults.ReplaceObjectAt(aResult, oldIndex);
+     oldMatchCount = mMatchCounts[aSearchIndex];
+-    mMatchCounts[oldIndex] = matchCount;
++    mMatchCounts[resultIndex] = matchCount;
+   }
+ 
+   PRBool hiddenResult = PR_FALSE;
+   if (aResult) {
+     aResult->GetHidden(&hiddenResult);
+   }
+ 
+   if (!hiddenResult) {
+@@ -1311,17 +1310,17 @@ nsAutoCompleteController::ProcessResult(
+     } else if (result != nsIAutoCompleteResult::RESULT_NOMATCH_ONGOING) {
+       ClosePopup();
+     }
+   }
+ 
+   if (result == nsIAutoCompleteResult::RESULT_SUCCESS ||
+       result == nsIAutoCompleteResult::RESULT_SUCCESS_ONGOING) {
+     // Try to autocomplete the default index for this search.
+-    CompleteDefaultIndex(aSearchIndex);
++    CompleteDefaultIndex(resultIndex);
+   }
+ 
+   if (mSearchesOngoing == 0) {
+     // If this is the last search to return, cleanup.
+     PostSearchCleanup();
+   }
+ 
+   return NS_OK;
+@@ -1372,17 +1371,17 @@ nsAutoCompleteController::ClearResults()
+       // we need to clear the selection manually.
+       popup->SetSelectedIndex(-1);
+     }
+   }
+   return NS_OK;
+ }
+ 
+ nsresult
+-nsAutoCompleteController::CompleteDefaultIndex(PRInt32 aSearchIndex)
++nsAutoCompleteController::CompleteDefaultIndex(PRInt32 aResultIndex)
+ {
+   if (mDefaultIndexCompleted || mBackspaced || mSearchString.Length() == 0)
+     return NS_OK;
+ 
+   PRInt32 selectionStart;
+   mInput->GetSelectionStart(&selectionStart);
+   PRInt32 selectionEnd;
+   mInput->GetSelectionEnd(&selectionEnd);
+@@ -1394,31 +1393,31 @@ nsAutoCompleteController::CompleteDefaul
+     return NS_OK;
+ 
+   PRBool shouldComplete;
+   mInput->GetCompleteDefaultIndex(&shouldComplete);
+   if (!shouldComplete)
+     return NS_OK;
+ 
+   nsAutoString resultValue;
+-  if (NS_SUCCEEDED(GetDefaultCompleteValue(aSearchIndex, PR_TRUE, resultValue)))
++  if (NS_SUCCEEDED(GetDefaultCompleteValue(aResultIndex, PR_TRUE, resultValue)))
+     CompleteValue(resultValue);
+ 
+   mDefaultIndexCompleted = PR_TRUE;
+ 
+   return NS_OK;
+ }
+ 
+ nsresult
+-nsAutoCompleteController::GetDefaultCompleteValue(PRInt32 aSearchIndex,
++nsAutoCompleteController::GetDefaultCompleteValue(PRInt32 aResultIndex,
+                                                   PRBool aPreserveCasing,
+                                                   nsAString &_retval)
+ {
+   PRInt32 defaultIndex = -1;
+-  PRInt32 index = aSearchIndex;
++  PRInt32 index = aResultIndex;
+   if (index < 0) {
+     PRUint32 count = mResults.Count();
+     for (PRUint32 i = 0; i < count; ++i) {
+       nsIAutoCompleteResult *result = mResults[i];
+       if (result && NS_SUCCEEDED(result->GetDefaultIndex(&defaultIndex)) &&
+           defaultIndex >= 0) {
+         index = i;
+         break;
+diff --git a/toolkit/components/autocomplete/nsAutoCompleteController.h b/toolkit/components/autocomplete/nsAutoCompleteController.h
+--- a/toolkit/components/autocomplete/nsAutoCompleteController.h
++++ b/toolkit/components/autocomplete/nsAutoCompleteController.h
+@@ -80,30 +80,30 @@ protected:
+   nsresult ClearSearchTimer();
+ 
+   nsresult ProcessResult(PRInt32 aSearchIndex, nsIAutoCompleteResult *aResult);
+   nsresult PostSearchCleanup();
+ 
+   nsresult EnterMatch(PRBool aIsPopupSelection);
+   nsresult RevertTextValue();
+ 
+-  nsresult CompleteDefaultIndex(PRInt32 aSearchIndex);
++  nsresult CompleteDefaultIndex(PRInt32 aResultIndex);
+   nsresult CompleteValue(nsString &aValue);
+ 
+   nsresult GetResultAt(PRInt32 aIndex, nsIAutoCompleteResult** aResult,
+                        PRInt32* aRowIndex);
+   nsresult GetResultValueAt(PRInt32 aIndex, PRBool aValueOnly,
+                             nsAString & _retval);
+   nsresult GetResultLabelAt(PRInt32 aIndex, PRBool aValueOnly,
+                             nsAString & _retval);
+ private:
+   nsresult GetResultValueLabelAt(PRInt32 aIndex, PRBool aValueOnly,
+                                  PRBool aGetValue, nsAString & _retval);
+ protected:
+-  nsresult GetDefaultCompleteValue(PRInt32 aSearchIndex, PRBool aPreserveCasing,
++  nsresult GetDefaultCompleteValue(PRInt32 aResultIndex, PRBool aPreserveCasing,
+                                    nsAString &_retval);
+   nsresult ClearResults();
+   
+   nsresult RowIndexToSearch(PRInt32 aRowIndex,
+                             PRInt32 *aSearchIndex, PRInt32 *aItemIndex);
+ 
+   // members //////////////////////////////////////////
+   
+diff --git a/toolkit/components/autocomplete/tests/unit/test_660156.js b/toolkit/components/autocomplete/tests/unit/test_660156.js
+new file mode 100644
+--- /dev/null
++++ b/toolkit/components/autocomplete/tests/unit/test_660156.js
+@@ -0,0 +1,96 @@
++/* Any copyright is dedicated to the Public Domain.
++   http://creativecommons.org/publicdomain/zero/1.0/ */
++
++/**
++ * Search object that returns results at different times
++ */
++function AutoCompleteSearch(aName, aResult, aIsSync) {
++  this.name = aName;
++  this._result = aResult;
++  this._sync = aIsSync;
++}
++AutoCompleteSearch.prototype = Object.create(AutoCompleteSearchBase.prototype);
++AutoCompleteSearch.prototype.constructor = AutoCompleteSearch;
++AutoCompleteSearch.prototype.startSearch = function(aSearchString, 
++                                                    aSearchParam, 
++                                                    aPreviousResult, 
++                                                    aListener)
++{
++  if (this._sync) {
++    this._returnResults(aListener);
++  } else {
++    setTimeout(500, this._returnResults, aListener);
++  }
++};
++
++AutoCompleteSearch.prototype._returnResults = function(aListener)
++{
++  var result = this._result;
++
++  result.searchResult = Ci.nsIAutoCompleteResult.RESULT_SUCCESS;
++  aListener.onSearchResult(this, result);
++};
++
++
++/**
++ * Results object
++ */
++function AutoCompleteResult(aValues, aIsSync) {
++  this._values = aValues;
++  this.defaultIndex = (aIsSync ? 0 : -1);
++}
++AutoCompleteResult.prototype = Object.create(AutoCompleteResultBase.prototype);
++AutoCompleteResult.prototype.constructor = AutoCompleteResult;
++
++
++
++/** 
++ * Test AutoComplete with multiple AutoCompleteSearch sources, with one of them
++ * (index != 0) returning before the rest.
++ */
++function run_test() {
++  var results = ["mozillaTest"];
++  var inputStr = "moz";
++
++  // Async search
++  var search1 = new AutoCompleteSearch("search1", 
++                             new AutoCompleteResult(results, false),
++                             false);
++  // Sync search
++  var search2 = new AutoCompleteSearch("search2",
++                             new AutoCompleteResult(results, true),
++                             true);
++  
++  // Register searches so AutoCompleteController can find them
++  registerAutoCompleteSearch(search1);
++  registerAutoCompleteSearch(search2);
++    
++  var controller = Cc["@mozilla.org/autocomplete/controller;1"].
++                   getService(Ci.nsIAutoCompleteController);  
++  
++  // Make an AutoCompleteInput that uses our searches
++  // and confirms results on search complete.
++  // Async search MUST be FIRST to trigger the bug this tests.
++  var input = new AutoCompleteInputBase([search1.name, search2.name]);
++  input.completeDefaultIndex = true;
++  input.textValue = inputStr;
++
++  // Caret must be at the end. Autofill doesn't happen unless you're typing
++  // characters at the end.
++  var strLen = inputStr.length;
++  input.selectTextRange(strLen, strLen);
++
++  controller.input = input;
++  controller.startSearch(inputStr);
++
++  input.onSearchComplete = function() {
++    do_check_eq(input.textValue, results[0]);
++
++    // Unregister searches
++    unregisterAutoCompleteSearch(search1);
++    unregisterAutoCompleteSearch(search2);
++    do_test_finished();
++  };
++
++  do_test_pending();
++}
+diff --git a/toolkit/components/autocomplete/tests/unit/xpcshell.ini b/toolkit/components/autocomplete/tests/unit/xpcshell.ini
+--- a/toolkit/components/autocomplete/tests/unit/xpcshell.ini
++++ b/toolkit/components/autocomplete/tests/unit/xpcshell.ini
+@@ -1,12 +1,13 @@
+ [DEFAULT]
+ head = head_autocomplete.js
+ tail = 
+ 
+ [test_330578.js]
+ [test_378079.js]
+ [test_393191.js]
+ [test_463023.js]
++[test_660156.js]
+ [test_autocomplete_multiple.js]
+ [test_hiddenResult.js]
+ [test_previousResult.js]
+ [test_stopSearch.js]
+
+
+# --- Patch attachment: syncResult-660156 (id=546734) ---
+# HG changeset patch
+# Parent 26c23c0526296c2c086c652723af62b4179dc15b
+
+diff --git a/toolkit/components/autocomplete/nsAutoCompleteController.cpp b/toolkit/components/autocomplete/nsAutoCompleteController.cpp
+--- a/toolkit/components/autocomplete/nsAutoCompleteController.cpp
++++ b/toolkit/components/autocomplete/nsAutoCompleteController.cpp
+@@ -1251,27 +1251,26 @@ nsAutoCompleteController::ProcessResult(
+     --mSearchesOngoing;
+   }
+ 
+   PRUint32 oldMatchCount = 0;
+   PRUint32 matchCount = 0;
+   if (aResult)
+     aResult->GetMatchCount(&matchCount);
+ 
+-  PRInt32 oldIndex = mResults.IndexOf(aResult);
+-  if (oldIndex == -1) {
++  PRInt32 resultIndex = mResults.IndexOf(aResult);
++  if (resultIndex == -1) {
+     // cache the result
+     mResults.AppendObject(aResult);
+     mMatchCounts.AppendElement(matchCount);
++    resultIndex = mResults.Count() - 1;
+   }
+   else {
+-    // replace the cached result
+-    mResults.ReplaceObjectAt(aResult, oldIndex);
+     oldMatchCount = mMatchCounts[aSearchIndex];
+-    mMatchCounts[oldIndex] = matchCount;
++    mMatchCounts[resultIndex] = matchCount;
+   }
+ 
+   PRBool hiddenResult = PR_FALSE;
+   if (aResult) {
+     aResult->GetTypeAheadResult(&hiddenResult);
+   }
+ 
+   if (!hiddenResult) {
+@@ -1311,17 +1310,17 @@ nsAutoCompleteController::ProcessResult(
+     } else if (result != nsIAutoCompleteResult::RESULT_NOMATCH_ONGOING) {
+       ClosePopup();
+     }
+   }
+ 
+   if (result == nsIAutoCompleteResult::RESULT_SUCCESS ||
+       result == nsIAutoCompleteResult::RESULT_SUCCESS_ONGOING) {
+     // Try to autocomplete the default index for this search.
+-    CompleteDefaultIndex(aSearchIndex);
++    CompleteDefaultIndex(resultIndex);
+   }
+ 
+   if (mSearchesOngoing == 0) {
+     // If this is the last search to return, cleanup.
+     PostSearchCleanup();
+   }
+ 
+   return NS_OK;
+@@ -1372,17 +1371,17 @@ nsAutoCompleteController::ClearResults()
+       // we need to clear the selection manually.
+       popup->SetSelectedIndex(-1);
+     }
+   }
+   return NS_OK;
+ }
+ 
+ nsresult
+-nsAutoCompleteController::CompleteDefaultIndex(PRInt32 aSearchIndex)
++nsAutoCompleteController::CompleteDefaultIndex(PRInt32 aResultIndex)
+ {
+   if (mDefaultIndexCompleted || mBackspaced || mSearchString.Length() == 0)
+     return NS_OK;
+ 
+   PRInt32 selectionStart;
+   mInput->GetSelectionStart(&selectionStart);
+   PRInt32 selectionEnd;
+   mInput->GetSelectionEnd(&selectionEnd);
+@@ -1394,31 +1393,31 @@ nsAutoCompleteController::CompleteDefaul
+     return NS_OK;
+ 
+   PRBool shouldComplete;
+   mInput->GetCompleteDefaultIndex(&shouldComplete);
+   if (!shouldComplete)
+     return NS_OK;
+ 
+   nsAutoString resultValue;
+-  if (NS_SUCCEEDED(GetDefaultCompleteValue(aSearchIndex, PR_TRUE, resultValue)))
++  if (NS_SUCCEEDED(GetDefaultCompleteValue(aResultIndex, PR_TRUE, resultValue)))
+     CompleteValue(resultValue);
+ 
+   mDefaultIndexCompleted = PR_TRUE;
+ 
+   return NS_OK;
+ }
+ 
+ nsresult
+-nsAutoCompleteController::GetDefaultCompleteValue(PRInt32 aSearchIndex,
++nsAutoCompleteController::GetDefaultCompleteValue(PRInt32 aResultIndex,
+                                                   PRBool aPreserveCasing,
+                                                   nsAString &_retval)
+ {
+   PRInt32 defaultIndex = -1;
+-  PRInt32 index = aSearchIndex;
++  PRInt32 index = aResultIndex;
+   if (index < 0) {
+     PRUint32 count = mResults.Count();
+     for (PRUint32 i = 0; i < count; ++i) {
+       nsIAutoCompleteResult *result = mResults[i];
+       if (result && NS_SUCCEEDED(result->GetDefaultIndex(&defaultIndex)) &&
+           defaultIndex >= 0) {
+         index = i;
+         break;
+diff --git a/toolkit/components/autocomplete/nsAutoCompleteController.h b/toolkit/components/autocomplete/nsAutoCompleteController.h
+--- a/toolkit/components/autocomplete/nsAutoCompleteController.h
++++ b/toolkit/components/autocomplete/nsAutoCompleteController.h
+@@ -80,30 +80,30 @@ protected:
+   nsresult ClearSearchTimer();
+ 
+   nsresult ProcessResult(PRInt32 aSearchIndex, nsIAutoCompleteResult *aResult);
+   nsresult PostSearchCleanup();
+ 
+   nsresult EnterMatch(PRBool aIsPopupSelection);
+   nsresult RevertTextValue();
+ 
+-  nsresult CompleteDefaultIndex(PRInt32 aSearchIndex);
++  nsresult CompleteDefaultIndex(PRInt32 aResultIndex);
+   nsresult CompleteValue(nsString &aValue);
+ 
+   nsresult GetResultAt(PRInt32 aIndex, nsIAutoCompleteResult** aResult,
+                        PRInt32* aRowIndex);
+   nsresult GetResultValueAt(PRInt32 aIndex, PRBool aValueOnly,
+                             nsAString & _retval);
+   nsresult GetResultLabelAt(PRInt32 aIndex, PRBool aValueOnly,
+                             nsAString & _retval);
+ private:
+   nsresult GetResultValueLabelAt(PRInt32 aIndex, PRBool aValueOnly,
+                                  PRBool aGetValue, nsAString & _retval);
+ protected:
+-  nsresult GetDefaultCompleteValue(PRInt32 aSearchIndex, PRBool aPreserveCasing,
++  nsresult GetDefaultCompleteValue(PRInt32 aResultIndex, PRBool aPreserveCasing,
+                                    nsAString &_retval);
+   nsresult ClearResults();
+   
+   nsresult RowIndexToSearch(PRInt32 aRowIndex,
+                             PRInt32 *aSearchIndex, PRInt32 *aItemIndex);
+ 
+   // members //////////////////////////////////////////
+   
+diff --git a/toolkit/components/autocomplete/tests/unit/test_660156.js b/toolkit/components/autocomplete/tests/unit/test_660156.js
+new file mode 100644
+--- /dev/null
++++ b/toolkit/components/autocomplete/tests/unit/test_660156.js
+@@ -0,0 +1,99 @@
++/* Any copyright is dedicated to the Public Domain.
++   http://creativecommons.org/publicdomain/zero/1.0/ */
++
++/**
++ * Search object that returns results at different times.
++ * First, the search that returns results asynchronously.
++ */
++function AutoCompleteAsyncSearch(aName, aResult) {
++  this.name = aName;
++  this._result = aResult;
++}
++AutoCompleteAsyncSearch.prototype = Object.create(AutoCompleteSearchBase.prototype);
++AutoCompleteAsyncSearch.prototype.startSearch = function(aSearchString, 
++                                                         aSearchParam, 
++                                                         aPreviousResult, 
++                                                         aListener) {
++  setTimeout(this._returnResults.bind(this), 500, aListener);
++};
++
++AutoCompleteAsyncSearch.prototype._returnResults = function(aListener) {
++  var result = this._result;
++
++  result.searchResult = Ci.nsIAutoCompleteResult.RESULT_SUCCESS;
++  aListener.onSearchResult(this, result);
++};
++
++/**
++ * The synchronous version
++ */
++function AutoCompleteSyncSearch(aName, aResult) {
++  this.name = aName;
++  this._result = aResult;
++}
++AutoCompleteSyncSearch.prototype = Object.create(AutoCompleteAsyncSearch.prototype);
++AutoCompleteSyncSearch.prototype.startSearch = function(aSearchString, 
++                                                        aSearchParam, 
++                                                        aPreviousResult, 
++                                                        aListener) {
++  this._returnResults(aListener);
++};
++
++/**
++ * Results object
++ */
++function AutoCompleteResult(aValues, aDefaultIndex) {
++  this._values = aValues;
++  this.defaultIndex = aDefaultIndex;
++}
++AutoCompleteResult.prototype = Object.create(AutoCompleteResultBase.prototype);
++
++
++/** 
++ * Test AutoComplete with multiple AutoCompleteSearch sources, with one of them
++ * (index != 0) returning before the rest.
++ */
++function run_test() {
++  do_test_pending();
++
++  var results = ["mozillaTest"];
++  var inputStr = "moz";
++
++  // Async search
++  var asyncSearch = new AutoCompleteAsyncSearch("Async", 
++                                                new AutoCompleteResult(results, -1));
++  // Sync search
++  var syncSearch = new AutoCompleteSyncSearch("Sync",
++                                              new AutoCompleteResult(results, 0));
++  
++  // Register searches so AutoCompleteController can find them
++  registerAutoCompleteSearch(asyncSearch);
++  registerAutoCompleteSearch(syncSearch);
++    
++  var controller = Cc["@mozilla.org/autocomplete/controller;1"].
++                   getService(Ci.nsIAutoCompleteController);  
++  
++  // Make an AutoCompleteInput that uses our searches
++  // and confirms results on search complete.
++  // Async search MUST be FIRST to trigger the bug this tests.
++  var input = new AutoCompleteInputBase([asyncSearch.name, syncSearch.name]);
++  input.completeDefaultIndex = true;
++  input.textValue = inputStr;
++
++  // Caret must be at the end. Autofill doesn't happen unless you're typing
++  // characters at the end.
++  var strLen = inputStr.length;
++  input.selectTextRange(strLen, strLen);
++
++  controller.input = input;
++  controller.startSearch(inputStr);
++
++  input.onSearchComplete = function() {
++    do_check_eq(input.textValue, results[0]);
++
++    // Unregister searches
++    unregisterAutoCompleteSearch(asyncSearch);
++    unregisterAutoCompleteSearch(syncSearch);
++    do_test_finished();
++  };
++}
+diff --git a/toolkit/components/autocomplete/tests/unit/xpcshell.ini b/toolkit/components/autocomplete/tests/unit/xpcshell.ini
+--- a/toolkit/components/autocomplete/tests/unit/xpcshell.ini
++++ b/toolkit/components/autocomplete/tests/unit/xpcshell.ini
+@@ -1,12 +1,13 @@
+ [DEFAULT]
+ head = head_autocomplete.js
+ tail = 
+ 
+ [test_330578.js]
+ [test_378079.js]
+ [test_393191.js]
+ [test_463023.js]
++[test_660156.js]
+ [test_autocomplete_multiple.js]
+ [test_hiddenResult.js]
+ [test_previousResult.js]
+ [test_stopSearch.js]
+
+
+# --- Patch attachment: syncResult-660156 (id=575328) ---
+# HG changeset patch
+# Parent afa7d238166b965e66d2cbb06b61fabf4e978f6c
+Bug 660156 - dependency for bug 566489
+
+diff --git a/toolkit/components/autocomplete/nsAutoCompleteController.cpp b/toolkit/components/autocomplete/nsAutoCompleteController.cpp
+--- a/toolkit/components/autocomplete/nsAutoCompleteController.cpp
++++ b/toolkit/components/autocomplete/nsAutoCompleteController.cpp
+@@ -1257,27 +1257,26 @@ nsAutoCompleteController::ProcessResult(
+     --mSearchesOngoing;
+   }
+ 
+   PRUint32 oldMatchCount = 0;
+   PRUint32 matchCount = 0;
+   if (aResult)
+     aResult->GetMatchCount(&matchCount);
+ 
+-  PRInt32 oldIndex = mResults.IndexOf(aResult);
+-  if (oldIndex == -1) {
++  PRInt32 resultIndex = mResults.IndexOf(aResult);
++  if (resultIndex == -1) {
+     // cache the result
+     mResults.AppendObject(aResult);
+     mMatchCounts.AppendElement(matchCount);
++    resultIndex = mResults.Count() - 1;
+   }
+   else {
+-    // replace the cached result
+-    mResults.ReplaceObjectAt(aResult, oldIndex);
+     oldMatchCount = mMatchCounts[aSearchIndex];
+-    mMatchCounts[oldIndex] = matchCount;
++    mMatchCounts[resultIndex] = matchCount;
+   }
+ 
+   bool isTypeAheadResult = false;
+   if (aResult) {
+     aResult->GetTypeAheadResult(&isTypeAheadResult);
+   }
+ 
+   if (!isTypeAheadResult) {
+@@ -1317,17 +1316,17 @@ nsAutoCompleteController::ProcessResult(
+     } else if (result != nsIAutoCompleteResult::RESULT_NOMATCH_ONGOING) {
+       ClosePopup();
+     }
+   }
+ 
+   if (result == nsIAutoCompleteResult::RESULT_SUCCESS ||
+       result == nsIAutoCompleteResult::RESULT_SUCCESS_ONGOING) {
+     // Try to autocomplete the default index for this search.
+-    CompleteDefaultIndex(aSearchIndex);
++    CompleteDefaultIndex(resultIndex);
+   }
+ 
+   if (mSearchesOngoing == 0) {
+     // If this is the last search to return, cleanup.
+     PostSearchCleanup();
+   }
+ 
+   return NS_OK;
+@@ -1378,17 +1377,17 @@ nsAutoCompleteController::ClearResults()
+       // we need to clear the selection manually.
+       popup->SetSelectedIndex(-1);
+     }
+   }
+   return NS_OK;
+ }
+ 
+ nsresult
+-nsAutoCompleteController::CompleteDefaultIndex(PRInt32 aSearchIndex)
++nsAutoCompleteController::CompleteDefaultIndex(PRInt32 aResultIndex)
+ {
+   if (mDefaultIndexCompleted || mBackspaced || mSearchString.Length() == 0)
+     return NS_OK;
+ 
+   PRInt32 selectionStart;
+   mInput->GetSelectionStart(&selectionStart);
+   PRInt32 selectionEnd;
+   mInput->GetSelectionEnd(&selectionEnd);
+@@ -1400,31 +1399,31 @@ nsAutoCompleteController::CompleteDefaul
+     return NS_OK;
+ 
+   bool shouldComplete;
+   mInput->GetCompleteDefaultIndex(&shouldComplete);
+   if (!shouldComplete)
+     return NS_OK;
+ 
+   nsAutoString resultValue;
+-  if (NS_SUCCEEDED(GetDefaultCompleteValue(aSearchIndex, true, resultValue)))
++  if (NS_SUCCEEDED(GetDefaultCompleteValue(aResultIndex, true, resultValue)))
+     CompleteValue(resultValue);
+ 
+   mDefaultIndexCompleted = true;
+ 
+   return NS_OK;
+ }
+ 
+ nsresult
+-nsAutoCompleteController::GetDefaultCompleteValue(PRInt32 aSearchIndex,
++nsAutoCompleteController::GetDefaultCompleteValue(PRInt32 aResultIndex,
+                                                   bool aPreserveCasing,
+                                                   nsAString &_retval)
+ {
+   PRInt32 defaultIndex = -1;
+-  PRInt32 index = aSearchIndex;
++  PRInt32 index = aResultIndex;
+   if (index < 0) {
+     PRUint32 count = mResults.Count();
+     for (PRUint32 i = 0; i < count; ++i) {
+       nsIAutoCompleteResult *result = mResults[i];
+       if (result && NS_SUCCEEDED(result->GetDefaultIndex(&defaultIndex)) &&
+           defaultIndex >= 0) {
+         index = i;
+         break;
+diff --git a/toolkit/components/autocomplete/nsAutoCompleteController.h b/toolkit/components/autocomplete/nsAutoCompleteController.h
+--- a/toolkit/components/autocomplete/nsAutoCompleteController.h
++++ b/toolkit/components/autocomplete/nsAutoCompleteController.h
+@@ -80,30 +80,30 @@ protected:
+   nsresult ClearSearchTimer();
+ 
+   nsresult ProcessResult(PRInt32 aSearchIndex, nsIAutoCompleteResult *aResult);
+   nsresult PostSearchCleanup();
+ 
+   nsresult EnterMatch(bool aIsPopupSelection);
+   nsresult RevertTextValue();
+ 
+-  nsresult CompleteDefaultIndex(PRInt32 aSearchIndex);
++  nsresult CompleteDefaultIndex(PRInt32 aResultIndex);
+   nsresult CompleteValue(nsString &aValue);
+ 
+   nsresult GetResultAt(PRInt32 aIndex, nsIAutoCompleteResult** aResult,
+                        PRInt32* aRowIndex);
+   nsresult GetResultValueAt(PRInt32 aIndex, bool aValueOnly,
+                             nsAString & _retval);
+   nsresult GetResultLabelAt(PRInt32 aIndex, bool aValueOnly,
+                             nsAString & _retval);
+ private:
+   nsresult GetResultValueLabelAt(PRInt32 aIndex, bool aValueOnly,
+                                  bool aGetValue, nsAString & _retval);
+ protected:
+-  nsresult GetDefaultCompleteValue(PRInt32 aSearchIndex, bool aPreserveCasing,
++  nsresult GetDefaultCompleteValue(PRInt32 aResultIndex, bool aPreserveCasing,
+                                    nsAString &_retval);
+   nsresult ClearResults();
+   
+   nsresult RowIndexToSearch(PRInt32 aRowIndex,
+                             PRInt32 *aSearchIndex, PRInt32 *aItemIndex);
+ 
+   // members //////////////////////////////////////////
+   
+diff --git a/toolkit/components/autocomplete/tests/unit/test_660156.js b/toolkit/components/autocomplete/tests/unit/test_660156.js
+new file mode 100644
+--- /dev/null
++++ b/toolkit/components/autocomplete/tests/unit/test_660156.js
+@@ -0,0 +1,99 @@
++/* Any copyright is dedicated to the Public Domain.
++   http://creativecommons.org/publicdomain/zero/1.0/ */
++
++/**
++ * Search object that returns results at different times.
++ * First, the search that returns results asynchronously.
++ */
++function AutoCompleteAsyncSearch(aName, aResult) {
++  this.name = aName;
++  this._result = aResult;
++}
++AutoCompleteAsyncSearch.prototype = Object.create(AutoCompleteSearchBase.prototype);
++AutoCompleteAsyncSearch.prototype.startSearch = function(aSearchString, 
++                                                         aSearchParam, 
++                                                         aPreviousResult, 
++                                                         aListener) {
++  setTimeout(this._returnResults.bind(this), 500, aListener);
++};
++
++AutoCompleteAsyncSearch.prototype._returnResults = function(aListener) {
++  var result = this._result;
++
++  result.searchResult = Ci.nsIAutoCompleteResult.RESULT_SUCCESS;
++  aListener.onSearchResult(this, result);
++};
++
++/**
++ * The synchronous version
++ */
++function AutoCompleteSyncSearch(aName, aResult) {
++  this.name = aName;
++  this._result = aResult;
++}
++AutoCompleteSyncSearch.prototype = Object.create(AutoCompleteAsyncSearch.prototype);
++AutoCompleteSyncSearch.prototype.startSearch = function(aSearchString, 
++                                                        aSearchParam, 
++                                                        aPreviousResult, 
++                                                        aListener) {
++  this._returnResults(aListener);
++};
++
++/**
++ * Results object
++ */
++function AutoCompleteResult(aValues, aDefaultIndex) {
++  this._values = aValues;
++  this.defaultIndex = aDefaultIndex;
++}
++AutoCompleteResult.prototype = Object.create(AutoCompleteResultBase.prototype);
++
++
++/** 
++ * Test AutoComplete with multiple AutoCompleteSearch sources, with one of them
++ * (index != 0) returning before the rest.
++ */
++function run_test() {
++  do_test_pending();
++
++  var results = ["mozillaTest"];
++  var inputStr = "moz";
++
++  // Async search
++  var asyncSearch = new AutoCompleteAsyncSearch("Async", 
++                                                new AutoCompleteResult(results, -1));
++  // Sync search
++  var syncSearch = new AutoCompleteSyncSearch("Sync",
++                                              new AutoCompleteResult(results, 0));
++  
++  // Register searches so AutoCompleteController can find them
++  registerAutoCompleteSearch(asyncSearch);
++  registerAutoCompleteSearch(syncSearch);
++    
++  var controller = Cc["@mozilla.org/autocomplete/controller;1"].
++                   getService(Ci.nsIAutoCompleteController);  
++  
++  // Make an AutoCompleteInput that uses our searches
++  // and confirms results on search complete.
++  // Async search MUST be FIRST to trigger the bug this tests.
++  var input = new AutoCompleteInputBase([asyncSearch.name, syncSearch.name]);
++  input.completeDefaultIndex = true;
++  input.textValue = inputStr;
++
++  // Caret must be at the end. Autofill doesn't happen unless you're typing
++  // characters at the end.
++  var strLen = inputStr.length;
++  input.selectTextRange(strLen, strLen);
++
++  controller.input = input;
++  controller.startSearch(inputStr);
++
++  input.onSearchComplete = function() {
++    do_check_eq(input.textValue, results[0]);
++
++    // Unregister searches
++    unregisterAutoCompleteSearch(asyncSearch);
++    unregisterAutoCompleteSearch(syncSearch);
++    do_test_finished();
++  };
++}
+diff --git a/toolkit/components/autocomplete/tests/unit/xpcshell.ini b/toolkit/components/autocomplete/tests/unit/xpcshell.ini
+--- a/toolkit/components/autocomplete/tests/unit/xpcshell.ini
++++ b/toolkit/components/autocomplete/tests/unit/xpcshell.ini
+@@ -2,12 +2,13 @@
+ head = 
+ tail = 
+ 
+ [test_330578.js]
+ [test_378079.js]
+ [test_393191.js]
+ [test_440866.js]
+ [test_463023.js]
++[test_660156.js]
+ [test_autocomplete_multiple.js]
+ [test_hiddenResult.js]
+ [test_previousResult.js]
+ [test_stopSearch.js]

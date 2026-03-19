@@ -1,0 +1,55 @@
+bug_id: SYZBOT-bf64ec93de836d7f
+concurrent_entities:
+- 'Thread A: xsk_bind() socket bind path'
+- 'Thread B: unregister_netdevice_queue -> xsk_notifier netdevice unregister path'
+fix_detail: Moved rtnl_lock acquisition to before xs->mutex in the xsk_bind() path,
+  establishing a consistent lock ordering (rtnl_lock -> xdp.lock -> xs->mutex) across
+  all code paths, and refactored xdp_umem_assign_dev/xdp_umem_clear_dev to assume
+  rtnl_lock is already held by the caller.
+fix_strategy: Reorder_Lock
+fix_year: '2019'
+interleaving_scenario: '# Thread A (xsk_bind):
+
+  #   mutex_lock(&xs->mutex)        -- acquires xs->mutex
+
+  #   ... calls xdp_umem_assign_dev ...
+
+  #   rtnl_lock()                   -- tries to acquire rtnl_lock, BLOCKS
+
+  #
+
+  # Thread B (xsk_notifier via unregister_netdevice_queue):
+
+  #   rtnl_lock()                   -- already holds rtnl_lock
+
+  #   mutex_lock(&net->xdp.lock)    -- acquires xdp.lock
+
+  #   mutex_lock(&xs->mutex)        -- tries to acquire xs->mutex, BLOCKS
+
+  #
+
+  # Result: ABBA deadlock — Thread A holds xs->mutex, waits for rtnl_lock;
+
+  #         Thread B holds rtnl_lock, waits for xs->mutex.'
+label_confidence: high
+primitive_category: Explicit_Lock
+publish_year: '2019'
+severity:
+  cvss_base_score: Unknown
+  cvss_severity: Unknown
+shared_resource: struct xdp_sock *xs (protected by xs->mutex and rtnl_lock)
+source: syzbot
+sync_error: Lock_Order_Violation
+sync_error_detail: 'AB-BA deadlock between xs->mutex and rtnl_lock: xsk_bind() acquired
+  xs->mutex then rtnl_lock, while xsk_notifier (via unregister_netdevice_queue) acquired
+  rtnl_lock then xs->mutex.'
+sync_primitives_involved:
+- mutex_lock
+- mutex_unlock
+- rtnl_lock
+- rtnl_unlock
+- synchronize_net
+- ASSERT_RTNL
+system: Linux
+violation_form: Deadlock
+vulnerability_type: Deadlock

@@ -1,0 +1,1422 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=1007843a91909a4995ee78a538f62d8665705b66 ---
+
+From 1007843a91909a4995ee78a538f62d8665705b66 Mon Sep 17 00:00:00 2001
+From: Tetsuo Handa <penguin-kernel@I-love.SAKURA.ne.jp>
+Date: Tue, 4 Apr 2023 23:31:58 +0900
+Subject: [PATCH] mm/page_alloc: fix potential deadlock on zonelist_update_seq
+ seqlock
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+syzbot is reporting circular locking dependency which involves
+zonelist_update_seq seqlock [1], for this lock is checked by memory
+allocation requests which do not need to be retried.
+
+One deadlock scenario is kmalloc(GFP_ATOMIC) from an interrupt handler.
+
+  CPU0
+  ----
+  __build_all_zonelists() {
+    write_seqlock(&zonelist_update_seq); // makes zonelist_update_seq.seqcount odd
+    // e.g. timer interrupt handler runs at this moment
+      some_timer_func() {
+        kmalloc(GFP_ATOMIC) {
+          __alloc_pages_slowpath() {
+            read_seqbegin(&zonelist_update_seq) {
+              // spins forever because zonelist_update_seq.seqcount is odd
+            }
+          }
+        }
+      }
+    // e.g. timer interrupt handler finishes
+    write_sequnlock(&zonelist_update_seq); // makes zonelist_update_seq.seqcount even
+  }
+
+This deadlock scenario can be easily eliminated by not calling
+read_seqbegin(&zonelist_update_seq) from !__GFP_DIRECT_RECLAIM allocation
+requests, for retry is applicable to only __GFP_DIRECT_RECLAIM allocation
+requests.  But Michal Hocko does not know whether we should go with this
+approach.
+
+Another deadlock scenario which syzbot is reporting is a race between
+kmalloc(GFP_ATOMIC) from tty_insert_flip_string_and_push_buffer() with
+port->lock held and printk() from __build_all_zonelists() with
+zonelist_update_seq held.
+
+  CPU0                                   CPU1
+  ----                                   ----
+  pty_write() {
+    tty_insert_flip_string_and_push_buffer() {
+                                         __build_all_zonelists() {
+                                           write_seqlock(&zonelist_update_seq);
+                                           build_zonelists() {
+                                             printk() {
+                                               vprintk() {
+                                                 vprintk_default() {
+                                                   vprintk_emit() {
+                                                     console_unlock() {
+                                                       console_flush_all() {
+                                                         console_emit_next_record() {
+                                                           con->write() = serial8250_console_write() {
+      spin_lock_irqsave(&port->lock, flags);
+      tty_insert_flip_string() {
+        tty_insert_flip_string_fixed_flag() {
+          __tty_buffer_request_room() {
+            tty_buffer_alloc() {
+              kmalloc(GFP_ATOMIC | __GFP_NOWARN) {
+                __alloc_pages_slowpath() {
+                  zonelist_iter_begin() {
+                    read_seqbegin(&zonelist_update_seq); // spins forever because zonelist_update_seq.seqcount is odd
+                                                             spin_lock_irqsave(&port->lock, flags); // spins forever because port->lock is held
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      spin_unlock_irqrestore(&port->lock, flags);
+                                                             // message is printed to console
+                                                             spin_unlock_irqrestore(&port->lock, flags);
+                                                           }
+                                                         }
+                                                       }
+                                                     }
+                                                   }
+                                                 }
+                                               }
+                                             }
+                                           }
+                                           write_sequnlock(&zonelist_update_seq);
+                                         }
+    }
+  }
+
+This deadlock scenario can be eliminated by
+
+  preventing interrupt context from calling kmalloc(GFP_ATOMIC)
+
+and
+
+  preventing printk() from calling console_flush_all()
+
+while zonelist_update_seq.seqcount is odd.
+
+Since Petr Mladek thinks that __build_all_zonelists() can become a
+candidate for deferring printk() [2], let's address this problem by
+
+  disabling local interrupts in order to avoid kmalloc(GFP_ATOMIC)
+
+and
+
+  disabling synchronous printk() in order to avoid console_flush_all()
+
+.
+
+As a side effect of minimizing duration of zonelist_update_seq.seqcount
+being odd by disabling synchronous printk(), latency at
+read_seqbegin(&zonelist_update_seq) for both !__GFP_DIRECT_RECLAIM and
+__GFP_DIRECT_RECLAIM allocation requests will be reduced.  Although, from
+lockdep perspective, not calling read_seqbegin(&zonelist_update_seq) (i.e.
+do not record unnecessary locking dependency) from interrupt context is
+still preferable, even if we don't allow calling kmalloc(GFP_ATOMIC)
+inside
+write_seqlock(&zonelist_update_seq)/write_sequnlock(&zonelist_update_seq)
+section...
+
+Link: https://lkml.kernel.org/r/8796b95c-3da3-5885-fddd-6ef55f30e4d3@I-love.SAKURA.ne.jp
+Fixes: 3d36424b3b58 ("mm/page_alloc: fix race condition between build_all_zonelists and page allocation")
+Link: https://lkml.kernel.org/r/ZCrs+1cDqPWTDFNM@alley [2]
+Reported-by: syzbot <syzbot+223c7461c58c58a4cb10@syzkaller.appspotmail.com>
+  Link: https://syzkaller.appspot.com/bug?extid=223c7461c58c58a4cb10 [1]
+Signed-off-by: Tetsuo Handa <penguin-kernel@I-love.SAKURA.ne.jp>
+Acked-by: Michal Hocko <mhocko@suse.com>
+Acked-by: Mel Gorman <mgorman@techsingularity.net>
+Cc: Petr Mladek <pmladek@suse.com>
+Cc: David Hildenbrand <david@redhat.com>
+Cc: Ilpo Järvinen <ilpo.jarvinen@linux.intel.com>
+Cc: John Ogness <john.ogness@linutronix.de>
+Cc: Patrick Daly <quic_pdaly@quicinc.com>
+Cc: Sergey Senozhatsky <senozhatsky@chromium.org>
+Cc: Steven Rostedt <rostedt@goodmis.org>
+Cc: <stable@vger.kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ mm/page_alloc.c | 16 ++++++++++++++++
+ 1 file changed, 16 insertions(+)
+
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index 7136c36c5d01e4..e8b4f294d76323 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -6632,7 +6632,21 @@ static void __build_all_zonelists(void *data)
+ 	int nid;
+ 	int __maybe_unused cpu;
+ 	pg_data_t *self = data;
++	unsigned long flags;
+ 
++	/*
++	 * Explicitly disable this CPU's interrupts before taking seqlock
++	 * to prevent any IRQ handler from calling into the page allocator
++	 * (e.g. GFP_ATOMIC) that could hit zonelist_iter_begin and livelock.
++	 */
++	local_irq_save(flags);
++	/*
++	 * Explicitly disable this CPU's synchronous printk() before taking
++	 * seqlock to prevent any printk() from trying to hold port->lock, for
++	 * tty_insert_flip_string_and_push_buffer() on other CPU might be
++	 * calling kmalloc(GFP_ATOMIC | __GFP_NOWARN) with port->lock held.
++	 */
++	printk_deferred_enter();
+ 	write_seqlock(&zonelist_update_seq);
+ 
+ #ifdef CONFIG_NUMA
+@@ -6671,6 +6685,8 @@ static void __build_all_zonelists(void *data)
+ 	}
+ 
+ 	write_sequnlock(&zonelist_update_seq);
++	printk_deferred_exit();
++	local_irq_restore(flags);
+ }
+ 
+ static noinline void __init
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=65aca32efdcb0965502d3db2f1fa33838c070952 ---
+
+From e9c3cda4d86e56bf7fe403729f38c4f0f65d3860 Mon Sep 17 00:00:00 2001
+From: Michal Hocko <mhocko@suse.com>
+Date: Mon, 6 Mar 2023 09:15:17 +0100
+Subject: [PATCH 01/21] mm, vmalloc: fix high order __GFP_NOFAIL allocations
+
+Gao Xiang has reported that the page allocator complains about high order
+__GFP_NOFAIL request coming from the vmalloc core:
+
+ __alloc_pages+0x1cb/0x5b0 mm/page_alloc.c:5549
+ alloc_pages+0x1aa/0x270 mm/mempolicy.c:2286
+ vm_area_alloc_pages mm/vmalloc.c:2989 [inline]
+ __vmalloc_area_node mm/vmalloc.c:3057 [inline]
+ __vmalloc_node_range+0x978/0x13c0 mm/vmalloc.c:3227
+ kvmalloc_node+0x156/0x1a0 mm/util.c:606
+ kvmalloc include/linux/slab.h:737 [inline]
+ kvmalloc_array include/linux/slab.h:755 [inline]
+ kvcalloc include/linux/slab.h:760 [inline]
+
+it seems that I have completely missed high order allocation backing
+vmalloc areas case when implementing __GFP_NOFAIL support.  This means
+that [k]vmalloc at al.  can allocate higher order allocations with
+__GFP_NOFAIL which can trigger OOM killer for non-costly orders easily or
+cause a lot of reclaim/compaction activity if those requests cannot be
+satisfied.
+
+Fix the issue by falling back to zero order allocations for __GFP_NOFAIL
+requests if the high order request fails.
+
+Link: https://lkml.kernel.org/r/ZAXynvdNqcI0f6Us@dhcp22.suse.cz
+Fixes: 9376130c390a ("mm/vmalloc: add support for __GFP_NOFAIL")
+Reported-by: Gao Xiang <hsiangkao@linux.alibaba.com>
+  Link: https://lkml.kernel.org/r/20230305053035.1911-1-hsiangkao@linux.alibaba.com
+Signed-off-by: Michal Hocko <mhocko@suse.com>
+Reviewed-by: Uladzislau Rezki (Sony) <urezki@gmail.com>
+Acked-by: Vlastimil Babka <vbabka@suse.cz>
+Cc: Baoquan He <bhe@redhat.com>
+Cc: Christoph Hellwig <hch@lst.de>
+Cc: Mel Gorman <mgorman@techsingularity.net>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ mm/vmalloc.c | 28 +++++++++++++++++++++++-----
+ 1 file changed, 23 insertions(+), 5 deletions(-)
+
+diff --git a/mm/vmalloc.c b/mm/vmalloc.c
+index ef910bf349e136..bef6cf2b4d46da 100644
+--- a/mm/vmalloc.c
++++ b/mm/vmalloc.c
+@@ -2883,6 +2883,8 @@ vm_area_alloc_pages(gfp_t gfp, int nid,
+ 		unsigned int order, unsigned int nr_pages, struct page **pages)
+ {
+ 	unsigned int nr_allocated = 0;
++	gfp_t alloc_gfp = gfp;
++	bool nofail = false;
+ 	struct page *page;
+ 	int i;
+ 
+@@ -2893,6 +2895,7 @@ vm_area_alloc_pages(gfp_t gfp, int nid,
+ 	 * more permissive.
+ 	 */
+ 	if (!order) {
++		/* bulk allocator doesn't support nofail req. officially */
+ 		gfp_t bulk_gfp = gfp & ~__GFP_NOFAIL;
+ 
+ 		while (nr_allocated < nr_pages) {
+@@ -2931,20 +2934,35 @@ vm_area_alloc_pages(gfp_t gfp, int nid,
+ 			if (nr != nr_pages_request)
+ 				break;
+ 		}
++	} else if (gfp & __GFP_NOFAIL) {
++		/*
++		 * Higher order nofail allocations are really expensive and
++		 * potentially dangerous (pre-mature OOM, disruptive reclaim
++		 * and compaction etc.
++		 */
++		alloc_gfp &= ~__GFP_NOFAIL;
++		nofail = true;
+ 	}
+ 
+ 	/* High-order pages or fallback path if "bulk" fails. */
+-
+ 	while (nr_allocated < nr_pages) {
+ 		if (fatal_signal_pending(current))
+ 			break;
+ 
+ 		if (nid == NUMA_NO_NODE)
+-			page = alloc_pages(gfp, order);
++			page = alloc_pages(alloc_gfp, order);
+ 		else
+-			page = alloc_pages_node(nid, gfp, order);
+-		if (unlikely(!page))
+-			break;
++			page = alloc_pages_node(nid, alloc_gfp, order);
++		if (unlikely(!page)) {
++			if (!nofail)
++				break;
++
++			/* fall back to the zero order allocations */
++			alloc_gfp |= __GFP_NOFAIL;
++			order = 0;
++			continue;
++		}
++
+ 		/*
+ 		 * Higher order allocations must be able to be treated as
+ 		 * indepdenent small pages by callers (as they can with
+
+From 0fa99fdfe1b38da396d0b2d1496a823bcd0ebea0 Mon Sep 17 00:00:00 2001
+From: "Liam R. Howlett" <Liam.Howlett@oracle.com>
+Date: Tue, 7 Mar 2023 13:02:46 -0500
+Subject: [PATCH 02/21] maple_tree: fix mas_skip_node() end slot detection
+
+Patch series "Fix mas_skip_node() for mas_empty_area()", v2.
+
+mas_empty_area() was incorrectly returning an error when there was room.
+The issue was tracked down to mas_skip_node() using the incorrect
+end-of-slot count.  Instead of using the nodes hard limit, the limit of
+data should be used.
+
+mas_skip_node() was also setting the min and max to that of the child
+node, which was unnecessary.  Within these limits being set, there was
+also a bug that corrupted the maple state's max if the offset was set to
+the maximum node pivot.  The bug was without consequence unless there was
+a sufficient gap in the next child node which would cause an error to be
+returned.
+
+This patch set fixes these errors by removing the limit setting from
+mas_skip_node() and uses the mas_data_end() for slot limits, and adds
+tests for all failures discovered.
+
+
+This patch (of 2):
+
+mas_skip_node() is used to move the maple state to the node with a higher
+limit.  It does this by walking up the tree and increasing the slot count.
+Since slot count may not be able to be increased, it may need to walk up
+multiple times to find room to walk right to a higher limit node.  The
+limit of slots that was being used was the node limit and not the last
+location of data in the node.  This would cause the maple state to be
+shifted outside actual data and enter an error state, thus returning
+-EBUSY.
+
+The result of the incorrect error state means that mas_awalk() would
+return an error instead of finding the allocation space.
+
+The fix is to use mas_data_end() in mas_skip_node() to detect the nodes
+data end point and continue walking the tree up until it is safe to move
+to a node with a higher limit.
+
+The walk up the tree also sets the maple state limits so remove the buggy
+code from mas_skip_node().  Setting the limits had the unfortunate side
+effect of triggering another bug if the parent node was full and the there
+was no suitable gap in the second last child, but room in the next child.
+
+mas_skip_node() may also be passed a maple state in an error state from
+mas_anode_descend() when no allocations are available.  Return on such an
+error state immediately.
+
+Link: https://lkml.kernel.org/r/20230307180247.2220303-1-Liam.Howlett@oracle.com
+Link: https://lkml.kernel.org/r/20230307180247.2220303-2-Liam.Howlett@oracle.com
+Fixes: 54a611b60590 ("Maple Tree: add new data structure")
+Signed-off-by: Liam R. Howlett <Liam.Howlett@oracle.com>
+Reported-by: Snild Dolkow <snild@sony.com>
+  Link: https://lore.kernel.org/linux-mm/cb8dc31a-fef2-1d09-f133-e9f7b9f9e77a@sony.com/
+Tested-by: Snild Dolkow <snild@sony.com>
+Cc: Peng Zhang <zhangpeng.00@bytedance.com>
+Cc: <stable@vger.kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ lib/maple_tree.c | 24 +++++-------------------
+ 1 file changed, 5 insertions(+), 19 deletions(-)
+
+diff --git a/lib/maple_tree.c b/lib/maple_tree.c
+index 646297cae5d16d..9e2735cbc2b494 100644
+--- a/lib/maple_tree.c
++++ b/lib/maple_tree.c
+@@ -5099,35 +5099,21 @@ static inline bool mas_rewind_node(struct ma_state *mas)
+  */
+ static inline bool mas_skip_node(struct ma_state *mas)
+ {
+-	unsigned char slot, slot_count;
+-	unsigned long *pivots;
+-	enum maple_type mt;
++	if (mas_is_err(mas))
++		return false;
+ 
+-	mt = mte_node_type(mas->node);
+-	slot_count = mt_slots[mt] - 1;
+ 	do {
+ 		if (mte_is_root(mas->node)) {
+-			slot = mas->offset;
+-			if (slot > slot_count) {
++			if (mas->offset >= mas_data_end(mas)) {
+ 				mas_set_err(mas, -EBUSY);
+ 				return false;
+ 			}
+ 		} else {
+ 			mas_ascend(mas);
+-			slot = mas->offset;
+-			mt = mte_node_type(mas->node);
+-			slot_count = mt_slots[mt] - 1;
+ 		}
+-	} while (slot > slot_count);
+-
+-	mas->offset = ++slot;
+-	pivots = ma_pivots(mas_mn(mas), mt);
+-	if (slot > 0)
+-		mas->min = pivots[slot - 1] + 1;
+-
+-	if (slot <= slot_count)
+-		mas->max = pivots[slot];
++	} while (mas->offset >= mas_data_end(mas));
+ 
++	mas->offset++;
+ 	return true;
+ }
+ 
+
+From 4bd6dded6318dc8e2514d74868c1f8fb38b61a60 Mon Sep 17 00:00:00 2001
+From: "Liam R. Howlett" <Liam.Howlett@oracle.com>
+Date: Tue, 7 Mar 2023 13:02:47 -0500
+Subject: [PATCH 03/21] test_maple_tree: add more testing for mas_empty_area()
+
+Test robust filling of an entire area of the tree, then test one beyond.
+This is to test the walking back up the tree at the end of nodes and error
+condition.  Test inspired by the reproducer code provided by Snild Dolkow.
+
+The last test in the function tests for the case of a corrupted maple
+state caused by the incorrect limits set during mas_skip_node().  There
+needs to be a gap in the second last child and last child, but the search
+must rule out the second last child's gap.  This would avoid correcting
+the maple state to the correct max limit and return an error.
+
+Link: https://lkml.kernel.org/r/20230307180247.2220303-3-Liam.Howlett@oracle.com
+Cc: Snild Dolkow <snild@sony.com>
+Link: https://lore.kernel.org/linux-mm/cb8dc31a-fef2-1d09-f133-e9f7b9f9e77a@sony.com/
+Fixes: e15e06a83923 ("lib/test_maple_tree: add testing for maple tree")
+Signed-off-by: Liam R. Howlett <Liam.Howlett@oracle.com>
+Cc: Peng Zhang <zhangpeng.00@bytedance.com>
+Cc: <stable@vger.kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ lib/test_maple_tree.c | 48 +++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 48 insertions(+)
+
+diff --git a/lib/test_maple_tree.c b/lib/test_maple_tree.c
+index 3d19b1f78d7189..f1db333270e9fa 100644
+--- a/lib/test_maple_tree.c
++++ b/lib/test_maple_tree.c
+@@ -2670,6 +2670,49 @@ static noinline void check_empty_area_window(struct maple_tree *mt)
+ 	rcu_read_unlock();
+ }
+ 
++static noinline void check_empty_area_fill(struct maple_tree *mt)
++{
++	const unsigned long max = 0x25D78000;
++	unsigned long size;
++	int loop, shift;
++	MA_STATE(mas, mt, 0, 0);
++
++	mt_set_non_kernel(99999);
++	for (shift = 12; shift <= 16; shift++) {
++		loop = 5000;
++		size = 1 << shift;
++		while (loop--) {
++			mas_set(&mas, 0);
++			mas_lock(&mas);
++			MT_BUG_ON(mt, mas_empty_area(&mas, 0, max, size) != 0);
++			MT_BUG_ON(mt, mas.last != mas.index + size - 1);
++			mas_store_gfp(&mas, (void *)size, GFP_KERNEL);
++			mas_unlock(&mas);
++			mas_reset(&mas);
++		}
++	}
++
++	/* No space left. */
++	size = 0x1000;
++	rcu_read_lock();
++	MT_BUG_ON(mt, mas_empty_area(&mas, 0, max, size) != -EBUSY);
++	rcu_read_unlock();
++
++	/* Fill a depth 3 node to the maximum */
++	for (unsigned long i = 629440511; i <= 629440800; i += 6)
++		mtree_store_range(mt, i, i + 5, (void *)i, GFP_KERNEL);
++	/* Make space in the second-last depth 4 node */
++	mtree_erase(mt, 631668735);
++	/* Make space in the last depth 4 node */
++	mtree_erase(mt, 629506047);
++	mas_reset(&mas);
++	/* Search from just after the gap in the second-last depth 4 */
++	rcu_read_lock();
++	MT_BUG_ON(mt, mas_empty_area(&mas, 629506048, 690000000, 0x5000) != 0);
++	rcu_read_unlock();
++	mt_set_non_kernel(0);
++}
++
+ static DEFINE_MTREE(tree);
+ static int maple_tree_seed(void)
+ {
+@@ -2926,6 +2969,11 @@ static int maple_tree_seed(void)
+ 	check_empty_area_window(&tree);
+ 	mtree_destroy(&tree);
+ 
++	mt_init_flags(&tree, MT_FLAGS_ALLOC_RANGE);
++	check_empty_area_fill(&tree);
++	mtree_destroy(&tree);
++
++
+ #if defined(BENCH)
+ skip:
+ #endif
+
+From 003587000276f81d0114b5ce773d80c119d8cb30 Mon Sep 17 00:00:00 2001
+From: Ryusuke Konishi <konishi.ryusuke@gmail.com>
+Date: Tue, 7 Mar 2023 17:55:48 +0900
+Subject: [PATCH 04/21] nilfs2: fix kernel-infoleak in nilfs_ioctl_wrap_copy()
+
+The ioctl helper function nilfs_ioctl_wrap_copy(), which exchanges a
+metadata array to/from user space, may copy uninitialized buffer regions
+to user space memory for read-only ioctl commands NILFS_IOCTL_GET_SUINFO
+and NILFS_IOCTL_GET_CPINFO.
+
+This can occur when the element size of the user space metadata given by
+the v_size member of the argument nilfs_argv structure is larger than the
+size of the metadata element (nilfs_suinfo structure or nilfs_cpinfo
+structure) on the file system side.
+
+KMSAN-enabled kernels detect this issue as follows:
+
+ BUG: KMSAN: kernel-infoleak in instrument_copy_to_user
+ include/linux/instrumented.h:121 [inline]
+ BUG: KMSAN: kernel-infoleak in _copy_to_user+0xc0/0x100 lib/usercopy.c:33
+  instrument_copy_to_user include/linux/instrumented.h:121 [inline]
+  _copy_to_user+0xc0/0x100 lib/usercopy.c:33
+  copy_to_user include/linux/uaccess.h:169 [inline]
+  nilfs_ioctl_wrap_copy+0x6fa/0xc10 fs/nilfs2/ioctl.c:99
+  nilfs_ioctl_get_info fs/nilfs2/ioctl.c:1173 [inline]
+  nilfs_ioctl+0x2402/0x4450 fs/nilfs2/ioctl.c:1290
+  nilfs_compat_ioctl+0x1b8/0x200 fs/nilfs2/ioctl.c:1343
+  __do_compat_sys_ioctl fs/ioctl.c:968 [inline]
+  __se_compat_sys_ioctl+0x7dd/0x1000 fs/ioctl.c:910
+  __ia32_compat_sys_ioctl+0x93/0xd0 fs/ioctl.c:910
+  do_syscall_32_irqs_on arch/x86/entry/common.c:112 [inline]
+  __do_fast_syscall_32+0xa2/0x100 arch/x86/entry/common.c:178
+  do_fast_syscall_32+0x37/0x80 arch/x86/entry/common.c:203
+  do_SYSENTER_32+0x1f/0x30 arch/x86/entry/common.c:246
+  entry_SYSENTER_compat_after_hwframe+0x70/0x82
+
+ Uninit was created at:
+  __alloc_pages+0x9f6/0xe90 mm/page_alloc.c:5572
+  alloc_pages+0xab0/0xd80 mm/mempolicy.c:2287
+  __get_free_pages+0x34/0xc0 mm/page_alloc.c:5599
+  nilfs_ioctl_wrap_copy+0x223/0xc10 fs/nilfs2/ioctl.c:74
+  nilfs_ioctl_get_info fs/nilfs2/ioctl.c:1173 [inline]
+  nilfs_ioctl+0x2402/0x4450 fs/nilfs2/ioctl.c:1290
+  nilfs_compat_ioctl+0x1b8/0x200 fs/nilfs2/ioctl.c:1343
+  __do_compat_sys_ioctl fs/ioctl.c:968 [inline]
+  __se_compat_sys_ioctl+0x7dd/0x1000 fs/ioctl.c:910
+  __ia32_compat_sys_ioctl+0x93/0xd0 fs/ioctl.c:910
+  do_syscall_32_irqs_on arch/x86/entry/common.c:112 [inline]
+  __do_fast_syscall_32+0xa2/0x100 arch/x86/entry/common.c:178
+  do_fast_syscall_32+0x37/0x80 arch/x86/entry/common.c:203
+  do_SYSENTER_32+0x1f/0x30 arch/x86/entry/common.c:246
+  entry_SYSENTER_compat_after_hwframe+0x70/0x82
+
+ Bytes 16-127 of 3968 are uninitialized
+ ...
+
+This eliminates the leak issue by initializing the page allocated as
+buffer using get_zeroed_page().
+
+Link: https://lkml.kernel.org/r/20230307085548.6290-1-konishi.ryusuke@gmail.com
+Signed-off-by: Ryusuke Konishi <konishi.ryusuke@gmail.com>
+Reported-by: syzbot+132fdd2f1e1805fdc591@syzkaller.appspotmail.com
+  Link: https://lkml.kernel.org/r/000000000000a5bd2d05f63f04ae@google.com
+Tested-by: Ryusuke Konishi <konishi.ryusuke@gmail.com>
+Cc: <stable@vger.kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ fs/nilfs2/ioctl.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/fs/nilfs2/ioctl.c b/fs/nilfs2/ioctl.c
+index 5ccc638ae92f7d..1dfbc0c34513fb 100644
+--- a/fs/nilfs2/ioctl.c
++++ b/fs/nilfs2/ioctl.c
+@@ -71,7 +71,7 @@ static int nilfs_ioctl_wrap_copy(struct the_nilfs *nilfs,
+ 	if (argv->v_index > ~(__u64)0 - argv->v_nmembs)
+ 		return -EINVAL;
+ 
+-	buf = (void *)__get_free_pages(GFP_NOFS, 0);
++	buf = (void *)get_zeroed_page(GFP_NOFS);
+ 	if (unlikely(!buf))
+ 		return -ENOMEM;
+ 	maxmembs = PAGE_SIZE / argv->v_size;
+
+From 12871a154690c52e2ded718b392a3977c114f6c1 Mon Sep 17 00:00:00 2001
+From: Tiezhu Yang <yangtiezhu@loongson.cn>
+Date: Tue, 7 Mar 2023 15:59:00 +0800
+Subject: [PATCH 05/21] checksyscalls: ignore fstat to silence build warning on
+ LoongArch
+
+fstat is replaced by statx on the new architecture, so an exception is
+added to the checksyscalls script to silence the following build warning
+on LoongArch:
+
+  CALL    scripts/checksyscalls.sh
+<stdin>:569:2: warning: #warning syscall fstat not implemented [-Wcpp]
+
+Link: https://lkml.kernel.org/r/1678175940-20872-1-git-send-email-yangtiezhu@loongson.cn
+Signed-off-by: Tiezhu Yang <yangtiezhu@loongson.cn>
+Suggested-by: WANG Xuerui <kernel@xen0n.name>
+Suggested-by: Arnd Bergmann <arnd@arndb.de>
+Reviewed-by: Arnd Bergmann <arnd@arndb.de>
+Cc: Huacai Chen <chenhuacai@kernel.org>
+Cc: Masahiro Yamada <masahiroy@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ scripts/checksyscalls.sh | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/scripts/checksyscalls.sh b/scripts/checksyscalls.sh
+index f33e61aca93d34..1e5d2eeb726df0 100755
+--- a/scripts/checksyscalls.sh
++++ b/scripts/checksyscalls.sh
+@@ -114,7 +114,6 @@ cat << EOF
+ #define __IGNORE_truncate
+ #define __IGNORE_stat
+ #define __IGNORE_lstat
+-#define __IGNORE_fstat
+ #define __IGNORE_fcntl
+ #define __IGNORE_fadvise64
+ #define __IGNORE_newfstatat
+@@ -255,6 +254,9 @@ cat << EOF
+ /* 64-bit ports never needed these, and new 32-bit ports can use statx */
+ #define __IGNORE_fstat64
+ #define __IGNORE_fstatat64
++
++/* Newer ports are not required to provide fstat in favor of statx */
++#define __IGNORE_fstat
+ EOF
+ }
+ 
+
+From 6bbf1090672673183a98cd6e19de91fa5a319df0 Mon Sep 17 00:00:00 2001
+From: Joey Gouly <joey.gouly@arm.com>
+Date: Wed, 8 Mar 2023 19:04:20 +0000
+Subject: [PATCH 06/21] mm: deduplicate error handling for map_deny_write_exec
+
+Patch series "Fixes for MDWE prctl"
+
+These are four small fixes for the recent memory-write-deny-execute prctl
+patches [1].  Two reported by Alexey about error handling and two tooling
+fixes by Peter.
+
+
+This patch (of 4):
+
+Commit cc8d1b097de7 ("mmap: clean up mmap_region() unrolling")
+deduplicated the error handling, do the same for the return value of
+`map_deny_write_exec`.
+
+Link: https://lkml.kernel.org/r/20230308190423.46491-1-joey.gouly@arm.com
+Link: https://lkml.kernel.org/r/20230308190423.46491-2-joey.gouly@arm.com
+Link: https://lore.kernel.org/linux-arm-kernel/20230119160344.54358-1-joey.gouly@arm.com/ [1]
+Fixes: b507808ebce2 ("mm: implement memory-deny-write-execute as a prctl")
+Signed-off-by: Joey Gouly <joey.gouly@arm.com>
+Reported-by: Alexey Izbyshev <izbyshev@ispras.ru>
+  Link: https://lore.kernel.org/linux-arm-kernel/8408d8901e9d7ee6b78db4c6cba04b78@ispras.ru/
+Reviewed-by: Catalin Marinas <catalin.marinas@arm.com>
+Cc: Arnaldo Carvalho de Melo <acme@redhat.com>
+Cc: Kees Cook <keescook@chromium.org>
+Cc: nd <nd@arm.com>
+Cc: Peter Xu <peterx@redhat.com>
+Cc: Shuah Khan <shuah@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ mm/mmap.c | 7 +------
+ 1 file changed, 1 insertion(+), 6 deletions(-)
+
+diff --git a/mm/mmap.c b/mm/mmap.c
+index 740b54be3ed414..ad499f7b767fae 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -2621,12 +2621,7 @@ unsigned long mmap_region(struct file *file, unsigned long addr,
+ 
+ 	if (map_deny_write_exec(vma, vma->vm_flags)) {
+ 		error = -EACCES;
+-		if (file)
+-			goto close_and_free_vma;
+-		else if (vma->vm_file)
+-			goto unmap_and_free_vma;
+-		else
+-			goto free_vma;
++		goto close_and_free_vma;
+ 	}
+ 
+ 	/* Allow architectures to sanity-check the vm_flags */
+
+From 3d27a95b1d96757e48ce970baa3d419af299c2af Mon Sep 17 00:00:00 2001
+From: Joey Gouly <joey.gouly@arm.com>
+Date: Wed, 8 Mar 2023 19:04:21 +0000
+Subject: [PATCH 07/21] mm: fix error handling for map_deny_write_exec
+
+Commit 4a18419f71cd ("mm/mprotect: use mmu_gather") changed 'goto out;' to
+'break' in the loop.
+
+This wasn't noticed while rebasing the MDWE patches, so fix it now.
+
+Link: https://lkml.kernel.org/r/20230308190423.46491-3-joey.gouly@arm.com
+Fixes: b507808ebce2 ("mm: implement memory-deny-write-execute as a prctl")
+Signed-off-by: Joey Gouly <joey.gouly@arm.com>
+Reported-by: Alexey Izbyshev <izbyshev@ispras.ru>
+  Link: https://lore.kernel.org/linux-arm-kernel/8408d8901e9d7ee6b78db4c6cba04b78@ispras.ru/
+Reviewed-by: Catalin Marinas <catalin.marinas@arm.com>
+Cc: Arnaldo Carvalho de Melo <acme@redhat.com>
+Cc: Kees Cook <keescook@chromium.org>
+Cc: nd <nd@arm.com>
+Cc: Peter Xu <peterx@redhat.com>
+Cc: Shuah Khan <shuah@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ mm/mprotect.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/mm/mprotect.c b/mm/mprotect.c
+index 231929f119d958..13e84d8c0797a9 100644
+--- a/mm/mprotect.c
++++ b/mm/mprotect.c
+@@ -805,7 +805,7 @@ static int do_mprotect_pkey(unsigned long start, size_t len,
+ 
+ 		if (map_deny_write_exec(vma, newflags)) {
+ 			error = -EACCES;
+-			goto out;
++			break;
+ 		}
+ 
+ 		/* Allow architectures to sanity-check the new flags */
+
+From d035230ec9937a9138921d2a0eeb99496ea7eac0 Mon Sep 17 00:00:00 2001
+From: Peter Xu <peterx@redhat.com>
+Date: Wed, 8 Mar 2023 19:04:22 +0000
+Subject: [PATCH 08/21] kselftest: vm: fix unused variable warning
+
+Remove unused variable from the MDWE test.
+
+[joey.gouly@arm.com: add commit message]
+Link: https://lkml.kernel.org/r/20230308190423.46491-4-joey.gouly@arm.com
+Fixes: 4cf1fe34fd18 ("kselftest: vm: add tests for memory-deny-write-execute")
+Signed-off-by: Peter Xu <peterx@redhat.com>
+Signed-off-by: Joey Gouly <joey.gouly@arm.com>
+Acked-by: Catalin Marinas <catalin.marinas@arm.com>
+Cc: Alexey Izbyshev <izbyshev@ispras.ru>
+Cc: Arnaldo Carvalho de Melo <acme@redhat.com>
+Cc: Kees Cook <keescook@chromium.org>
+Cc: nd <nd@arm.com>
+Cc: Shuah Khan <shuah@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ tools/testing/selftests/mm/mdwe_test.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/tools/testing/selftests/mm/mdwe_test.c b/tools/testing/selftests/mm/mdwe_test.c
+index f466a099f1bf75..bc91bef5d254e5 100644
+--- a/tools/testing/selftests/mm/mdwe_test.c
++++ b/tools/testing/selftests/mm/mdwe_test.c
+@@ -163,9 +163,8 @@ TEST_F(mdwe, mprotect_WRITE_EXEC)
+ 
+ TEST_F(mdwe, mmap_FIXED)
+ {
+-	void *p, *p2;
++	void *p;
+ 
+-	p2 = mmap(NULL, self->size, PROT_READ | PROT_EXEC, self->flags, 0, 0);
+ 	self->p = mmap(NULL, self->size, PROT_READ, self->flags, 0, 0);
+ 	ASSERT_NE(self->p, MAP_FAILED);
+ 
+
+From 6db504ce55bdbc575723938fc480713c9183f6a2 Mon Sep 17 00:00:00 2001
+From: "Liam R. Howlett" <Liam.Howlett@oracle.com>
+Date: Wed, 8 Mar 2023 17:03:10 -0500
+Subject: [PATCH 09/21] mm/ksm: fix race with VMA iteration and mm_struct
+ teardown
+
+exit_mmap() will tear down the VMAs and maple tree with the mmap_lock held
+in write mode.  Ensure that the maple tree is still valid by checking
+ksm_test_exit() after taking the mmap_lock in read mode, but before the
+for_each_vma() iterator dereferences a destroyed maple tree.
+
+Since the maple tree is destroyed, the flags telling lockdep to check an
+external lock has been cleared.  Skip the for_each_vma() iterator to avoid
+dereferencing a maple tree without the external lock flag, which would
+create a lockdep warning.
+
+Link: https://lkml.kernel.org/r/20230308220310.3119196-1-Liam.Howlett@oracle.com
+Fixes: a5f18ba07276 ("mm/ksm: use vma iterators instead of vma linked list")
+Signed-off-by: Liam R. Howlett <Liam.Howlett@oracle.com>
+Reported-by: Pengfei Xu <pengfei.xu@intel.com>
+  Link: https://lore.kernel.org/lkml/ZAdUUhSbaa6fHS36@xpf.sh.intel.com/
+Reported-by: syzbot+2ee18845e89ae76342c5@syzkaller.appspotmail.com
+  Link: https://syzkaller.appspot.com/bug?id=64a3e95957cd3deab99df7cd7b5a9475af92c93e
+Acked-by: David Hildenbrand <david@redhat.com>
+Cc: Matthew Wilcox (Oracle) <willy@infradead.org>
+Cc: <heng.su@intel.com>
+Cc: <stable@vger.kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ mm/ksm.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
+
+diff --git a/mm/ksm.c b/mm/ksm.c
+index ad591b779d5341..2b8d30068cbbd7 100644
+--- a/mm/ksm.c
++++ b/mm/ksm.c
+@@ -988,9 +988,15 @@ static int unmerge_and_remove_all_rmap_items(void)
+ 
+ 		mm = mm_slot->slot.mm;
+ 		mmap_read_lock(mm);
++
++		/*
++		 * Exit right away if mm is exiting to avoid lockdep issue in
++		 * the maple tree
++		 */
++		if (ksm_test_exit(mm))
++			goto mm_exiting;
++
+ 		for_each_vma(vmi, vma) {
+-			if (ksm_test_exit(mm))
+-				break;
+ 			if (!(vma->vm_flags & VM_MERGEABLE) || !vma->anon_vma)
+ 				continue;
+ 			err = unmerge_ksm_pages(vma,
+@@ -999,6 +1005,7 @@ static int unmerge_and_remove_all_rmap_items(void)
+ 				goto error;
+ 		}
+ 
++mm_exiting:
+ 		remove_trailing_rmap_items(&mm_slot->rmap_list);
+ 		mmap_read_unlock(mm);
+ 
+
+From 90db9dbedd26ce029f3a0f8d2cbd3a142f452408 Mon Sep 17 00:00:00 2001
+From: Marco Elver <elver@google.com>
+Date: Mon, 27 Feb 2023 10:47:27 +0100
+Subject: [PATCH 10/21] kasan, powerpc: don't rename memintrinsics if compiler
+ adds prefixes
+
+With appropriate compiler support [1], KASAN builds use __asan prefixed
+meminstrinsics, and KASAN no longer overrides memcpy/memset/memmove.
+
+If compiler support is detected (CC_HAS_KASAN_MEMINTRINSIC_PREFIX), define
+memintrinsics normally (do not prefix '__').
+
+On powerpc, KASAN is the only user of __mem functions, which are used to
+define instrumented memintrinsics.  Alias the normal versions for KASAN to
+use in its implementation.
+
+Link: https://lore.kernel.org/all/20230224085942.1791837-1-elver@google.com/ [1]
+Link: https://lore.kernel.org/oe-kbuild-all/202302271348.U5lvmo0S-lkp@intel.com/
+Link: https://lkml.kernel.org/r/20230227094726.3833247-1-elver@google.com
+Signed-off-by: Marco Elver <elver@google.com>
+Reported-by: kernel test robot <lkp@intel.com>
+Acked-by: Michael Ellerman <mpe@ellerman.id.au>	[powerpc]
+Cc: Alexander Potapenko <glider@google.com>
+Cc: Andrey Konovalov <andreyknvl@gmail.com>
+Cc: Andrey Ryabinin <ryabinin.a.a@gmail.com>
+Cc: Christophe Leroy <christophe.leroy@csgroup.eu>
+Cc: Daniel Axtens <dja@axtens.net>
+Cc: Dmitry Vyukov <dvyukov@google.com>
+Cc: Liam R. Howlett <Liam.Howlett@oracle.com>
+Cc: Nicholas Piggin <npiggin@gmail.com>
+Cc: Vincenzo Frascino <vincenzo.frascino@arm.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ arch/powerpc/include/asm/kasan.h       |  2 +-
+ arch/powerpc/include/asm/string.h      | 15 +++++++++++----
+ arch/powerpc/kernel/prom_init_check.sh |  9 +++++++--
+ 3 files changed, 19 insertions(+), 7 deletions(-)
+
+diff --git a/arch/powerpc/include/asm/kasan.h b/arch/powerpc/include/asm/kasan.h
+index 92a968202ba7cc..365d2720097cb0 100644
+--- a/arch/powerpc/include/asm/kasan.h
++++ b/arch/powerpc/include/asm/kasan.h
+@@ -2,7 +2,7 @@
+ #ifndef __ASM_KASAN_H
+ #define __ASM_KASAN_H
+ 
+-#ifdef CONFIG_KASAN
++#if defined(CONFIG_KASAN) && !defined(CONFIG_CC_HAS_KASAN_MEMINTRINSIC_PREFIX)
+ #define _GLOBAL_KASAN(fn)	_GLOBAL(__##fn)
+ #define _GLOBAL_TOC_KASAN(fn)	_GLOBAL_TOC(__##fn)
+ #define EXPORT_SYMBOL_KASAN(fn)	EXPORT_SYMBOL(__##fn)
+diff --git a/arch/powerpc/include/asm/string.h b/arch/powerpc/include/asm/string.h
+index 2aa0e31e688443..60ba22770f51c8 100644
+--- a/arch/powerpc/include/asm/string.h
++++ b/arch/powerpc/include/asm/string.h
+@@ -30,11 +30,17 @@ extern int memcmp(const void *,const void *,__kernel_size_t);
+ extern void * memchr(const void *,int,__kernel_size_t);
+ void memcpy_flushcache(void *dest, const void *src, size_t size);
+ 
++#ifdef CONFIG_KASAN
++/* __mem variants are used by KASAN to implement instrumented meminstrinsics. */
++#ifdef CONFIG_CC_HAS_KASAN_MEMINTRINSIC_PREFIX
++#define __memset memset
++#define __memcpy memcpy
++#define __memmove memmove
++#else /* CONFIG_CC_HAS_KASAN_MEMINTRINSIC_PREFIX */
+ void *__memset(void *s, int c, __kernel_size_t count);
+ void *__memcpy(void *to, const void *from, __kernel_size_t n);
+ void *__memmove(void *to, const void *from, __kernel_size_t n);
+-
+-#if defined(CONFIG_KASAN) && !defined(__SANITIZE_ADDRESS__)
++#ifndef __SANITIZE_ADDRESS__
+ /*
+  * For files that are not instrumented (e.g. mm/slub.c) we
+  * should use not instrumented version of mem* functions.
+@@ -46,8 +52,9 @@ void *__memmove(void *to, const void *from, __kernel_size_t n);
+ #ifndef __NO_FORTIFY
+ #define __NO_FORTIFY /* FORTIFY_SOURCE uses __builtin_memcpy, etc. */
+ #endif
+-
+-#endif
++#endif /* !__SANITIZE_ADDRESS__ */
++#endif /* CONFIG_CC_HAS_KASAN_MEMINTRINSIC_PREFIX */
++#endif /* CONFIG_KASAN */
+ 
+ #ifdef CONFIG_PPC64
+ #ifndef CONFIG_KASAN
+diff --git a/arch/powerpc/kernel/prom_init_check.sh b/arch/powerpc/kernel/prom_init_check.sh
+index 5a319863f2890f..69623b9045d556 100644
+--- a/arch/powerpc/kernel/prom_init_check.sh
++++ b/arch/powerpc/kernel/prom_init_check.sh
+@@ -13,8 +13,13 @@
+ # If you really need to reference something from prom_init.o add
+ # it to the list below:
+ 
+-grep "^CONFIG_KASAN=y$" ${KCONFIG_CONFIG} >/dev/null
+-if [ $? -eq 0 ]
++has_renamed_memintrinsics()
++{
++	grep -q "^CONFIG_KASAN=y$" ${KCONFIG_CONFIG} && \
++		! grep -q "^CONFIG_CC_HAS_KASAN_MEMINTRINSIC_PREFIX=y" ${KCONFIG_CONFIG}
++}
++
++if has_renamed_memintrinsics
+ then
+ 	MEM_FUNCS="__memcpy __memset"
+ else
+
+From cc2a978d28422ca957d14cb25caa72e25c45be1d Mon Sep 17 00:00:00 2001
+From: Tobias Klauser <tklauser@distanz.ch>
+Date: Fri, 10 Mar 2023 13:35:08 +0100
+Subject: [PATCH 11/21] mailmap: add entry for Tobias Klauser
+
+Map my old email addresses to the current address.
+
+Link: https://lkml.kernel.org/r/20230310123508.22079-1-tklauser@distanz.ch
+Signed-off-by: Tobias Klauser <tklauser@distanz.ch>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ .mailmap | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/.mailmap b/.mailmap
+index 317e51a0065c84..96e9acaed89f53 100644
+--- a/.mailmap
++++ b/.mailmap
+@@ -437,6 +437,10 @@ Thomas Graf <tgraf@suug.ch>
+ Thomas Körper <socketcan@esd.eu> <thomas.koerper@esd.eu>
+ Thomas Pedersen <twp@codeaurora.org>
+ Tiezhu Yang <yangtiezhu@loongson.cn> <kernelpatch@126.com>
++Tobias Klauser <tklauser@distanz.ch> <tobias.klauser@gmail.com>
++Tobias Klauser <tklauser@distanz.ch> <klto@zhaw.ch>
++Tobias Klauser <tklauser@distanz.ch> <tklauser@nuerscht.ch>
++Tobias Klauser <tklauser@distanz.ch> <tklauser@xenon.tklauser.home>
+ Todor Tomov <todor.too@gmail.com> <todor.tomov@linaro.org>
+ Tony Luck <tony.luck@intel.com>
+ TripleX Chung <xxx.phy@gmail.com> <triplex@zh-kernel.org>
+
+From f446883d12b8bfa486f7c98d403054d61d38c989 Mon Sep 17 00:00:00 2001
+From: Peter Collingbourne <pcc@google.com>
+Date: Thu, 9 Mar 2023 20:29:13 -0800
+Subject: [PATCH 12/21] Revert "kasan: drop skip_kasan_poison variable in
+ free_pages_prepare"
+
+This reverts commit 487a32ec24be819e747af8c2ab0d5c515508086a.
+
+should_skip_kasan_poison() reads the PG_skip_kasan_poison flag from
+page->flags.  However, this line of code in free_pages_prepare():
+
+	page->flags &= ~PAGE_FLAGS_CHECK_AT_PREP;
+
+clears most of page->flags, including PG_skip_kasan_poison, before calling
+should_skip_kasan_poison(), which meant that it would never return true as
+a result of the page flag being set.  Therefore, fix the code to call
+should_skip_kasan_poison() before clearing the flags, as we were doing
+before the reverted patch.
+
+This fixes a measurable performance regression introduced in the reverted
+commit, where munmap() takes longer than intended if HW tags KASAN is
+supported and enabled at runtime.  Without this patch, we see a
+single-digit percentage performance regression in a particular
+mmap()-heavy benchmark when enabling HW tags KASAN, and with the patch,
+there is no statistically significant performance impact when enabling HW
+tags KASAN.
+
+Link: https://lkml.kernel.org/r/20230310042914.3805818-2-pcc@google.com
+Fixes: 487a32ec24be ("kasan: drop skip_kasan_poison variable in free_pages_prepare")
+  Link: https://linux-review.googlesource.com/id/Ic4f13affeebd20548758438bb9ed9ca40e312b79
+Signed-off-by: Peter Collingbourne <pcc@google.com>
+Reviewed-by: Andrey Konovalov <andreyknvl@gmail.com>
+Cc: Andrey Ryabinin <ryabinin.a.a@gmail.com>
+Cc: Catalin Marinas <catalin.marinas@arm.com> [arm64]
+Cc: Evgenii Stepanov <eugenis@google.com>
+Cc: Vincenzo Frascino <vincenzo.frascino@arm.com>
+Cc: Will Deacon <will@kernel.org>
+Cc: <stable@vger.kernel.org>	[6.1]
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ mm/page_alloc.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/mm/page_alloc.c b/mm/page_alloc.c
+index ac1fc986af44c4..7136c36c5d01e4 100644
+--- a/mm/page_alloc.c
++++ b/mm/page_alloc.c
+@@ -1398,6 +1398,7 @@ static __always_inline bool free_pages_prepare(struct page *page,
+ 			unsigned int order, bool check_free, fpi_t fpi_flags)
+ {
+ 	int bad = 0;
++	bool skip_kasan_poison = should_skip_kasan_poison(page, fpi_flags);
+ 	bool init = want_init_on_free();
+ 
+ 	VM_BUG_ON_PAGE(PageTail(page), page);
+@@ -1470,7 +1471,7 @@ static __always_inline bool free_pages_prepare(struct page *page,
+ 	 * With hardware tag-based KASAN, memory tags must be set before the
+ 	 * page becomes unavailable via debug_pagealloc or arch_free_page.
+ 	 */
+-	if (!should_skip_kasan_poison(page, fpi_flags)) {
++	if (!skip_kasan_poison) {
+ 		kasan_poison_pages(page, order, init);
+ 
+ 		/* Memory is already initialized if KASAN did it internally. */
+
+From 83bd3eeb326bb0b5800573622d18e1c5e4355323 Mon Sep 17 00:00:00 2001
+From: Konrad Dybcio <konrad.dybcio@linaro.org>
+Date: Mon, 13 Mar 2023 10:03:43 +0100
+Subject: [PATCH 13/21] mailmap: map Rajendra Nayak's old address to his
+ current one
+
+Rajendra's old email is still picked up by the likes of get_maintainer.pl
+and keeps bouncing like all other @codeaurora.org addresses.  Map it to
+his current one.
+
+Link: https://lkml.kernel.org/r/20230313090343.2148346-1-konrad.dybcio@linaro.org
+Signed-off-by: Konrad Dybcio <konrad.dybcio@linaro.org>
+Cc: Rajendra Nayak <quic_rjendra@quicinc.com>
+Cc: Andy Gross <agross@kernel.org>
+Cc: Baolin Wang <baolin.wang@linux.alibaba.com>
+Cc: Bjorn Andersson <andersson@kernel.org>
+Cc: Colin Ian King <colin.i.king@gmail.com>
+Cc: Jakub Kicinski <kuba@kernel.org>
+Cc: Kirill Tkhai <tkhai@ya.ru>
+Cc: Marijn Suijten <marijn.suijten@somainline.org>
+Cc: Qais Yousef <qyousef@layalina.io>
+Cc: Stephen Hemminger <stephen@networkplumber.org>
+Cc: Vasily Averin <vasily.averin@linux.dev>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ .mailmap | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/.mailmap b/.mailmap
+index 96e9acaed89f53..bc213f9eaf6fb4 100644
+--- a/.mailmap
++++ b/.mailmap
+@@ -379,6 +379,7 @@ Quentin Monnet <quentin@isovalent.com> <quentin.monnet@netronome.com>
+ Quentin Perret <qperret@qperret.net> <quentin.perret@arm.com>
+ Rafael J. Wysocki <rjw@rjwysocki.net> <rjw@sisk.pl>
+ Rajeev Nandan <quic_rajeevny@quicinc.com> <rajeevny@codeaurora.org>
++Rajendra Nayak <quic_rjendra@quicinc.com> <rnayak@codeaurora.org>
+ Rajesh Shah <rajesh.shah@intel.com>
+ Ralf Baechle <ralf@linux-mips.org>
+ Ralf Wildenhues <Ralf.Wildenhues@gmx.de>
+
+From 9e26240c3bc1cf4895abdd5330a35465b5050109 Mon Sep 17 00:00:00 2001
+From: Konrad Dybcio <konrad.dybcio@linaro.org>
+Date: Tue, 14 Mar 2023 13:56:03 +0100
+Subject: [PATCH 14/21] mailmap: map Sai Prakash Ranjan's old address to his
+ current one
+
+Sai's old email is still picked up by the likes of get_maintainer.pl and
+keeps bouncing like all other @codeaurora.org addresses.  Map it to his
+current one.
+
+Link: https://lkml.kernel.org/r/20230314125604.2734146-1-konrad.dybcio@linaro.org
+Signed-off-by: Konrad Dybcio <konrad.dybcio@linaro.org>
+Cc: Sai Prakash Ranjan <quic_saipraka@quicinc.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ .mailmap | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/.mailmap b/.mailmap
+index bc213f9eaf6fb4..3c7f004960723b 100644
+--- a/.mailmap
++++ b/.mailmap
+@@ -398,6 +398,7 @@ Ross Zwisler <zwisler@kernel.org> <ross.zwisler@linux.intel.com>
+ Rudolf Marek <R.Marek@sh.cvut.cz>
+ Rui Saraiva <rmps@joel.ist.utl.pt>
+ Sachin P Sant <ssant@in.ibm.com>
++Sai Prakash Ranjan <quic_saipraka@quicinc.com> <saiprakash.ranjan@codeaurora.org>
+ Sakari Ailus <sakari.ailus@linux.intel.com> <sakari.ailus@iki.fi>
+ Sam Ravnborg <sam@mars.ravnborg.org>
+ Sankeerth Billakanti <quic_sbillaka@quicinc.com> <sbillaka@codeaurora.org>
+
+From d2e44a50ecebb72257e5deb7ce8d227d7e3f53b9 Mon Sep 17 00:00:00 2001
+From: Enric Balletbo i Serra <eballetbo@kernel.org>
+Date: Tue, 14 Mar 2023 12:54:55 +0100
+Subject: [PATCH 15/21] mailmap: add entry for Enric Balletbo i Serra
+
+Map Enric's old corporate addresses to his kernel.org address.
+
+Link: https://lkml.kernel.org/r/20230314115455.188818-1-eballetbo@kernel.org
+Signed-off-by: Enric Balletbo i Serra <eballetbo@kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ .mailmap | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/.mailmap b/.mailmap
+index 3c7f004960723b..cebd939c3a91d7 100644
+--- a/.mailmap
++++ b/.mailmap
+@@ -133,6 +133,8 @@ Dmitry Safonov <0x7f454c46@gmail.com> <dsafonov@virtuozzo.com>
+ Domen Puncer <domen@coderock.org>
+ Douglas Gilbert <dougg@torque.net>
+ Ed L. Cashin <ecashin@coraid.com>
++Enric Balletbo i Serra <eballetbo@kernel.org> <enric.balletbo@collabora.com>
++Enric Balletbo i Serra <eballetbo@kernel.org> <eballetbo@iseebcn.com>
+ Erik Kaneda <erik.kaneda@intel.com> <erik.schmauss@intel.com>
+ Eugen Hristev <eugen.hristev@collabora.com> <eugen.hristev@microchip.com>
+ Evgeniy Polyakov <johnpol@2ka.mipt.ru>
+
+From 13684e966d46283e0e89b6a4941596dc52b18bf3 Mon Sep 17 00:00:00 2001
+From: Geert Uytterhoeven <geert+renesas@glider.be>
+Date: Wed, 15 Mar 2023 15:28:17 +0100
+Subject: [PATCH 16/21] lib: dhry: fix unstable smp_processor_id(_) usage
+
+When running the in-kernel Dhrystone benchmark with
+CONFIG_DEBUG_PREEMPT=y:
+
+    BUG: using smp_processor_id() in preemptible [00000000] code: bash/938
+
+Fix this by not using smp_processor_id() directly, but instead wrapping
+the whole benchmark inside a get_cpu()/put_cpu() pair.  This makes sure
+the whole benchmark is run on the same CPU core, and the reported values
+are consistent.
+
+Link: https://lkml.kernel.org/r/b0d29932bb24ad82cea7f821e295c898e9657be0.1678890070.git.geert+renesas@glider.be
+Fixes: d5528cc16893f1f6 ("lib: add Dhrystone benchmark test")
+Signed-off-by: Geert Uytterhoeven <geert+renesas@glider.be>
+Reported-by: Tobias Klausmann <klausman@schwarzvogel.de>
+  Link: https://bugzilla.kernel.org/show_bug.cgi?id=217179
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ lib/dhry_run.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/lib/dhry_run.c b/lib/dhry_run.c
+index f9d33efa6d0906..f15ac666e9d38b 100644
+--- a/lib/dhry_run.c
++++ b/lib/dhry_run.c
+@@ -31,6 +31,7 @@ MODULE_PARM_DESC(iterations,
+ 
+ static void dhry_benchmark(void)
+ {
++	unsigned int cpu = get_cpu();
+ 	int i, n;
+ 
+ 	if (iterations > 0) {
+@@ -45,9 +46,10 @@ static void dhry_benchmark(void)
+ 	}
+ 
+ report:
++	put_cpu();
+ 	if (n >= 0)
+-		pr_info("CPU%u: Dhrystones per Second: %d (%d DMIPS)\n",
+-			smp_processor_id(), n, n / DHRY_VAX);
++		pr_info("CPU%u: Dhrystones per Second: %d (%d DMIPS)\n", cpu,
++			n, n / DHRY_VAX);
+ 	else if (n == -EAGAIN)
+ 		pr_err("Please increase the number of iterations\n");
+ 	else
+
+From 1c86a188e03156223a34d09ce290b49bd4dd0403 Mon Sep 17 00:00:00 2001
+From: Muchun Song <songmuchun@bytedance.com>
+Date: Wed, 15 Mar 2023 11:44:41 +0800
+Subject: [PATCH 17/21] mm: kfence: fix using kfence_metadata without
+ initialization in show_object()
+
+The variable kfence_metadata is initialized in kfence_init_pool(), then,
+it is not initialized if kfence is disabled after booting.  In this case,
+kfence_metadata will be used (e.g.  ->lock and ->state fields) without
+initialization when reading /sys/kernel/debug/kfence/objects.  There will
+be a warning if you enable CONFIG_DEBUG_SPINLOCK.  Fix it by creating
+debugfs files when necessary.
+
+Link: https://lkml.kernel.org/r/20230315034441.44321-1-songmuchun@bytedance.com
+Fixes: 0ce20dd84089 ("mm: add Kernel Electric-Fence infrastructure")
+Signed-off-by: Muchun Song <songmuchun@bytedance.com>
+Tested-by: Marco Elver <elver@google.com>
+Reviewed-by: Marco Elver <elver@google.com>
+Cc: Alexander Potapenko <glider@google.com>
+Cc: Dmitry Vyukov <dvyukov@google.com>
+Cc: Jann Horn <jannh@google.com>
+Cc: SeongJae Park <sjpark@amazon.de>
+Cc: <stable@vger.kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ mm/kfence/core.c | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/mm/kfence/core.c b/mm/kfence/core.c
+index 5349c37a5dac9f..79c94ee55f97b6 100644
+--- a/mm/kfence/core.c
++++ b/mm/kfence/core.c
+@@ -726,10 +726,14 @@ static const struct seq_operations objects_sops = {
+ };
+ DEFINE_SEQ_ATTRIBUTE(objects);
+ 
+-static int __init kfence_debugfs_init(void)
++static int kfence_debugfs_init(void)
+ {
+-	struct dentry *kfence_dir = debugfs_create_dir("kfence", NULL);
++	struct dentry *kfence_dir;
+ 
++	if (!READ_ONCE(kfence_enabled))
++		return 0;
++
++	kfence_dir = debugfs_create_dir("kfence", NULL);
+ 	debugfs_create_file("stats", 0444, kfence_dir, NULL, &stats_fops);
+ 	debugfs_create_file("objects", 0400, kfence_dir, NULL, &objects_fops);
+ 	return 0;
+@@ -883,6 +887,8 @@ static int kfence_init_late(void)
+ 	}
+ 
+ 	kfence_init_enable();
++	kfence_debugfs_init();
++
+ 	return 0;
+ }
+ 
+
+From 2e08ca1802441224f5b7cc6bffbb687f7406de95 Mon Sep 17 00:00:00 2001
+From: Marco Elver <elver@google.com>
+Date: Thu, 16 Mar 2023 23:47:04 +0100
+Subject: [PATCH 18/21] kfence: avoid passing -g for test
+
+Nathan reported that when building with GNU as and a version of clang that
+defaults to DWARF5:
+
+  $ make -skj"$(nproc)" ARCH=riscv CROSS_COMPILE=riscv64-linux-gnu- \
+			LLVM=1 LLVM_IAS=0 O=build \
+			mrproper allmodconfig mm/kfence/kfence_test.o
+  /tmp/kfence_test-08a0a0.s: Assembler messages:
+  /tmp/kfence_test-08a0a0.s:14627: Error: non-constant .uleb128 is not supported
+  /tmp/kfence_test-08a0a0.s:14628: Error: non-constant .uleb128 is not supported
+  /tmp/kfence_test-08a0a0.s:14632: Error: non-constant .uleb128 is not supported
+  /tmp/kfence_test-08a0a0.s:14633: Error: non-constant .uleb128 is not supported
+  /tmp/kfence_test-08a0a0.s:14639: Error: non-constant .uleb128 is not supported
+  ...
+
+This is because `-g` defaults to the compiler debug info default.  If the
+assembler does not support some of the directives used, the above errors
+occur.  To fix, remove the explicit passing of `-g`.
+
+All the test wants is that stack traces print valid function names, and
+debug info is not required for that.  (I currently cannot recall why I
+added the explicit `-g`.)
+
+Link: https://lkml.kernel.org/r/20230316224705.709984-1-elver@google.com
+Fixes: bc8fbc5f305a ("kfence: add test suite")
+Signed-off-by: Marco Elver <elver@google.com>
+Reported-by: Nathan Chancellor <nathan@kernel.org>
+Cc: Alexander Potapenko <glider@google.com>
+Cc: Dmitry Vyukov <dvyukov@google.com>
+Cc: <stable@vger.kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ mm/kfence/Makefile | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/mm/kfence/Makefile b/mm/kfence/Makefile
+index 0bb95728a7845f..2de2a58d11a101 100644
+--- a/mm/kfence/Makefile
++++ b/mm/kfence/Makefile
+@@ -2,5 +2,5 @@
+ 
+ obj-y := core.o report.o
+ 
+-CFLAGS_kfence_test.o := -g -fno-omit-frame-pointer -fno-optimize-sibling-calls
++CFLAGS_kfence_test.o := -fno-omit-frame-pointer -fno-optimize-sibling-calls
+ obj-$(CONFIG_KFENCE_KUNIT_TEST) += kfence_test.o
+
+From 5eb39cde1e2487ba5ec1802dc5e58a77e700d99e Mon Sep 17 00:00:00 2001
+From: Marco Elver <elver@google.com>
+Date: Thu, 16 Mar 2023 23:47:05 +0100
+Subject: [PATCH 19/21] kcsan: avoid passing -g for test
+
+Nathan reported that when building with GNU as and a version of clang that
+defaults to DWARF5, the assembler will complain with:
+
+  Error: non-constant .uleb128 is not supported
+
+This is because `-g` defaults to the compiler debug info default. If the
+assembler does not support some of the directives used, the above errors
+occur. To fix, remove the explicit passing of `-g`.
+
+All the test wants is that stack traces print valid function names, and
+debug info is not required for that. (I currently cannot recall why I
+added the explicit `-g`.)
+
+Link: https://lkml.kernel.org/r/20230316224705.709984-2-elver@google.com
+Fixes: 1fe84fd4a402 ("kcsan: Add test suite")
+Signed-off-by: Marco Elver <elver@google.com>
+Reported-by: Nathan Chancellor <nathan@kernel.org>
+Cc: Alexander Potapenko <glider@google.com>
+Cc: Dmitry Vyukov <dvyukov@google.com>
+Cc: <stable@vger.kernel.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ kernel/kcsan/Makefile | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kernel/kcsan/Makefile b/kernel/kcsan/Makefile
+index 8cf70f068d92d3..a45f3dfc8d1416 100644
+--- a/kernel/kcsan/Makefile
++++ b/kernel/kcsan/Makefile
+@@ -16,6 +16,6 @@ obj-y := core.o debugfs.o report.o
+ KCSAN_INSTRUMENT_BARRIERS_selftest.o := y
+ obj-$(CONFIG_KCSAN_SELFTEST) += selftest.o
+ 
+-CFLAGS_kcsan_test.o := $(CFLAGS_KCSAN) -g -fno-omit-frame-pointer
++CFLAGS_kcsan_test.o := $(CFLAGS_KCSAN) -fno-omit-frame-pointer
+ CFLAGS_kcsan_test.o += $(DISABLE_STRUCTLEAK_PLUGIN)
+ obj-$(CONFIG_KCSAN_KUNIT_TEST) += kcsan_test.o
+
+From 5aa360971beaadf51f099fb7904fa4807b7d39cd Mon Sep 17 00:00:00 2001
+From: Richard Leitner <richard.leitner@linux.dev>
+Date: Thu, 16 Mar 2023 11:25:25 +0100
+Subject: [PATCH 20/21] mailmap: add entries for Richard Leitner
+
+Map all my old email addresses to my current address.
+
+Link: https://lkml.kernel.org/r/20230316-my-mailmap-v1-1-76bc3a36ba41@linux.dev
+Signed-off-by: Richard Leitner <richard.leitner@linux.dev>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ .mailmap | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/.mailmap b/.mailmap
+index cebd939c3a91d7..e2af78f67f7cc2 100644
+--- a/.mailmap
++++ b/.mailmap
+@@ -390,6 +390,9 @@ Rémi Denis-Courmont <rdenis@simphalempin.com>
+ Ricardo Ribalda <ribalda@kernel.org> <ricardo@ribalda.com>
+ Ricardo Ribalda <ribalda@kernel.org> Ricardo Ribalda Delgado <ribalda@kernel.org>
+ Ricardo Ribalda <ribalda@kernel.org> <ricardo.ribalda@gmail.com>
++Richard Leitner <richard.leitner@linux.dev> <dev@g0hl1n.net>
++Richard Leitner <richard.leitner@linux.dev> <me@g0hl1n.net>
++Richard Leitner <richard.leitner@linux.dev> <richard.leitner@skidata.com>
+ Robert Foss <rfoss@kernel.org> <robert.foss@linaro.org>
+ Roman Gushchin <roman.gushchin@linux.dev> <guro@fb.com>
+ Roman Gushchin <roman.gushchin@linux.dev> <guroan@gmail.com>
+
+From d0072ca529674c36421023ffe90837a7de9387f3 Mon Sep 17 00:00:00 2001
+From: Minwoo Im <minwoo.im.dev@gmail.com>
+Date: Sat, 11 Mar 2023 08:18:00 +0900
+Subject: [PATCH 21/21] mm: mmap: remove newline at the end of the trace
+
+We already have newline in TP_printk so remove the redundant newline
+character at the end of the mmap trace.
+
+<...>-345     [006] .....    95.589290: exit_mmap: mt_mod ...
+
+<...>-345     [006] .....    95.589413: vm_unmapped_area: addr=...
+
+<...>-345     [006] .....    95.589571: vm_unmapped_area: addr=...
+
+<...>-345     [006] .....    95.589606: vm_unmapped_area: addr=...
+
+to
+
+<...>-336     [006] .....    44.762506: exit_mmap: mt_mod ...
+<...>-336     [006] .....    44.762654: vm_unmapped_area: addr=...
+<...>-336     [006] .....    44.762794: vm_unmapped_area: addr=...
+<...>-336     [006] .....    44.762835: vm_unmapped_area: addr=...
+
+Link: https://lkml.kernel.org/r/ZAu6qDsNPmk82UjV@minwoo-desktop
+FIxes: df529cabb7a25 ("mm: mmap: add trace point of vm_unmapped_area")
+Signed-off-by: Minwoo Im <minwoo.im.dev@gmail.com>
+Acked-by: Steven Rostedt (Google) <rostedt@goodmis.org>
+Reviewed-by: Mukesh Ojha <quic_mojha@quicinc.com>
+Reviewed-by: David Hildenbrand <david@redhat.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ include/trace/events/mmap.h | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/include/trace/events/mmap.h b/include/trace/events/mmap.h
+index 216de5f0362101..f8d61485de16de 100644
+--- a/include/trace/events/mmap.h
++++ b/include/trace/events/mmap.h
+@@ -35,7 +35,7 @@ TRACE_EVENT(vm_unmapped_area,
+ 		__entry->align_offset = info->align_offset;
+ 	),
+ 
+-	TP_printk("addr=0x%lx err=%ld total_vm=0x%lx flags=0x%lx len=0x%lx lo=0x%lx hi=0x%lx mask=0x%lx ofs=0x%lx\n",
++	TP_printk("addr=0x%lx err=%ld total_vm=0x%lx flags=0x%lx len=0x%lx lo=0x%lx hi=0x%lx mask=0x%lx ofs=0x%lx",
+ 		IS_ERR_VALUE(__entry->addr) ? 0 : __entry->addr,
+ 		IS_ERR_VALUE(__entry->addr) ? __entry->addr : 0,
+ 		__entry->total_vm, __entry->flags, __entry->length,
+@@ -110,7 +110,7 @@ TRACE_EVENT(exit_mmap,
+ 		       __entry->mt		= &mm->mm_mt;
+ 	),
+ 
+-	TP_printk("mt_mod %p, DESTROY\n",
++	TP_printk("mt_mod %p, DESTROY",
+ 		  __entry->mt
+ 	)
+ );

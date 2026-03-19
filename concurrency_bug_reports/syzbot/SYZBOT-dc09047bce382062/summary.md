@@ -1,0 +1,73 @@
+# SYZBOT-dc09047bce382062 - Syzbot Bug Report
+
+## Title
+KASAN: use-after-free Read in snd_ctl_elem_add
+
+- **Crash Type**: KASAN
+- **Subsystem**: 
+- **Reproducer**: 19
+- **Bisect**: 
+- **Crash Count**: 
+
+## References
+- Syzbot: https://syzkaller.appspot.com/bug?extid=dc09047bce3820621ba2
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e1a7bfe3807974e66f971f2589d4e0197ec0fced (ALSA: control: Fix race between adding and removing a user element)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/sound/control.h?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n164 (include/sound/control.h:164)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/sound/core/control.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n1367 (sound/core/control.c:1367)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/dump_stack.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n77 (lib/dump_stack.c:77)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/dump_stack.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n113 (lib/dump_stack.c:113)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/report.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n256 (mm/kasan/report.c:256)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/report.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n354 (mm/kasan/report.c:354)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/report.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n412 (mm/kasan/report.c:412)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/report.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n432 (mm/kasan/report.c:432)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/sound/control.h?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n164 (include/sound/control.h:164)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/sound/core/control.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n1367 (sound/core/control.c:1367)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/sound/core/control.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n1392 (sound/core/control.c:1392)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/sound/core/control.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n1568 (sound/core/control.c:1568)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n46 (fs/ioctl.c:46)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n509 (fs/ioctl.c:509)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n696 (fs/ioctl.c:696)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n713 (fs/ioctl.c:713)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n720 (fs/ioctl.c:720)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n718 (fs/ioctl.c:718)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n718 (fs/ioctl.c:718)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n290 (arch/x86/entry/common.c:290)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/kasan.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n448 (mm/kasan/kasan.c:448)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/kasan.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n460 (mm/kasan/kasan.c:460)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/kasan.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n553 (mm/kasan/kasan.c:553)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slab.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n3722 (mm/slab.c:3722)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slab.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n3731 (mm/slab.c:3731)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/slab.h?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n551 (include/linux/slab.h:551)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/slab.h?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n741 (include/linux/slab.h:741)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/sound/core/control.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n223 (sound/core/control.c:223)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/sound/core/control.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n1324 (sound/core/control.c:1324)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/sound/core/control.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n1392 (sound/core/control.c:1392)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/sound/core/control.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n1568 (sound/core/control.c:1568)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n46 (fs/ioctl.c:46)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n509 (fs/ioctl.c:509)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n696 (fs/ioctl.c:696)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n713 (fs/ioctl.c:713)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n720 (fs/ioctl.c:720)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n718 (fs/ioctl.c:718)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n718 (fs/ioctl.c:718)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n290 (arch/x86/entry/common.c:290)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/kasan.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n448 (mm/kasan/kasan.c:448)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/kasan.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n460 (mm/kasan/kasan.c:460)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/kasan.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n521 (mm/kasan/kasan.c:521)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/kasan.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n528 (mm/kasan/kasan.c:528)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slab.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n3498 (mm/slab.c:3498)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slab.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n3817 (mm/slab.c:3817)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/sound/core/control.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n313 (sound/core/control.c:313)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/sound/core/control.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n504 (sound/core/control.c:504)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/sound/core/control.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n568 (sound/core/control.c:568)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/sound/core/control.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n1410 (sound/core/control.c:1410)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/sound/core/control.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n1572 (sound/core/control.c:1572)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n46 (fs/ioctl.c:46)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n509 (fs/ioctl.c:509)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n696 (fs/ioctl.c:696)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n713 (fs/ioctl.c:713)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n720 (fs/ioctl.c:720)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n718 (fs/ioctl.c:718)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ioctl.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n718 (fs/ioctl.c:718)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad#n290 (arch/x86/entry/common.c:290)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=ccda4af0f4b92f7b4c308d3acc262f4a7e3affad (ccda4af0f4b9)

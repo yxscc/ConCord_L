@@ -1,0 +1,2406 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/commit/?id=84f1638795da1ff2084597de4251e9054f1ad728 ---
+
+From 84f1638795da1ff2084597de4251e9054f1ad728 Mon Sep 17 00:00:00 2001
+From: Kent Overstreet <kent.overstreet@linux.dev>
+Date: Fri, 29 Dec 2023 15:25:07 -0500
+Subject: [PATCH] bcachefs: bch_sb_field_downgrade
+
+Add a new superblock section that contains a list of
+  { minor version, recovery passes, errors_to_fix }
+
+that is - a list of recovery passes that must be run when downgrading
+past a given version, and a list of errors to silently fix.
+
+The upcoming disk accounting rewrite is not going to be fully
+compatible: we're going to have to regenerate accounting both when
+upgrading to the new version, and also from downgrading from the new
+version, since the new method of doing disk space accounting is a
+completely different architecture based on deltas, and synchronizing
+them for every jounal entry write to maintain compatibility is going to
+be too expensive and impractical.
+
+Signed-off-by: Kent Overstreet <kent.overstreet@linux.dev>
+---
+ fs/bcachefs/Makefile          |   1 +
+ fs/bcachefs/bcachefs_format.h |  20 +++-
+ fs/bcachefs/errcode.h         |   2 +
+ fs/bcachefs/recovery.c        |  24 ++++-
+ fs/bcachefs/sb-clean.c        |   2 -
+ fs/bcachefs/sb-downgrade.c    | 188 ++++++++++++++++++++++++++++++++++
+ fs/bcachefs/sb-downgrade.h    |  10 ++
+ fs/bcachefs/sb-errors.c       |   4 +-
+ fs/bcachefs/super-io.c        |  11 +-
+ fs/bcachefs/super-io.h        |   2 +-
+ 10 files changed, 255 insertions(+), 9 deletions(-)
+ create mode 100644 fs/bcachefs/sb-downgrade.c
+ create mode 100644 fs/bcachefs/sb-downgrade.h
+
+diff --git a/fs/bcachefs/Makefile b/fs/bcachefs/Makefile
+index ed550a40463e25..b8126841817448 100644
+--- a/fs/bcachefs/Makefile
++++ b/fs/bcachefs/Makefile
+@@ -71,6 +71,7 @@ bcachefs-y		:=	\
+ 	reflink.o		\
+ 	replicas.o		\
+ 	sb-clean.o		\
++	sb-downgrade.o		\
+ 	sb-errors.o		\
+ 	sb-members.o		\
+ 	siphash.o		\
+diff --git a/fs/bcachefs/bcachefs_format.h b/fs/bcachefs/bcachefs_format.h
+index bd5af516994a5c..fe78e87603fcf3 100644
+--- a/fs/bcachefs/bcachefs_format.h
++++ b/fs/bcachefs/bcachefs_format.h
+@@ -1220,7 +1220,8 @@ struct bch_sb_field {
+ 	x(counters,			10)	\
+ 	x(members_v2,			11)	\
+ 	x(errors,			12)	\
+-	x(ext,				13)
++	x(ext,				13)	\
++	x(downgrade,			14)
+ 
+ enum bch_sb_field_type {
+ #define x(f, nr)	BCH_SB_FIELD_##f = nr,
+@@ -1638,6 +1639,18 @@ struct bch_sb_field_ext {
+ 	__le64			errors_silent[8];
+ };
+ 
++struct bch_sb_field_downgrade_entry {
++	__le16			version;
++	__le64			recovery_passes[2];
++	__le16			nr_errors;
++	__le16			errors[] __counted_by(nr_errors);
++} __packed __aligned(2);
++
++struct bch_sb_field_downgrade {
++	struct bch_sb_field	field;
++	struct bch_sb_field_downgrade_entry entries[];
++};
++
+ /* Superblock: */
+ 
+ /*
+@@ -1651,6 +1664,11 @@ struct bch_sb_field_ext {
+ 
+ #define RECOVERY_PASS_ALL_FSCK		(1ULL << 63)
+ 
++/*
++ * field 1:		version name
++ * field 2:		BCH_VERSION(major, minor)
++ * field 3:		recovery passess required on upgrade
++ */
+ #define BCH_METADATA_VERSIONS()						\
+ 	x(bkey_renumber,		BCH_VERSION(0, 10),		\
+ 	  RECOVERY_PASS_ALL_FSCK)					\
+diff --git a/fs/bcachefs/errcode.h b/fs/bcachefs/errcode.h
+index 79327b5cec5063..9ce29681eec963 100644
+--- a/fs/bcachefs/errcode.h
++++ b/fs/bcachefs/errcode.h
+@@ -95,6 +95,7 @@
+ 	x(ENOSPC,			ENOSPC_sb_members)			\
+ 	x(ENOSPC,			ENOSPC_sb_members_v2)			\
+ 	x(ENOSPC,			ENOSPC_sb_crypt)			\
++	x(ENOSPC,			ENOSPC_sb_downgrade)			\
+ 	x(ENOSPC,			ENOSPC_btree_slot)			\
+ 	x(ENOSPC,			ENOSPC_snapshot_tree)			\
+ 	x(ENOENT,			ENOENT_bkey_type_mismatch)		\
+@@ -219,6 +220,7 @@
+ 	x(BCH_ERR_invalid_sb,		invalid_sb_errors)			\
+ 	x(BCH_ERR_invalid_sb,		invalid_sb_opt_compression)		\
+ 	x(BCH_ERR_invalid_sb,		invalid_sb_ext)				\
++	x(BCH_ERR_invalid_sb,		invalid_sb_downgrade)			\
+ 	x(BCH_ERR_invalid,		invalid_bkey)				\
+ 	x(BCH_ERR_operation_blocked,    nocow_lock_blocked)			\
+ 	x(EIO,				btree_node_read_err)			\
+diff --git a/fs/bcachefs/recovery.c b/fs/bcachefs/recovery.c
+index b9c84e8cf3fd6a..5cf7d053200279 100644
+--- a/fs/bcachefs/recovery.c
++++ b/fs/bcachefs/recovery.c
+@@ -27,6 +27,7 @@
+ #include "recovery.h"
+ #include "replicas.h"
+ #include "sb-clean.h"
++#include "sb-downgrade.h"
+ #include "snapshot.h"
+ #include "subvolume.h"
+ #include "super-io.h"
+@@ -744,6 +745,27 @@ int bch2_fs_recovery(struct bch_fs *c)
+ 			printbuf_exit(&buf);
+ 		}
+ 
++		if (bch2_check_version_downgrade(c)) {
++			struct printbuf buf = PRINTBUF;
++
++			prt_str(&buf, "Version downgrade required:\n");
++
++			__le64 passes = ext->recovery_passes_required[0];
++			bch2_sb_set_downgrade(c,
++					BCH_VERSION_MINOR(bcachefs_metadata_version_current),
++					BCH_VERSION_MINOR(c->sb.version));
++			passes = ext->recovery_passes_required[0] & ~passes;
++			if (passes) {
++				prt_str(&buf, "  running recovery passes: ");
++				prt_bitflags(&buf, bch2_recovery_passes,
++					     bch2_recovery_passes_from_stable(le64_to_cpu(passes)));
++			}
++
++			bch_info(c, "%s", buf.buf);
++			printbuf_exit(&buf);
++			write_sb = true;
++		}
++
+ 		if (check_version_upgrade(c))
+ 			write_sb = true;
+ 
+@@ -1022,7 +1044,7 @@ int bch2_fs_initialize(struct bch_fs *c)
+ 	c->disk_sb.sb->compat[0] |= cpu_to_le64(1ULL << BCH_COMPAT_extents_above_btree_updates_done);
+ 	c->disk_sb.sb->compat[0] |= cpu_to_le64(1ULL << BCH_COMPAT_bformat_overflow_done);
+ 
+-	bch2_sb_maybe_downgrade(c);
++	bch2_check_version_downgrade(c);
+ 
+ 	if (c->opts.version_upgrade != BCH_VERSION_UPGRADE_none) {
+ 		bch2_sb_upgrade(c, bcachefs_metadata_version_current);
+diff --git a/fs/bcachefs/sb-clean.c b/fs/bcachefs/sb-clean.c
+index e151ada1c8bd2d..c76ad8ea5e4a51 100644
+--- a/fs/bcachefs/sb-clean.c
++++ b/fs/bcachefs/sb-clean.c
+@@ -332,8 +332,6 @@ int bch2_fs_mark_dirty(struct bch_fs *c)
+ 
+ 	mutex_lock(&c->sb_lock);
+ 	SET_BCH_SB_CLEAN(c->disk_sb.sb, false);
+-
+-	bch2_sb_maybe_downgrade(c);
+ 	c->disk_sb.sb->features[0] |= cpu_to_le64(BCH_SB_FEATURES_ALWAYS);
+ 
+ 	ret = bch2_write_super(c);
+diff --git a/fs/bcachefs/sb-downgrade.c b/fs/bcachefs/sb-downgrade.c
+new file mode 100644
+index 00000000000000..4919237bbe7361
+--- /dev/null
++++ b/fs/bcachefs/sb-downgrade.c
+@@ -0,0 +1,188 @@
++// SPDX-License-Identifier: GPL-2.0
++
++/*
++ * Superblock section that contains a list of recovery passes to run when
++ * downgrading past a given version
++ */
++
++#include "bcachefs.h"
++#include "darray.h"
++#include "recovery.h"
++#include "sb-downgrade.h"
++#include "sb-errors.h"
++#include "super-io.h"
++
++/*
++ * Downgrade table:
++ * When dowgrading past certain versions, we need to run certain recovery passes
++ * and fix certain errors:
++ *
++ * x(version, recovery_passes, errors...)
++ */
++
++#define DOWNGRADE_TABLE()
++
++struct downgrade_entry {
++	u64		recovery_passes;
++	u16		version;
++	u16		nr_errors;
++	const u16	*errors;
++};
++
++#define x(ver, passes, ...) static const u16 ver_##errors[] = { __VA_ARGS__ };
++DOWNGRADE_TABLE()
++#undef x
++
++static const struct downgrade_entry downgrade_table[] = {
++#define x(ver, passes, ...) {					\
++	.recovery_passes	= passes,			\
++	.version		= bcachefs_metadata_version_##ver,\
++	.nr_errors		= ARRAY_SIZE(ver_##errors),	\
++	.errors			= ver_##errors,			\
++},
++DOWNGRADE_TABLE()
++#undef x
++};
++
++static inline const struct bch_sb_field_downgrade_entry *
++downgrade_entry_next_c(const struct bch_sb_field_downgrade_entry *e)
++{
++	return (void *) &e->errors[le16_to_cpu(e->nr_errors)];
++}
++
++#define for_each_downgrade_entry(_d, _i)						\
++	for (const struct bch_sb_field_downgrade_entry *_i = (_d)->entries;		\
++	     (void *) _i	< vstruct_end(&(_d)->field) &&				\
++	     (void *) &_i->errors[0] < vstruct_end(&(_d)->field);			\
++	     _i = downgrade_entry_next_c(_i))
++
++static int bch2_sb_downgrade_validate(struct bch_sb *sb, struct bch_sb_field *f,
++				      struct printbuf *err)
++{
++	struct bch_sb_field_downgrade *e = field_to_type(f, downgrade);
++
++	for_each_downgrade_entry(e, i) {
++		if (BCH_VERSION_MAJOR(le16_to_cpu(i->version)) !=
++		    BCH_VERSION_MAJOR(le16_to_cpu(sb->version))) {
++			prt_printf(err, "downgrade entry with mismatched major version (%u != %u)",
++				   BCH_VERSION_MAJOR(le16_to_cpu(i->version)),
++				   BCH_VERSION_MAJOR(le16_to_cpu(sb->version)));
++			return -BCH_ERR_invalid_sb_downgrade;
++		}
++	}
++
++	return 0;
++}
++
++static void bch2_sb_downgrade_to_text(struct printbuf *out, struct bch_sb *sb,
++				      struct bch_sb_field *f)
++{
++	struct bch_sb_field_downgrade *e = field_to_type(f, downgrade);
++
++	if (out->nr_tabstops <= 1)
++		printbuf_tabstop_push(out, 16);
++
++	for_each_downgrade_entry(e, i) {
++		prt_str(out, "version:");
++		prt_tab(out);
++		bch2_version_to_text(out, le16_to_cpu(i->version));
++		prt_newline(out);
++
++		prt_str(out, "recovery passes:");
++		prt_tab(out);
++		prt_bitflags(out, bch2_recovery_passes,
++			     bch2_recovery_passes_from_stable(le64_to_cpu(i->recovery_passes[0])));
++		prt_newline(out);
++
++		prt_str(out, "errors:");
++		prt_tab(out);
++		bool first = true;
++		for (unsigned j = 0; j < le16_to_cpu(i->nr_errors); j++) {
++			if (!first)
++				prt_char(out, ',');
++			first = false;
++			unsigned e = le16_to_cpu(i->errors[j]);
++			prt_str(out, e < BCH_SB_ERR_MAX ? bch2_sb_error_strs[e] : "(unknown)");
++		}
++		prt_newline(out);
++	}
++}
++
++const struct bch_sb_field_ops bch_sb_field_ops_downgrade = {
++	.validate	= bch2_sb_downgrade_validate,
++	.to_text	= bch2_sb_downgrade_to_text,
++};
++
++int bch2_sb_downgrade_update(struct bch_fs *c)
++{
++	darray_char table = {};
++	int ret = 0;
++
++	for (const struct downgrade_entry *src = downgrade_table;
++	     src < downgrade_table + ARRAY_SIZE(downgrade_table);
++	     src++) {
++		if (BCH_VERSION_MAJOR(src->version) != BCH_VERSION_MAJOR(le16_to_cpu(c->disk_sb.sb->version)))
++			continue;
++
++		struct bch_sb_field_downgrade_entry *dst;
++		unsigned bytes = sizeof(*dst) + sizeof(dst->errors[0]) * src->nr_errors;
++
++		ret = darray_make_room(&table, bytes);
++		if (ret)
++			goto out;
++
++		dst = (void *) &darray_top(table);
++		dst->version = cpu_to_le16(src->version);
++		dst->recovery_passes[0]	= cpu_to_le64(src->recovery_passes);
++		dst->recovery_passes[1]	= 0;
++		dst->nr_errors		= cpu_to_le16(src->nr_errors);
++		for (unsigned i = 0; i < src->nr_errors; i++)
++			dst->errors[i] = cpu_to_le16(src->errors[i]);
++
++		table.nr += bytes;
++	}
++
++	struct bch_sb_field_downgrade *d = bch2_sb_field_get(c->disk_sb.sb, downgrade);
++
++	unsigned sb_u64s = DIV_ROUND_UP(sizeof(*d) + table.nr, sizeof(u64));
++
++	if (d && le32_to_cpu(d->field.u64s) > sb_u64s)
++		goto out;
++
++	d = bch2_sb_field_resize(&c->disk_sb, downgrade, sb_u64s);
++	if (!d) {
++		ret = -BCH_ERR_ENOSPC_sb_downgrade;
++		goto out;
++	}
++
++	memcpy(d->entries, table.data, table.nr);
++	memset_u64s_tail(d->entries, 0, table.nr);
++out:
++	darray_exit(&table);
++	return ret;
++}
++
++void bch2_sb_set_downgrade(struct bch_fs *c, unsigned new_minor, unsigned old_minor)
++{
++	struct bch_sb_field_downgrade *d = bch2_sb_field_get(c->disk_sb.sb, downgrade);
++	if (!d)
++		return;
++
++	struct bch_sb_field_ext *ext = bch2_sb_field_get(c->disk_sb.sb, ext);
++
++	for_each_downgrade_entry(d, i) {
++		unsigned minor = BCH_VERSION_MINOR(le16_to_cpu(i->version));
++		if (new_minor < minor && minor <= old_minor) {
++			ext->recovery_passes_required[0] |= i->recovery_passes[0];
++			ext->recovery_passes_required[1] |= i->recovery_passes[1];
++
++			for (unsigned j = 0; j < le16_to_cpu(i->nr_errors); j++) {
++				unsigned e = le16_to_cpu(i->errors[j]);
++				if (e < BCH_SB_ERR_MAX)
++					__set_bit(e, c->sb.errors_silent);
++				if (e < sizeof(ext->errors_silent) * 8)
++					ext->errors_silent[e / 64] |= cpu_to_le64(BIT_ULL(e % 64));
++			}
++		}
++	}
++}
+diff --git a/fs/bcachefs/sb-downgrade.h b/fs/bcachefs/sb-downgrade.h
+new file mode 100644
+index 00000000000000..bc48fd2ca70ec1
+--- /dev/null
++++ b/fs/bcachefs/sb-downgrade.h
+@@ -0,0 +1,10 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++#ifndef _BCACHEFS_SB_DOWNGRADE_H
++#define _BCACHEFS_SB_DOWNGRADE_H
++
++extern const struct bch_sb_field_ops bch_sb_field_ops_downgrade;
++
++int bch2_sb_downgrade_update(struct bch_fs *);
++void bch2_sb_set_downgrade(struct bch_fs *, unsigned, unsigned);
++
++#endif /* _BCACHEFS_SB_DOWNGRADE_H */
+diff --git a/fs/bcachefs/sb-errors.c b/fs/bcachefs/sb-errors.c
+index caf7669db6a176..5f5bcae391fb9f 100644
+--- a/fs/bcachefs/sb-errors.c
++++ b/fs/bcachefs/sb-errors.c
+@@ -20,9 +20,7 @@ static void bch2_sb_error_id_to_text(struct printbuf *out, enum bch_sb_error_id
+ 
+ static inline unsigned bch2_sb_field_errors_nr_entries(struct bch_sb_field_errors *e)
+ {
+-	return e
+-		? (bch2_sb_field_bytes(&e->field) - sizeof(*e)) / sizeof(e->entries[0])
+-		: 0;
++	return bch2_sb_field_nr_entries(e);
+ }
+ 
+ static inline unsigned bch2_sb_field_errors_u64s(unsigned nr)
+diff --git a/fs/bcachefs/super-io.c b/fs/bcachefs/super-io.c
+index e085d3b021e847..4c98d8cc2a7976 100644
+--- a/fs/bcachefs/super-io.c
++++ b/fs/bcachefs/super-io.c
+@@ -13,6 +13,7 @@
+ #include "replicas.h"
+ #include "quota.h"
+ #include "sb-clean.h"
++#include "sb-downgrade.h"
+ #include "sb-errors.h"
+ #include "sb-members.h"
+ #include "super-io.h"
+@@ -939,6 +940,7 @@ int bch2_write_super(struct bch_fs *c)
+ 	bch2_sb_members_from_cpu(c);
+ 	bch2_sb_members_cpy_v2_v1(&c->disk_sb);
+ 	bch2_sb_errors_from_cpu(c);
++	bch2_sb_downgrade_update(c);
+ 
+ 	for_each_online_member(ca, c, i)
+ 		bch2_sb_from_fs(c, ca);
+@@ -1062,8 +1064,10 @@ void __bch2_check_set_feature(struct bch_fs *c, unsigned feat)
+ }
+ 
+ /* Downgrade if superblock is at a higher version than currently supported: */
+-void bch2_sb_maybe_downgrade(struct bch_fs *c)
++bool bch2_check_version_downgrade(struct bch_fs *c)
+ {
++	bool ret = bcachefs_metadata_version_current < c->sb.version;
++
+ 	lockdep_assert_held(&c->sb_lock);
+ 
+ 	/*
+@@ -1077,12 +1081,17 @@ void bch2_sb_maybe_downgrade(struct bch_fs *c)
+ 	if (c->sb.version_min > bcachefs_metadata_version_current)
+ 		c->disk_sb.sb->version_min = cpu_to_le16(bcachefs_metadata_version_current);
+ 	c->disk_sb.sb->compat[0] &= cpu_to_le64((1ULL << BCH_COMPAT_NR) - 1);
++	return ret;
+ }
+ 
+ void bch2_sb_upgrade(struct bch_fs *c, unsigned new_version)
+ {
+ 	lockdep_assert_held(&c->sb_lock);
+ 
++	if (BCH_VERSION_MAJOR(new_version) >
++	    BCH_VERSION_MAJOR(le16_to_cpu(c->disk_sb.sb->version)))
++		bch2_sb_field_resize(&c->disk_sb, downgrade, 0);
++
+ 	c->disk_sb.sb->version = cpu_to_le16(new_version);
+ 	c->disk_sb.sb->features[0] |= cpu_to_le64(BCH_SB_FEATURES_ALL);
+ }
+diff --git a/fs/bcachefs/super-io.h b/fs/bcachefs/super-io.h
+index 589509ebe9969f..e41e5de531a0a2 100644
+--- a/fs/bcachefs/super-io.h
++++ b/fs/bcachefs/super-io.h
+@@ -93,7 +93,7 @@ static inline void bch2_check_set_feature(struct bch_fs *c, unsigned feat)
+ 		__bch2_check_set_feature(c, feat);
+ }
+ 
+-void bch2_sb_maybe_downgrade(struct bch_fs *);
++bool bch2_check_version_downgrade(struct bch_fs *);
+ void bch2_sb_upgrade(struct bch_fs *, unsigned);
+ 
+ void bch2_sb_field_to_text(struct printbuf *, struct bch_sb *,
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=ae90f6a6170d7a7a1aa4fddf664fbd093e3023bc ---
+
+From a552e2ef5fd1a6c78267cd4ec5a9b49aa11bbb1c Mon Sep 17 00:00:00 2001
+From: Peter Collingbourne <pcc@google.com>
+Date: Fri, 18 Oct 2024 15:16:43 -0700
+Subject: [PATCH 01/11] bpf, arm64: Fix address emission with tag-based KASAN
+ enabled
+
+When BPF_TRAMP_F_CALL_ORIG is enabled, the address of a bpf_tramp_image
+struct on the stack is passed during the size calculation pass and
+an address on the heap is passed during code generation. This may
+cause a heap buffer overflow if the heap address is tagged because
+emit_a64_mov_i64() will emit longer code than it did during the size
+calculation pass. The same problem could occur without tag-based
+KASAN if one of the 16-bit words of the stack address happened to
+be all-ones during the size calculation pass. Fix the problem by
+assuming the worst case (4 instructions) when calculating the size
+of the bpf_tramp_image address emission.
+
+Fixes: 19d3c179a377 ("bpf, arm64: Fix trampoline for BPF_TRAMP_F_CALL_ORIG")
+Signed-off-by: Peter Collingbourne <pcc@google.com>
+Signed-off-by: Daniel Borkmann <daniel@iogearbox.net>
+Acked-by: Xu Kuohai <xukuohai@huawei.com>
+Link: https://linux-review.googlesource.com/id/I1496f2bc24fba7a1d492e16e2b94cf43714f2d3c
+Link: https://lore.kernel.org/bpf/20241018221644.3240898-1-pcc@google.com
+---
+ arch/arm64/net/bpf_jit_comp.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/arch/arm64/net/bpf_jit_comp.c b/arch/arm64/net/bpf_jit_comp.c
+index 8bbd0b20136a87..5db82bfc9dc115 100644
+--- a/arch/arm64/net/bpf_jit_comp.c
++++ b/arch/arm64/net/bpf_jit_comp.c
+@@ -2220,7 +2220,11 @@ static int prepare_trampoline(struct jit_ctx *ctx, struct bpf_tramp_image *im,
+ 	emit(A64_STR64I(A64_R(20), A64_SP, regs_off + 8), ctx);
+ 
+ 	if (flags & BPF_TRAMP_F_CALL_ORIG) {
+-		emit_a64_mov_i64(A64_R(0), (const u64)im, ctx);
++		/* for the first pass, assume the worst case */
++		if (!ctx->image)
++			ctx->idx += 4;
++		else
++			emit_a64_mov_i64(A64_R(0), (const u64)im, ctx);
+ 		emit_call((const u64)__bpf_tramp_enter, ctx);
+ 	}
+ 
+@@ -2264,7 +2268,11 @@ static int prepare_trampoline(struct jit_ctx *ctx, struct bpf_tramp_image *im,
+ 
+ 	if (flags & BPF_TRAMP_F_CALL_ORIG) {
+ 		im->ip_epilogue = ctx->ro_image + ctx->idx;
+-		emit_a64_mov_i64(A64_R(0), (const u64)im, ctx);
++		/* for the first pass, assume the worst case */
++		if (!ctx->image)
++			ctx->idx += 4;
++		else
++			emit_a64_mov_i64(A64_R(0), (const u64)im, ctx);
+ 		emit_call((const u64)__bpf_tramp_exit, ctx);
+ 	}
+ 
+
+From 1f97c03f43fadc407de5b5cb01c07755053e1c22 Mon Sep 17 00:00:00 2001
+From: Hou Tao <houtao1@huawei.com>
+Date: Tue, 22 Oct 2024 21:01:33 +0800
+Subject: [PATCH 02/11] bpf: Preserve param->string when parsing mount options
+
+In bpf_parse_param(), keep the value of param->string intact so it can
+be freed later. Otherwise, the kmalloc area pointed to by param->string
+will be leaked as shown below:
+
+unreferenced object 0xffff888118c46d20 (size 8):
+  comm "new_name", pid 12109, jiffies 4295580214
+  hex dump (first 8 bytes):
+    61 6e 79 00 38 c9 5c 7e                          any.8.\~
+  backtrace (crc e1b7f876):
+    [<00000000c6848ac7>] kmemleak_alloc+0x4b/0x80
+    [<00000000de9f7d00>] __kmalloc_node_track_caller_noprof+0x36e/0x4a0
+    [<000000003e29b886>] memdup_user+0x32/0xa0
+    [<0000000007248326>] strndup_user+0x46/0x60
+    [<0000000035b3dd29>] __x64_sys_fsconfig+0x368/0x3d0
+    [<0000000018657927>] x64_sys_call+0xff/0x9f0
+    [<00000000c0cabc95>] do_syscall_64+0x3b/0xc0
+    [<000000002f331597>] entry_SYSCALL_64_after_hwframe+0x4b/0x53
+
+Fixes: 6c1752e0b6ca ("bpf: Support symbolic BPF FS delegation mount options")
+Signed-off-by: Hou Tao <houtao1@huawei.com>
+Signed-off-by: Andrii Nakryiko <andrii@kernel.org>
+Acked-by: Jiri Olsa <jolsa@kernel.org>
+Link: https://lore.kernel.org/bpf/20241022130133.3798232-1-houtao@huaweicloud.com
+---
+ kernel/bpf/inode.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/kernel/bpf/inode.c b/kernel/bpf/inode.c
+index d8fc5eba529dca..9aaf5124648bda 100644
+--- a/kernel/bpf/inode.c
++++ b/kernel/bpf/inode.c
+@@ -880,7 +880,7 @@ static int bpf_parse_param(struct fs_context *fc, struct fs_parameter *param)
+ 		const struct btf_type *enum_t;
+ 		const char *enum_pfx;
+ 		u64 *delegate_msk, msk = 0;
+-		char *p;
++		char *p, *str;
+ 		int val;
+ 
+ 		/* ignore errors, fallback to hex */
+@@ -911,7 +911,8 @@ static int bpf_parse_param(struct fs_context *fc, struct fs_parameter *param)
+ 			return -EINVAL;
+ 		}
+ 
+-		while ((p = strsep(&param->string, ":"))) {
++		str = param->string;
++		while ((p = strsep(&str, ":"))) {
+ 			if (strcmp(p, "any") == 0) {
+ 				msk |= ~0ULL;
+ 			} else if (find_btf_enum_const(info.btf, enum_t, enum_pfx, p, &val)) {
+
+From 6fad274f06f038c29660aa53fbad14241c9fd976 Mon Sep 17 00:00:00 2001
+From: Daniel Borkmann <daniel@iogearbox.net>
+Date: Mon, 21 Oct 2024 17:28:05 +0200
+Subject: [PATCH 03/11] bpf: Add MEM_WRITE attribute
+
+Add a MEM_WRITE attribute for BPF helper functions which can be used in
+bpf_func_proto to annotate an argument type in order to let the verifier
+know that the helper writes into the memory passed as an argument. In
+the past MEM_UNINIT has been (ab)used for this function, but the latter
+merely tells the verifier that the passed memory can be uninitialized.
+
+There have been bugs with overloading the latter but aside from that
+there are also cases where the passed memory is read + written which
+currently cannot be expressed, see also 4b3786a6c539 ("bpf: Zero former
+ARG_PTR_TO_{LONG,INT} args in case of error").
+
+Signed-off-by: Daniel Borkmann <daniel@iogearbox.net>
+Acked-by: Kumar Kartikeya Dwivedi <memxor@gmail.com>
+Link: https://lore.kernel.org/r/20241021152809.33343-1-daniel@iogearbox.net
+Signed-off-by: Alexei Starovoitov <ast@kernel.org>
+---
+ include/linux/bpf.h      | 14 +++++++++++---
+ kernel/bpf/helpers.c     | 10 +++++-----
+ kernel/bpf/ringbuf.c     |  2 +-
+ kernel/bpf/syscall.c     |  2 +-
+ kernel/trace/bpf_trace.c |  4 ++--
+ net/core/filter.c        |  4 ++--
+ 6 files changed, 22 insertions(+), 14 deletions(-)
+
+diff --git a/include/linux/bpf.h b/include/linux/bpf.h
+index 19d8ca8ac960f7..bdadb0bb6cecd1 100644
+--- a/include/linux/bpf.h
++++ b/include/linux/bpf.h
+@@ -635,6 +635,7 @@ enum bpf_type_flag {
+ 	 */
+ 	PTR_UNTRUSTED		= BIT(6 + BPF_BASE_TYPE_BITS),
+ 
++	/* MEM can be uninitialized. */
+ 	MEM_UNINIT		= BIT(7 + BPF_BASE_TYPE_BITS),
+ 
+ 	/* DYNPTR points to memory local to the bpf program. */
+@@ -700,6 +701,13 @@ enum bpf_type_flag {
+ 	 */
+ 	MEM_ALIGNED		= BIT(17 + BPF_BASE_TYPE_BITS),
+ 
++	/* MEM is being written to, often combined with MEM_UNINIT. Non-presence
++	 * of MEM_WRITE means that MEM is only being read. MEM_WRITE without the
++	 * MEM_UNINIT means that memory needs to be initialized since it is also
++	 * read.
++	 */
++	MEM_WRITE		= BIT(18 + BPF_BASE_TYPE_BITS),
++
+ 	__BPF_TYPE_FLAG_MAX,
+ 	__BPF_TYPE_LAST_FLAG	= __BPF_TYPE_FLAG_MAX - 1,
+ };
+@@ -758,10 +766,10 @@ enum bpf_arg_type {
+ 	ARG_PTR_TO_SOCKET_OR_NULL	= PTR_MAYBE_NULL | ARG_PTR_TO_SOCKET,
+ 	ARG_PTR_TO_STACK_OR_NULL	= PTR_MAYBE_NULL | ARG_PTR_TO_STACK,
+ 	ARG_PTR_TO_BTF_ID_OR_NULL	= PTR_MAYBE_NULL | ARG_PTR_TO_BTF_ID,
+-	/* pointer to memory does not need to be initialized, helper function must fill
+-	 * all bytes or clear them in error case.
++	/* Pointer to memory does not need to be initialized, since helper function
++	 * fills all bytes or clears them in error case.
+ 	 */
+-	ARG_PTR_TO_UNINIT_MEM		= MEM_UNINIT | ARG_PTR_TO_MEM,
++	ARG_PTR_TO_UNINIT_MEM		= MEM_UNINIT | MEM_WRITE | ARG_PTR_TO_MEM,
+ 	/* Pointer to valid memory of size known at compile time. */
+ 	ARG_PTR_TO_FIXED_SIZE_MEM	= MEM_FIXED_SIZE | ARG_PTR_TO_MEM,
+ 
+diff --git a/kernel/bpf/helpers.c b/kernel/bpf/helpers.c
+index 1a43d06eab286c..ca3f0a2e5ed507 100644
+--- a/kernel/bpf/helpers.c
++++ b/kernel/bpf/helpers.c
+@@ -111,7 +111,7 @@ const struct bpf_func_proto bpf_map_pop_elem_proto = {
+ 	.gpl_only	= false,
+ 	.ret_type	= RET_INTEGER,
+ 	.arg1_type	= ARG_CONST_MAP_PTR,
+-	.arg2_type	= ARG_PTR_TO_MAP_VALUE | MEM_UNINIT,
++	.arg2_type	= ARG_PTR_TO_MAP_VALUE | MEM_UNINIT | MEM_WRITE,
+ };
+ 
+ BPF_CALL_2(bpf_map_peek_elem, struct bpf_map *, map, void *, value)
+@@ -124,7 +124,7 @@ const struct bpf_func_proto bpf_map_peek_elem_proto = {
+ 	.gpl_only	= false,
+ 	.ret_type	= RET_INTEGER,
+ 	.arg1_type	= ARG_CONST_MAP_PTR,
+-	.arg2_type	= ARG_PTR_TO_MAP_VALUE | MEM_UNINIT,
++	.arg2_type	= ARG_PTR_TO_MAP_VALUE | MEM_UNINIT | MEM_WRITE,
+ };
+ 
+ BPF_CALL_3(bpf_map_lookup_percpu_elem, struct bpf_map *, map, void *, key, u32, cpu)
+@@ -538,7 +538,7 @@ const struct bpf_func_proto bpf_strtol_proto = {
+ 	.arg1_type	= ARG_PTR_TO_MEM | MEM_RDONLY,
+ 	.arg2_type	= ARG_CONST_SIZE,
+ 	.arg3_type	= ARG_ANYTHING,
+-	.arg4_type	= ARG_PTR_TO_FIXED_SIZE_MEM | MEM_UNINIT | MEM_ALIGNED,
++	.arg4_type	= ARG_PTR_TO_FIXED_SIZE_MEM | MEM_UNINIT | MEM_WRITE | MEM_ALIGNED,
+ 	.arg4_size	= sizeof(s64),
+ };
+ 
+@@ -566,7 +566,7 @@ const struct bpf_func_proto bpf_strtoul_proto = {
+ 	.arg1_type	= ARG_PTR_TO_MEM | MEM_RDONLY,
+ 	.arg2_type	= ARG_CONST_SIZE,
+ 	.arg3_type	= ARG_ANYTHING,
+-	.arg4_type	= ARG_PTR_TO_FIXED_SIZE_MEM | MEM_UNINIT | MEM_ALIGNED,
++	.arg4_type	= ARG_PTR_TO_FIXED_SIZE_MEM | MEM_UNINIT | MEM_WRITE | MEM_ALIGNED,
+ 	.arg4_size	= sizeof(u64),
+ };
+ 
+@@ -1742,7 +1742,7 @@ static const struct bpf_func_proto bpf_dynptr_from_mem_proto = {
+ 	.arg1_type	= ARG_PTR_TO_UNINIT_MEM,
+ 	.arg2_type	= ARG_CONST_SIZE_OR_ZERO,
+ 	.arg3_type	= ARG_ANYTHING,
+-	.arg4_type	= ARG_PTR_TO_DYNPTR | DYNPTR_TYPE_LOCAL | MEM_UNINIT,
++	.arg4_type	= ARG_PTR_TO_DYNPTR | DYNPTR_TYPE_LOCAL | MEM_UNINIT | MEM_WRITE,
+ };
+ 
+ BPF_CALL_5(bpf_dynptr_read, void *, dst, u32, len, const struct bpf_dynptr_kern *, src,
+diff --git a/kernel/bpf/ringbuf.c b/kernel/bpf/ringbuf.c
+index de3b681d1d13de..e1cfe890e0be64 100644
+--- a/kernel/bpf/ringbuf.c
++++ b/kernel/bpf/ringbuf.c
+@@ -632,7 +632,7 @@ const struct bpf_func_proto bpf_ringbuf_reserve_dynptr_proto = {
+ 	.arg1_type	= ARG_CONST_MAP_PTR,
+ 	.arg2_type	= ARG_ANYTHING,
+ 	.arg3_type	= ARG_ANYTHING,
+-	.arg4_type	= ARG_PTR_TO_DYNPTR | DYNPTR_TYPE_RINGBUF | MEM_UNINIT,
++	.arg4_type	= ARG_PTR_TO_DYNPTR | DYNPTR_TYPE_RINGBUF | MEM_UNINIT | MEM_WRITE,
+ };
+ 
+ BPF_CALL_2(bpf_ringbuf_submit_dynptr, struct bpf_dynptr_kern *, ptr, u64, flags)
+diff --git a/kernel/bpf/syscall.c b/kernel/bpf/syscall.c
+index 8cfa7183d2ef28..67179529080b3d 100644
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -5892,7 +5892,7 @@ static const struct bpf_func_proto bpf_kallsyms_lookup_name_proto = {
+ 	.arg1_type	= ARG_PTR_TO_MEM,
+ 	.arg2_type	= ARG_CONST_SIZE_OR_ZERO,
+ 	.arg3_type	= ARG_ANYTHING,
+-	.arg4_type	= ARG_PTR_TO_FIXED_SIZE_MEM | MEM_UNINIT | MEM_ALIGNED,
++	.arg4_type	= ARG_PTR_TO_FIXED_SIZE_MEM | MEM_UNINIT | MEM_WRITE | MEM_ALIGNED,
+ 	.arg4_size	= sizeof(u64),
+ };
+ 
+diff --git a/kernel/trace/bpf_trace.c b/kernel/trace/bpf_trace.c
+index 3bd402fa62a400..95b6b3b16bacc8 100644
+--- a/kernel/trace/bpf_trace.c
++++ b/kernel/trace/bpf_trace.c
+@@ -1202,7 +1202,7 @@ static const struct bpf_func_proto bpf_get_func_arg_proto = {
+ 	.ret_type	= RET_INTEGER,
+ 	.arg1_type	= ARG_PTR_TO_CTX,
+ 	.arg2_type	= ARG_ANYTHING,
+-	.arg3_type	= ARG_PTR_TO_FIXED_SIZE_MEM | MEM_UNINIT | MEM_ALIGNED,
++	.arg3_type	= ARG_PTR_TO_FIXED_SIZE_MEM | MEM_UNINIT | MEM_WRITE | MEM_ALIGNED,
+ 	.arg3_size	= sizeof(u64),
+ };
+ 
+@@ -1219,7 +1219,7 @@ static const struct bpf_func_proto bpf_get_func_ret_proto = {
+ 	.func		= get_func_ret,
+ 	.ret_type	= RET_INTEGER,
+ 	.arg1_type	= ARG_PTR_TO_CTX,
+-	.arg2_type	= ARG_PTR_TO_FIXED_SIZE_MEM | MEM_UNINIT | MEM_ALIGNED,
++	.arg2_type	= ARG_PTR_TO_FIXED_SIZE_MEM | MEM_UNINIT | MEM_WRITE | MEM_ALIGNED,
+ 	.arg2_size	= sizeof(u64),
+ };
+ 
+diff --git a/net/core/filter.c b/net/core/filter.c
+index cb272b35d4842e..16b324d519da17 100644
+--- a/net/core/filter.c
++++ b/net/core/filter.c
+@@ -6368,7 +6368,7 @@ static const struct bpf_func_proto bpf_skb_check_mtu_proto = {
+ 	.ret_type	= RET_INTEGER,
+ 	.arg1_type      = ARG_PTR_TO_CTX,
+ 	.arg2_type      = ARG_ANYTHING,
+-	.arg3_type      = ARG_PTR_TO_FIXED_SIZE_MEM | MEM_UNINIT | MEM_ALIGNED,
++	.arg3_type      = ARG_PTR_TO_FIXED_SIZE_MEM | MEM_UNINIT | MEM_WRITE | MEM_ALIGNED,
+ 	.arg3_size	= sizeof(u32),
+ 	.arg4_type      = ARG_ANYTHING,
+ 	.arg5_type      = ARG_ANYTHING,
+@@ -6380,7 +6380,7 @@ static const struct bpf_func_proto bpf_xdp_check_mtu_proto = {
+ 	.ret_type	= RET_INTEGER,
+ 	.arg1_type      = ARG_PTR_TO_CTX,
+ 	.arg2_type      = ARG_ANYTHING,
+-	.arg3_type      = ARG_PTR_TO_FIXED_SIZE_MEM | MEM_UNINIT | MEM_ALIGNED,
++	.arg3_type      = ARG_PTR_TO_FIXED_SIZE_MEM | MEM_UNINIT | MEM_WRITE | MEM_ALIGNED,
+ 	.arg3_size	= sizeof(u32),
+ 	.arg4_type      = ARG_ANYTHING,
+ 	.arg5_type      = ARG_ANYTHING,
+
+From 8ea607330a39184f51737c6ae706db7fdca7628e Mon Sep 17 00:00:00 2001
+From: Daniel Borkmann <daniel@iogearbox.net>
+Date: Mon, 21 Oct 2024 17:28:06 +0200
+Subject: [PATCH 04/11] bpf: Fix overloading of MEM_UNINIT's meaning
+
+Lonial reported an issue in the BPF verifier where check_mem_size_reg()
+has the following code:
+
+    if (!tnum_is_const(reg->var_off))
+        /* For unprivileged variable accesses, disable raw
+         * mode so that the program is required to
+         * initialize all the memory that the helper could
+         * just partially fill up.
+         */
+         meta = NULL;
+
+This means that writes are not checked when the register containing the
+size of the passed buffer has not a fixed size. Through this bug, a BPF
+program can write to a map which is marked as read-only, for example,
+.rodata global maps.
+
+The problem is that MEM_UNINIT's initial meaning that "the passed buffer
+to the BPF helper does not need to be initialized" which was added back
+in commit 435faee1aae9 ("bpf, verifier: add ARG_PTR_TO_RAW_STACK type")
+got overloaded over time with "the passed buffer is being written to".
+
+The problem however is that checks such as the above which were added later
+via 06c1c049721a ("bpf: allow helpers access to variable memory") set meta
+to NULL in order force the user to always initialize the passed buffer to
+the helper. Due to the current double meaning of MEM_UNINIT, this bypasses
+verifier write checks to the memory (not boundary checks though) and only
+assumes the latter memory is read instead.
+
+Fix this by reverting MEM_UNINIT back to its original meaning, and having
+MEM_WRITE as an annotation to BPF helpers in order to then trigger the
+BPF verifier checks for writing to memory.
+
+Some notes: check_arg_pair_ok() ensures that for ARG_CONST_SIZE{,_OR_ZERO}
+we can access fn->arg_type[arg - 1] since it must contain a preceding
+ARG_PTR_TO_MEM. For check_mem_reg() the meta argument can be removed
+altogether since we do check both BPF_READ and BPF_WRITE. Same for the
+equivalent check_kfunc_mem_size_reg().
+
+Fixes: 7b3552d3f9f6 ("bpf: Reject writes for PTR_TO_MAP_KEY in check_helper_mem_access")
+Fixes: 97e6d7dab1ca ("bpf: Check PTR_TO_MEM | MEM_RDONLY in check_helper_mem_access")
+Fixes: 15baa55ff5b0 ("bpf/verifier: allow all functions to read user provided context")
+Reported-by: Lonial Con <kongln9170@gmail.com>
+Signed-off-by: Daniel Borkmann <daniel@iogearbox.net>
+Acked-by: Kumar Kartikeya Dwivedi <memxor@gmail.com>
+Link: https://lore.kernel.org/r/20241021152809.33343-2-daniel@iogearbox.net
+Signed-off-by: Alexei Starovoitov <ast@kernel.org>
+---
+ kernel/bpf/verifier.c | 73 +++++++++++++++++++++----------------------
+ 1 file changed, 35 insertions(+), 38 deletions(-)
+
+diff --git a/kernel/bpf/verifier.c b/kernel/bpf/verifier.c
+index 411ab1b57af420..f9e2f1cd49750e 100644
+--- a/kernel/bpf/verifier.c
++++ b/kernel/bpf/verifier.c
+@@ -7438,7 +7438,8 @@ static int check_stack_range_initialized(
+ }
+ 
+ static int check_helper_mem_access(struct bpf_verifier_env *env, int regno,
+-				   int access_size, bool zero_size_allowed,
++				   int access_size, enum bpf_access_type access_type,
++				   bool zero_size_allowed,
+ 				   struct bpf_call_arg_meta *meta)
+ {
+ 	struct bpf_reg_state *regs = cur_regs(env), *reg = &regs[regno];
+@@ -7450,7 +7451,7 @@ static int check_helper_mem_access(struct bpf_verifier_env *env, int regno,
+ 		return check_packet_access(env, regno, reg->off, access_size,
+ 					   zero_size_allowed);
+ 	case PTR_TO_MAP_KEY:
+-		if (meta && meta->raw_mode) {
++		if (access_type == BPF_WRITE) {
+ 			verbose(env, "R%d cannot write into %s\n", regno,
+ 				reg_type_str(env, reg->type));
+ 			return -EACCES;
+@@ -7458,15 +7459,13 @@ static int check_helper_mem_access(struct bpf_verifier_env *env, int regno,
+ 		return check_mem_region_access(env, regno, reg->off, access_size,
+ 					       reg->map_ptr->key_size, false);
+ 	case PTR_TO_MAP_VALUE:
+-		if (check_map_access_type(env, regno, reg->off, access_size,
+-					  meta && meta->raw_mode ? BPF_WRITE :
+-					  BPF_READ))
++		if (check_map_access_type(env, regno, reg->off, access_size, access_type))
+ 			return -EACCES;
+ 		return check_map_access(env, regno, reg->off, access_size,
+ 					zero_size_allowed, ACCESS_HELPER);
+ 	case PTR_TO_MEM:
+ 		if (type_is_rdonly_mem(reg->type)) {
+-			if (meta && meta->raw_mode) {
++			if (access_type == BPF_WRITE) {
+ 				verbose(env, "R%d cannot write into %s\n", regno,
+ 					reg_type_str(env, reg->type));
+ 				return -EACCES;
+@@ -7477,7 +7476,7 @@ static int check_helper_mem_access(struct bpf_verifier_env *env, int regno,
+ 					       zero_size_allowed);
+ 	case PTR_TO_BUF:
+ 		if (type_is_rdonly_mem(reg->type)) {
+-			if (meta && meta->raw_mode) {
++			if (access_type == BPF_WRITE) {
+ 				verbose(env, "R%d cannot write into %s\n", regno,
+ 					reg_type_str(env, reg->type));
+ 				return -EACCES;
+@@ -7505,7 +7504,6 @@ static int check_helper_mem_access(struct bpf_verifier_env *env, int regno,
+ 		 * Dynamically check it now.
+ 		 */
+ 		if (!env->ops->convert_ctx_access) {
+-			enum bpf_access_type atype = meta && meta->raw_mode ? BPF_WRITE : BPF_READ;
+ 			int offset = access_size - 1;
+ 
+ 			/* Allow zero-byte read from PTR_TO_CTX */
+@@ -7513,7 +7511,7 @@ static int check_helper_mem_access(struct bpf_verifier_env *env, int regno,
+ 				return zero_size_allowed ? 0 : -EACCES;
+ 
+ 			return check_mem_access(env, env->insn_idx, regno, offset, BPF_B,
+-						atype, -1, false, false);
++						access_type, -1, false, false);
+ 		}
+ 
+ 		fallthrough;
+@@ -7538,6 +7536,7 @@ static int check_helper_mem_access(struct bpf_verifier_env *env, int regno,
+  */
+ static int check_mem_size_reg(struct bpf_verifier_env *env,
+ 			      struct bpf_reg_state *reg, u32 regno,
++			      enum bpf_access_type access_type,
+ 			      bool zero_size_allowed,
+ 			      struct bpf_call_arg_meta *meta)
+ {
+@@ -7553,15 +7552,12 @@ static int check_mem_size_reg(struct bpf_verifier_env *env,
+ 	 */
+ 	meta->msize_max_value = reg->umax_value;
+ 
+-	/* The register is SCALAR_VALUE; the access check
+-	 * happens using its boundaries.
++	/* The register is SCALAR_VALUE; the access check happens using
++	 * its boundaries. For unprivileged variable accesses, disable
++	 * raw mode so that the program is required to initialize all
++	 * the memory that the helper could just partially fill up.
+ 	 */
+ 	if (!tnum_is_const(reg->var_off))
+-		/* For unprivileged variable accesses, disable raw
+-		 * mode so that the program is required to
+-		 * initialize all the memory that the helper could
+-		 * just partially fill up.
+-		 */
+ 		meta = NULL;
+ 
+ 	if (reg->smin_value < 0) {
+@@ -7581,9 +7577,8 @@ static int check_mem_size_reg(struct bpf_verifier_env *env,
+ 			regno);
+ 		return -EACCES;
+ 	}
+-	err = check_helper_mem_access(env, regno - 1,
+-				      reg->umax_value,
+-				      zero_size_allowed, meta);
++	err = check_helper_mem_access(env, regno - 1, reg->umax_value,
++				      access_type, zero_size_allowed, meta);
+ 	if (!err)
+ 		err = mark_chain_precision(env, regno);
+ 	return err;
+@@ -7594,13 +7589,11 @@ static int check_mem_reg(struct bpf_verifier_env *env, struct bpf_reg_state *reg
+ {
+ 	bool may_be_null = type_may_be_null(reg->type);
+ 	struct bpf_reg_state saved_reg;
+-	struct bpf_call_arg_meta meta;
+ 	int err;
+ 
+ 	if (register_is_null(reg))
+ 		return 0;
+ 
+-	memset(&meta, 0, sizeof(meta));
+ 	/* Assuming that the register contains a value check if the memory
+ 	 * access is safe. Temporarily save and restore the register's state as
+ 	 * the conversion shouldn't be visible to a caller.
+@@ -7610,10 +7603,8 @@ static int check_mem_reg(struct bpf_verifier_env *env, struct bpf_reg_state *reg
+ 		mark_ptr_not_null_reg(reg);
+ 	}
+ 
+-	err = check_helper_mem_access(env, regno, mem_size, true, &meta);
+-	/* Check access for BPF_WRITE */
+-	meta.raw_mode = true;
+-	err = err ?: check_helper_mem_access(env, regno, mem_size, true, &meta);
++	err = check_helper_mem_access(env, regno, mem_size, BPF_READ, true, NULL);
++	err = err ?: check_helper_mem_access(env, regno, mem_size, BPF_WRITE, true, NULL);
+ 
+ 	if (may_be_null)
+ 		*reg = saved_reg;
+@@ -7639,13 +7630,12 @@ static int check_kfunc_mem_size_reg(struct bpf_verifier_env *env, struct bpf_reg
+ 		mark_ptr_not_null_reg(mem_reg);
+ 	}
+ 
+-	err = check_mem_size_reg(env, reg, regno, true, &meta);
+-	/* Check access for BPF_WRITE */
+-	meta.raw_mode = true;
+-	err = err ?: check_mem_size_reg(env, reg, regno, true, &meta);
++	err = check_mem_size_reg(env, reg, regno, BPF_READ, true, &meta);
++	err = err ?: check_mem_size_reg(env, reg, regno, BPF_WRITE, true, &meta);
+ 
+ 	if (may_be_null)
+ 		*mem_reg = saved_reg;
++
+ 	return err;
+ }
+ 
+@@ -8948,9 +8938,8 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg,
+ 			verbose(env, "invalid map_ptr to access map->key\n");
+ 			return -EACCES;
+ 		}
+-		err = check_helper_mem_access(env, regno,
+-					      meta->map_ptr->key_size, false,
+-					      NULL);
++		err = check_helper_mem_access(env, regno, meta->map_ptr->key_size,
++					      BPF_READ, false, NULL);
+ 		break;
+ 	case ARG_PTR_TO_MAP_VALUE:
+ 		if (type_may_be_null(arg_type) && register_is_null(reg))
+@@ -8965,9 +8954,9 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg,
+ 			return -EACCES;
+ 		}
+ 		meta->raw_mode = arg_type & MEM_UNINIT;
+-		err = check_helper_mem_access(env, regno,
+-					      meta->map_ptr->value_size, false,
+-					      meta);
++		err = check_helper_mem_access(env, regno, meta->map_ptr->value_size,
++					      arg_type & MEM_WRITE ? BPF_WRITE : BPF_READ,
++					      false, meta);
+ 		break;
+ 	case ARG_PTR_TO_PERCPU_BTF_ID:
+ 		if (!reg->btf_id) {
+@@ -9009,7 +8998,9 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg,
+ 		 */
+ 		meta->raw_mode = arg_type & MEM_UNINIT;
+ 		if (arg_type & MEM_FIXED_SIZE) {
+-			err = check_helper_mem_access(env, regno, fn->arg_size[arg], false, meta);
++			err = check_helper_mem_access(env, regno, fn->arg_size[arg],
++						      arg_type & MEM_WRITE ? BPF_WRITE : BPF_READ,
++						      false, meta);
+ 			if (err)
+ 				return err;
+ 			if (arg_type & MEM_ALIGNED)
+@@ -9017,10 +9008,16 @@ static int check_func_arg(struct bpf_verifier_env *env, u32 arg,
+ 		}
+ 		break;
+ 	case ARG_CONST_SIZE:
+-		err = check_mem_size_reg(env, reg, regno, false, meta);
++		err = check_mem_size_reg(env, reg, regno,
++					 fn->arg_type[arg - 1] & MEM_WRITE ?
++					 BPF_WRITE : BPF_READ,
++					 false, meta);
+ 		break;
+ 	case ARG_CONST_SIZE_OR_ZERO:
+-		err = check_mem_size_reg(env, reg, regno, true, meta);
++		err = check_mem_size_reg(env, reg, regno,
++					 fn->arg_type[arg - 1] & MEM_WRITE ?
++					 BPF_WRITE : BPF_READ,
++					 true, meta);
+ 		break;
+ 	case ARG_PTR_TO_DYNPTR:
+ 		err = process_dynptr_func(env, regno, insn_idx, arg_type, 0);
+
+From 14a3d3ef02ba53447d5112a2641aac0d10dc994f Mon Sep 17 00:00:00 2001
+From: Daniel Borkmann <daniel@iogearbox.net>
+Date: Mon, 21 Oct 2024 17:28:07 +0200
+Subject: [PATCH 05/11] bpf: Remove MEM_UNINIT from skb/xdp MTU helpers
+
+We can now undo parts of 4b3786a6c539 ("bpf: Zero former ARG_PTR_TO_{LONG,INT}
+args in case of error") as discussed in [0].
+
+Given the BPF helpers now have MEM_WRITE tag, the MEM_UNINIT can be cleared.
+
+The mtu_len is an input as well as output argument, meaning, the BPF program
+has to set it to something. It cannot be uninitialized. Therefore, allowing
+uninitialized memory and zeroing it on error would be odd. It was done as
+an interim step in 4b3786a6c539 as the desired behavior could not have been
+expressed before the introduction of MEM_WRITE tag.
+
+Fixes: 4b3786a6c539 ("bpf: Zero former ARG_PTR_TO_{LONG,INT} args in case of error")
+Signed-off-by: Daniel Borkmann <daniel@iogearbox.net>
+Link: https://lore.kernel.org/bpf/a86eb76d-f52f-dee4-e5d2-87e45de3e16f@iogearbox.net [0]
+Acked-by: Kumar Kartikeya Dwivedi <memxor@gmail.com>
+Link: https://lore.kernel.org/r/20241021152809.33343-3-daniel@iogearbox.net
+Signed-off-by: Alexei Starovoitov <ast@kernel.org>
+---
+ net/core/filter.c | 42 +++++++++++++++---------------------------
+ 1 file changed, 15 insertions(+), 27 deletions(-)
+
+diff --git a/net/core/filter.c b/net/core/filter.c
+index 16b324d519da17..e31ee8be2de072 100644
+--- a/net/core/filter.c
++++ b/net/core/filter.c
+@@ -6281,24 +6281,16 @@ BPF_CALL_5(bpf_skb_check_mtu, struct sk_buff *, skb,
+ {
+ 	int ret = BPF_MTU_CHK_RET_FRAG_NEEDED;
+ 	struct net_device *dev = skb->dev;
+-	int skb_len, dev_len;
+-	int mtu = 0;
++	int mtu, dev_len, skb_len;
+ 
+-	if (unlikely(flags & ~(BPF_MTU_CHK_SEGS))) {
+-		ret = -EINVAL;
+-		goto out;
+-	}
+-
+-	if (unlikely(flags & BPF_MTU_CHK_SEGS && (len_diff || *mtu_len))) {
+-		ret = -EINVAL;
+-		goto out;
+-	}
++	if (unlikely(flags & ~(BPF_MTU_CHK_SEGS)))
++		return -EINVAL;
++	if (unlikely(flags & BPF_MTU_CHK_SEGS && (len_diff || *mtu_len)))
++		return -EINVAL;
+ 
+ 	dev = __dev_via_ifindex(dev, ifindex);
+-	if (unlikely(!dev)) {
+-		ret = -ENODEV;
+-		goto out;
+-	}
++	if (unlikely(!dev))
++		return -ENODEV;
+ 
+ 	mtu = READ_ONCE(dev->mtu);
+ 	dev_len = mtu + dev->hard_header_len;
+@@ -6333,19 +6325,15 @@ BPF_CALL_5(bpf_xdp_check_mtu, struct xdp_buff *, xdp,
+ 	struct net_device *dev = xdp->rxq->dev;
+ 	int xdp_len = xdp->data_end - xdp->data;
+ 	int ret = BPF_MTU_CHK_RET_SUCCESS;
+-	int mtu = 0, dev_len;
++	int mtu, dev_len;
+ 
+ 	/* XDP variant doesn't support multi-buffer segment check (yet) */
+-	if (unlikely(flags)) {
+-		ret = -EINVAL;
+-		goto out;
+-	}
++	if (unlikely(flags))
++		return -EINVAL;
+ 
+ 	dev = __dev_via_ifindex(dev, ifindex);
+-	if (unlikely(!dev)) {
+-		ret = -ENODEV;
+-		goto out;
+-	}
++	if (unlikely(!dev))
++		return -ENODEV;
+ 
+ 	mtu = READ_ONCE(dev->mtu);
+ 	dev_len = mtu + dev->hard_header_len;
+@@ -6357,7 +6345,7 @@ BPF_CALL_5(bpf_xdp_check_mtu, struct xdp_buff *, xdp,
+ 	xdp_len += len_diff; /* minus result pass check */
+ 	if (xdp_len > dev_len)
+ 		ret = BPF_MTU_CHK_RET_FRAG_NEEDED;
+-out:
++
+ 	*mtu_len = mtu;
+ 	return ret;
+ }
+@@ -6368,7 +6356,7 @@ static const struct bpf_func_proto bpf_skb_check_mtu_proto = {
+ 	.ret_type	= RET_INTEGER,
+ 	.arg1_type      = ARG_PTR_TO_CTX,
+ 	.arg2_type      = ARG_ANYTHING,
+-	.arg3_type      = ARG_PTR_TO_FIXED_SIZE_MEM | MEM_UNINIT | MEM_WRITE | MEM_ALIGNED,
++	.arg3_type      = ARG_PTR_TO_FIXED_SIZE_MEM | MEM_WRITE | MEM_ALIGNED,
+ 	.arg3_size	= sizeof(u32),
+ 	.arg4_type      = ARG_ANYTHING,
+ 	.arg5_type      = ARG_ANYTHING,
+@@ -6380,7 +6368,7 @@ static const struct bpf_func_proto bpf_xdp_check_mtu_proto = {
+ 	.ret_type	= RET_INTEGER,
+ 	.arg1_type      = ARG_PTR_TO_CTX,
+ 	.arg2_type      = ARG_ANYTHING,
+-	.arg3_type      = ARG_PTR_TO_FIXED_SIZE_MEM | MEM_UNINIT | MEM_WRITE | MEM_ALIGNED,
++	.arg3_type      = ARG_PTR_TO_FIXED_SIZE_MEM | MEM_WRITE | MEM_ALIGNED,
+ 	.arg3_size	= sizeof(u32),
+ 	.arg4_type      = ARG_ANYTHING,
+ 	.arg5_type      = ARG_ANYTHING,
+
+From baa802d2aa5c220d82499fd1c81fb735c74729b2 Mon Sep 17 00:00:00 2001
+From: Daniel Borkmann <daniel@iogearbox.net>
+Date: Mon, 21 Oct 2024 17:28:08 +0200
+Subject: [PATCH 06/11] selftests/bpf: Add test for writes to .rodata
+
+Add a small test to write a (verification-time) fixed vs unknown but
+bounded-sized buffer into .rodata BPF map and assert that both get
+rejected.
+
+  # ./vmtest.sh -- ./test_progs -t verifier_const
+  [...]
+  ./test_progs -t verifier_const
+  [    1.418717] tsc: Refined TSC clocksource calibration: 3407.994 MHz
+  [    1.419113] clocksource: tsc: mask: 0xffffffffffffffff max_cycles: 0x311fcde90a1, max_idle_ns: 440795222066 ns
+  [    1.419972] clocksource: Switched to clocksource tsc
+  [    1.449596] bpf_testmod: loading out-of-tree module taints kernel.
+  [    1.449958] bpf_testmod: module verification failed: signature and/or required key missing - tainting kernel
+  #475/1   verifier_const/rodata/strtol: write rejected:OK
+  #475/2   verifier_const/bss/strtol: write accepted:OK
+  #475/3   verifier_const/data/strtol: write accepted:OK
+  #475/4   verifier_const/rodata/mtu: write rejected:OK
+  #475/5   verifier_const/bss/mtu: write accepted:OK
+  #475/6   verifier_const/data/mtu: write accepted:OK
+  #475/7   verifier_const/rodata/mark: write with unknown reg rejected:OK
+  #475/8   verifier_const/rodata/mark: write with unknown reg rejected:OK
+  #475     verifier_const:OK
+  #476/1   verifier_const_or/constant register |= constant should keep constant type:OK
+  #476/2   verifier_const_or/constant register |= constant should not bypass stack boundary checks:OK
+  #476/3   verifier_const_or/constant register |= constant register should keep constant type:OK
+  #476/4   verifier_const_or/constant register |= constant register should not bypass stack boundary checks:OK
+  #476     verifier_const_or:OK
+  Summary: 2/12 PASSED, 0 SKIPPED, 0 FAILED
+
+Signed-off-by: Daniel Borkmann <daniel@iogearbox.net>
+Acked-by: Kumar Kartikeya Dwivedi <memxor@gmail.com>
+Link: https://lore.kernel.org/r/20241021152809.33343-4-daniel@iogearbox.net
+Signed-off-by: Alexei Starovoitov <ast@kernel.org>
+---
+ .../selftests/bpf/progs/verifier_const.c      | 31 ++++++++++++++++++-
+ 1 file changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/tools/testing/selftests/bpf/progs/verifier_const.c b/tools/testing/selftests/bpf/progs/verifier_const.c
+index 2e533d7eec2f12..e118dbb768bfca 100644
+--- a/tools/testing/selftests/bpf/progs/verifier_const.c
++++ b/tools/testing/selftests/bpf/progs/verifier_const.c
+@@ -1,8 +1,9 @@
+ // SPDX-License-Identifier: GPL-2.0
+ /* Copyright (c) 2024 Isovalent */
+ 
+-#include <linux/bpf.h>
++#include "vmlinux.h"
+ #include <bpf/bpf_helpers.h>
++#include <bpf/bpf_tracing.h>
+ #include "bpf_misc.h"
+ 
+ const volatile long foo = 42;
+@@ -66,4 +67,32 @@ int tcx6(struct __sk_buff *skb)
+ 	return TCX_PASS;
+ }
+ 
++static inline void write_fixed(volatile void *p, __u32 val)
++{
++	*(volatile __u32 *)p = val;
++}
++
++static inline void write_dyn(void *p, void *val, int len)
++{
++	bpf_copy_from_user(p, len, val);
++}
++
++SEC("tc/ingress")
++__description("rodata/mark: write with unknown reg rejected")
++__failure __msg("write into map forbidden")
++int tcx7(struct __sk_buff *skb)
++{
++	write_fixed((void *)&foo, skb->mark);
++	return TCX_PASS;
++}
++
++SEC("lsm.s/bprm_committed_creds")
++__description("rodata/mark: write with unknown reg rejected")
++__failure __msg("write into map forbidden")
++int BPF_PROG(bprm, struct linux_binprm *bprm)
++{
++	write_dyn((void *)&foo, &bart, bpf_get_prandom_u32() & 3);
++	return 0;
++}
++
+ char LICENSE[] SEC("license") = "GPL";
+
+From 82bbe133312b37bbef29f96e56e177ebe240f700 Mon Sep 17 00:00:00 2001
+From: Daniel Borkmann <daniel@iogearbox.net>
+Date: Mon, 21 Oct 2024 17:28:09 +0200
+Subject: [PATCH 07/11] selftests/bpf: Add test for passing in uninit mtu_len
+
+Add a small test to pass an uninitialized mtu_len to the bpf_check_mtu()
+helper to probe whether the verifier rejects it under !CAP_PERFMON.
+
+  # ./vmtest.sh -- ./test_progs -t verifier_mtu
+  [...]
+  ./test_progs -t verifier_mtu
+  [    1.414712] tsc: Refined TSC clocksource calibration: 3407.993 MHz
+  [    1.415327] clocksource: tsc: mask: 0xffffffffffffffff max_cycles: 0x311fcd52370, max_idle_ns: 440795242006 ns
+  [    1.416463] clocksource: Switched to clocksource tsc
+  [    1.429842] bpf_testmod: loading out-of-tree module taints kernel.
+  [    1.430283] bpf_testmod: module verification failed: signature and/or required key missing - tainting kernel
+  #510/1   verifier_mtu/uninit/mtu: write rejected:OK
+  #510     verifier_mtu:OK
+  Summary: 1/1 PASSED, 0 SKIPPED, 0 FAILED
+
+Signed-off-by: Daniel Borkmann <daniel@iogearbox.net>
+Acked-by: Kumar Kartikeya Dwivedi <memxor@gmail.com>
+Link: https://lore.kernel.org/r/20241021152809.33343-5-daniel@iogearbox.net
+Signed-off-by: Alexei Starovoitov <ast@kernel.org>
+---
+ .../selftests/bpf/prog_tests/verifier.c       | 19 +++++++++++++++++++
+ .../selftests/bpf/progs/verifier_mtu.c        | 18 ++++++++++++++++++
+ 2 files changed, 37 insertions(+)
+ create mode 100644 tools/testing/selftests/bpf/progs/verifier_mtu.c
+
+diff --git a/tools/testing/selftests/bpf/prog_tests/verifier.c b/tools/testing/selftests/bpf/prog_tests/verifier.c
+index 5356f26bbb3f8c..75f7a2ce334b11 100644
+--- a/tools/testing/selftests/bpf/prog_tests/verifier.c
++++ b/tools/testing/selftests/bpf/prog_tests/verifier.c
+@@ -54,6 +54,7 @@
+ #include "verifier_masking.skel.h"
+ #include "verifier_meta_access.skel.h"
+ #include "verifier_movsx.skel.h"
++#include "verifier_mtu.skel.h"
+ #include "verifier_netfilter_ctx.skel.h"
+ #include "verifier_netfilter_retcode.skel.h"
+ #include "verifier_bpf_fastcall.skel.h"
+@@ -223,6 +224,24 @@ void test_verifier_xdp_direct_packet_access(void) { RUN(verifier_xdp_direct_pack
+ void test_verifier_bits_iter(void) { RUN(verifier_bits_iter); }
+ void test_verifier_lsm(void)                  { RUN(verifier_lsm); }
+ 
++void test_verifier_mtu(void)
++{
++	__u64 caps = 0;
++	int ret;
++
++	/* In case CAP_BPF and CAP_PERFMON is not set */
++	ret = cap_enable_effective(1ULL << CAP_BPF | 1ULL << CAP_NET_ADMIN, &caps);
++	if (!ASSERT_OK(ret, "set_cap_bpf_cap_net_admin"))
++		return;
++	ret = cap_disable_effective(1ULL << CAP_SYS_ADMIN | 1ULL << CAP_PERFMON, NULL);
++	if (!ASSERT_OK(ret, "disable_cap_sys_admin"))
++		goto restore_cap;
++	RUN(verifier_mtu);
++restore_cap:
++	if (caps)
++		cap_enable_effective(caps, NULL);
++}
++
+ static int init_test_val_map(struct bpf_object *obj, char *map_name)
+ {
+ 	struct test_val value = {
+diff --git a/tools/testing/selftests/bpf/progs/verifier_mtu.c b/tools/testing/selftests/bpf/progs/verifier_mtu.c
+new file mode 100644
+index 00000000000000..70c7600a26a0a3
+--- /dev/null
++++ b/tools/testing/selftests/bpf/progs/verifier_mtu.c
+@@ -0,0 +1,18 @@
++// SPDX-License-Identifier: GPL-2.0
++
++#include "vmlinux.h"
++#include <bpf/bpf_helpers.h>
++#include "bpf_misc.h"
++
++SEC("tc/ingress")
++__description("uninit/mtu: write rejected")
++__failure __msg("invalid indirect read from stack")
++int tc_uninit_mtu(struct __sk_buff *ctx)
++{
++	__u32 mtu;
++
++	bpf_check_mtu(ctx, 0, &mtu, 0, 0);
++	return TCX_PASS;
++}
++
++char LICENSE[] SEC("license") = "GPL";
+
+From 0ee288e69d033850bc87abe0f9cc3ada24763d7f Mon Sep 17 00:00:00 2001
+From: Jiri Olsa <jolsa@kernel.org>
+Date: Wed, 23 Oct 2024 22:03:52 +0200
+Subject: [PATCH 08/11] bpf,perf: Fix perf_event_detach_bpf_prog error handling
+
+Peter reported that perf_event_detach_bpf_prog might skip to release
+the bpf program for -ENOENT error from bpf_prog_array_copy.
+
+This can't happen because bpf program is stored in perf event and is
+detached and released only when perf event is freed.
+
+Let's drop the -ENOENT check and make sure the bpf program is released
+in any case.
+
+Fixes: 170a7e3ea070 ("bpf: bpf_prog_array_copy() should return -ENOENT if exclude_prog not found")
+Reported-by: Peter Zijlstra <peterz@infradead.org>
+Signed-off-by: Jiri Olsa <jolsa@kernel.org>
+Signed-off-by: Andrii Nakryiko <andrii@kernel.org>
+Link: https://lore.kernel.org/bpf/20241023200352.3488610-1-jolsa@kernel.org
+
+Closes: https://lore.kernel.org/lkml/20241022111638.GC16066@noisy.programming.kicks-ass.net/
+---
+ kernel/trace/bpf_trace.c | 2 --
+ 1 file changed, 2 deletions(-)
+
+diff --git a/kernel/trace/bpf_trace.c b/kernel/trace/bpf_trace.c
+index 95b6b3b16bacc8..630b763e52402f 100644
+--- a/kernel/trace/bpf_trace.c
++++ b/kernel/trace/bpf_trace.c
+@@ -2216,8 +2216,6 @@ void perf_event_detach_bpf_prog(struct perf_event *event)
+ 
+ 	old_array = bpf_event_rcu_dereference(event->tp_event->prog_array);
+ 	ret = bpf_prog_array_copy(old_array, event->prog, NULL, 0, &new_array);
+-	if (ret == -ENOENT)
+-		goto unlock;
+ 	if (ret < 0) {
+ 		bpf_prog_array_delete_safe(old_array, event->prog);
+ 	} else {
+
+From 9806f283140ef3e4d259b7646bd8c66026bbaac5 Mon Sep 17 00:00:00 2001
+From: Andrii Nakryiko <andrii@kernel.org>
+Date: Wed, 23 Oct 2024 09:19:16 -0700
+Subject: [PATCH 09/11] bpf: fix do_misc_fixups() for bpf_get_branch_snapshot()
+
+We need `goto next_insn;` at the end of patching instead of `continue;`.
+It currently works by accident by making verifier re-process patched
+instructions.
+
+Reported-by: Shung-Hsi Yu <shung-hsi.yu@suse.com>
+Fixes: 314a53623cd4 ("bpf: inline bpf_get_branch_snapshot() helper")
+Signed-off-by: Andrii Nakryiko <andrii@kernel.org>
+Acked-by: Yonghong Song <yonghong.song@linux.dev>
+Acked-by: Shung-Hsi Yu <shung-hsi.yu@suse.com>
+Link: https://lore.kernel.org/r/20241023161916.2896274-1-andrii@kernel.org
+Signed-off-by: Alexei Starovoitov <ast@kernel.org>
+---
+ kernel/bpf/verifier.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kernel/bpf/verifier.c b/kernel/bpf/verifier.c
+index f9e2f1cd49750e..587a6c76e564b3 100644
+--- a/kernel/bpf/verifier.c
++++ b/kernel/bpf/verifier.c
+@@ -21210,7 +21210,7 @@ static int do_misc_fixups(struct bpf_verifier_env *env)
+ 			delta    += cnt - 1;
+ 			env->prog = prog = new_prog;
+ 			insn      = new_prog->insnsi + i + delta;
+-			continue;
++			goto next_insn;
+ 		}
+ 
+ 		/* Implement bpf_kptr_xchg inline */
+
+From c2f803052bc7a7feb2e03befccc8e49b6ff1f5f5 Mon Sep 17 00:00:00 2001
+From: Hou Tao <houtao1@huawei.com>
+Date: Thu, 24 Oct 2024 09:35:57 +0800
+Subject: [PATCH 10/11] bpf: Add the missing BPF_LINK_TYPE invocation for
+ sockmap
+
+There is an out-of-bounds read in bpf_link_show_fdinfo() for the sockmap
+link fd. Fix it by adding the missing BPF_LINK_TYPE invocation for
+sockmap link
+
+Also add comments for bpf_link_type to prevent missing updates in the
+future.
+
+Fixes: 699c23f02c65 ("bpf: Add bpf_link support for sk_msg and sk_skb progs")
+Signed-off-by: Hou Tao <houtao1@huawei.com>
+Signed-off-by: Andrii Nakryiko <andrii@kernel.org>
+Link: https://lore.kernel.org/bpf/20241024013558.1135167-2-houtao@huaweicloud.com
+---
+ include/linux/bpf_types.h      | 1 +
+ include/uapi/linux/bpf.h       | 3 +++
+ tools/include/uapi/linux/bpf.h | 3 +++
+ 3 files changed, 7 insertions(+)
+
+diff --git a/include/linux/bpf_types.h b/include/linux/bpf_types.h
+index 9f2a6b83b49e14..fa78f49d4a9a64 100644
+--- a/include/linux/bpf_types.h
++++ b/include/linux/bpf_types.h
+@@ -146,6 +146,7 @@ BPF_LINK_TYPE(BPF_LINK_TYPE_XDP, xdp)
+ BPF_LINK_TYPE(BPF_LINK_TYPE_NETFILTER, netfilter)
+ BPF_LINK_TYPE(BPF_LINK_TYPE_TCX, tcx)
+ BPF_LINK_TYPE(BPF_LINK_TYPE_NETKIT, netkit)
++BPF_LINK_TYPE(BPF_LINK_TYPE_SOCKMAP, sockmap)
+ #endif
+ #ifdef CONFIG_PERF_EVENTS
+ BPF_LINK_TYPE(BPF_LINK_TYPE_PERF_EVENT, perf)
+diff --git a/include/uapi/linux/bpf.h b/include/uapi/linux/bpf.h
+index e8241b320c6d9a..4a939c90dc2e4b 100644
+--- a/include/uapi/linux/bpf.h
++++ b/include/uapi/linux/bpf.h
+@@ -1121,6 +1121,9 @@ enum bpf_attach_type {
+ 
+ #define MAX_BPF_ATTACH_TYPE __MAX_BPF_ATTACH_TYPE
+ 
++/* Add BPF_LINK_TYPE(type, name) in bpf_types.h to keep bpf_link_type_strs[]
++ * in sync with the definitions below.
++ */
+ enum bpf_link_type {
+ 	BPF_LINK_TYPE_UNSPEC = 0,
+ 	BPF_LINK_TYPE_RAW_TRACEPOINT = 1,
+diff --git a/tools/include/uapi/linux/bpf.h b/tools/include/uapi/linux/bpf.h
+index e8241b320c6d9a..4a939c90dc2e4b 100644
+--- a/tools/include/uapi/linux/bpf.h
++++ b/tools/include/uapi/linux/bpf.h
+@@ -1121,6 +1121,9 @@ enum bpf_attach_type {
+ 
+ #define MAX_BPF_ATTACH_TYPE __MAX_BPF_ATTACH_TYPE
+ 
++/* Add BPF_LINK_TYPE(type, name) in bpf_types.h to keep bpf_link_type_strs[]
++ * in sync with the definitions below.
++ */
+ enum bpf_link_type {
+ 	BPF_LINK_TYPE_UNSPEC = 0,
+ 	BPF_LINK_TYPE_RAW_TRACEPOINT = 1,
+
+From 8421d4c8762bd022cb491f2f0f7019ef51b4f0a7 Mon Sep 17 00:00:00 2001
+From: Hou Tao <houtao1@huawei.com>
+Date: Thu, 24 Oct 2024 09:35:58 +0800
+Subject: [PATCH 11/11] bpf: Check validity of link->type in
+ bpf_link_show_fdinfo()
+
+If a newly-added link type doesn't invoke BPF_LINK_TYPE(), accessing
+bpf_link_type_strs[link->type] may result in an out-of-bounds access.
+
+To spot such missed invocations early in the future, checking the
+validity of link->type in bpf_link_show_fdinfo() and emitting a warning
+when such invocations are missed.
+
+Signed-off-by: Hou Tao <houtao1@huawei.com>
+Signed-off-by: Andrii Nakryiko <andrii@kernel.org>
+Link: https://lore.kernel.org/bpf/20241024013558.1135167-3-houtao@huaweicloud.com
+---
+ kernel/bpf/syscall.c | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/kernel/bpf/syscall.c b/kernel/bpf/syscall.c
+index 67179529080b3d..c5aa127ed4cc01 100644
+--- a/kernel/bpf/syscall.c
++++ b/kernel/bpf/syscall.c
+@@ -3069,13 +3069,17 @@ static void bpf_link_show_fdinfo(struct seq_file *m, struct file *filp)
+ {
+ 	const struct bpf_link *link = filp->private_data;
+ 	const struct bpf_prog *prog = link->prog;
++	enum bpf_link_type type = link->type;
+ 	char prog_tag[sizeof(prog->tag) * 2 + 1] = { };
+ 
+-	seq_printf(m,
+-		   "link_type:\t%s\n"
+-		   "link_id:\t%u\n",
+-		   bpf_link_type_strs[link->type],
+-		   link->id);
++	if (type < ARRAY_SIZE(bpf_link_type_strs) && bpf_link_type_strs[type]) {
++		seq_printf(m, "link_type:\t%s\n", bpf_link_type_strs[type]);
++	} else {
++		WARN_ONCE(1, "missing BPF_LINK_TYPE(...) for link type %u\n", type);
++		seq_printf(m, "link_type:\t<%u>\n", type);
++	}
++	seq_printf(m, "link_id:\t%u\n", link->id);
++
+ 	if (prog) {
+ 		bin2hex(prog_tag, prog->tag, sizeof(prog->tag));
+ 		seq_printf(m,
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=850925a8133c73c4a2453c360b2c3beb3bab67c9 ---
+
+From f69999b5f9b444a2443ca2b9e5976e78bb5b7c69 Mon Sep 17 00:00:00 2001
+From: Dominique Martinet <asmadeus@codewreck.org>
+Date: Thu, 24 Oct 2024 08:52:10 +0900
+Subject: [PATCH 1/4] Revert " fs/9p: mitigate inode collisions"
+
+This reverts commit d05dcfdf5e1659b2949d13060284eff3888b644e.
+
+This is a requirement to revert commit 724a08450f74 ("fs/9p: simplify
+iget to remove unnecessary paths"), see that revert for details.
+
+Fixes: 724a08450f74 ("fs/9p: simplify iget to remove unnecessary paths")
+Reported-by: Will Deacon <will@kernel.org>
+Link: https://lkml.kernel.org/r/20240923100508.GA32066@willie-the-truck
+Cc: stable@vger.kernel.org # v6.9+
+Message-ID: <20241024-revert_iget-v1-1-4cac63d25f72@codewreck.org>
+Signed-off-by: Dominique Martinet <asmadeus@codewreck.org>
+---
+ fs/9p/v9fs.h           | 11 +++++------
+ fs/9p/vfs_inode.c      | 37 ++++++++-----------------------------
+ fs/9p/vfs_inode_dotl.c | 28 ++++++++--------------------
+ fs/9p/vfs_super.c      |  2 +-
+ 4 files changed, 22 insertions(+), 56 deletions(-)
+
+diff --git a/fs/9p/v9fs.h b/fs/9p/v9fs.h
+index 1775fcc7f0e8ef..9defa12208f98a 100644
+--- a/fs/9p/v9fs.h
++++ b/fs/9p/v9fs.h
+@@ -179,14 +179,13 @@ extern int v9fs_vfs_rename(struct mnt_idmap *idmap,
+ 			   struct inode *old_dir, struct dentry *old_dentry,
+ 			   struct inode *new_dir, struct dentry *new_dentry,
+ 			   unsigned int flags);
+-extern struct inode *v9fs_fid_iget(struct super_block *sb, struct p9_fid *fid,
+-						bool new);
++extern struct inode *v9fs_fid_iget(struct super_block *sb, struct p9_fid *fid);
+ extern const struct inode_operations v9fs_dir_inode_operations_dotl;
+ extern const struct inode_operations v9fs_file_inode_operations_dotl;
+ extern const struct inode_operations v9fs_symlink_inode_operations_dotl;
+ extern const struct netfs_request_ops v9fs_req_ops;
+ extern struct inode *v9fs_fid_iget_dotl(struct super_block *sb,
+-						struct p9_fid *fid, bool new);
++					struct p9_fid *fid);
+ 
+ /* other default globals */
+ #define V9FS_PORT	564
+@@ -225,12 +224,12 @@ static inline int v9fs_proto_dotl(struct v9fs_session_info *v9ses)
+  */
+ static inline struct inode *
+ v9fs_get_inode_from_fid(struct v9fs_session_info *v9ses, struct p9_fid *fid,
+-			struct super_block *sb, bool new)
++			struct super_block *sb)
+ {
+ 	if (v9fs_proto_dotl(v9ses))
+-		return v9fs_fid_iget_dotl(sb, fid, new);
++		return v9fs_fid_iget_dotl(sb, fid);
+ 	else
+-		return v9fs_fid_iget(sb, fid, new);
++		return v9fs_fid_iget(sb, fid);
+ }
+ 
+ #endif
+diff --git a/fs/9p/vfs_inode.c b/fs/9p/vfs_inode.c
+index effb3aa1f3ed04..5e05ec7af42eef 100644
+--- a/fs/9p/vfs_inode.c
++++ b/fs/9p/vfs_inode.c
+@@ -366,8 +366,7 @@ void v9fs_evict_inode(struct inode *inode)
+ 		clear_inode(inode);
+ }
+ 
+-struct inode *
+-v9fs_fid_iget(struct super_block *sb, struct p9_fid *fid, bool new)
++struct inode *v9fs_fid_iget(struct super_block *sb, struct p9_fid *fid)
+ {
+ 	dev_t rdev;
+ 	int retval;
+@@ -379,18 +378,8 @@ v9fs_fid_iget(struct super_block *sb, struct p9_fid *fid, bool new)
+ 	inode = iget_locked(sb, QID2INO(&fid->qid));
+ 	if (unlikely(!inode))
+ 		return ERR_PTR(-ENOMEM);
+-	if (!(inode->i_state & I_NEW)) {
+-		if (!new) {
+-			goto done;
+-		} else {
+-			p9_debug(P9_DEBUG_VFS, "WARNING: Inode collision %ld\n",
+-						inode->i_ino);
+-			iput(inode);
+-			remove_inode_hash(inode);
+-			inode = iget_locked(sb, QID2INO(&fid->qid));
+-			WARN_ON(!(inode->i_state & I_NEW));
+-		}
+-	}
++	if (!(inode->i_state & I_NEW))
++		return inode;
+ 
+ 	/*
+ 	 * initialize the inode with the stat info
+@@ -414,11 +403,11 @@ v9fs_fid_iget(struct super_block *sb, struct p9_fid *fid, bool new)
+ 	v9fs_set_netfs_context(inode);
+ 	v9fs_cache_inode_get_cookie(inode);
+ 	unlock_new_inode(inode);
+-done:
+ 	return inode;
+ error:
+ 	iget_failed(inode);
+ 	return ERR_PTR(retval);
++
+ }
+ 
+ /**
+@@ -450,15 +439,8 @@ static int v9fs_at_to_dotl_flags(int flags)
+  */
+ static void v9fs_dec_count(struct inode *inode)
+ {
+-	if (!S_ISDIR(inode->i_mode) || inode->i_nlink > 2) {
+-		if (inode->i_nlink) {
+-			drop_nlink(inode);
+-		} else {
+-			p9_debug(P9_DEBUG_VFS,
+-						"WARNING: unexpected i_nlink zero %d inode %ld\n",
+-						inode->i_nlink, inode->i_ino);
+-		}
+-	}
++	if (!S_ISDIR(inode->i_mode) || inode->i_nlink > 2)
++		drop_nlink(inode);
+ }
+ 
+ /**
+@@ -509,9 +491,6 @@ static int v9fs_remove(struct inode *dir, struct dentry *dentry, int flags)
+ 		} else
+ 			v9fs_dec_count(inode);
+ 
+-		if (inode->i_nlink <= 0)	/* no more refs unhash it */
+-			remove_inode_hash(inode);
+-
+ 		v9fs_invalidate_inode_attr(inode);
+ 		v9fs_invalidate_inode_attr(dir);
+ 
+@@ -577,7 +556,7 @@ v9fs_create(struct v9fs_session_info *v9ses, struct inode *dir,
+ 		/*
+ 		 * instantiate inode and assign the unopened fid to the dentry
+ 		 */
+-		inode = v9fs_get_inode_from_fid(v9ses, fid, dir->i_sb, true);
++		inode = v9fs_get_inode_from_fid(v9ses, fid, dir->i_sb);
+ 		if (IS_ERR(inode)) {
+ 			err = PTR_ERR(inode);
+ 			p9_debug(P9_DEBUG_VFS,
+@@ -706,7 +685,7 @@ struct dentry *v9fs_vfs_lookup(struct inode *dir, struct dentry *dentry,
+ 	else if (IS_ERR(fid))
+ 		inode = ERR_CAST(fid);
+ 	else
+-		inode = v9fs_get_inode_from_fid(v9ses, fid, dir->i_sb, false);
++		inode = v9fs_get_inode_from_fid(v9ses, fid, dir->i_sb);
+ 	/*
+ 	 * If we had a rename on the server and a parallel lookup
+ 	 * for the new name, then make sure we instantiate with
+diff --git a/fs/9p/vfs_inode_dotl.c b/fs/9p/vfs_inode_dotl.c
+index c61b97bd13b9a7..55dde186041a38 100644
+--- a/fs/9p/vfs_inode_dotl.c
++++ b/fs/9p/vfs_inode_dotl.c
+@@ -52,10 +52,7 @@ static kgid_t v9fs_get_fsgid_for_create(struct inode *dir_inode)
+ 	return current_fsgid();
+ }
+ 
+-
+-
+-struct inode *
+-v9fs_fid_iget_dotl(struct super_block *sb, struct p9_fid *fid, bool new)
++struct inode *v9fs_fid_iget_dotl(struct super_block *sb, struct p9_fid *fid)
+ {
+ 	int retval;
+ 	struct inode *inode;
+@@ -65,18 +62,8 @@ v9fs_fid_iget_dotl(struct super_block *sb, struct p9_fid *fid, bool new)
+ 	inode = iget_locked(sb, QID2INO(&fid->qid));
+ 	if (unlikely(!inode))
+ 		return ERR_PTR(-ENOMEM);
+-	if (!(inode->i_state & I_NEW)) {
+-		if (!new) {
+-			goto done;
+-		} else { /* deal with race condition in inode number reuse */
+-			p9_debug(P9_DEBUG_ERROR, "WARNING: Inode collision %lx\n",
+-						inode->i_ino);
+-			iput(inode);
+-			remove_inode_hash(inode);
+-			inode = iget_locked(sb, QID2INO(&fid->qid));
+-			WARN_ON(!(inode->i_state & I_NEW));
+-		}
+-	}
++	if (!(inode->i_state & I_NEW))
++		return inode;
+ 
+ 	/*
+ 	 * initialize the inode with the stat info
+@@ -103,11 +90,12 @@ v9fs_fid_iget_dotl(struct super_block *sb, struct p9_fid *fid, bool new)
+ 		goto error;
+ 
+ 	unlock_new_inode(inode);
+-done:
++
+ 	return inode;
+ error:
+ 	iget_failed(inode);
+ 	return ERR_PTR(retval);
++
+ }
+ 
+ struct dotl_openflag_map {
+@@ -259,7 +247,7 @@ v9fs_vfs_atomic_open_dotl(struct inode *dir, struct dentry *dentry,
+ 		p9_debug(P9_DEBUG_VFS, "p9_client_walk failed %d\n", err);
+ 		goto out;
+ 	}
+-	inode = v9fs_fid_iget_dotl(dir->i_sb, fid, true);
++	inode = v9fs_fid_iget_dotl(dir->i_sb, fid);
+ 	if (IS_ERR(inode)) {
+ 		err = PTR_ERR(inode);
+ 		p9_debug(P9_DEBUG_VFS, "inode creation failed %d\n", err);
+@@ -352,7 +340,7 @@ static int v9fs_vfs_mkdir_dotl(struct mnt_idmap *idmap,
+ 	}
+ 
+ 	/* instantiate inode and assign the unopened fid to the dentry */
+-	inode = v9fs_fid_iget_dotl(dir->i_sb, fid, true);
++	inode = v9fs_fid_iget_dotl(dir->i_sb, fid);
+ 	if (IS_ERR(inode)) {
+ 		err = PTR_ERR(inode);
+ 		p9_debug(P9_DEBUG_VFS, "inode creation failed %d\n",
+@@ -788,7 +776,7 @@ v9fs_vfs_mknod_dotl(struct mnt_idmap *idmap, struct inode *dir,
+ 			 err);
+ 		goto error;
+ 	}
+-	inode = v9fs_fid_iget_dotl(dir->i_sb, fid, true);
++	inode = v9fs_fid_iget_dotl(dir->i_sb, fid);
+ 	if (IS_ERR(inode)) {
+ 		err = PTR_ERR(inode);
+ 		p9_debug(P9_DEBUG_VFS, "inode creation failed %d\n",
+diff --git a/fs/9p/vfs_super.c b/fs/9p/vfs_super.c
+index f52fdf42945cf1..55e67e36ae682b 100644
+--- a/fs/9p/vfs_super.c
++++ b/fs/9p/vfs_super.c
+@@ -139,7 +139,7 @@ static struct dentry *v9fs_mount(struct file_system_type *fs_type, int flags,
+ 	else
+ 		sb->s_d_op = &v9fs_dentry_operations;
+ 
+-	inode = v9fs_get_inode_from_fid(v9ses, fid, sb, true);
++	inode = v9fs_get_inode_from_fid(v9ses, fid, sb);
+ 	if (IS_ERR(inode)) {
+ 		retval = PTR_ERR(inode);
+ 		goto release_sb;
+
+From fedd06210b14febfa69e09d0721746749ea9ea20 Mon Sep 17 00:00:00 2001
+From: Dominique Martinet <asmadeus@codewreck.org>
+Date: Thu, 24 Oct 2024 08:52:11 +0900
+Subject: [PATCH 2/4] Revert "fs/9p: remove redundant pointer v9ses"
+
+This reverts commit 10211b4a23cf4a3df5c11a10e5b3d371f16a906f.
+
+This is a requirement to revert commit 724a08450f74 ("fs/9p: simplify
+iget to remove unnecessary paths"), see that revert for details.
+
+Fixes: 724a08450f74 ("fs/9p: simplify iget to remove unnecessary paths")
+Reported-by: Will Deacon <will@kernel.org>
+Link: https://lkml.kernel.org/r/20240923100508.GA32066@willie-the-truck
+Cc: stable@vger.kernel.org # v6.9+
+Message-ID: <20241024-revert_iget-v1-2-4cac63d25f72@codewreck.org>
+Signed-off-by: Dominique Martinet <asmadeus@codewreck.org>
+---
+ fs/9p/vfs_inode_dotl.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/fs/9p/vfs_inode_dotl.c b/fs/9p/vfs_inode_dotl.c
+index 55dde186041a38..2b313fe7003e48 100644
+--- a/fs/9p/vfs_inode_dotl.c
++++ b/fs/9p/vfs_inode_dotl.c
+@@ -297,6 +297,7 @@ static int v9fs_vfs_mkdir_dotl(struct mnt_idmap *idmap,
+ 			       umode_t omode)
+ {
+ 	int err;
++	struct v9fs_session_info *v9ses;
+ 	struct p9_fid *fid = NULL, *dfid = NULL;
+ 	kgid_t gid;
+ 	const unsigned char *name;
+@@ -306,6 +307,7 @@ static int v9fs_vfs_mkdir_dotl(struct mnt_idmap *idmap,
+ 	struct posix_acl *dacl = NULL, *pacl = NULL;
+ 
+ 	p9_debug(P9_DEBUG_VFS, "name %pd\n", dentry);
++	v9ses = v9fs_inode2v9ses(dir);
+ 
+ 	omode |= S_IFDIR;
+ 	if (dir->i_mode & S_ISGID)
+@@ -737,6 +739,7 @@ v9fs_vfs_mknod_dotl(struct mnt_idmap *idmap, struct inode *dir,
+ 	kgid_t gid;
+ 	const unsigned char *name;
+ 	umode_t mode;
++	struct v9fs_session_info *v9ses;
+ 	struct p9_fid *fid = NULL, *dfid = NULL;
+ 	struct inode *inode;
+ 	struct p9_qid qid;
+@@ -746,6 +749,7 @@ v9fs_vfs_mknod_dotl(struct mnt_idmap *idmap, struct inode *dir,
+ 		 dir->i_ino, dentry, omode,
+ 		 MAJOR(rdev), MINOR(rdev));
+ 
++	v9ses = v9fs_inode2v9ses(dir);
+ 	dfid = v9fs_parent_fid(dentry);
+ 	if (IS_ERR(dfid)) {
+ 		err = PTR_ERR(dfid);
+
+From 26f8dd2dde6864558782d91542f89483bd59a3c2 Mon Sep 17 00:00:00 2001
+From: Dominique Martinet <asmadeus@codewreck.org>
+Date: Thu, 24 Oct 2024 08:52:12 +0900
+Subject: [PATCH 3/4] Revert "fs/9p: fix uaf in in v9fs_stat2inode_dotl"
+
+This reverts commit 11763a8598f888dec631a8a903f7ada32181001f.
+
+This is a requirement to revert commit 724a08450f74 ("fs/9p: simplify
+iget to remove unnecessary paths"), see that revert for details.
+
+Fixes: 724a08450f74 ("fs/9p: simplify iget to remove unnecessary paths")
+Reported-by: Will Deacon <will@kernel.org>
+Link: https://lkml.kernel.org/r/20240923100508.GA32066@willie-the-truck
+Cc: stable@vger.kernel.org # v6.9+
+Message-ID: <20241024-revert_iget-v1-3-4cac63d25f72@codewreck.org>
+Signed-off-by: Dominique Martinet <asmadeus@codewreck.org>
+---
+ fs/9p/vfs_inode_dotl.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/fs/9p/vfs_inode_dotl.c b/fs/9p/vfs_inode_dotl.c
+index 2b313fe7003e48..ef9db3e035062b 100644
+--- a/fs/9p/vfs_inode_dotl.c
++++ b/fs/9p/vfs_inode_dotl.c
+@@ -78,11 +78,11 @@ struct inode *v9fs_fid_iget_dotl(struct super_block *sb, struct p9_fid *fid)
+ 
+ 	retval = v9fs_init_inode(v9ses, inode, &fid->qid,
+ 				 st->st_mode, new_decode_dev(st->st_rdev));
+-	v9fs_stat2inode_dotl(st, inode, 0);
+ 	kfree(st);
+ 	if (retval)
+ 		goto error;
+ 
++	v9fs_stat2inode_dotl(st, inode, 0);
+ 	v9fs_set_netfs_context(inode);
+ 	v9fs_cache_inode_get_cookie(inode);
+ 	retval = v9fs_get_acl(inode, fid);
+
+From be2ca3825372085d669d322dccd0542a90e5b434 Mon Sep 17 00:00:00 2001
+From: Dominique Martinet <asmadeus@codewreck.org>
+Date: Thu, 24 Oct 2024 08:52:13 +0900
+Subject: [PATCH 4/4] Revert "fs/9p: simplify iget to remove unnecessary paths"
+
+This reverts commit 724a08450f74b02bd89078a596fd24857827c012.
+
+This code simplification introduced significant regressions on servers
+that do not remap inode numbers when exporting multiple underlying
+filesystems with colliding inodes, as can be illustrated with simple
+tmpfs exports in qemu with remapping disabled:
+```
+# host side
+cd /tmp/linux-test
+mkdir m1 m2
+mount -t tmpfs tmpfs m1
+mount -t tmpfs tmpfs m2
+mkdir m1/dir m2/dir
+echo foo > m1/dir/foo
+echo bar > m2/dir/bar
+
+# guest side
+# started with -virtfs local,path=/tmp/linux-test,mount_tag=tmp,security_model=mapped-file
+mount -t 9p -o trans=virtio,debug=1 tmp /mnt/t
+
+ls /mnt/t/m1/dir
+# foo
+ls /mnt/t/m2/dir
+# bar (works ok if directry isn't open)
+
+# cd to keep first dir's inode alive
+cd /mnt/t/m1/dir
+ls /mnt/t/m2/dir
+# foo (should be bar)
+```
+Other examples can be crafted with regular files with fscache enabled,
+in which case I/Os just happen to the wrong file leading to
+corruptions, or guest failing to boot with:
+  | VFS: Lookup of 'com.android.runtime' in 9p 9p would have caused loop
+
+In theory, we'd want the servers to be smart enough and ensure they
+never send us two different files with the same 'qid.path', but while
+qemu has an option to remap that is recommended (and qemu prints a
+warning if this case happens), there are many other servers which do
+not (kvmtool, nfs-ganesha, probably diod...), we should at least ensure
+we don't cause regressions on this:
+- assume servers can't be trusted and operations that should get a 'new'
+inode properly do so. commit d05dcfdf5e16 (" fs/9p: mitigate inode
+collisions") attempted to do this, but v9fs_fid_iget_dotl() was not
+called so some higher level of caching got in the way; this needs to be
+fixed properly before we can re-apply the patches.
+- if we ever want to really simplify this code, we will need to add some
+negotiation with the server at mount time where the server could claim
+they handle this properly, at which point we could optimize this out.
+(but that might not be needed at all if we properly handle the 'new'
+check?)
+
+Fixes: 724a08450f74 ("fs/9p: simplify iget to remove unnecessary paths")
+Reported-by: Will Deacon <will@kernel.org>
+Link: https://lore.kernel.org/all/20240408141436.GA17022@redhat.com/
+Link: https://lkml.kernel.org/r/20240923100508.GA32066@willie-the-truck
+Cc: stable@vger.kernel.org # v6.9+
+Message-ID: <20241024-revert_iget-v1-4-4cac63d25f72@codewreck.org>
+Signed-off-by: Dominique Martinet <asmadeus@codewreck.org>
+---
+ fs/9p/v9fs.h           | 31 ++++++++++---
+ fs/9p/v9fs_vfs.h       |  2 +-
+ fs/9p/vfs_inode.c      | 98 +++++++++++++++++++++++++++++++++---------
+ fs/9p/vfs_inode_dotl.c | 92 +++++++++++++++++++++++++++++++--------
+ fs/9p/vfs_super.c      |  2 +-
+ 5 files changed, 180 insertions(+), 45 deletions(-)
+
+diff --git a/fs/9p/v9fs.h b/fs/9p/v9fs.h
+index 9defa12208f98a..698c43dd5dc867 100644
+--- a/fs/9p/v9fs.h
++++ b/fs/9p/v9fs.h
+@@ -179,13 +179,16 @@ extern int v9fs_vfs_rename(struct mnt_idmap *idmap,
+ 			   struct inode *old_dir, struct dentry *old_dentry,
+ 			   struct inode *new_dir, struct dentry *new_dentry,
+ 			   unsigned int flags);
+-extern struct inode *v9fs_fid_iget(struct super_block *sb, struct p9_fid *fid);
++extern struct inode *v9fs_inode_from_fid(struct v9fs_session_info *v9ses,
++					 struct p9_fid *fid,
++					 struct super_block *sb, int new);
+ extern const struct inode_operations v9fs_dir_inode_operations_dotl;
+ extern const struct inode_operations v9fs_file_inode_operations_dotl;
+ extern const struct inode_operations v9fs_symlink_inode_operations_dotl;
+ extern const struct netfs_request_ops v9fs_req_ops;
+-extern struct inode *v9fs_fid_iget_dotl(struct super_block *sb,
+-					struct p9_fid *fid);
++extern struct inode *v9fs_inode_from_fid_dotl(struct v9fs_session_info *v9ses,
++					      struct p9_fid *fid,
++					      struct super_block *sb, int new);
+ 
+ /* other default globals */
+ #define V9FS_PORT	564
+@@ -227,9 +230,27 @@ v9fs_get_inode_from_fid(struct v9fs_session_info *v9ses, struct p9_fid *fid,
+ 			struct super_block *sb)
+ {
+ 	if (v9fs_proto_dotl(v9ses))
+-		return v9fs_fid_iget_dotl(sb, fid);
++		return v9fs_inode_from_fid_dotl(v9ses, fid, sb, 0);
+ 	else
+-		return v9fs_fid_iget(sb, fid);
++		return v9fs_inode_from_fid(v9ses, fid, sb, 0);
++}
++
++/**
++ * v9fs_get_new_inode_from_fid - Helper routine to populate an inode by
++ * issuing a attribute request
++ * @v9ses: session information
++ * @fid: fid to issue attribute request for
++ * @sb: superblock on which to create inode
++ *
++ */
++static inline struct inode *
++v9fs_get_new_inode_from_fid(struct v9fs_session_info *v9ses, struct p9_fid *fid,
++			    struct super_block *sb)
++{
++	if (v9fs_proto_dotl(v9ses))
++		return v9fs_inode_from_fid_dotl(v9ses, fid, sb, 1);
++	else
++		return v9fs_inode_from_fid(v9ses, fid, sb, 1);
+ }
+ 
+ #endif
+diff --git a/fs/9p/v9fs_vfs.h b/fs/9p/v9fs_vfs.h
+index 7923c3c347cbd5..d3aefbec4de6e3 100644
+--- a/fs/9p/v9fs_vfs.h
++++ b/fs/9p/v9fs_vfs.h
+@@ -42,7 +42,7 @@ struct inode *v9fs_alloc_inode(struct super_block *sb);
+ void v9fs_free_inode(struct inode *inode);
+ void v9fs_set_netfs_context(struct inode *inode);
+ int v9fs_init_inode(struct v9fs_session_info *v9ses,
+-		    struct inode *inode, struct p9_qid *qid, umode_t mode, dev_t rdev);
++		    struct inode *inode, umode_t mode, dev_t rdev);
+ void v9fs_evict_inode(struct inode *inode);
+ #if (BITS_PER_LONG == 32)
+ #define QID2INO(q) ((ino_t) (((q)->path+2) ^ (((q)->path) >> 32)))
+diff --git a/fs/9p/vfs_inode.c b/fs/9p/vfs_inode.c
+index 5e05ec7af42eef..e9c052b35dd934 100644
+--- a/fs/9p/vfs_inode.c
++++ b/fs/9p/vfs_inode.c
+@@ -256,12 +256,9 @@ void v9fs_set_netfs_context(struct inode *inode)
+ }
+ 
+ int v9fs_init_inode(struct v9fs_session_info *v9ses,
+-		    struct inode *inode, struct p9_qid *qid, umode_t mode, dev_t rdev)
++		    struct inode *inode, umode_t mode, dev_t rdev)
+ {
+ 	int err = 0;
+-	struct v9fs_inode *v9inode = V9FS_I(inode);
+-
+-	memcpy(&v9inode->qid, qid, sizeof(struct p9_qid));
+ 
+ 	inode_init_owner(&nop_mnt_idmap, inode, NULL, mode);
+ 	inode->i_blocks = 0;
+@@ -366,40 +363,80 @@ void v9fs_evict_inode(struct inode *inode)
+ 		clear_inode(inode);
+ }
+ 
+-struct inode *v9fs_fid_iget(struct super_block *sb, struct p9_fid *fid)
++static int v9fs_test_inode(struct inode *inode, void *data)
++{
++	int umode;
++	dev_t rdev;
++	struct v9fs_inode *v9inode = V9FS_I(inode);
++	struct p9_wstat *st = (struct p9_wstat *)data;
++	struct v9fs_session_info *v9ses = v9fs_inode2v9ses(inode);
++
++	umode = p9mode2unixmode(v9ses, st, &rdev);
++	/* don't match inode of different type */
++	if (inode_wrong_type(inode, umode))
++		return 0;
++
++	/* compare qid details */
++	if (memcmp(&v9inode->qid.version,
++		   &st->qid.version, sizeof(v9inode->qid.version)))
++		return 0;
++
++	if (v9inode->qid.type != st->qid.type)
++		return 0;
++
++	if (v9inode->qid.path != st->qid.path)
++		return 0;
++	return 1;
++}
++
++static int v9fs_test_new_inode(struct inode *inode, void *data)
++{
++	return 0;
++}
++
++static int v9fs_set_inode(struct inode *inode,  void *data)
++{
++	struct v9fs_inode *v9inode = V9FS_I(inode);
++	struct p9_wstat *st = (struct p9_wstat *)data;
++
++	memcpy(&v9inode->qid, &st->qid, sizeof(st->qid));
++	return 0;
++}
++
++static struct inode *v9fs_qid_iget(struct super_block *sb,
++				   struct p9_qid *qid,
++				   struct p9_wstat *st,
++				   int new)
+ {
+ 	dev_t rdev;
+ 	int retval;
+ 	umode_t umode;
+ 	struct inode *inode;
+-	struct p9_wstat *st;
+ 	struct v9fs_session_info *v9ses = sb->s_fs_info;
++	int (*test)(struct inode *inode, void *data);
++
++	if (new)
++		test = v9fs_test_new_inode;
++	else
++		test = v9fs_test_inode;
+ 
+-	inode = iget_locked(sb, QID2INO(&fid->qid));
+-	if (unlikely(!inode))
++	inode = iget5_locked(sb, QID2INO(qid), test, v9fs_set_inode, st);
++	if (!inode)
+ 		return ERR_PTR(-ENOMEM);
+ 	if (!(inode->i_state & I_NEW))
+ 		return inode;
+-
+ 	/*
+ 	 * initialize the inode with the stat info
+ 	 * FIXME!! we may need support for stale inodes
+ 	 * later.
+ 	 */
+-	st = p9_client_stat(fid);
+-	if (IS_ERR(st)) {
+-		retval = PTR_ERR(st);
+-		goto error;
+-	}
+-
++	inode->i_ino = QID2INO(qid);
+ 	umode = p9mode2unixmode(v9ses, st, &rdev);
+-	retval = v9fs_init_inode(v9ses, inode, &fid->qid, umode, rdev);
+-	v9fs_stat2inode(st, inode, sb, 0);
+-	p9stat_free(st);
+-	kfree(st);
++	retval = v9fs_init_inode(v9ses, inode, umode, rdev);
+ 	if (retval)
+ 		goto error;
+ 
++	v9fs_stat2inode(st, inode, sb, 0);
+ 	v9fs_set_netfs_context(inode);
+ 	v9fs_cache_inode_get_cookie(inode);
+ 	unlock_new_inode(inode);
+@@ -410,6 +447,23 @@ struct inode *v9fs_fid_iget(struct super_block *sb, struct p9_fid *fid)
+ 
+ }
+ 
++struct inode *
++v9fs_inode_from_fid(struct v9fs_session_info *v9ses, struct p9_fid *fid,
++		    struct super_block *sb, int new)
++{
++	struct p9_wstat *st;
++	struct inode *inode = NULL;
++
++	st = p9_client_stat(fid);
++	if (IS_ERR(st))
++		return ERR_CAST(st);
++
++	inode = v9fs_qid_iget(sb, &st->qid, st, new);
++	p9stat_free(st);
++	kfree(st);
++	return inode;
++}
++
+ /**
+  * v9fs_at_to_dotl_flags- convert Linux specific AT flags to
+  * plan 9 AT flag.
+@@ -556,7 +610,7 @@ v9fs_create(struct v9fs_session_info *v9ses, struct inode *dir,
+ 		/*
+ 		 * instantiate inode and assign the unopened fid to the dentry
+ 		 */
+-		inode = v9fs_get_inode_from_fid(v9ses, fid, dir->i_sb);
++		inode = v9fs_get_new_inode_from_fid(v9ses, fid, dir->i_sb);
+ 		if (IS_ERR(inode)) {
+ 			err = PTR_ERR(inode);
+ 			p9_debug(P9_DEBUG_VFS,
+@@ -684,8 +738,10 @@ struct dentry *v9fs_vfs_lookup(struct inode *dir, struct dentry *dentry,
+ 		inode = NULL;
+ 	else if (IS_ERR(fid))
+ 		inode = ERR_CAST(fid);
+-	else
++	else if (v9ses->cache & (CACHE_META|CACHE_LOOSE))
+ 		inode = v9fs_get_inode_from_fid(v9ses, fid, dir->i_sb);
++	else
++		inode = v9fs_get_new_inode_from_fid(v9ses, fid, dir->i_sb);
+ 	/*
+ 	 * If we had a rename on the server and a parallel lookup
+ 	 * for the new name, then make sure we instantiate with
+diff --git a/fs/9p/vfs_inode_dotl.c b/fs/9p/vfs_inode_dotl.c
+index ef9db3e035062b..143ac03b7425c0 100644
+--- a/fs/9p/vfs_inode_dotl.c
++++ b/fs/9p/vfs_inode_dotl.c
+@@ -52,33 +52,76 @@ static kgid_t v9fs_get_fsgid_for_create(struct inode *dir_inode)
+ 	return current_fsgid();
+ }
+ 
+-struct inode *v9fs_fid_iget_dotl(struct super_block *sb, struct p9_fid *fid)
++static int v9fs_test_inode_dotl(struct inode *inode, void *data)
++{
++	struct v9fs_inode *v9inode = V9FS_I(inode);
++	struct p9_stat_dotl *st = (struct p9_stat_dotl *)data;
++
++	/* don't match inode of different type */
++	if (inode_wrong_type(inode, st->st_mode))
++		return 0;
++
++	if (inode->i_generation != st->st_gen)
++		return 0;
++
++	/* compare qid details */
++	if (memcmp(&v9inode->qid.version,
++		   &st->qid.version, sizeof(v9inode->qid.version)))
++		return 0;
++
++	if (v9inode->qid.type != st->qid.type)
++		return 0;
++
++	if (v9inode->qid.path != st->qid.path)
++		return 0;
++	return 1;
++}
++
++/* Always get a new inode */
++static int v9fs_test_new_inode_dotl(struct inode *inode, void *data)
++{
++	return 0;
++}
++
++static int v9fs_set_inode_dotl(struct inode *inode,  void *data)
++{
++	struct v9fs_inode *v9inode = V9FS_I(inode);
++	struct p9_stat_dotl *st = (struct p9_stat_dotl *)data;
++
++	memcpy(&v9inode->qid, &st->qid, sizeof(st->qid));
++	inode->i_generation = st->st_gen;
++	return 0;
++}
++
++static struct inode *v9fs_qid_iget_dotl(struct super_block *sb,
++					struct p9_qid *qid,
++					struct p9_fid *fid,
++					struct p9_stat_dotl *st,
++					int new)
+ {
+ 	int retval;
+ 	struct inode *inode;
+-	struct p9_stat_dotl *st;
+ 	struct v9fs_session_info *v9ses = sb->s_fs_info;
++	int (*test)(struct inode *inode, void *data);
++
++	if (new)
++		test = v9fs_test_new_inode_dotl;
++	else
++		test = v9fs_test_inode_dotl;
+ 
+-	inode = iget_locked(sb, QID2INO(&fid->qid));
+-	if (unlikely(!inode))
++	inode = iget5_locked(sb, QID2INO(qid), test, v9fs_set_inode_dotl, st);
++	if (!inode)
+ 		return ERR_PTR(-ENOMEM);
+ 	if (!(inode->i_state & I_NEW))
+ 		return inode;
+-
+ 	/*
+ 	 * initialize the inode with the stat info
+ 	 * FIXME!! we may need support for stale inodes
+ 	 * later.
+ 	 */
+-	st = p9_client_getattr_dotl(fid, P9_STATS_BASIC | P9_STATS_GEN);
+-	if (IS_ERR(st)) {
+-		retval = PTR_ERR(st);
+-		goto error;
+-	}
+-
+-	retval = v9fs_init_inode(v9ses, inode, &fid->qid,
++	inode->i_ino = QID2INO(qid);
++	retval = v9fs_init_inode(v9ses, inode,
+ 				 st->st_mode, new_decode_dev(st->st_rdev));
+-	kfree(st);
+ 	if (retval)
+ 		goto error;
+ 
+@@ -90,7 +133,6 @@ struct inode *v9fs_fid_iget_dotl(struct super_block *sb, struct p9_fid *fid)
+ 		goto error;
+ 
+ 	unlock_new_inode(inode);
+-
+ 	return inode;
+ error:
+ 	iget_failed(inode);
+@@ -98,6 +140,22 @@ struct inode *v9fs_fid_iget_dotl(struct super_block *sb, struct p9_fid *fid)
+ 
+ }
+ 
++struct inode *
++v9fs_inode_from_fid_dotl(struct v9fs_session_info *v9ses, struct p9_fid *fid,
++			 struct super_block *sb, int new)
++{
++	struct p9_stat_dotl *st;
++	struct inode *inode = NULL;
++
++	st = p9_client_getattr_dotl(fid, P9_STATS_BASIC | P9_STATS_GEN);
++	if (IS_ERR(st))
++		return ERR_CAST(st);
++
++	inode = v9fs_qid_iget_dotl(sb, &st->qid, fid, st, new);
++	kfree(st);
++	return inode;
++}
++
+ struct dotl_openflag_map {
+ 	int open_flag;
+ 	int dotl_flag;
+@@ -247,7 +305,7 @@ v9fs_vfs_atomic_open_dotl(struct inode *dir, struct dentry *dentry,
+ 		p9_debug(P9_DEBUG_VFS, "p9_client_walk failed %d\n", err);
+ 		goto out;
+ 	}
+-	inode = v9fs_fid_iget_dotl(dir->i_sb, fid);
++	inode = v9fs_get_new_inode_from_fid(v9ses, fid, dir->i_sb);
+ 	if (IS_ERR(inode)) {
+ 		err = PTR_ERR(inode);
+ 		p9_debug(P9_DEBUG_VFS, "inode creation failed %d\n", err);
+@@ -342,7 +400,7 @@ static int v9fs_vfs_mkdir_dotl(struct mnt_idmap *idmap,
+ 	}
+ 
+ 	/* instantiate inode and assign the unopened fid to the dentry */
+-	inode = v9fs_fid_iget_dotl(dir->i_sb, fid);
++	inode = v9fs_get_new_inode_from_fid(v9ses, fid, dir->i_sb);
+ 	if (IS_ERR(inode)) {
+ 		err = PTR_ERR(inode);
+ 		p9_debug(P9_DEBUG_VFS, "inode creation failed %d\n",
+@@ -780,7 +838,7 @@ v9fs_vfs_mknod_dotl(struct mnt_idmap *idmap, struct inode *dir,
+ 			 err);
+ 		goto error;
+ 	}
+-	inode = v9fs_fid_iget_dotl(dir->i_sb, fid);
++	inode = v9fs_get_new_inode_from_fid(v9ses, fid, dir->i_sb);
+ 	if (IS_ERR(inode)) {
+ 		err = PTR_ERR(inode);
+ 		p9_debug(P9_DEBUG_VFS, "inode creation failed %d\n",
+diff --git a/fs/9p/vfs_super.c b/fs/9p/vfs_super.c
+index 55e67e36ae682b..489db161abc983 100644
+--- a/fs/9p/vfs_super.c
++++ b/fs/9p/vfs_super.c
+@@ -139,7 +139,7 @@ static struct dentry *v9fs_mount(struct file_system_type *fs_type, int flags,
+ 	else
+ 		sb->s_d_op = &v9fs_dentry_operations;
+ 
+-	inode = v9fs_get_inode_from_fid(v9ses, fid, sb);
++	inode = v9fs_get_new_inode_from_fid(v9ses, fid, sb);
+ 	if (IS_ERR(inode)) {
+ 		retval = PTR_ERR(inode);
+ 		goto release_sb;
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=c2ee9f594da826bea183ed14f2cc029c719bf4da ---
+
+From c2ee9f594da826bea183ed14f2cc029c719bf4da Mon Sep 17 00:00:00 2001
+From: Mark Brown <broonie@kernel.org>
+Date: Mon, 21 Oct 2024 23:11:40 +0100
+Subject: [PATCH] KVM: selftests: Fix build on on non-x86 architectures
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Commit 9a400068a158 ("KVM: selftests: x86: Avoid using SSE/AVX
+instructions") unconditionally added -march=x86-64-v2 to the CFLAGS used
+to build the KVM selftests which does not work on non-x86 architectures:
+
+  cc1: error: unknown value ‘x86-64-v2’ for ‘-march’
+
+Fix this by making the addition of this x86 specific command line flag
+conditional on building for x86.
+
+Fixes: 9a400068a158 ("KVM: selftests: x86: Avoid using SSE/AVX instructions")
+Signed-off-by: Mark Brown <broonie@kernel.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ tools/testing/selftests/kvm/Makefile | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/tools/testing/selftests/kvm/Makefile b/tools/testing/selftests/kvm/Makefile
+index e6b7e01d57080b..156fbfae940fea 100644
+--- a/tools/testing/selftests/kvm/Makefile
++++ b/tools/testing/selftests/kvm/Makefile
+@@ -244,11 +244,13 @@ CFLAGS += -Wall -Wstrict-prototypes -Wuninitialized -O2 -g -std=gnu99 \
+ 	-fno-stack-protector -fno-PIE -I$(LINUX_TOOL_INCLUDE) \
+ 	-I$(LINUX_TOOL_ARCH_INCLUDE) -I$(LINUX_HDR_PATH) -Iinclude \
+ 	-I$(<D) -Iinclude/$(ARCH_DIR) -I ../rseq -I.. $(EXTRA_CFLAGS) \
+-	-march=x86-64-v2 \
+ 	$(KHDR_INCLUDES)
+ ifeq ($(ARCH),s390)
+ 	CFLAGS += -march=z10
+ endif
++ifeq ($(ARCH),x86)
++	CFLAGS += -march=x86-64-v2
++endif
+ ifeq ($(ARCH),arm64)
+ tools_dir := $(top_srcdir)/tools
+ arm64_tools_dir := $(tools_dir)/arch/arm64/tools/
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=8e910ca20e112d7f06ba3bf631a06ddb5ce14657 ---
+
+From 8e910ca20e112d7f06ba3bf631a06ddb5ce14657 Mon Sep 17 00:00:00 2001
+From: Kent Overstreet <kent.overstreet@linux.dev>
+Date: Fri, 25 Oct 2024 13:13:05 -0400
+Subject: [PATCH] bcachefs: Fix UAF in bch2_reconstruct_alloc()
+
+write_super() -> sb_counters_from_cpu() may reallocate the superblock
+
+Reported-by: syzbot+9fc4dac4775d07bcfe34@syzkaller.appspotmail.com
+Signed-off-by: Kent Overstreet <kent.overstreet@linux.dev>
+---
+ fs/bcachefs/recovery.c | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+diff --git a/fs/bcachefs/recovery.c b/fs/bcachefs/recovery.c
+index 454b5a32dd7fe5..0ebc76dd7eb5b0 100644
+--- a/fs/bcachefs/recovery.c
++++ b/fs/bcachefs/recovery.c
+@@ -94,11 +94,10 @@ static void bch2_reconstruct_alloc(struct bch_fs *c)
+ 	__set_bit_le64(BCH_FSCK_ERR_accounting_mismatch, ext->errors_silent);
+ 	c->sb.compat &= ~(1ULL << BCH_COMPAT_alloc_info);
+ 
+-	bch2_write_super(c);
+-	mutex_unlock(&c->sb_lock);
+-
+ 	c->opts.recovery_passes |= bch2_recovery_passes_from_stable(le64_to_cpu(ext->recovery_passes_required[0]));
+ 
++	bch2_write_super(c);
++	mutex_unlock(&c->sb_lock);
+ 
+ 	bch2_shoot_down_journal_keys(c, BTREE_ID_alloc,
+ 				     0, BTREE_MAX_DEPTH, POS_MIN, SPOS_MAX);

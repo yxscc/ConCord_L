@@ -1,0 +1,153 @@
+From 5b2116ab276ea10f150471dfc022b3eb8973eee3 Mon Sep 17 00:00:00 2001
+From: Jonas Oreland <jonas@mysql.com>
+Date: Tue, 17 Aug 2010 12:07:41 +0200
+Subject: [PATCH] ndb - bug#56044 - fix race condition in COPY_GCI during
+ master failure
+
+---
+ storage/ndb/src/kernel/blocks/ERROR_codes.txt |  2 +-
+ .../ndb/src/kernel/blocks/dbdih/DbdihMain.cpp | 33 +++++++++++++++--
+ storage/ndb/test/ndbapi/testNodeRestart.cpp   | 36 +++++++++++++++++++
+ .../ndb/test/run-test/daily-basic-tests.txt   |  4 +++
+ 4 files changed, 71 insertions(+), 4 deletions(-)
+
+diff --git a/storage/ndb/src/kernel/blocks/ERROR_codes.txt b/storage/ndb/src/kernel/blocks/ERROR_codes.txt
+index 3668732faf89..c07a4b6e3d4b 100644
+--- a/storage/ndb/src/kernel/blocks/ERROR_codes.txt
++++ b/storage/ndb/src/kernel/blocks/ERROR_codes.txt
+@@ -5,7 +5,7 @@ Next DBACC 3002
+ Next DBTUP 4032
+ Next DBLQH 5057
+ Next DBDICT 6025
+-Next DBDIH 7224
++Next DBDIH 7226
+ Next DBTC 8083
+ Next CMVMI 9000
+ Next BACKUP 10041
+diff --git a/storage/ndb/src/kernel/blocks/dbdih/DbdihMain.cpp b/storage/ndb/src/kernel/blocks/dbdih/DbdihMain.cpp
+index 02dc77964f8f..c72f2e2474af 100644
+--- a/storage/ndb/src/kernel/blocks/dbdih/DbdihMain.cpp
++++ b/storage/ndb/src/kernel/blocks/dbdih/DbdihMain.cpp
+@@ -5539,8 +5539,18 @@ void Dbdih::execMASTER_GCPREQ(Signal* signal)
+   for(Uint32 i = 0; i < NdbNodeBitmask::Size; i++)
+     masterGCPConf->lcpActive[i] = SYSFILE->lcpActive[i];
+ 
+-  sendSignal(newMasterBlockref, GSN_MASTER_GCPCONF, signal, 
+-             MasterGCPConf::SignalLength, JBB);
++  if (ERROR_INSERTED(7225))
++  {
++    CLEAR_ERROR_INSERT_VALUE;
++    ndbrequire(refToNode(newMasterBlockref) == getOwnNodeId());
++    sendSignalWithDelay(newMasterBlockref, GSN_MASTER_GCPCONF, signal,
++                        500, MasterGCPConf::SignalLength);
++  }
++  else
++  {
++    sendSignal(newMasterBlockref, GSN_MASTER_GCPCONF, signal,
++               MasterGCPConf::SignalLength, JBB);
++  }
+ 
+   if (ERROR_INSERTED(7182))
+   {
+@@ -5552,7 +5562,12 @@ void Dbdih::execMASTER_GCPREQ(Signal* signal)
+     execGCP_TCFINISHED(signal);
+   }
+ 
+-  c_copyGCISlave.m_copyReason = CopyGCIReq::IDLE;
++  if (c_copyGCISlave.m_expectedNextWord != 0)
++  {
++    jam();
++    c_copyGCISlave.m_expectedNextWord = 0;
++    c_copyGCISlave.m_copyReason = CopyGCIReq::IDLE;
++  }
+ }//Dbdih::execMASTER_GCPREQ()
+ 
+ void Dbdih::execMASTER_GCPCONF(Signal* signal) 
+@@ -15538,6 +15553,18 @@ void Dbdih::writeRestorableGci(Signal* signal, FileRecordPtr filePtr)
+   signal->theData[5] = 1; /* AMOUNT OF PAGES */
+   signal->theData[6] = 0; /* MEMORY PAGE = 0 SINCE COMMON STORED VARIABLE  */
+   signal->theData[7] = 0;
++
++  if (ERROR_INSERTED(7224) && filePtr.i == crestartInfoFile[1])
++  {
++    jam();
++    SET_ERROR_INSERT_VALUE(7225);
++    sendSignalWithDelay(NDBFS_REF, GSN_FSWRITEREQ, signal, 500, 8);
++
++    signal->theData[0] = 9999;
++    sendSignal(numberToRef(CMVMI, refToNode(cmasterdihref)),
++	       GSN_NDB_TAMPER, signal, 1, JBB);
++    return;
++  }
+   sendSignal(NDBFS_REF, GSN_FSWRITEREQ, signal, 8, JBA);
+ }//Dbdih::writeRestorableGci()
+ 
+diff --git a/storage/ndb/test/ndbapi/testNodeRestart.cpp b/storage/ndb/test/ndbapi/testNodeRestart.cpp
+index 0eba4cf3406f..3fd231e935d4 100644
+--- a/storage/ndb/test/ndbapi/testNodeRestart.cpp
++++ b/storage/ndb/test/ndbapi/testNodeRestart.cpp
+@@ -3883,6 +3883,38 @@ cleanupBug48474(NDBT_Context* ctx, NDBT_Step* step)
+   return NDBT_OK;
+ }
+ 
++int
++runBug56044(NDBT_Context* ctx, NDBT_Step* step)
++{
++  int loops = ctx->getNumLoops();
++  NdbRestarter res;
++
++  if (res.getNumDbNodes() < 2)
++    return NDBT_OK;
++
++  for (int i = 0; i<loops; i++)
++  {
++    int master = res.getMasterNodeId();
++    int next = res.getNextMasterNodeId(master);
++    ndbout_c("master: %u next: %u", master, next);
++
++    int val2[] = { DumpStateOrd::CmvmiSetRestartOnErrorInsert, 1 };
++
++    if (res.dumpStateOneNode(master, val2, 2))
++      return NDBT_FAILED;
++
++    if (res.insertErrorInNode(next, 7224))
++      return NDBT_FAILED;
++
++    res.waitNodesNoStart(&master, 1);
++    res.startNodes(&master, 1);
++    if (res.waitClusterStarted() != 0)
++      return NDBT_FAILED;
++  }
++
++  return NDBT_OK;
++}
++
+ NDBT_TESTSUITE(testNodeRestart);
+ TESTCASE("NoLoad", 
+ 	 "Test that one node at a time can be stopped and then restarted "\
+@@ -4387,6 +4419,10 @@ TESTCASE("Bug48474", "")
+   STEP(runScanUpdateUntilStopped);
+   FINALIZER(cleanupBug48474);
+ }
++TESTCASE("Bug56044", "")
++{
++  INITIALIZER(runBug56044);
++}
+ NDBT_TESTSUITE_END(testNodeRestart);
+ 
+ int main(int argc, const char** argv){
+diff --git a/storage/ndb/test/run-test/daily-basic-tests.txt b/storage/ndb/test/run-test/daily-basic-tests.txt
+index b02d7c93a223..f9dc67d900ba 100644
+--- a/storage/ndb/test/run-test/daily-basic-tests.txt
++++ b/storage/ndb/test/run-test/daily-basic-tests.txt
+@@ -1413,6 +1413,10 @@ max-time: 3600
+ cmd: testNodeRestart
+ args: -n Bug44952 T1
+ 
++max-time: 600
++cmd: testNodeRestart
++args: -n Bug56044 T1
++
+ max-time: 300
+ cmd: testSystemRestart
+ args: -n Bug45154 D1

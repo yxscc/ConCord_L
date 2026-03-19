@@ -1,0 +1,1060 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "kernel/dma/debug.c",
+          "changed_lines": [
+            "-\t\tpr_err(\"cacheline tracking ENOMEM, dma-debug disabled\\n\");",
+            "+\t\tpr_err_once(\"cacheline tracking ENOMEM, dma-debug disabled\\n\");"
+          ],
+          "hunks": [
+            {
+              "old_start": 564,
+              "new_start": 564
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "kernel/dma/swiotlb.c",
+          "changed_lines": [
+            "-\t\t\t\t    unsigned long nslabs, bool late_alloc)",
+            "+\t\tunsigned long nslabs, unsigned int flags, bool late_alloc)",
+            "-\tif (swiotlb_force_bounce)",
+            "-\t\tmem->force_bounce = true;",
+            "+\tmem->force_bounce = swiotlb_force_bounce || (flags & SWIOTLB_FORCE);",
+            "-\tswiotlb_init_io_tlb_mem(mem, __pa(tlb), nslabs, false);",
+            "-\tmem->force_bounce = flags & SWIOTLB_FORCE;",
+            "+\tswiotlb_init_io_tlb_mem(mem, __pa(tlb), nslabs, flags, false);",
+            "-\tswiotlb_init_io_tlb_mem(mem, virt_to_phys(vstart), nslabs, true);",
+            "+\tswiotlb_init_io_tlb_mem(mem, virt_to_phys(vstart), nslabs, 0, true);",
+            "-\t\tswiotlb_init_io_tlb_mem(mem, rmem->base, nslabs, false);",
+            "-\t\tmem->force_bounce = true;",
+            "+\t\tswiotlb_init_io_tlb_mem(mem, rmem->base, nslabs, SWIOTLB_FORCE,",
+            "+\t\t\t\tfalse);"
+          ],
+          "hunks": [
+            {
+              "old_start": 192,
+              "new_start": 192
+            },
+            {
+              "old_start": 203,
+              "new_start": 203
+            },
+            {
+              "old_start": 275,
+              "new_start": 274
+            },
+            {
+              "old_start": 348,
+              "new_start": 346
+            },
+            {
+              "old_start": 835,
+              "new_start": 833
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH 1/2] dma-debug: make things less spammy under memory pressure\n\nLimit the error msg to avoid flooding the console.  If you have a lot of\nthreads hitting this at once, they could have already gotten passed the\ndma_debug_disabled() check before they get to the point of allocation\nfailure, resulting in quite a lot of this error message spamming the\nlog.  Use pr_err_once() to limit that.\n\nSigned-off-by: Rob Clark <robdclark@chromium.org>\nSigned-off-by: Christoph Hellwig <hch@lst.de>\n---\n kernel/dma/debug.c | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e71e60cd74df9386c3f684c54888f2367050b831"
+    },
+    {
+      "files": [
+        {
+          "path": "kernel/watch_queue.c",
+          "changed_lines": [
+            "-\tspin_unlock_bh(&wqueue->lock);",
+            "+",
+            "+\t/* Clearing the watch queue, so we should clean the associated pipe. */",
+            "+#ifdef CONFIG_WATCH_QUEUE",
+            "+\tif (wqueue->pipe) {",
+            "+\t\twqueue->pipe->watch_queue = NULL;",
+            "+\t\twqueue->pipe = NULL;",
+            "+\t}",
+            "+#endif",
+            "+",
+            "+\tspin_unlock_bh(&wqueue->lock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 637,
+              "new_start": 637
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] kernel/watch_queue: Make pipe NULL while clearing watch_queue\n\nIf not done, a reference to a freed pipe remains in the watch_queue,\nas this function is called before freeing a pipe in free_pipe_info()\n(see line 834 of fs/pipe.c).\n\nThis causes a UAF when post_one_notification tries to access the pipe on\na key update, which is reported by syzbot.\n\nBug report: https://syzkaller.appspot.com/bug?id=1870dd7791ba05f2ea7f47f7cbdde701173973fc\nReported-by: syzbot+c70d87ac1d001f29a058@syzkaller.appspotmail.com\n\nSigned-off-by: Siddh Raman Pant <code@siddh.me>\n---\n kernel/watch_queue.c | 11 ++++++++++-\n 1 file changed, 10 insertions(+), 1 deletion(-)",
+      "source_url": "https://github.com/siddhpant/linux/commit/778e6ace71c73a171fedf5783b608870b1791c3c"
+    },
+    {
+      "files": [
+        {
+          "path": "kernel/watch_queue.c",
+          "changed_lines": [
+            "+/*",
+            "+ * This must be called under the RCU read-lock, which makes",
+            "+ * sure that the wqueue still exists. It can then take the lock,",
+            "+ * and check that the wqueue hasn't been destroyed, which in",
+            "+ * turn makes sure that the notification pipe still exists.",
+            "+ */",
+            "+static inline bool lock_wqueue(struct watch_queue *wqueue)",
+            "+{",
+            "+\tspin_lock_bh(&wqueue->lock);",
+            "+\tif (unlikely(wqueue->defunct)) {",
+            "+\t\tspin_unlock_bh(&wqueue->lock);",
+            "+\t\treturn false;",
+            "+\t}",
+            "+\treturn true;",
+            "+}",
+            "+",
+            "+static inline void unlock_wqueue(struct watch_queue *wqueue)",
+            "+{",
+            "+\tspin_unlock_bh(&wqueue->lock);",
+            "+}",
+            "+",
+            "+ *",
+            "+ * Must be called with the RCU lock for reading, and the",
+            "+ * watch_queue lock held, which guarantees that the pipe",
+            "+ * hasn't been released.",
+            "-\tif (wqueue->defunct)",
+            "-\t\tgoto out;",
+            "-",
+            "-\t\tpost_one_notification(wqueue, n);",
+            "+\t\tif (lock_wqueue(wqueue)) {",
+            "+\t\t\tpost_one_notification(wqueue, n);",
+            "+\t\t\tunlock_wqueue(wqueue);;",
+            "+\t\t}",
+            "-\tspin_lock_bh(&wqueue->lock);",
+            "-\tkref_get(&wqueue->usage);",
+            "-\tkref_get(&watch->usage);",
+            "-\thlist_add_head(&watch->queue_node, &wqueue->watches);",
+            "-\tspin_unlock_bh(&wqueue->lock);",
+            "+\tif (lock_wqueue(wqueue)) {",
+            "+\t\tkref_get(&wqueue->usage);",
+            "+\t\tkref_get(&watch->usage);",
+            "+\t\thlist_add_head(&watch->queue_node, &wqueue->watches);",
+            "+\t\tunlock_wqueue(wqueue);",
+            "+\t}",
+            "-\t/* We don't need the watch list lock for the next bit as RCU is",
+            "-\t * protecting *wqueue from deallocation.",
+            "-\t */",
+            "-\tif (wqueue) {",
+            "+\tif (lock_wqueue(wqueue)) {",
+            "-\t\tspin_lock_bh(&wqueue->lock);",
+            "-",
+            "-\t\tspin_unlock_bh(&wqueue->lock);",
+            "+\t\tunlock_wqueue(wqueue);"
+          ],
+          "hunks": [
+            {
+              "old_start": 34,
+              "new_start": 34
+            },
+            {
+              "old_start": 69,
+              "new_start": 90
+            },
+            {
+              "old_start": 85,
+              "new_start": 110
+            },
+            {
+              "old_start": 203,
+              "new_start": 225
+            },
+            {
+              "old_start": 462,
+              "new_start": 487
+            },
+            {
+              "old_start": 520,
+              "new_start": 546
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] watchqueue: make sure to serialize 'wqueue->defunct' properly\n\nWhen the pipe is closed, we mark the associated watchqueue defunct by\ncalling watch_queue_clear().  However, while that is protected by the\nwatchqueue lock, new watchqueue entries aren't actually added under that\nlock at all: they use the pipe->rd_wait.lock instead, and looking up\nthat pipe happens without any locking.\n\nThe watchqueue code uses the RCU read-side section to make sure that the\nwqueue entry itself hasn't disappeared, but that does not protect the\npipe_info in any way.\n\nSo make sure to actually hold the wqueue lock when posting watch events,\nproperly serializing against the pipe being torn down.\n\nReported-by: Noam Rathaus <noamr@ssd-disclosure.com>\nCc: Greg KH <gregkh@linuxfoundation.org>\nCc: David Howells <dhowells@redhat.com>\nSigned-off-by: Linus Torvalds <torvalds@linux-foundation.org>\n---\n kernel/watch_queue.c | 53 +++++++++++++++++++++++++++++++-------------\n 1 file changed, 37 insertions(+), 16 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=353f7988dd8413c47718f7ca79c030b6fb62cfe5"
+    },
+    {
+      "files": [
+        {
+          "path": "Makefile",
+          "changed_lines": [
+            "-EXTRAVERSION = -rc8",
+            "+EXTRAVERSION ="
+          ],
+          "hunks": [
+            {
+              "old_start": 2,
+              "new_start": 2
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] Linux 5.19\n\n---\n Makefile | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=3d7cb6b04c3f3115719235cc6866b10326de34cd"
+    },
+    {
+      "files": [
+        {
+          "path": "net/netfilter/nf_nat_core.c",
+          "changed_lines": [
+            "-static bool tuple_force_port_remap(const struct nf_conntrack_tuple *tuple)",
+            "-{",
+            "-\tu16 sp, dp;",
+            "-",
+            "-\tswitch (tuple->dst.protonum) {",
+            "-\tcase IPPROTO_TCP:",
+            "-\t\tsp = ntohs(tuple->src.u.tcp.port);",
+            "-\t\tdp = ntohs(tuple->dst.u.tcp.port);",
+            "-\t\tbreak;",
+            "-\tcase IPPROTO_UDP:",
+            "-\tcase IPPROTO_UDPLITE:",
+            "-\t\tsp = ntohs(tuple->src.u.udp.port);",
+            "-\t\tdp = ntohs(tuple->dst.u.udp.port);",
+            "-\t\tbreak;",
+            "-\tdefault:",
+            "-\t\treturn false;",
+            "-\t}",
+            "-",
+            "-\t/* IANA: System port range: 1-1023,",
+            "-\t *         user port range: 1024-49151,",
+            "-\t *      private port range: 49152-65535.",
+            "-\t *",
+            "-\t * Linux default ephemeral port range is 32768-60999.",
+            "-\t *",
+            "-\t * Enforce port remapping if sport is significantly lower",
+            "-\t * than dport to prevent NAT port shadowing, i.e.",
+            "-\t * accidental match of 'new' inbound connection vs.",
+            "-\t * existing outbound one.",
+            "-\t */",
+            "-\treturn sp < 16384 && dp >= 32768;",
+            "-}",
+            "-",
+            "-\tbool random_port = range->flags & NF_NAT_RANGE_PROTO_RANDOM_ALL;",
+            "-\tif (maniptype == NF_NAT_MANIP_SRC &&",
+            "-\t    !random_port &&",
+            "-\t    !ct->local_origin)",
+            "-\t\trandom_port = tuple_force_port_remap(orig_tuple);",
+            "-",
+            "-\tif (maniptype == NF_NAT_MANIP_SRC && !random_port) {",
+            "+\tif (maniptype == NF_NAT_MANIP_SRC &&",
+            "+\t    !(range->flags & NF_NAT_RANGE_PROTO_RANDOM_ALL)) {",
+            "-\tif (!random_port) {",
+            "+\tif (!(range->flags & NF_NAT_RANGE_PROTO_RANDOM_ALL)) {"
+          ],
+          "hunks": [
+            {
+              "old_start": 494,
+              "new_start": 494
+            },
+            {
+              "old_start": 539,
+              "new_start": 507
+            },
+            {
+              "old_start": 558,
+              "new_start": 520
+            },
+            {
+              "old_start": 582,
+              "new_start": 545
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "tools/testing/selftests/netfilter/nft_nat.sh",
+          "changed_lines": [
+            "-\t# test default behaviour. Packet from ns1 to ns0 is not redirected",
+            "-\t# due to automatic port translation.",
+            "-\ttest_port_shadow \"default\" \"ROUTER\"",
+            "+\t# test default behaviour. Packet from ns1 to ns0 is redirected to ns2.",
+            "+\ttest_port_shadow \"default\" \"CLIENT\""
+          ],
+          "hunks": [
+            {
+              "old_start": 880,
+              "new_start": 880
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "include/net/netfilter/nf_conntrack.h",
+          "changed_lines": [
+            "-\tu16\t\tlocal_origin:1;"
+          ],
+          "hunks": [
+            {
+              "old_start": 97,
+              "new_start": 97
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/netfilter/nf_conntrack_core.c",
+          "changed_lines": [
+            "-",
+            "-\t\tct = nf_ct_tuplehash_to_ctrack(h);",
+            "-\t\tct->local_origin = state->hook == NF_INET_LOCAL_OUT;"
+          ],
+          "hunks": [
+            {
+              "old_start": 1748,
+              "new_start": 1748
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/key/af_key.c",
+          "changed_lines": [
+            "-\tsupp_skb = compose_sadb_supported(hdr, GFP_KERNEL);",
+            "+\tsupp_skb = compose_sadb_supported(hdr, GFP_KERNEL | __GFP_ZERO);"
+          ],
+          "hunks": [
+            {
+              "old_start": 1699,
+              "new_start": 1699
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/ipv6/ip6_output.c",
+          "changed_lines": [
+            "-\tif (mtu < fragheaderlen ||",
+            "-\t    ((mtu - fragheaderlen) & ~7) + fragheaderlen < sizeof(struct frag_hdr))",
+            "+\tif (mtu <= fragheaderlen ||",
+            "+\t    ((mtu - fragheaderlen) & ~7) + fragheaderlen <= sizeof(struct frag_hdr))"
+          ],
+          "hunks": [
+            {
+              "old_start": 1476,
+              "new_start": 1476
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/ethernet/atheros/alx/main.c",
+          "changed_lines": [
+            "-\tif (netif_running(netdev))",
+            "+\tif (netif_running(netdev)) {",
+            "+\t\tmutex_lock(&alx->mtx);",
+            "+\t\tmutex_unlock(&alx->mtx);",
+            "+\t}"
+          ],
+          "hunks": [
+            {
+              "old_start": 1181,
+              "new_start": 1181
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/vhost/vsock.c",
+          "changed_lines": [
+            "-\tvsock_for_each_connected_socket(vhost_vsock_reset_orphans);",
+            "+\tvsock_for_each_connected_socket(&vhost_transport.transport,",
+            "+\t\t\t\t\tvhost_vsock_reset_orphans);"
+          ],
+          "hunks": [
+            {
+              "old_start": 753,
+              "new_start": 753
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "include/net/af_vsock.h",
+          "changed_lines": [
+            "-void vsock_for_each_connected_socket(void (*fn)(struct sock *sk));",
+            "+void vsock_for_each_connected_socket(struct vsock_transport *transport,",
+            "+\t\t\t\t     void (*fn)(struct sock *sk));"
+          ],
+          "hunks": [
+            {
+              "old_start": 205,
+              "new_start": 205
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/vmw_vsock/af_vsock.c",
+          "changed_lines": [
+            "-void vsock_for_each_connected_socket(void (*fn)(struct sock *sk))",
+            "+void vsock_for_each_connected_socket(struct vsock_transport *transport,",
+            "+\t\t\t\t     void (*fn)(struct sock *sk))",
+            "-\t\t\t\t    connected_table)",
+            "+\t\t\t\t    connected_table) {",
+            "+\t\t\tif (vsk->transport != transport)",
+            "+\t\t\t\tcontinue;",
+            "+",
+            "+\t\t}"
+          ],
+          "hunks": [
+            {
+              "old_start": 334,
+              "new_start": 334
+            },
+            {
+              "old_start": 343,
+              "new_start": 344
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/vmw_vsock/virtio_transport.c",
+          "changed_lines": [
+            "+static struct virtio_transport virtio_transport; /* forward declaration */",
+            "-\t\tvsock_for_each_connected_socket(virtio_vsock_reset_sock);",
+            "+\t\tvsock_for_each_connected_socket(&virtio_transport.transport,",
+            "+\t\t\t\t\t\tvirtio_vsock_reset_sock);",
+            "-\tvsock_for_each_connected_socket(virtio_vsock_reset_sock);",
+            "+\tvsock_for_each_connected_socket(&virtio_transport.transport,",
+            "+\t\t\t\t\tvirtio_vsock_reset_sock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 24,
+              "new_start": 24
+            },
+            {
+              "old_start": 384,
+              "new_start": 385
+            },
+            {
+              "old_start": 662,
+              "new_start": 664
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/vmw_vsock/vmci_transport.c",
+          "changed_lines": [
+            "+static struct vsock_transport vmci_transport; /* forward declaration */",
+            "+",
+            "-\tvsock_for_each_connected_socket(vmci_transport_handle_detach);",
+            "+\tvsock_for_each_connected_socket(&vmci_transport,",
+            "+\t\t\t\t\tvmci_transport_handle_detach);"
+          ],
+          "hunks": [
+            {
+              "old_start": 75,
+              "new_start": 75
+            },
+            {
+              "old_start": 882,
+              "new_start": 884
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/netfilter/nf_tables_api.c",
+          "changed_lines": [
+            "+static bool nft_expr_reduce(struct nft_regs_track *track,",
+            "+\t\t\t    const struct nft_expr *expr)",
+            "+{",
+            "+\treturn false;",
+            "+}",
+            "+",
+            "-\t\t\tif (expr->ops->reduce &&",
+            "-\t\t\t    expr->ops->reduce(&track, expr)) {",
+            "+\t\t\tif (nft_expr_reduce(&track, expr)) {"
+          ],
+          "hunks": [
+            {
+              "old_start": 8260,
+              "new_start": 8260
+            },
+            {
+              "old_start": 8307,
+              "new_start": 8313
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/dsa/microchip/ksz8795_spi.c",
+          "changed_lines": [
+            "+static const struct spi_device_id ksz8795_spi_ids[] = {",
+            "+\t{ \"ksz8765\" },",
+            "+\t{ \"ksz8794\" },",
+            "+\t{ \"ksz8795\" },",
+            "+\t{ \"ksz8863\" },",
+            "+\t{ \"ksz8873\" },",
+            "+\t{ },",
+            "+};",
+            "+MODULE_DEVICE_TABLE(spi, ksz8795_spi_ids);",
+            "+",
+            "+\t.id_table = ksz8795_spi_ids,"
+          ],
+          "hunks": [
+            {
+              "old_start": 124,
+              "new_start": 124
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/dsa/microchip/ksz9477_spi.c",
+          "changed_lines": [
+            "+static const struct spi_device_id ksz9477_spi_ids[] = {",
+            "+\t{ \"ksz9477\" },",
+            "+\t{ \"ksz9897\" },",
+            "+\t{ \"ksz9893\" },",
+            "+\t{ \"ksz9563\" },",
+            "+\t{ \"ksz8563\" },",
+            "+\t{ \"ksz9567\" },",
+            "+\t{ },",
+            "+};",
+            "+MODULE_DEVICE_TABLE(spi, ksz9477_spi_ids);",
+            "+",
+            "+\t.id_table = ksz9477_spi_ids,"
+          ],
+          "hunks": [
+            {
+              "old_start": 98,
+              "new_start": 98
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/ipv6/esp6.c",
+          "changed_lines": [
+            "-",
+            "-\t\tif (offset < 0) {",
+            "+\t\tif (offset == -1) {"
+          ],
+          "hunks": [
+            {
+              "old_start": 812,
+              "new_start": 812
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/phy/marvell.c",
+          "changed_lines": [
+            "-\tif (!linkmode_test_bit(ETHTOOL_LINK_MODE_FIBRE_BIT,",
+            "-\t\t\t       phydev->supported)) {",
+            "+\tif (linkmode_test_bit(ETHTOOL_LINK_MODE_FIBRE_BIT,",
+            "+\t\t\t      phydev->supported)) {",
+            "-\tif (!linkmode_test_bit(ETHTOOL_LINK_MODE_FIBRE_BIT,",
+            "-\t\t\t       phydev->supported)) {",
+            "+\tif (linkmode_test_bit(ETHTOOL_LINK_MODE_FIBRE_BIT,",
+            "+\t\t\t      phydev->supported)) {"
+          ],
+          "hunks": [
+            {
+              "old_start": 1687,
+              "new_start": 1687
+            },
+            {
+              "old_start": 1722,
+              "new_start": 1722
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/mdio/mdio-mscc-miim.c",
+          "changed_lines": [
+            "+static const struct regmap_config mscc_miim_phy_regmap_config = {",
+            "+\t.reg_bits\t= 32,",
+            "+\t.val_bits\t= 32,",
+            "+\t.reg_stride\t= 4,",
+            "+\t.name\t\t= \"phy\",",
+            "+};",
+            "+",
+            "-\t\t\t\t\t\t   &mscc_miim_regmap_config);",
+            "+\t\t\t\t\t\t   &mscc_miim_phy_regmap_config);"
+          ],
+          "hunks": [
+            {
+              "old_start": 187,
+              "new_start": 187
+            },
+            {
+              "old_start": 250,
+              "new_start": 257
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/packet/af_packet.c",
+          "changed_lines": [
+            "-\t\t\t\tif (copy_skb)",
+            "+\t\t\t\tif (copy_skb) {",
+            "+\t\t\t\t\tmemset(&PACKET_SKB_CB(copy_skb)->sa.ll, 0,",
+            "+\t\t\t\t\t       sizeof(PACKET_SKB_CB(copy_skb)->sa.ll));",
+            "+\t\t\t\t}",
+            "+\t\tconst size_t max_len = min(sizeof(skb->cb),",
+            "+\t\t\t\t\t   sizeof(struct sockaddr_storage));",
+            "+\t\tif (WARN_ON_ONCE(copy_len > max_len)) {",
+            "+\t\t\tcopy_len = max_len;",
+            "+\t\t\tmsg->msg_namelen = copy_len;",
+            "+\t\t}"
+          ],
+          "hunks": [
+            {
+              "old_start": 2317,
+              "new_start": 2317
+            },
+            {
+              "old_start": 3462,
+              "new_start": 3465
+            },
+            {
+              "old_start": 3484,
+              "new_start": 3489
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/atm/eni.c",
+          "changed_lines": [
+            "+\tif (dma_mapping_error(&eni_dev->pci_dev->dev, paddr))",
+            "+\t\treturn enq_next;"
+          ],
+          "hunks": [
+            {
+              "old_start": 1112,
+              "new_start": 1112
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "MAINTAINERS",
+          "changed_lines": [
+            "+M:\tPaolo Abeni <pabeni@redhat.com>",
+            "+M:\tPaolo Abeni <pabeni@redhat.com>"
+          ],
+          "hunks": [
+            {
+              "old_start": 13376,
+              "new_start": 13376
+            },
+            {
+              "old_start": 13422,
+              "new_start": 13423
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/ethernet/intel/ice/ice_main.c",
+          "changed_lines": [
+            "-\t\tif (ring)",
+            "-\t\t\tice_fetch_u64_stats_per_ring(&ring->syncp, ring->stats, &pkts, &bytes);",
+            "+\t\tif (!ring)",
+            "+\t\t\tcontinue;",
+            "+\t\tice_fetch_u64_stats_per_ring(&ring->syncp, ring->stats, &pkts, &bytes);"
+          ],
+          "hunks": [
+            {
+              "old_start": 5962,
+              "new_start": 5962
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/ethernet/intel/ice/ice_main.c",
+          "changed_lines": [
+            "-\tmutex_destroy(&(&pf->hw)->fdir_fltr_lock);",
+            "+\tmutex_destroy(&(&pf->hw)->fdir_fltr_lock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 4880,
+              "new_start": 4880
+            },
+            {
+              "old_start": 4888,
+              "new_start": 4887
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/ethernet/intel/iavf/iavf_main.c",
+          "changed_lines": [
+            "+/**",
+            "+ * iavf_disable_vf - disable VF",
+            "+ * @adapter: board private structure",
+            "+ *",
+            "+ * Set communication failed flag and free all resources.",
+            "+ * NOTE: This function is expected to be called with crit_lock being held.",
+            "+ **/",
+            "-\tmutex_unlock(&adapter->crit_lock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 2541,
+              "new_start": 2541
+            },
+            {
+              "old_start": 2595,
+              "new_start": 2602
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/hyperv/netvsc_drv.c",
+          "changed_lines": [
+            "+\tif (!pcpu_sum)",
+            "+\t\treturn;",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 1587,
+              "new_start": 1587
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/wireless/ath/ath10k/wmi.c",
+          "changed_lines": [
+            "-\t    ieee80211_is_probe_resp(hdr->frame_control)) {",
+            "-\t\tstruct ieee80211_mgmt *mgmt = (void *)skb->data;",
+            "-\t\tenum cfg80211_bss_frame_type ftype;",
+            "-\t\tu8 *ies;",
+            "-\t\tint ies_ch;",
+            "-",
+            "+\t    ieee80211_is_probe_resp(hdr->frame_control))",
+            "-\t\tif (!ar->scan_channel)",
+            "-\t\t\tgoto drop;",
+            "-",
+            "-\t\ties = mgmt->u.beacon.variable;",
+            "-",
+            "-\t\tif (ieee80211_is_beacon(mgmt->frame_control))",
+            "-\t\t\tftype = CFG80211_BSS_FTYPE_BEACON;",
+            "-\t\telse",
+            "-\t\t\tftype = CFG80211_BSS_FTYPE_PRESP;",
+            "-",
+            "-\t\ties_ch = cfg80211_get_ies_channel_number(mgmt->u.beacon.variable,",
+            "-\t\t\t\t\t\t\t skb_tail_pointer(skb) - ies,",
+            "-\t\t\t\t\t\t\t sband->band, ftype);",
+            "-",
+            "-\t\tif (ies_ch > 0 && ies_ch != channel) {",
+            "-\t\t\tath10k_dbg(ar, ATH10K_DBG_MGMT,",
+            "-\t\t\t\t   \"channel mismatched ds channel %d scan channel %d\\n\",",
+            "-\t\t\t\t   ies_ch, channel);",
+            "-\t\t\tgoto drop;",
+            "-\t\t}",
+            "-\t}",
+            "-",
+            "-",
+            "-drop:",
+            "-\tdev_kfree_skb(skb);",
+            "-\treturn 0;"
+          ],
+          "hunks": [
+            {
+              "old_start": 2611,
+              "new_start": 2611
+            },
+            {
+              "old_start": 2654,
+              "new_start": 2627
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "include/linux/if_arp.h",
+          "changed_lines": [
+            "+\tcase ARPHRD_PIMREG:"
+          ],
+          "hunks": [
+            {
+              "old_start": 52,
+              "new_start": 52
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/dsa/dsa2.c",
+          "changed_lines": [
+            "+\t\tof_node_put(ethernet);"
+          ],
+          "hunks": [
+            {
+              "old_start": 1436,
+              "new_start": 1436
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/phy/mscc/mscc_main.c",
+          "changed_lines": [
+            "+",
+            "+MODULE_FIRMWARE(MSCC_VSC8584_REVB_INT8051_FW);",
+            "+MODULE_FIRMWARE(MSCC_VSC8574_REVB_INT8051_FW);"
+          ],
+          "hunks": [
+            {
+              "old_start": 2685,
+              "new_start": 2685
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/ethernet/broadcom/bnx2x/bnx2x.h",
+          "changed_lines": [
+            "-int bnx2x_init_firmware(struct bnx2x *bp);",
+            "-void bnx2x_release_firmware(struct bnx2x *bp);"
+          ],
+          "hunks": [
+            {
+              "old_start": 2533,
+              "new_start": 2533
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/ethernet/broadcom/bnx2x/bnx2x_cmn.c",
+          "changed_lines": [
+            "-\t\t/* build my FW version dword */",
+            "-\t\tu32 my_fw = (bp->fw_major) + (bp->fw_minor << 8) +",
+            "-\t\t\t\t(bp->fw_rev << 16) + (bp->fw_eng << 24);",
+            "+\t\tu8 loaded_fw_major, loaded_fw_minor, loaded_fw_rev, loaded_fw_eng;",
+            "+\t\tu32 loaded_fw;",
+            "-\t\tu32 loaded_fw = REG_RD(bp, XSEM_REG_PRAM);",
+            "+\t\tloaded_fw = REG_RD(bp, XSEM_REG_PRAM);",
+            "-\t\tDP(BNX2X_MSG_SP, \"loaded fw %x, my fw %x\\n\",",
+            "-\t\t   loaded_fw, my_fw);",
+            "+\t\tloaded_fw_major = loaded_fw & 0xff;",
+            "+\t\tloaded_fw_minor = (loaded_fw >> 8) & 0xff;",
+            "+\t\tloaded_fw_rev = (loaded_fw >> 16) & 0xff;",
+            "+\t\tloaded_fw_eng = (loaded_fw >> 24) & 0xff;",
+            "+",
+            "+\t\tDP(BNX2X_MSG_SP, \"loaded fw 0x%x major 0x%x minor 0x%x rev 0x%x eng 0x%x\\n\",",
+            "+\t\t   loaded_fw, loaded_fw_major, loaded_fw_minor, loaded_fw_rev, loaded_fw_eng);",
+            "-\t\tif (my_fw != loaded_fw) {",
+            "+\t\tif (loaded_fw_major != BCM_5710_FW_MAJOR_VERSION ||",
+            "+\t\t    loaded_fw_minor != BCM_5710_FW_MINOR_VERSION ||",
+            "+\t\t    loaded_fw_eng != BCM_5710_FW_ENGINEERING_VERSION ||",
+            "+\t\t    loaded_fw_rev < BCM_5710_FW_REVISION_VERSION_V15) {",
+            "-\t\t\t\tBNX2X_ERR(\"bnx2x with FW %x was already loaded which mismatches my %x FW. Aborting\\n\",",
+            "-\t\t\t\t\t  loaded_fw, my_fw);",
+            "+\t\t\t\tBNX2X_ERR(\"loaded FW incompatible. Aborting\\n\");",
+            "-\t\t\t\tBNX2X_DEV_INFO(\"bnx2x with FW %x was already loaded which mismatches my %x FW, possibly due to MF UNDI\\n\",",
+            "-\t\t\t\t\t       loaded_fw, my_fw);",
+            "+\t\t\t\tBNX2X_DEV_INFO(\"loaded FW incompatible, possibly due to MF UNDI\\n\");",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 2364,
+              "new_start": 2364
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/ethernet/broadcom/bnx2x/bnx2x_main.c",
+          "changed_lines": [
+            "-\tif (IS_PF(bp)) {",
+            "-\t\trc = bnx2x_init_firmware(bp);",
+            "-",
+            "-\t\tif (rc) {",
+            "-\t\t\tbnx2x_free_mem_bp(bp);",
+            "-\t\t\treturn rc;",
+            "-\t\t}",
+            "-\t}",
+            "-",
+            "-\t\t\tbnx2x_release_firmware(bp);",
+            "-int bnx2x_init_firmware(struct bnx2x *bp)",
+            "+static int bnx2x_init_firmware(struct bnx2x *bp)",
+            "-void bnx2x_release_firmware(struct bnx2x *bp)",
+            "+static void bnx2x_release_firmware(struct bnx2x *bp)",
+            "-\tbnx2x_release_firmware(bp);"
+          ],
+          "hunks": [
+            {
+              "old_start": 12319,
+              "new_start": 12319
+            },
+            {
+              "old_start": 12340,
+              "new_start": 12331
+            },
+            {
+              "old_start": 13409,
+              "new_start": 13399
+            },
+            {
+              "old_start": 13509,
+              "new_start": 13499
+            },
+            {
+              "old_start": 14026,
+              "new_start": 14016
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/ethernet/broadcom/genet/bcmgenet.c",
+          "changed_lines": [
+            "-\t\t\tskb->csum = (__force __wsum)ntohs(rx_csum);",
+            "-\t\t\tskb->ip_summed = CHECKSUM_COMPLETE;",
+            "+\t\t\tif (rx_csum) {",
+            "+\t\t\t\tskb->csum = (__force __wsum)ntohs(rx_csum);",
+            "+\t\t\t\tskb->ip_summed = CHECKSUM_COMPLETE;",
+            "+\t\t\t}"
+          ],
+          "hunks": [
+            {
+              "old_start": 2287,
+              "new_start": 2287
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/ethernet/mscc/ocelot_flower.c",
+          "changed_lines": [
+            "+\t/* Backwards compatibility with older, single-chain tc-flower",
+            "+\t * offload support in Ocelot",
+            "+\t */",
+            "+\tif (chain == 0)",
+            "+\t\treturn 0;",
+            "+",
+            "-\tint lookup = ocelot_chain_to_lookup(chain);",
+            "+\tint lookup;",
+            "+",
+            "+\t/* Backwards compatibility with older, single-chain tc-flower",
+            "+\t * offload support in Ocelot",
+            "+\t */",
+            "+\tif (chain == 0)",
+            "+\t\treturn 0;",
+            "+",
+            "+\tlookup = ocelot_chain_to_lookup(chain);"
+          ],
+          "hunks": [
+            {
+              "old_start": 60,
+              "new_start": 60
+            },
+            {
+              "old_start": 68,
+              "new_start": 74
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/ethernet/intel/iavf/iavf_main.c",
+          "changed_lines": [
+            "+\t/* When reboot/shutdown is in progress no need to do anything",
+            "+\t * as the adapter is already REMOVE state that was set during",
+            "+\t * iavf_shutdown() callback.",
+            "+\t */",
+            "+\tif (adapter->state == __IAVF_REMOVE)",
+            "+\t\treturn;",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 4620,
+              "new_start": 4620
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH 01/26] Revert \"netfilter: nat: force port remap to prevent\n shadowing well-known ports\"\n\nThis reverts commit 878aed8db324bec64f3c3f956e64d5ae7375a5de.\n\nThis change breaks existing setups where conntrack is used with\nasymmetric paths.\n\nIn these cases, the NAT transformation occurs on the syn-ack instead of\nthe syn:\n\n1. SYN    x:12345 -> y -> 443 // sent by initiator, receiverd by responder\n2. SYNACK y:443 -> x:12345 // First packet seen by conntrack, as sent by responder\n3. tuple_force_port_remap() gets called, sees:\n  'tcp from 443 to port 12345 NAT' -> pick a new source port, inititor receives\n4. SYNACK y:$RANDOM -> x:12345   // connection is never established\n\nWhile its possible to avoid the breakage with NOTRACK rules, a kernel\nupdate should not break working setups.\n\nAn alternative to the revert is to augment conntrack to tag\nmid-stream connections plus more code in the nat core to skip NAT\nfor such connections, however, this leads to more interaction/integration\nbetween conntrack and NAT.\n\nTherefore, revert, users will need to add explicit nat rules to avoid\nport shadowing.\n\nLink: https://lore.kernel.org/netfilter-devel/20220302105908.GA5852@breakpoint.cc/#R\nBugzilla: https://bugzilla.redhat.com/show_bug.cgi?id=2051413\nSigned-off-by: Florian Westphal <fw@strlen.de>\n---\n net/netfilter/nf_nat_core.c                  | 43 ++------------------\n tools/testing/selftests/netfilter/nft_nat.sh |  5 +--\n 2 files changed, 5 insertions(+), 43 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=551acdc3c3d2b6bc97f11e31dcf960bc36343bfc"
+    },
+    {
+      "files": [
+        {
+          "path": "kernel/watch_queue.c",
+          "changed_lines": [
+            "-\tstruct pipe_inode_info *pipe = wqueue->pipe;",
+            "+\tstruct pipe_inode_info *pipe = READ_ONCE(wqueue->pipe);",
+            "+\t/* Clearing the watch queue, so we should clean the associated pipe. */",
+            "+\tif (wqueue->pipe) {",
+            "+\t\twqueue->pipe->watch_queue = NULL;",
+            "+\t\twqueue->pipe = NULL;",
+            "+\t}",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 99,
+              "new_start": 99
+            },
+            {
+              "old_start": 637,
+              "new_start": 637
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] kernel/watch_queue: Make pipe NULL while clearing watch_queue\n\nIf not done, a reference to a freed pipe remains in the watch_queue,\nas this function is called before freeing a pipe in free_pipe_info()\n(see line 834 of fs/pipe.c).\n\nThis causes a UAF when post_one_notification() tries to access the pipe\non a key update, which is reported by syzbot.\n\nWe also need to use READ_ONCE() in post_one_notification() to prevent the\ncompiler from optimising and loading a non-NULL value from wqueue->pipe.\n\nBug report: https://syzkaller.appspot.com/bug?id=1870dd7791ba05f2ea7f47f7cbdde701173973fc\nReported-and-tested-by: syzbot+c70d87ac1d001f29a058@syzkaller.appspotmail.com\n\nSigned-off-by: Siddh Raman Pant <code@siddh.me>\n---\n kernel/watch_queue.c | 8 +++++++-\n 1 file changed, 7 insertions(+), 1 deletion(-)",
+      "source_url": "https://github.com/siddhpant/linux/commit/1600767053dfa96e51afadc026c428ecb7270de6"
+    },
+    {
+      "files": [
+        {
+          "path": "kernel/watch_queue.c",
+          "changed_lines": [
+            "-\tspin_unlock_bh(&wqueue->lock);",
+            "+",
+            "+\t/* Clearing the watch queue, so we should clean the associated pipe. */",
+            "+\tif (wqueue->pipe) {",
+            "+\t\twqueue->pipe->watch_queue = NULL;",
+            "+\t\twqueue->pipe = NULL;",
+            "+\t}",
+            "+",
+            "+\tspin_unlock_bh(&wqueue->lock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 637,
+              "new_start": 637
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] kernel/watch_queue: Make pipe NULL while clearing watch_queue\n\nIf not done, a reference to a freed pipe remains in the watch_queue,\nas this function is called before freeing a pipe in free_pipe_info()\n(see line 834 of fs/pipe.c).\n\nThis causes a UAF when post_one_notification tries to access the pipe on\na key update, which is reported by syzbot.\n\nBug report: https://syzkaller.appspot.com/bug?id=1870dd7791ba05f2ea7f47f7cbdde701173973fc\nReported-and-tested-by: syzbot+c70d87ac1d001f29a058@syzkaller.appspotmail.com\n\nSigned-off-by: Siddh Raman Pant <code@siddh.me>\n---\n kernel/watch_queue.c | 9 ++++++++-\n 1 file changed, 8 insertions(+), 1 deletion(-)",
+      "source_url": "https://github.com/siddhpant/linux/commit/fa4c07d98e8949eb9c956beb8ba10545f03719c9"
+    }
+  ]
+}

@@ -1,0 +1,126 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/34dbb8ee5372af654d0e8e4205291bee90d954e5 ---
+
+From 34dbb8ee5372af654d0e8e4205291bee90d954e5 Mon Sep 17 00:00:00 2001
+From: Andrzej Jarzabek <andrzej.jarzabek@oracle.com>
+Date: Tue, 17 Jan 2023 16:10:59 +0100
+Subject: [PATCH] Bug#30133150 innodb_data_pending_fsyncs shows unreasonable
+ values
+
+Counter of pending tablespace flushes (fsyncs) provided for diagnostic
+purposes was an unsynchronized global variable. Concurrent access from
+multiple threads occasionally caused unsigned underflow. Fixed by
+replacing with atomic variable.
+
+Change-Id: Ic210da9b5f3fd8b60e09f1e4c5fdbc08baf44fa6
+---
+ storage/innobase/fil/fil0fil.cc    | 7 ++++---
+ storage/innobase/include/fil0fil.h | 3 ++-
+ storage/innobase/os/os0file.cc     | 4 ++--
+ storage/innobase/srv/srv0srv.cc    | 9 ++++++++-
+ 4 files changed, 16 insertions(+), 7 deletions(-)
+
+diff --git a/storage/innobase/fil/fil0fil.cc b/storage/innobase/fil/fil0fil.cc
+index 19b21d3b7f2c..07ac3a4a489e 100644
+--- a/storage/innobase/fil/fil0fil.cc
++++ b/storage/innobase/fil/fil0fil.cc
+@@ -27,6 +27,7 @@ Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA
+ /** @file fil/fil0fil.cc
+ The tablespace memory cache */
+ 
++#include <fil0fil.h>
+ #include "my_config.h"
+ 
+ #include "detail/fil/open_files_limit.h"
+@@ -284,7 +285,7 @@ const char *dot_ext[] = {"",     ".ibd", ".cfg",   ".cfp",
+                          ".ibt", ".ibu", ".dblwr", ".bdblwr"};
+ 
+ /** Number of pending tablespace flushes */
+-ulint fil_n_pending_tablespace_flushes = 0;
++std::atomic<std::uint64_t> fil_n_pending_tablespace_flushes = 0;
+ 
+ /** Number of files currently open */
+ std::atomic_size_t fil_n_files_open{0};
+@@ -8059,7 +8060,7 @@ void Fil_shard::space_flush(space_id_t space_id) {
+ 
+       case FIL_TYPE_TABLESPACE:
+       case FIL_TYPE_IMPORT:
+-        ++fil_n_pending_tablespace_flushes;
++        fil_n_pending_tablespace_flushes.fetch_add(1);
+         break;
+     }
+ 
+@@ -8119,7 +8120,7 @@ void Fil_shard::space_flush(space_id_t space_id) {
+ 
+       case FIL_TYPE_TABLESPACE:
+       case FIL_TYPE_IMPORT:
+-        --fil_n_pending_tablespace_flushes;
++        fil_n_pending_tablespace_flushes.fetch_sub(1);
+         continue;
+     }
+ 
+diff --git a/storage/innobase/include/fil0fil.h b/storage/innobase/include/fil0fil.h
+index a2ad89608daa..a9fcee057b7d 100644
+--- a/storage/innobase/include/fil0fil.h
++++ b/storage/innobase/include/fil0fil.h
+@@ -48,6 +48,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
+ #include "sql/dd/object_id.h"
+ 
+ #include <atomic>
++#include <cstdint>
+ #include <list>
+ #include <vector>
+ 
+@@ -1332,7 +1333,7 @@ inline bool fil_page_index_page_check(const byte *page) {
+ /** @} */
+ 
+ /** Number of pending tablespace flushes */
+-extern ulint fil_n_pending_tablespace_flushes;
++extern std::atomic<std::uint64_t> fil_n_pending_tablespace_flushes;
+ 
+ /** Number of files currently open */
+ extern std::atomic_size_t fil_n_files_open;
+diff --git a/storage/innobase/os/os0file.cc b/storage/innobase/os/os0file.cc
+index d0fd5f646a99..00d0dda6595a 100644
+--- a/storage/innobase/os/os0file.cc
++++ b/storage/innobase/os/os0file.cc
+@@ -7793,9 +7793,9 @@ void os_aio_print(FILE *file) {
+   fprintf(file,
+           "Pending flushes (fsync) log: " UINT64PF
+           "; "
+-          "buffer pool: " ULINTPF "\n" ULINTPF " OS file reads, " ULINTPF
++          "buffer pool: " UINT64PF "\n" ULINTPF " OS file reads, " ULINTPF
+           " OS file writes, " ULINTPF " OS fsyncs\n",
+-          n_log_pending_flushes, fil_n_pending_tablespace_flushes,
++          n_log_pending_flushes, fil_n_pending_tablespace_flushes.load(),
+           os_n_file_reads, os_n_file_writes, os_n_fsyncs);
+ 
+   auto pending_writes = os_n_pending_writes.load();
+diff --git a/storage/innobase/srv/srv0srv.cc b/storage/innobase/srv/srv0srv.cc
+index 55722ef0305f..c45a311b99de 100644
+--- a/storage/innobase/srv/srv0srv.cc
++++ b/storage/innobase/srv/srv0srv.cc
+@@ -51,6 +51,7 @@ this program; if not, write to the Free Software Foundation, Inc.,
+ #include <time.h>
+ 
+ #include <chrono>
++#include <limits>
+ 
+ #include "btr0sea.h"
+ #include "buf0flu.h"
+@@ -1580,7 +1581,13 @@ void srv_export_innodb_status(void) {
+   export_vars.innodb_data_pending_writes = os_n_pending_writes;
+ 
+   export_vars.innodb_data_pending_fsyncs =
+-      log_pending_flushes() + fil_n_pending_tablespace_flushes;
++      log_pending_flushes() + fil_n_pending_tablespace_flushes.load();
++
++  // Check against unsigned underflow in debug - values close to max value
++  // may be result of mismatched increment/decrement or data race; investigate
++  // on failure
++  ut_ad(export_vars.innodb_data_pending_fsyncs <=
++        std::numeric_limits<ulint>::max() - 1000);
+ 
+   export_vars.innodb_data_fsyncs = os_n_fsyncs;
+ 

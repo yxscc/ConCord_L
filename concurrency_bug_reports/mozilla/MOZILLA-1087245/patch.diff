@@ -1,0 +1,1808 @@
+# --- Patch attachment: lock (id=8509367) ---
+diff --git a/xpcom/build/PoisonIOInterposerBase.cpp b/xpcom/build/PoisonIOInterposerBase.cpp
+--- a/xpcom/build/PoisonIOInterposerBase.cpp
++++ b/xpcom/build/PoisonIOInterposerBase.cpp
+@@ -5,16 +5,18 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "mozilla/Mutex.h"
+ #include "mozilla/Scoped.h"
+ 
+ #include <algorithm>
+ #include <vector>
+ 
++#include "base/lock.h"
++
+ #include "PoisonIOInterposer.h"
+ 
+ // Auxiliary method to convert file descriptors to ids
+ #if defined(XP_WIN32)
+ #include <io.h>
+ inline intptr_t
+ FileDescriptorToID(int aFd)
+ {
+@@ -63,16 +65,17 @@ public:
+   DebugFilesAutoLock()
+     : Scoped<DebugFilesAutoLockTraits>(getDebugFileIDsLock())
+   {
+     PR_Lock(get());
+   }
+ };
+ 
+ PRLock* DebugFilesAutoLock::Lock;
++Lock sLock;
+ void
+ DebugFilesAutoLock::Clear()
+ {
+   MOZ_ASSERT(Lock != nullptr);
+   Lock = nullptr;
+ }
+ 
+ // Return a vector used to hold the IDs of the current debug files. On unix
+@@ -91,17 +94,17 @@ getDebugFileIDs()
+ 
+ namespace mozilla {
+ 
+ // Auxiliary Method to test if a file descriptor is registered to be ignored
+ // by the poisoning IO interposer
+ bool
+ IsDebugFile(intptr_t aFileID)
+ {
+-  DebugFilesAutoLock lockedScope;
++  AutoLock lockedScope(sLock);
+ 
+   std::vector<intptr_t>& Vec = *getDebugFileIDs();
+   return std::find(Vec.begin(), Vec.end(), aFileID) != Vec.end();
+ }
+ 
+ // Clean-up for the registered debug files.
+ // We should probably make sure all debug files are unregistered instead.
+ // But as the poison IO interposer is used for late-write checks we're not
+@@ -121,17 +124,17 @@ IsDebugFile(intptr_t aFileID)
+ } // namespace mozilla
+ 
+ extern "C" {
+ 
+ void
+ MozillaRegisterDebugFD(int aFd)
+ {
+   intptr_t fileId = FileDescriptorToID(aFd);
+-  DebugFilesAutoLock lockedScope;
++  AutoLock lockedScope(sLock);
+   std::vector<intptr_t>& Vec = *getDebugFileIDs();
+   MOZ_ASSERT(std::find(Vec.begin(), Vec.end(), fileId) == Vec.end());
+   Vec.push_back(fileId);
+ }
+ 
+ void
+ MozillaRegisterDebugFILE(FILE* aFile)
+ {
+@@ -140,17 +143,17 @@ MozillaRegisterDebugFILE(FILE* aFile)
+     return;
+   }
+   MozillaRegisterDebugFD(fd);
+ }
+ 
+ void
+ MozillaUnRegisterDebugFD(int aFd)
+ {
+-  DebugFilesAutoLock lockedScope;
++  AutoLock lockedScope(sLock);
+   intptr_t fileId = FileDescriptorToID(aFd);
+   std::vector<intptr_t>& Vec = *getDebugFileIDs();
+   std::vector<intptr_t>::iterator i =
+     std::find(Vec.begin(), Vec.end(), fileId);
+   MOZ_ASSERT(i != Vec.end());
+   Vec.erase(i);
+ }
+ 
+
+
+# --- Patch attachment: bug1087245-1 (id=8513457) ---
+# HG changeset patch
+# User Mike Hommey <mh+mozilla@glandium.org>
+# Date 1414589897 -32400
+#      Wed Oct 29 22:38:17 2014 +0900
+# Node ID e17f9005689aabcb770c4359c0f276d1126908bf
+# Parent  7e3c85754d32544625f785703d98e0e7d0ee4daf
+Bug 1087245 part 1 - Add a PR_Lock-free lock implementation to Mutex.h
+
+diff --git a/xpcom/glue/BlockingResourceBase.cpp b/xpcom/glue/BlockingResourceBase.cpp
+--- a/xpcom/glue/BlockingResourceBase.cpp
++++ b/xpcom/glue/BlockingResourceBase.cpp
+@@ -2,38 +2,46 @@
+ /* vim: set ts=8 sts=2 et sw=2 tw=80: */
+ /* This Source Code Form is subject to the terms of the Mozilla Public
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "mozilla/BlockingResourceBase.h"
+ 
+ #ifdef DEBUG
+-#include "prthread.h"
+-
+ #include "nsAutoPtr.h"
+ 
+ #ifndef MOZ_CALLSTACK_DISABLED
+ #include "CodeAddressService.h"
+ #include "nsHashKeys.h"
+ #include "nsStackWalk.h"
+ #include "nsTHashtable.h"
+ #endif
+ 
+ #include "mozilla/CondVar.h"
+ #include "mozilla/DeadlockDetector.h"
+ #include "mozilla/ReentrantMonitor.h"
+-#include "mozilla/Mutex.h"
+ 
+ #ifdef MOZILLA_INTERNAL_API
+ #include "GeckoProfiler.h"
+ #endif //MOZILLA_INTERNAL_API
+ 
+ #endif // ifdef DEBUG
+ 
++#include "mozilla/Mutex.h"
++
++#ifdef XP_WIN
++#include <windows.h>
++
++static_assert(
++  sizeof(CRITICAL_SECTION) == sizeof(mozilla::detail::LockImpl::OSLockType),
++  "OSLockType size doesn't match CRITICAL_SECTION"
++);
++#endif
++
+ namespace mozilla {
+ //
+ // BlockingResourceBase implementation
+ //
+ 
+ // static members
+ const char* const BlockingResourceBase::kResourceTypeName[] = {
+   // needs to be kept in sync with BlockingResourceType
+diff --git a/xpcom/glue/Mutex.h b/xpcom/glue/Mutex.h
+--- a/xpcom/glue/Mutex.h
++++ b/xpcom/glue/Mutex.h
+@@ -3,37 +3,175 @@
+ /* This Source Code Form is subject to the terms of the Mozilla Public
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #ifndef mozilla_Mutex_h
+ #define mozilla_Mutex_h
+ 
+ #include "prlock.h"
++#if defined(XP_WIN)
++extern "C" {
++//
++// Normally, one "should" include windows.h to get the definitions for
++// CRITICAL_SECTION and the related functions. Unfortunately, the windows
++// headers being what they are, this breaks many different things. Some
++// can be worked around, but it's a lot of pain with the DOM bindings.
++// So much that it's simpler to just deal with (re)defining the necessary
++// bits here and using fixed-sized buffers for CRITICAL_SECTION.
++//
++struct _RTL_CRITICAL_SECTION;
++__declspec(dllimport) int __stdcall
++InitializeCriticalSectionAndSpinCount(_RTL_CRITICAL_SECTION *, unsigned long);
++__declspec(dllimport) void __stdcall
++DeleteCriticalSection(_RTL_CRITICAL_SECTION *);
++__declspec(dllimport) void __stdcall
++EnterCriticalSection(_RTL_CRITICAL_SECTION *);
++__declspec(dllimport) void __stdcall
++LeaveCriticalSection(_RTL_CRITICAL_SECTION *);
++}
++#else
++#include <pthread.h>
++#include <errno.h>
++#endif
+ 
+ #include "mozilla/BlockingResourceBase.h"
+ #include "mozilla/GuardObjects.h"
++#include "mozilla/DebugOnly.h"
++
++#ifdef DEBUG
++#include "prthread.h"
++#endif
+ 
+ //
+ // Provides:
+ //
+ //  - Mutex, a non-recursive mutex
+ //  - MutexAutoLock, an RAII class for ensuring that Mutexes are properly
+ //    locked and unlocked
+ //  - MutexAutoUnlock, complementary sibling to MutexAutoLock
+ //
+ //  - OffTheBooksMutex, a non-recursive mutex that doesn't do leak checking
+ //  - OffTheBooksMutexAuto{Lock,Unlock} - Like MutexAuto{Lock,Unlock}, but for
+ //    an OffTheBooksMutex.
+ //
+ // Using MutexAutoLock/MutexAutoUnlock etc. is MUCH preferred to making bare
+ // calls to Lock and Unlock.
+ //
++
+ namespace mozilla {
+ 
++namespace detail {
++
++/**
++ * Core Lock implementation. This is meant to be the underlying type behind
++ * OffTheBooksMutex, but isn't at the moment because CondVars need rework too.
++ */
++class LockImpl
++{
++public:
++#if defined(XP_WIN)
++  // sizeof(CRITICAL_SECTION) is 40 on win64 and 24 on win32. A static_assert
++  // ensures this matches in BlockingResourceBase.cpp
++#  ifdef _WIN64
++  typedef char OSLockType[40];
++#  else
++  typedef char OSLockType[24];
++#  endif
++  static const unsigned long kSpinCount = 4000;
++#else
++  typedef pthread_mutex_t OSLockType;
++#endif
++
++  LockImpl()
++#ifdef DEBUG
++    : mOwnerThread(nullptr)
++#endif
++  {
++#ifdef XP_WIN
++    InitializeCriticalSectionAndSpinCount(
++      reinterpret_cast<_RTL_CRITICAL_SECTION*>(&mLock), kSpinCount);
++#else
++#  if (__GLIBC__ > 2) || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 2)
++    pthread_mutexattr_t attr;
++    pthread_mutexattr_init(&attr);
++    mozilla::DebugOnly<int> rv = pthread_mutexattr_settype(&attr,
++      PTHREAD_MUTEX_ADAPTIVE_NP);
++    MOZ_ASSERT(rv == 0);
++    pthread_mutex_init(&mLock, &attr);
++#  endif
++    pthread_mutex_init(&mLock, nullptr);
++#endif
++  }
++
++  ~LockImpl()
++  {
++#ifdef XP_WIN
++    DeleteCriticalSection(reinterpret_cast<_RTL_CRITICAL_SECTION*>(&mLock));
++#else
++    mozilla::DebugOnly<int> rv = pthread_mutex_destroy(&mLock);
++    MOZ_ASSERT(rv == 0 || rv == EBUSY);
++    rv = EBUSY;
++#endif
++  }
++
++  void Lock()
++  {
++#ifdef DEBUG
++    AssertNotCurrentThreadOwns();
++#endif
++#ifdef XP_WIN
++    EnterCriticalSection(reinterpret_cast<_RTL_CRITICAL_SECTION*>(&mLock));
++#else
++    mozilla::DebugOnly<int> rv = pthread_mutex_lock(&mLock);
++    MOZ_ASSERT(rv == 0);
++#endif
++#ifdef DEBUG
++    MOZ_ASSERT(mOwnerThread == nullptr);
++    mOwnerThread = PR_GetCurrentThread();
++#endif
++  }
++
++  void Unlock()
++  {
++#ifdef DEBUG
++    AssertCurrentThreadOwns();
++    mOwnerThread = nullptr;
++#endif
++#ifdef XP_WIN
++    LeaveCriticalSection(reinterpret_cast<_RTL_CRITICAL_SECTION*>(&mLock));
++#else
++    mozilla::DebugOnly<int> rv = pthread_mutex_lock(&mLock);
++    MOZ_ASSERT(rv == 0);
++#endif
++  }
++
++#ifdef DEBUG
++  void AssertCurrentThreadOwns() const
++  {
++    MOZ_ASSERT(mOwnerThread == PR_GetCurrentThread());
++  }
++
++  MOZ_NEVER_INLINE void AssertNotCurrentThreadOwns() const
++  {
++    if (PR_GetCurrentThread() == mOwnerThread) {
++      MOZ_CRASH();
++    }
++  }
++#endif
++
++private:
++  OSLockType mLock;
++#ifdef DEBUG
++  volatile PRThread* mOwnerThread;
++#endif
++};
++
++} // namespace detail
++
+ /**
+  * OffTheBooksMutex is identical to Mutex, except that OffTheBooksMutex doesn't
+  * include leak checking.  Sometimes you want to intentionally "leak" a mutex
+  * until shutdown; in these cases, OffTheBooksMutex is for you.
+  */
+ class OffTheBooksMutex : BlockingResourceBase
+ {
+ public:
+
+
+# --- Patch attachment: bug1087245-2 (id=8513459) ---
+# HG changeset patch
+# User Mike Hommey <mh+mozilla@glandium.org>
+# Date 1414590168 -32400
+#      Wed Oct 29 22:42:48 2014 +0900
+# Node ID dc0248cad363f12ab700beb371291ac16d7a33c2
+# Parent  e17f9005689aabcb770c4359c0f276d1126908bf
+Bug 1087245 part 2 - Use the PR_Lock-free lock implementation in PoisonIOInterposerBase
+
+diff --git a/xpcom/build/PoisonIOInterposerBase.cpp b/xpcom/build/PoisonIOInterposerBase.cpp
+--- a/xpcom/build/PoisonIOInterposerBase.cpp
++++ b/xpcom/build/PoisonIOInterposerBase.cpp
+@@ -26,82 +26,44 @@ FileDescriptorToID(int aFd)
+ {
+   return aFd;
+ }
+ #endif /* if not XP_WIN32 */
+ 
+ using namespace mozilla;
+ 
+ namespace {
+-struct DebugFilesAutoLockTraits
+-{
+-  typedef PRLock* type;
+-  const static type empty() { return nullptr; }
+-  const static void release(type aL) { PR_Unlock(aL); }
+-};
+ 
+-class DebugFilesAutoLock : public Scoped<DebugFilesAutoLockTraits>
+-{
+-  static PRLock* Lock;
+-public:
+-  static void Clear();
+-  static PRLock* getDebugFileIDsLock()
+-  {
+-    // On windows this static is not thread safe, but we know that the first
+-    // call is from
+-    // * An early registration of a debug FD or
+-    // * The call to InitWritePoisoning.
+-    // Since the early debug FDs are logs created early in the main thread
+-    // and no writes are trapped before InitWritePoisoning, we are safe.
+-    if (!Lock) {
+-      Lock = PR_NewLock();
+-    }
+-
+-    // We have to use something lower level than a mutex. If we don't, we
+-    // can get recursive in here when called from logging a call to free.
+-    return Lock;
+-  }
+-
+-  DebugFilesAutoLock()
+-    : Scoped<DebugFilesAutoLockTraits>(getDebugFileIDsLock())
+-  {
+-    PR_Lock(get());
+-  }
+-};
+-
+-PRLock* DebugFilesAutoLock::Lock;
+-void
+-DebugFilesAutoLock::Clear()
+-{
+-  MOZ_ASSERT(Lock != nullptr);
+-  Lock = nullptr;
+-}
++detail::LockImpl sLock;
++typedef BaseAutoLock<detail::LockImpl> DebugFilesAutoLock;
+ 
+ // Return a vector used to hold the IDs of the current debug files. On unix
+ // an ID is a file descriptor. On Windows it is a file HANDLE.
+ std::vector<intptr_t>*
+ getDebugFileIDs()
+ {
+-  PR_ASSERT_CURRENT_THREAD_OWNS_LOCK(DebugFilesAutoLock::getDebugFileIDsLock());
++#ifdef DEBUG
++  sLock.AssertCurrentThreadOwns();
++#endif
+   // We have to use new as some write happen during static destructors
+   // so an static std::vector might be destroyed while we still need it.
+   static std::vector<intptr_t>* DebugFileIDs = new std::vector<intptr_t>();
+   return DebugFileIDs;
+ }
+ 
+ } // anonymous namespace
+ 
+ namespace mozilla {
+ 
+ // Auxiliary Method to test if a file descriptor is registered to be ignored
+ // by the poisoning IO interposer
+ bool
+ IsDebugFile(intptr_t aFileID)
+ {
+-  DebugFilesAutoLock lockedScope;
++  DebugFilesAutoLock lockedScope(sLock);
+ 
+   std::vector<intptr_t>& Vec = *getDebugFileIDs();
+   return std::find(Vec.begin(), Vec.end(), aFileID) != Vec.end();
+ }
+ 
+ // Clean-up for the registered debug files.
+ // We should probably make sure all debug files are unregistered instead.
+ // But as the poison IO interposer is used for late-write checks we're not
+@@ -121,17 +83,17 @@ IsDebugFile(intptr_t aFileID)
+ } // namespace mozilla
+ 
+ extern "C" {
+ 
+ void
+ MozillaRegisterDebugFD(int aFd)
+ {
+   intptr_t fileId = FileDescriptorToID(aFd);
+-  DebugFilesAutoLock lockedScope;
++  DebugFilesAutoLock lockedScope(sLock);
+   std::vector<intptr_t>& Vec = *getDebugFileIDs();
+   MOZ_ASSERT(std::find(Vec.begin(), Vec.end(), fileId) == Vec.end());
+   Vec.push_back(fileId);
+ }
+ 
+ void
+ MozillaRegisterDebugFILE(FILE* aFile)
+ {
+@@ -140,17 +102,17 @@ MozillaRegisterDebugFILE(FILE* aFile)
+     return;
+   }
+   MozillaRegisterDebugFD(fd);
+ }
+ 
+ void
+ MozillaUnRegisterDebugFD(int aFd)
+ {
+-  DebugFilesAutoLock lockedScope;
++  DebugFilesAutoLock lockedScope(sLock);
+   intptr_t fileId = FileDescriptorToID(aFd);
+   std::vector<intptr_t>& Vec = *getDebugFileIDs();
+   std::vector<intptr_t>::iterator i =
+     std::find(Vec.begin(), Vec.end(), fileId);
+   MOZ_ASSERT(i != Vec.end());
+   Vec.erase(i);
+ }
+ 
+
+
+# --- Patch attachment: bug1087245-1 (id=8517205) ---
+# HG changeset patch
+# User Mike Hommey <mh+mozilla@glandium.org>
+# Date 1415156145 -32400
+#      Wed Nov 05 11:55:45 2014 +0900
+# Node ID ed9189e79c7fd03cd125005882bba2b2b88656cb
+# Parent  a1823d3c7365dda8735b99feff27143306c83f63
+Bug 1087245 part 1 - Add a PR_Lock-free lock implementation to Mutex.h
+
+diff --git a/xpcom/glue/BlockingResourceBase.cpp b/xpcom/glue/BlockingResourceBase.cpp
+--- a/xpcom/glue/BlockingResourceBase.cpp
++++ b/xpcom/glue/BlockingResourceBase.cpp
+@@ -2,38 +2,50 @@
+ /* vim: set ts=8 sts=2 et sw=2 tw=80: */
+ /* This Source Code Form is subject to the terms of the Mozilla Public
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "mozilla/BlockingResourceBase.h"
+ 
+ #ifdef DEBUG
+-#include "prthread.h"
+-
+ #include "nsAutoPtr.h"
+ 
+ #ifndef MOZ_CALLSTACK_DISABLED
+ #include "CodeAddressService.h"
+ #include "nsHashKeys.h"
+ #include "nsStackWalk.h"
+ #include "nsTHashtable.h"
+ #endif
+ 
+ #include "mozilla/CondVar.h"
+ #include "mozilla/DeadlockDetector.h"
+ #include "mozilla/ReentrantMonitor.h"
+-#include "mozilla/Mutex.h"
+ 
+ #ifdef MOZILLA_INTERNAL_API
+ #include "GeckoProfiler.h"
+ #endif //MOZILLA_INTERNAL_API
+ 
+ #endif // ifdef DEBUG
+ 
++#include "mozilla/Mutex.h"
++
++#ifdef XP_WIN
++#include <windows.h>
++
++static_assert(
++  sizeof(CRITICAL_SECTION) == sizeof(mozilla::detail::LockImpl::OSLockType),
++  "OSLockType size doesn't match CRITICAL_SECTION"
++);
++static_assert(
++  MOZ_ALIGNOF(CRITICAL_SECTION) <= MOZ_ALIGNOF(mozilla::detail::LockImpl::OSLockType),
++  "OSLockType alignment doesn't match CRITICAL_SECTION"
++);
++#endif
++
+ namespace mozilla {
+ //
+ // BlockingResourceBase implementation
+ //
+ 
+ // static members
+ const char* const BlockingResourceBase::kResourceTypeName[] = {
+   // needs to be kept in sync with BlockingResourceType
+diff --git a/xpcom/glue/Mutex.h b/xpcom/glue/Mutex.h
+--- a/xpcom/glue/Mutex.h
++++ b/xpcom/glue/Mutex.h
+@@ -3,37 +3,179 @@
+ /* This Source Code Form is subject to the terms of the Mozilla Public
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #ifndef mozilla_Mutex_h
+ #define mozilla_Mutex_h
+ 
+ #include "prlock.h"
++#if defined(XP_WIN)
++extern "C" {
++//
++// Normally, one "should" include windows.h to get the definitions for
++// CRITICAL_SECTION and the related functions. Unfortunately, the windows
++// headers being what they are, this breaks many different things. Some
++// can be worked around, but it's a lot of pain with the DOM bindings.
++// So much that it's simpler to just deal with (re)defining the necessary
++// bits here and using fixed-sized buffers for CRITICAL_SECTION.
++//
++struct _RTL_CRITICAL_SECTION;
++__declspec(dllimport) int __stdcall
++InitializeCriticalSectionAndSpinCount(_RTL_CRITICAL_SECTION *, unsigned long);
++__declspec(dllimport) void __stdcall
++DeleteCriticalSection(_RTL_CRITICAL_SECTION *);
++__declspec(dllimport) void __stdcall
++EnterCriticalSection(_RTL_CRITICAL_SECTION *);
++__declspec(dllimport) void __stdcall
++LeaveCriticalSection(_RTL_CRITICAL_SECTION *);
++}
++#include "mozilla/Alignment.h"
++#else
++#include <pthread.h>
++#include <errno.h>
++#endif
+ 
+ #include "mozilla/BlockingResourceBase.h"
++#include "mozilla/DebugOnly.h"
+ #include "mozilla/GuardObjects.h"
+ 
++#ifdef DEBUG
++#include "prthread.h"
++#endif
++
+ //
+ // Provides:
+ //
+ //  - Mutex, a non-recursive mutex
+ //  - MutexAutoLock, an RAII class for ensuring that Mutexes are properly
+ //    locked and unlocked
+ //  - MutexAutoUnlock, complementary sibling to MutexAutoLock
+ //
+ //  - OffTheBooksMutex, a non-recursive mutex that doesn't do leak checking
+ //  - OffTheBooksMutexAuto{Lock,Unlock} - Like MutexAuto{Lock,Unlock}, but for
+ //    an OffTheBooksMutex.
+ //
+ // Using MutexAutoLock/MutexAutoUnlock etc. is MUCH preferred to making bare
+ // calls to Lock and Unlock.
+ //
++
+ namespace mozilla {
+ 
++namespace detail {
++
++/**
++ * Core Lock implementation. This is meant to be the underlying type behind
++ * OffTheBooksMutex, but isn't at the moment because CondVars need rework too.
++ * Until CondVars are modified to handle LockImpl instead of PRLocks, only
++ * PoisonIOInterposerBase should be using this class to avoid allocating
++ * memory in the interposed WriteFile.
++ */
++class LockImpl
++{
++public:
++#if defined(XP_WIN)
++  // sizeof(CRITICAL_SECTION) is 40 on win64 and 24 on win32. A static_assert
++  // ensures this matches in BlockingResourceBase.cpp
++#  ifdef _WIN64
++  typedef mozilla::AlignedStorage<40> OSLockType;
++#  else
++  typedef mozilla::AlignedStorage<24> OSLockType;
++#  endif
++  static const unsigned long kSpinCount = 4000;
++#else
++  typedef pthread_mutex_t OSLockType;
++#endif
++
++  LockImpl()
++#ifdef DEBUG
++    : mOwnerThread(nullptr)
++#endif
++  {
++#ifdef XP_WIN
++    InitializeCriticalSectionAndSpinCount(
++      reinterpret_cast<_RTL_CRITICAL_SECTION*>(mLock.addr()), kSpinCount);
++#else
++#  if (__GLIBC__ > 2) || (__GLIBC__ == 2 && __GLIBC_MINOR__ >= 2)
++    pthread_mutexattr_t attr;
++    pthread_mutexattr_init(&attr);
++    mozilla::DebugOnly<int> rv = pthread_mutexattr_settype(&attr,
++      PTHREAD_MUTEX_ADAPTIVE_NP);
++    MOZ_ASSERT(rv == 0);
++    pthread_mutex_init(&mLock, &attr);
++#  endif
++    pthread_mutex_init(&mLock, nullptr);
++#endif
++  }
++
++  ~LockImpl()
++  {
++#ifdef XP_WIN
++    DeleteCriticalSection(reinterpret_cast<_RTL_CRITICAL_SECTION*>(mLock.addr()));
++#else
++    mozilla::DebugOnly<int> rv = pthread_mutex_destroy(&mLock);
++    MOZ_ASSERT(rv == 0 || rv == EBUSY);
++    rv = EBUSY;
++#endif
++  }
++
++  void Lock()
++  {
++#ifdef DEBUG
++    AssertNotCurrentThreadOwns();
++#endif
++#ifdef XP_WIN
++    EnterCriticalSection(reinterpret_cast<_RTL_CRITICAL_SECTION*>(mLock.addr()));
++#else
++    mozilla::DebugOnly<int> rv = pthread_mutex_lock(&mLock);
++    MOZ_ASSERT(rv == 0);
++#endif
++#ifdef DEBUG
++    MOZ_ASSERT(mOwnerThread == nullptr);
++    mOwnerThread = PR_GetCurrentThread();
++#endif
++  }
++
++  void Unlock()
++  {
++#ifdef DEBUG
++    AssertCurrentThreadOwns();
++    mOwnerThread = nullptr;
++#endif
++#ifdef XP_WIN
++    LeaveCriticalSection(reinterpret_cast<_RTL_CRITICAL_SECTION*>(mLock.addr()));
++#else
++    mozilla::DebugOnly<int> rv = pthread_mutex_unlock(&mLock);
++    MOZ_ASSERT(rv == 0);
++#endif
++  }
++
++#ifdef DEBUG
++  void AssertCurrentThreadOwns() const
++  {
++    MOZ_ASSERT(mOwnerThread == PR_GetCurrentThread());
++  }
++
++  MOZ_NEVER_INLINE void AssertNotCurrentThreadOwns() const
++  {
++    if (PR_GetCurrentThread() == mOwnerThread) {
++      MOZ_CRASH();
++    }
++  }
++#endif
++
++private:
++  OSLockType mLock;
++#ifdef DEBUG
++  volatile PRThread* mOwnerThread;
++#endif
++};
++
++} // namespace detail
++
+ /**
+  * OffTheBooksMutex is identical to Mutex, except that OffTheBooksMutex doesn't
+  * include leak checking.  Sometimes you want to intentionally "leak" a mutex
+  * until shutdown; in these cases, OffTheBooksMutex is for you.
+  */
+ class OffTheBooksMutex : BlockingResourceBase
+ {
+ public:
+
+
+# --- Patch attachment: bug1087245-1 (id=8521209) ---
+# HG changeset patch
+# User Mike Hommey <mh+mozilla@glandium.org>
+# Date 1415781023 -32400
+#      Wed Nov 12 17:30:23 2014 +0900
+# Node ID 0ad76a15b7445427fc8d8336ad050c8c78ee394b
+# Parent  4ad358a2ec86c04ad72f17abec041442527fad64
+Bug 1087245 part 1 - Allow replace-malloc libraries to register debug file handles to poison IO interposer
+
+diff --git a/memory/build/replace_malloc_end_point.h b/memory/build/replace_malloc_end_point.h
+--- a/memory/build/replace_malloc_end_point.h
++++ b/memory/build/replace_malloc_end_point.h
+@@ -37,24 +37,36 @@
+  * new virtual methods should be added to ReplaceMallocEndPointImpl, and
+  * each change should have a corresponding bump of the mVersion value.
+  */
+ 
+ namespace mozilla {
+ namespace dmd {
+ struct DMDImpl;
+ }
+-}
++
++/* Callbacks to register debug file handles for Poison IO interpose.
++ * See Mozilla(|Un)RegisterDebugHandle in xpcom/build/PoisonIOInterposer.h */
++struct DebugFdRegistry
++{
++  virtual void RegisterHandle(intptr_t aFd);
++
++  virtual void UnRegisterHandle(intptr_t aFd);
++};
++
++} // namespace mozilla
+ 
+ struct ReplaceMallocEndPointImpl
+ {
+-  ReplaceMallocEndPointImpl() : mVersion(1) {}
++  ReplaceMallocEndPointImpl() : mVersion(2) {}
+ 
+   virtual mozilla::dmd::DMDImpl* GetDMDImpl() { return nullptr; }
+ 
++  virtual void InitDebugFdImpl(mozilla::DebugFdRegistry&) {}
++
+ protected:
+   const int mVersion;
+ };
+ 
+ /*
+  * Definitions for use by the program.
+  */
+ 
+@@ -77,11 +89,19 @@ struct ReplaceMallocEndPoint: public Rep
+ 
+   static mozilla::dmd::DMDImpl* GetDMD()
+   {
+     ReplaceMallocEndPoint *singleton = get();
+     return (singleton && singleton->mVersion >= 1)
+       ? singleton->GetDMDImpl()
+       : nullptr;
+   }
++
++  static void InitDebugFd(mozilla::DebugFdRegistry& aRegistry)
++  {
++    ReplaceMallocEndPoint *singleton = get();
++    if (singleton && singleton->mVersion >= 2) {
++      singleton->InitDebugFdImpl(aRegistry);
++    }
++  }
+ };
+ 
+ #endif /* replace_malloc_end_point_h */
+diff --git a/xpcom/build/PoisonIOInterposer.h b/xpcom/build/PoisonIOInterposer.h
+--- a/xpcom/build/PoisonIOInterposer.h
++++ b/xpcom/build/PoisonIOInterposer.h
+@@ -7,22 +7,32 @@
+ #ifndef mozilla_PoisonIOInterposer_h
+ #define mozilla_PoisonIOInterposer_h
+ 
+ #include "mozilla/Types.h"
+ #include <stdio.h>
+ 
+ MOZ_BEGIN_EXTERN_C
+ 
++/** Register file handle to be ignored by poisoning IO interposer. This function
++ * and the corresponding UnRegister function are necessary for exchange of handles
++ * between binaries not using the same CRT on Windows (which happens when one of
++ * them links the static CRT). In such cases, giving file descriptors or FILEs
++ * doesn't work because _get_osfhandle fails with "invalid parameter". */
++void MozillaRegisterDebugHandle(intptr_t aHandle);
++
+ /** Register file descriptor to be ignored by poisoning IO interposer */
+ void MozillaRegisterDebugFD(int aFd);
+ 
+ /** Register file to be ignored by poisoning IO interposer */
+ void MozillaRegisterDebugFILE(FILE* aFile);
+ 
++/** Unregister file handle from being ignored by poisoning IO interposer */
++void MozillaUnRegisterDebugHandle(intptr_t aHandle);
++
+ /** Unregister file descriptor from being ignored by poisoning IO interposer */
+ void MozillaUnRegisterDebugFD(int aFd);
+ 
+ /** Unregister file from being ignored by poisoning IO interposer */
+ void MozillaUnRegisterDebugFILE(FILE* aFile);
+ 
+ MOZ_END_EXTERN_C
+ 
+diff --git a/xpcom/build/PoisonIOInterposerBase.cpp b/xpcom/build/PoisonIOInterposerBase.cpp
+--- a/xpcom/build/PoisonIOInterposerBase.cpp
++++ b/xpcom/build/PoisonIOInterposerBase.cpp
+@@ -7,27 +7,31 @@
+ #include "mozilla/Mutex.h"
+ #include "mozilla/Scoped.h"
+ 
+ #include <algorithm>
+ #include <vector>
+ 
+ #include "PoisonIOInterposer.h"
+ 
++#ifdef MOZ_REPLACE_MALLOC
++#include "replace_malloc_end_point.h"
++#endif
++
+ // Auxiliary method to convert file descriptors to ids
+ #if defined(XP_WIN32)
+ #include <io.h>
+ inline intptr_t
+-FileDescriptorToID(int aFd)
++FileDescriptorToHandle(int aFd)
+ {
+   return _get_osfhandle(aFd);
+ }
+ #else
+ inline intptr_t
+-FileDescriptorToID(int aFd)
++FileDescriptorToHandle(int aFd)
+ {
+   return aFd;
+ }
+ #endif /* if not XP_WIN32 */
+ 
+ using namespace mozilla;
+ 
+ namespace {
+@@ -118,51 +122,75 @@ IsDebugFile(intptr_t aFileID)
+ //   PR_DestroyLock(Lock);
+ // }
+ 
+ } // namespace mozilla
+ 
+ extern "C" {
+ 
+ void
++MozillaRegisterDebugHandle(intptr_t aHandle)
++{
++  DebugFilesAutoLock lockedScope;
++  std::vector<intptr_t>& Vec = *getDebugFileIDs();
++  MOZ_ASSERT(std::find(Vec.begin(), Vec.end(), aHandle) == Vec.end());
++  Vec.push_back(aHandle);
++}
++
++void
+ MozillaRegisterDebugFD(int aFd)
+ {
+-  intptr_t fileId = FileDescriptorToID(aFd);
+-  DebugFilesAutoLock lockedScope;
+-  std::vector<intptr_t>& Vec = *getDebugFileIDs();
+-  MOZ_ASSERT(std::find(Vec.begin(), Vec.end(), fileId) == Vec.end());
+-  Vec.push_back(fileId);
++  MozillaRegisterDebugHandle(FileDescriptorToHandle(aFd));
+ }
+ 
+ void
+ MozillaRegisterDebugFILE(FILE* aFile)
+ {
+   int fd = fileno(aFile);
+   if (fd == 1 || fd == 2) {
+     return;
+   }
+   MozillaRegisterDebugFD(fd);
+ }
+ 
+ void
++MozillaUnRegisterDebugHandle(intptr_t aHandle)
++{
++  DebugFilesAutoLock lockedScope;
++  std::vector<intptr_t>& Vec = *getDebugFileIDs();
++  std::vector<intptr_t>::iterator i =
++    std::find(Vec.begin(), Vec.end(), aHandle);
++  MOZ_ASSERT(i != Vec.end());
++  Vec.erase(i);
++}
++
++void
+ MozillaUnRegisterDebugFD(int aFd)
+ {
+-  DebugFilesAutoLock lockedScope;
+-  intptr_t fileId = FileDescriptorToID(aFd);
+-  std::vector<intptr_t>& Vec = *getDebugFileIDs();
+-  std::vector<intptr_t>::iterator i =
+-    std::find(Vec.begin(), Vec.end(), fileId);
+-  MOZ_ASSERT(i != Vec.end());
+-  Vec.erase(i);
++  MozillaUnRegisterDebugHandle(FileDescriptorToHandle(aFd));
+ }
+ 
+ void
+ MozillaUnRegisterDebugFILE(FILE* aFile)
+ {
+   int fd = fileno(aFile);
+   if (fd == 1 || fd == 2) {
+     return;
+   }
+   fflush(aFile);
+   MozillaUnRegisterDebugFD(fd);
+ }
+ 
+ }  // extern "C"
++
++#ifdef MOZ_REPLACE_MALLOC
++void
++DebugFdRegistry::RegisterHandle(intptr_t aHandle)
++{
++  MozillaRegisterDebugHandle(aHandle);
++}
++
++void
++DebugFdRegistry::UnRegisterHandle(intptr_t aHandle)
++{
++  MozillaUnRegisterDebugHandle(aHandle);
++}
++#endif
+diff --git a/xpcom/build/PoisonIOInterposerMac.cpp b/xpcom/build/PoisonIOInterposerMac.cpp
+--- a/xpcom/build/PoisonIOInterposerMac.cpp
++++ b/xpcom/build/PoisonIOInterposerMac.cpp
+@@ -27,16 +27,20 @@
+ #include <sys/param.h>
+ #include <sys/stat.h>
+ #include <sys/socket.h>
+ #include <sys/uio.h>
+ #include <aio.h>
+ #include <dlfcn.h>
+ #include <fcntl.h>
+ 
++#ifdef MOZ_REPLACE_MALLOC
++#include "replace_malloc_end_point.h"
++#endif
++
+ namespace {
+ 
+ using namespace mozilla;
+ 
+ // Bit tracking if poisoned writes are enabled
+ static bool sIsEnabled = false;
+ 
+ // Check if writes are dirty before reporting IO
+@@ -337,16 +341,21 @@ InitPoisonIOInterposer()
+     return;
+   }
+   WritesArePoisoned = true;
+ 
+   // stdout and stderr are OK.
+   MozillaRegisterDebugFD(1);
+   MozillaRegisterDebugFD(2);
+ 
++#ifdef MOZ_REPLACE_MALLOC
++  DebugFdRegistry registry;
++  ReplaceMallocEndPoint::InitDebugFd(registry);
++#endif
++
+   for (int i = 0; i < NumFunctions; ++i) {
+     FuncData* d = Functions[i];
+     if (!d->Function) {
+       d->Function = dlsym(RTLD_DEFAULT, d->Name);
+     }
+     if (!d->Function) {
+       continue;
+     }
+diff --git a/xpcom/build/PoisonIOInterposerWin.cpp b/xpcom/build/PoisonIOInterposerWin.cpp
+--- a/xpcom/build/PoisonIOInterposerWin.cpp
++++ b/xpcom/build/PoisonIOInterposerWin.cpp
+@@ -18,16 +18,20 @@
+ #include "mozilla/FileUtilsWin.h"
+ #include "mozilla/IOInterposer.h"
+ #include "mozilla/Mutex.h"
+ #include "mozilla/TimeStamp.h"
+ #include "nsTArray.h"
+ #include "nsWindowsDllInterceptor.h"
+ #include "plstr.h"
+ 
++#ifdef MOZ_REPLACE_MALLOC
++#include "replace_malloc_end_point.h"
++#endif
++
+ using namespace mozilla;
+ 
+ namespace {
+ 
+ // Keep track of poisoned state. Notice that there is no reason to lock access
+ // to this variable as it's only changed in InitPoisonIOInterposer and
+ // ClearPoisonIOInterposer which may only be called on the main-thread when no
+ // other threads are running.
+@@ -438,16 +442,21 @@ InitPoisonIOInterposer()
+     return;
+   }
+   sIOPoisoned = true;
+ 
+   // Stdout and Stderr are OK.
+   MozillaRegisterDebugFD(1);
+   MozillaRegisterDebugFD(2);
+ 
++#ifdef MOZ_REPLACE_MALLOC
++  DebugFdRegistry registry;
++  ReplaceMallocEndPoint::InitDebugFd(registry);
++#endif
++
+   // Initialize dll interceptor and add hooks
+   sNtDllInterceptor.Init("ntdll.dll");
+   sNtDllInterceptor.AddHook(
+     "NtCreateFile",
+     reinterpret_cast<intptr_t>(InterposedNtCreateFile),
+     reinterpret_cast<void**>(&gOriginalNtCreateFile));
+   sNtDllInterceptor.AddHook(
+     "NtReadFile",
+
+
+# --- Patch attachment: bug1087245-2 (id=8521210) ---
+# HG changeset patch
+# User Mike Hommey <mh+mozilla@glandium.org>
+# Date 1415781087 -32400
+#      Wed Nov 12 17:31:27 2014 +0900
+# Node ID 67d291e63be8162d0b41362b16a8501bfdfce3fd
+# Parent  0ad76a15b7445427fc8d8336ad050c8c78ee394b
+Bug 1087245 part 2 - Register the MALLOC_LOG file handle from LogAlloc to poison IO interposer
+
+diff --git a/memory/replace/logalloc/LogAlloc.cpp b/memory/replace/logalloc/LogAlloc.cpp
+--- a/memory/replace/logalloc/LogAlloc.cpp
++++ b/memory/replace/logalloc/LogAlloc.cpp
+@@ -13,16 +13,17 @@
+ #include <io.h>
+ #include <process.h>
+ #else
+ #include <unistd.h>
+ #include <pthread.h>
+ #endif
+ 
+ #include "replace_malloc.h"
++#include "replace_malloc_end_point.h"
+ #include "FdPrintf.h"
+ #include "mozilla/NullPtr.h"
+ 
+ #include "base/lock.h"
+ 
+ static const malloc_table_t* sFuncs = nullptr;
+ static int sFd = -1;
+ 
+@@ -43,16 +44,30 @@ postfork() {
+ extern "C" MOZ_EXPORT __attribute__((weak))
+ void* __dso_handle;
+ 
+ /* Android doesn't have pthread_atfork defined in pthread.h */
+ extern "C" MOZ_EXPORT
+ int pthread_atfork(void (*)(void), void (*)(void), void (*)(void));
+ #endif
+ 
++class LogAllocEndPoint : public ReplaceMallocEndPointImpl
++{
++  void InitDebugFdImpl(mozilla::DebugFdRegistry& aRegistry) {
++    if (sFd > 2) {
++#ifdef _WIN32
++      intptr_t handle = _get_osfhandle(sFd);
++#else
++      intptr_t handle = sFd;
++#endif
++      aRegistry.RegisterHandle(handle);
++    }
++  }
++};
++
+ void
+ replace_init(const malloc_table_t* aTable)
+ {
+   sFuncs = aTable;
+ 
+ #ifndef _WIN32
+   /* When another thread has acquired a lock before forking, the child
+    * process will inherit the lock state but the thread, being nonexistent
+@@ -87,16 +102,23 @@ replace_init(const malloc_table_t* aTabl
+       fd_num++;
+     }
+     if (sFd == -1) {
+       sFd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0644);
+     }
+   }
+ }
+ 
++ReplaceMallocEndPointImpl*
++replace_get_end_point()
++{
++  static LogAllocEndPoint end_point;
++  return &end_point;
++}
++
+ /* Do a simple, text-form, log of all calls to replace-malloc functions.
+  * Use locking to guarantee that an allocation that did happen is logged
+  * before any other allocation/free happens.
+  * TODO: Add a thread id to the log: different allocators, or even different
+  * configurations of jemalloc behave differently when allocations are coming
+  * from different threads. Reproducing those multi-threaded workloads would be
+  * useful to test those differences.
+  */
+
+
+# --- Patch attachment: bug1087245-1 (id=8522926) ---
+# HG changeset patch
+# User Mike Hommey <mh+mozilla@glandium.org>
+# Date 1415943330 -32400
+#      Fri Nov 14 14:35:30 2014 +0900
+# Node ID 0a26c82e58690cc2b68b23a506fe7899c164051e
+# Parent  24c56003117f2450d02030829c4de8dc6301a6db
+Bug 1087245 part 1 - Allow replace-malloc libraries to register debug file handles to poison IO interposer
+
+diff --git a/memory/build/replace_malloc_bridge.h b/memory/build/replace_malloc_bridge.h
+--- a/memory/build/replace_malloc_bridge.h
++++ b/memory/build/replace_malloc_bridge.h
+@@ -57,25 +57,41 @@ struct ReplaceMallocBridge;
+ /* Returns the replace-malloc bridge if there is one to be returned. */
+ extern "C" MFBT_API ReplaceMallocBridge* get_bridge();
+ #endif
+ 
+ namespace mozilla {
+ namespace dmd {
+ struct DMDFuncs;
+ }
+-}
++
++/* Callbacks to register debug file handles for Poison IO interpose.
++ * See Mozilla(|Un)RegisterDebugHandle in xpcom/build/PoisonIOInterposer.h */
++struct DebugFdRegistry
++{
++  virtual void RegisterHandle(intptr_t aFd);
++
++  virtual void UnRegisterHandle(intptr_t aFd);
++};
++
++} // namespace mozilla
+ 
+ struct ReplaceMallocBridge
+ {
+-  ReplaceMallocBridge() : mVersion(1) {}
++  ReplaceMallocBridge() : mVersion(2) {}
+ 
+   /* This method was added in version 1 of the bridge. */
+   virtual mozilla::dmd::DMDFuncs* GetDMDFuncs() { return nullptr; }
+ 
++  /* Send a DebugFdRegistry instance to the replace-malloc library so that
++   * it can register/unregister file descriptors whenever needed. The
++   * instance is valid until the process dies.
++   * This method was added in version 2 of the bridge. */
++  virtual void InitDebugFd(mozilla::DebugFdRegistry&) {}
++
+ #ifndef REPLACE_MALLOC_IMPL
+   /* Returns the replace-malloc bridge if its version is at least the
+    * requested one. */
+   static ReplaceMallocBridge* Get(int aMinimumVersion) {
+     static ReplaceMallocBridge* sSingleton = get_bridge();
+     return (sSingleton && sSingleton->mVersion >= aMinimumVersion)
+       ? sSingleton : nullptr;
+   }
+@@ -96,14 +112,22 @@ struct ReplaceMalloc
+ {
+   /* Don't call this method from performance critical code. Use
+    * mozilla::dmd::DMDFuncs::Get() instead, it has less overhead. */
+   static mozilla::dmd::DMDFuncs* GetDMDFuncs()
+   {
+     auto singleton = ReplaceMallocBridge::Get(/* minimumVersion */ 1);
+     return singleton ? singleton->GetDMDFuncs() : nullptr;
+   }
++
++  static void InitDebugFd(mozilla::DebugFdRegistry& aRegistry)
++  {
++    auto singleton = ReplaceMallocBridge::Get(/* minimumVersion */ 2);
++    if (singleton) {
++      singleton->InitDebugFd(aRegistry);
++    }
++  }
+ };
+ #endif
+ 
+ #endif /* __cplusplus */
+ 
+ #endif /* replace_malloc_bridge_h */
+diff --git a/xpcom/build/PoisonIOInterposer.h b/xpcom/build/PoisonIOInterposer.h
+--- a/xpcom/build/PoisonIOInterposer.h
++++ b/xpcom/build/PoisonIOInterposer.h
+@@ -7,22 +7,32 @@
+ #ifndef mozilla_PoisonIOInterposer_h
+ #define mozilla_PoisonIOInterposer_h
+ 
+ #include "mozilla/Types.h"
+ #include <stdio.h>
+ 
+ MOZ_BEGIN_EXTERN_C
+ 
++/** Register file handle to be ignored by poisoning IO interposer. This function
++ * and the corresponding UnRegister function are necessary for exchange of handles
++ * between binaries not using the same CRT on Windows (which happens when one of
++ * them links the static CRT). In such cases, giving file descriptors or FILEs
++ * doesn't work because _get_osfhandle fails with "invalid parameter". */
++void MozillaRegisterDebugHandle(intptr_t aHandle);
++
+ /** Register file descriptor to be ignored by poisoning IO interposer */
+ void MozillaRegisterDebugFD(int aFd);
+ 
+ /** Register file to be ignored by poisoning IO interposer */
+ void MozillaRegisterDebugFILE(FILE* aFile);
+ 
++/** Unregister file handle from being ignored by poisoning IO interposer */
++void MozillaUnRegisterDebugHandle(intptr_t aHandle);
++
+ /** Unregister file descriptor from being ignored by poisoning IO interposer */
+ void MozillaUnRegisterDebugFD(int aFd);
+ 
+ /** Unregister file from being ignored by poisoning IO interposer */
+ void MozillaUnRegisterDebugFILE(FILE* aFile);
+ 
+ MOZ_END_EXTERN_C
+ 
+diff --git a/xpcom/build/PoisonIOInterposerBase.cpp b/xpcom/build/PoisonIOInterposerBase.cpp
+--- a/xpcom/build/PoisonIOInterposerBase.cpp
++++ b/xpcom/build/PoisonIOInterposerBase.cpp
+@@ -7,27 +7,31 @@
+ #include "mozilla/Mutex.h"
+ #include "mozilla/Scoped.h"
+ 
+ #include <algorithm>
+ #include <vector>
+ 
+ #include "PoisonIOInterposer.h"
+ 
++#ifdef MOZ_REPLACE_MALLOC
++#include "replace_malloc_bridge.h"
++#endif
++
+ // Auxiliary method to convert file descriptors to ids
+ #if defined(XP_WIN32)
+ #include <io.h>
+ inline intptr_t
+-FileDescriptorToID(int aFd)
++FileDescriptorToHandle(int aFd)
+ {
+   return _get_osfhandle(aFd);
+ }
+ #else
+ inline intptr_t
+-FileDescriptorToID(int aFd)
++FileDescriptorToHandle(int aFd)
+ {
+   return aFd;
+ }
+ #endif /* if not XP_WIN32 */
+ 
+ using namespace mozilla;
+ 
+ namespace {
+@@ -118,51 +122,75 @@ IsDebugFile(intptr_t aFileID)
+ //   PR_DestroyLock(Lock);
+ // }
+ 
+ } // namespace mozilla
+ 
+ extern "C" {
+ 
+ void
++MozillaRegisterDebugHandle(intptr_t aHandle)
++{
++  DebugFilesAutoLock lockedScope;
++  std::vector<intptr_t>& Vec = *getDebugFileIDs();
++  MOZ_ASSERT(std::find(Vec.begin(), Vec.end(), aHandle) == Vec.end());
++  Vec.push_back(aHandle);
++}
++
++void
+ MozillaRegisterDebugFD(int aFd)
+ {
+-  intptr_t fileId = FileDescriptorToID(aFd);
+-  DebugFilesAutoLock lockedScope;
+-  std::vector<intptr_t>& Vec = *getDebugFileIDs();
+-  MOZ_ASSERT(std::find(Vec.begin(), Vec.end(), fileId) == Vec.end());
+-  Vec.push_back(fileId);
++  MozillaRegisterDebugHandle(FileDescriptorToHandle(aFd));
+ }
+ 
+ void
+ MozillaRegisterDebugFILE(FILE* aFile)
+ {
+   int fd = fileno(aFile);
+   if (fd == 1 || fd == 2) {
+     return;
+   }
+   MozillaRegisterDebugFD(fd);
+ }
+ 
+ void
++MozillaUnRegisterDebugHandle(intptr_t aHandle)
++{
++  DebugFilesAutoLock lockedScope;
++  std::vector<intptr_t>& Vec = *getDebugFileIDs();
++  std::vector<intptr_t>::iterator i =
++    std::find(Vec.begin(), Vec.end(), aHandle);
++  MOZ_ASSERT(i != Vec.end());
++  Vec.erase(i);
++}
++
++void
+ MozillaUnRegisterDebugFD(int aFd)
+ {
+-  DebugFilesAutoLock lockedScope;
+-  intptr_t fileId = FileDescriptorToID(aFd);
+-  std::vector<intptr_t>& Vec = *getDebugFileIDs();
+-  std::vector<intptr_t>::iterator i =
+-    std::find(Vec.begin(), Vec.end(), fileId);
+-  MOZ_ASSERT(i != Vec.end());
+-  Vec.erase(i);
++  MozillaUnRegisterDebugHandle(FileDescriptorToHandle(aFd));
+ }
+ 
+ void
+ MozillaUnRegisterDebugFILE(FILE* aFile)
+ {
+   int fd = fileno(aFile);
+   if (fd == 1 || fd == 2) {
+     return;
+   }
+   fflush(aFile);
+   MozillaUnRegisterDebugFD(fd);
+ }
+ 
+ }  // extern "C"
++
++#ifdef MOZ_REPLACE_MALLOC
++void
++DebugFdRegistry::RegisterHandle(intptr_t aHandle)
++{
++  MozillaRegisterDebugHandle(aHandle);
++}
++
++void
++DebugFdRegistry::UnRegisterHandle(intptr_t aHandle)
++{
++  MozillaUnRegisterDebugHandle(aHandle);
++}
++#endif
+diff --git a/xpcom/build/PoisonIOInterposerMac.cpp b/xpcom/build/PoisonIOInterposerMac.cpp
+--- a/xpcom/build/PoisonIOInterposerMac.cpp
++++ b/xpcom/build/PoisonIOInterposerMac.cpp
+@@ -27,16 +27,20 @@
+ #include <sys/param.h>
+ #include <sys/stat.h>
+ #include <sys/socket.h>
+ #include <sys/uio.h>
+ #include <aio.h>
+ #include <dlfcn.h>
+ #include <fcntl.h>
+ 
++#ifdef MOZ_REPLACE_MALLOC
++#include "replace_malloc_bridge.h"
++#endif
++
+ namespace {
+ 
+ using namespace mozilla;
+ 
+ // Bit tracking if poisoned writes are enabled
+ static bool sIsEnabled = false;
+ 
+ // Check if writes are dirty before reporting IO
+@@ -337,16 +341,24 @@ InitPoisonIOInterposer()
+     return;
+   }
+   WritesArePoisoned = true;
+ 
+   // stdout and stderr are OK.
+   MozillaRegisterDebugFD(1);
+   MozillaRegisterDebugFD(2);
+ 
++#ifdef MOZ_REPLACE_MALLOC
++  // The contract with InitDebugFd is that the given registry can be used
++  // at any moment, so the instance needs to persist longer than the scope
++  // of this functions.
++  static DebugFdRegistry registry;
++  ReplaceMalloc::InitDebugFd(registry);
++#endif
++
+   for (int i = 0; i < NumFunctions; ++i) {
+     FuncData* d = Functions[i];
+     if (!d->Function) {
+       d->Function = dlsym(RTLD_DEFAULT, d->Name);
+     }
+     if (!d->Function) {
+       continue;
+     }
+diff --git a/xpcom/build/PoisonIOInterposerWin.cpp b/xpcom/build/PoisonIOInterposerWin.cpp
+--- a/xpcom/build/PoisonIOInterposerWin.cpp
++++ b/xpcom/build/PoisonIOInterposerWin.cpp
+@@ -18,16 +18,20 @@
+ #include "mozilla/FileUtilsWin.h"
+ #include "mozilla/IOInterposer.h"
+ #include "mozilla/Mutex.h"
+ #include "mozilla/TimeStamp.h"
+ #include "nsTArray.h"
+ #include "nsWindowsDllInterceptor.h"
+ #include "plstr.h"
+ 
++#ifdef MOZ_REPLACE_MALLOC
++#include "replace_malloc_bridge.h"
++#endif
++
+ using namespace mozilla;
+ 
+ namespace {
+ 
+ // Keep track of poisoned state. Notice that there is no reason to lock access
+ // to this variable as it's only changed in InitPoisonIOInterposer and
+ // ClearPoisonIOInterposer which may only be called on the main-thread when no
+ // other threads are running.
+@@ -438,16 +442,24 @@ InitPoisonIOInterposer()
+     return;
+   }
+   sIOPoisoned = true;
+ 
+   // Stdout and Stderr are OK.
+   MozillaRegisterDebugFD(1);
+   MozillaRegisterDebugFD(2);
+ 
++#ifdef MOZ_REPLACE_MALLOC
++  // The contract with InitDebugFd is that the given registry can be used
++  // at any moment, so the instance needs to persist longer than the scope
++  // of this functions.
++  static DebugFdRegistry registry;
++  ReplaceMalloc::InitDebugFd(registry);
++#endif
++
+   // Initialize dll interceptor and add hooks
+   sNtDllInterceptor.Init("ntdll.dll");
+   sNtDllInterceptor.AddHook(
+     "NtCreateFile",
+     reinterpret_cast<intptr_t>(InterposedNtCreateFile),
+     reinterpret_cast<void**>(&gOriginalNtCreateFile));
+   sNtDllInterceptor.AddHook(
+     "NtReadFile",
+
+
+# --- Patch attachment: bug1087245-2 (id=8522927) ---
+# HG changeset patch
+# User Mike Hommey <mh+mozilla@glandium.org>
+# Date 1415969734 -32400
+#      Fri Nov 14 21:55:34 2014 +0900
+# Node ID 3fb9a0de9e39a4bb939136dff5fff42d54799508
+# Parent  0a26c82e58690cc2b68b23a506fe7899c164051e
+Bug 1087245 part 2 - Register the MALLOC_LOG file handle from LogAlloc to poison IO interposer
+
+diff --git a/memory/replace/logalloc/LogAlloc.cpp b/memory/replace/logalloc/LogAlloc.cpp
+--- a/memory/replace/logalloc/LogAlloc.cpp
++++ b/memory/replace/logalloc/LogAlloc.cpp
+@@ -43,16 +43,30 @@ postfork() {
+ extern "C" MOZ_EXPORT __attribute__((weak))
+ void* __dso_handle;
+ 
+ /* Android doesn't have pthread_atfork defined in pthread.h */
+ extern "C" MOZ_EXPORT
+ int pthread_atfork(void (*)(void), void (*)(void), void (*)(void));
+ #endif
+ 
++class LogAllocBridge : public ReplaceMallocBridge
++{
++  virtual void InitDebugFd(mozilla::DebugFdRegistry& aRegistry) MOZ_OVERRIDE {
++    if (sFd > 2) {
++#ifdef _WIN32
++      intptr_t handle = _get_osfhandle(sFd);
++#else
++      intptr_t handle = sFd;
++#endif
++      aRegistry.RegisterHandle(handle);
++    }
++  }
++};
++
+ void
+ replace_init(const malloc_table_t* aTable)
+ {
+   sFuncs = aTable;
+ 
+ #ifndef _WIN32
+   /* When another thread has acquired a lock before forking, the child
+    * process will inherit the lock state but the thread, being nonexistent
+@@ -87,16 +101,23 @@ replace_init(const malloc_table_t* aTabl
+       fd_num++;
+     }
+     if (sFd == -1) {
+       sFd = open(log, O_WRONLY | O_CREAT | O_APPEND, 0644);
+     }
+   }
+ }
+ 
++ReplaceMallocBridge*
++replace_get_bridge()
++{
++  static LogAllocBridge bridge;
++  return &bridge;
++}
++
+ /* Do a simple, text-form, log of all calls to replace-malloc functions.
+  * Use locking to guarantee that an allocation that did happen is logged
+  * before any other allocation/free happens.
+  * TODO: Add a thread id to the log: different allocators, or even different
+  * configurations of jemalloc behave differently when allocations are coming
+  * from different threads. Reproducing those multi-threaded workloads would be
+  * useful to test those differences.
+  */
+
+
+# --- Patch attachment: bug1087245-3 (id=8522929) ---
+# HG changeset patch
+# User Mike Hommey <mh+mozilla@glandium.org>
+# Date 1415969844 -32400
+#      Fri Nov 14 21:57:24 2014 +0900
+# Node ID fee133e8301ff880def1e087515a14c6081db828
+# Parent  3fb9a0de9e39a4bb939136dff5fff42d54799508
+Bug 1087245 part 3 - Avoid memory allocation when initializating Poison IO File Handle list so that LogAlloc doesn't deadlock at initialization
+
+diff --git a/xpcom/build/PoisonIOInterposerBase.cpp b/xpcom/build/PoisonIOInterposerBase.cpp
+--- a/xpcom/build/PoisonIOInterposerBase.cpp
++++ b/xpcom/build/PoisonIOInterposerBase.cpp
+@@ -1,19 +1,19 @@
+ /* -*- Mode: C++; tab-width: 2; indent-tabs-mode: nil; c-basic-offset: 2 -*- */
+ /* vim:set ts=2 sw=2 sts=2 ci et: */
+ /* This Source Code Form is subject to the terms of the Mozilla Public
+  * License, v. 2.0. If a copy of the MPL was not distributed with this
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #include "mozilla/Mutex.h"
+ #include "mozilla/Scoped.h"
++#include "mozilla/UniquePtr.h"
+ 
+ #include <algorithm>
+-#include <vector>
+ 
+ #include "PoisonIOInterposer.h"
+ 
+ #ifdef MOZ_REPLACE_MALLOC
+ #include "replace_malloc_bridge.h"
+ #endif
+ 
+ // Auxiliary method to convert file descriptors to ids
+@@ -74,70 +74,163 @@ public:
+ PRLock* DebugFilesAutoLock::Lock;
+ void
+ DebugFilesAutoLock::Clear()
+ {
+   MOZ_ASSERT(Lock != nullptr);
+   Lock = nullptr;
+ }
+ 
+-// Return a vector used to hold the IDs of the current debug files. On unix
++// The ChunkedList<T> class implements, at the high level, a non-iterable
++// list of instances of T. Its goal is to be somehow minimalist for the
++// use case of storing the debug files handles here, with the property of
++// not requiring a lock to look up whether it contains a specific value.
++// It is also chunked in blocks of chunk_size bytes so that its
++// initialization doesn't require a memory allocation, while keeping the
++// possibility to increase its size as necessary. Note that chunks are
++// never deallocated (except in the destructor).
++// All operations are essentially O(N) but N is not expected to be large
++// enough to matter.
++template <typename T, size_t chunk_size=64>
++class ChunkedList {
++  struct ListChunk {
++    static const size_t kLength = \
++      (chunk_size - sizeof(ListChunk*)) / sizeof(mozilla::Atomic<T>);
++
++    mozilla::Atomic<T> mElements[kLength];
++    mozilla::UniquePtr<ListChunk> mNext;
++
++    ListChunk() : mNext(nullptr) {}
++  };
++
++  ListChunk mList;
++  mozilla::Atomic<size_t> mLength;
++
++public:
++  ChunkedList() : mLength(0) {}
++
++  ~ChunkedList() {
++    // If there are more elements left at the moment the list is destructed,
++    // than the first chunk can hold, then all hell breaks loose for any
++    // write that would happen after that because any extra chunk would be
++    // deallocated, so just crash in that case.
++    MOZ_RELEASE_ASSERT(mLength < ListChunk::kLength);
++  }
++
++  // Add an element at the end of the last chunk of the list. Create a new
++  // chunk if there is not enough room.
++  // This is not thread-safe with another thread calling Add or Remove.
++  void Add(T aValue)
++  {
++    ListChunk *list = &mList;
++    size_t position = mLength;
++    for (; position >= ListChunk::kLength; position -= ListChunk::kLength) {
++      if (!list->mNext) {
++        list->mNext.reset(new ListChunk());
++      }
++      list = list->mNext.get();
++    }
++    // Use an order of operations that ensures any racing Contains call
++    // can't be hurt.
++    list->mElements[position] = aValue;
++    mLength++;
++  }
++
++  // Remove an element from the list by replacing it with the last element
++  // of the list, and then shrinking the list.
++  // This is not thread-safe with another thread calling Add or Remove.
++  void Remove(T aValue)
++  {
++    ListChunk *list = &mList;
++    size_t last = mLength - 1;
++    do {
++      size_t position = 0;
++      // Look for an element matching the given value.
++      for (; position < ListChunk::kLength; position++) {
++        if (aValue == list->mElements[position])
++        {
++          ListChunk *last_list = list;
++          // Look for the last element in the list, starting from where we are
++          // instead of starting over.
++          for (; last >= ListChunk::kLength; last -= ListChunk::kLength) {
++            last_list = last_list->mNext.get();
++          }
++          // Use an order of operations that ensures any racing Contains call
++          // can't be hurt.
++          T value = last_list->mElements[last];
++          list->mElements[position] = value;
++          mLength--;
++          return;
++        }
++      }
++      last -= ListChunk::kLength;
++      list = list->mNext.get();
++    } while (list);
++  }
++
++  // Returns whether the list contains the given value. It is meant to be safe
++  // to use without locking, with the tradeoff of being not entirely accurate
++  // if another thread added or removed an element while this function runs.
++  bool Contains(T aValue)
++  {
++    ListChunk *list = &mList;
++    // Fix the range of the lookup to whatever the list length is when the
++    // function is called.
++    size_t length = mLength;
++    do {
++      size_t position = 0;
++      size_t list_length = ListChunk::kLength;
++      list_length = std::min(list_length, length);
++      for (; position < list_length; position++) {
++        if (aValue == list->mElements[position])
++          return true;
++      }
++      length -= ListChunk::kLength;
++      list = list->mNext.get();
++    } while (list);
++
++    return false;
++  }
++};
++
++typedef ChunkedList<intptr_t> FdList;
++
++// Return a list used to hold the IDs of the current debug files. On unix
+ // an ID is a file descriptor. On Windows it is a file HANDLE.
+-std::vector<intptr_t>*
++FdList&
+ getDebugFileIDs()
+ {
+-  PR_ASSERT_CURRENT_THREAD_OWNS_LOCK(DebugFilesAutoLock::getDebugFileIDsLock());
+-  // We have to use new as some write happen during static destructors
+-  // so an static std::vector might be destroyed while we still need it.
+-  static std::vector<intptr_t>* DebugFileIDs = new std::vector<intptr_t>();
++  static FdList DebugFileIDs;
+   return DebugFileIDs;
+ }
+ 
++
+ } // anonymous namespace
+ 
+ namespace mozilla {
+ 
+ // Auxiliary Method to test if a file descriptor is registered to be ignored
+ // by the poisoning IO interposer
+ bool
+ IsDebugFile(intptr_t aFileID)
+ {
+-  DebugFilesAutoLock lockedScope;
+-
+-  std::vector<intptr_t>& Vec = *getDebugFileIDs();
+-  return std::find(Vec.begin(), Vec.end(), aFileID) != Vec.end();
++  return getDebugFileIDs().Contains(aFileID);
+ }
+ 
+-// Clean-up for the registered debug files.
+-// We should probably make sure all debug files are unregistered instead.
+-// But as the poison IO interposer is used for late-write checks we're not
+-// disabling it at any point yet. So Really no need for this.
+-//
+-// void ClearDebugFileRegister() {
+-//   PRLock *Lock;
+-//   {
+-//     DebugFilesAutoLock lockedScope;
+-//     delete getDebugFileIDs();
+-//     Lock = DebugFilesAutoLock::getDebugFileIDsLock();
+-//     DebugFilesAutoLock::Clear();
+-//   }
+-//   PR_DestroyLock(Lock);
+-// }
+-
+ } // namespace mozilla
+ 
+ extern "C" {
+ 
+ void
+ MozillaRegisterDebugHandle(intptr_t aHandle)
+ {
+   DebugFilesAutoLock lockedScope;
+-  std::vector<intptr_t>& Vec = *getDebugFileIDs();
+-  MOZ_ASSERT(std::find(Vec.begin(), Vec.end(), aHandle) == Vec.end());
+-  Vec.push_back(aHandle);
++  FdList& DebugFileIDs = getDebugFileIDs();
++  MOZ_ASSERT(!DebugFileIDs.Contains(aHandle));
++  DebugFileIDs.Add(aHandle);
+ }
+ 
+ void
+ MozillaRegisterDebugFD(int aFd)
+ {
+   MozillaRegisterDebugHandle(FileDescriptorToHandle(aFd));
+ }
+ 
+@@ -150,21 +243,19 @@ MozillaRegisterDebugFILE(FILE* aFile)
+   }
+   MozillaRegisterDebugFD(fd);
+ }
+ 
+ void
+ MozillaUnRegisterDebugHandle(intptr_t aHandle)
+ {
+   DebugFilesAutoLock lockedScope;
+-  std::vector<intptr_t>& Vec = *getDebugFileIDs();
+-  std::vector<intptr_t>::iterator i =
+-    std::find(Vec.begin(), Vec.end(), aHandle);
+-  MOZ_ASSERT(i != Vec.end());
+-  Vec.erase(i);
++  FdList& DebugFileIDs = getDebugFileIDs();
++  MOZ_ASSERT(DebugFileIDs.Contains(aHandle));
++  DebugFileIDs.Remove(aHandle);
+ }
+ 
+ void
+ MozillaUnRegisterDebugFD(int aFd)
+ {
+   MozillaUnRegisterDebugHandle(FileDescriptorToHandle(aFd));
+ }
+ 

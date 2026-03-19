@@ -1,0 +1,74 @@
+# --- Patch attachment: unhandledException (id=8367076) ---
+# HG changeset patch
+# Parent 7e79536aca0ae7b6117115e3889400d8ff450ba1
+# User David Major <dmajor@mozilla.com>
+Bug 958348 - Allow swapping the current and previous exception filters.
+
+
+diff --git a/toolkit/crashreporter/nsExceptionHandler.cpp b/toolkit/crashreporter/nsExceptionHandler.cpp
+--- a/toolkit/crashreporter/nsExceptionHandler.cpp
++++ b/toolkit/crashreporter/nsExceptionHandler.cpp
+@@ -317,27 +317,42 @@ nsTArray<nsAutoPtr<DelayedNote> >* gDela
+ #if defined(XP_WIN)
+ // the following are used to prevent other DLLs reverting the last chance
+ // exception handler to the windows default. Any attempt to change the 
+ // unhandled exception filter or to reset it is ignored and our crash
+ // reporter is loaded instead (in case it became unloaded somehow)
+ typedef LPTOP_LEVEL_EXCEPTION_FILTER (WINAPI *SetUnhandledExceptionFilter_func)
+   (LPTOP_LEVEL_EXCEPTION_FILTER lpTopLevelExceptionFilter);
+ static SetUnhandledExceptionFilter_func stub_SetUnhandledExceptionFilter = 0;
++static LPTOP_LEVEL_EXCEPTION_FILTER previousUnhandledExceptionFilter = nullptr;
+ static WindowsDllInterceptor gKernel32Intercept;
+ static bool gBlockUnhandledExceptionFilter = true;
+ 
++static void NotePreviousUnhandledExceptionFilter()
++{
++  // Set a dummy value to get the previous filter, then restore
++  previousUnhandledExceptionFilter = SetUnhandledExceptionFilter(nullptr);
++  SetUnhandledExceptionFilter(previousUnhandledExceptionFilter);
++}
++
+ static LPTOP_LEVEL_EXCEPTION_FILTER WINAPI
+ patched_SetUnhandledExceptionFilter (LPTOP_LEVEL_EXCEPTION_FILTER lpTopLevelExceptionFilter)
+ {
+   if (!gBlockUnhandledExceptionFilter) {
+     // don't intercept
+     return stub_SetUnhandledExceptionFilter(lpTopLevelExceptionFilter);
+   }
+ 
++  if (lpTopLevelExceptionFilter == previousUnhandledExceptionFilter) {
++    // OK to swap back and forth between the previous filter
++    previousUnhandledExceptionFilter =
++      stub_SetUnhandledExceptionFilter(lpTopLevelExceptionFilter);
++    return previousUnhandledExceptionFilter;
++  }
++
+   // intercept attempts to change the filter
+   return nullptr;
+ }
+ 
+ /**
+  * Reserve some VM space. In the event that we crash because VM space is
+  * being leaked without leaking memory, freeing this space before taking
+  * the minidump will allow us to collect a minidump.
+@@ -1013,16 +1028,20 @@ nsresult SetExceptionHandler(nsIFile* aX
+   MutexAutoLock lock(*dumpSafetyLock);
+   isSafeToDump = true;
+ 
+   // now set the exception handler
+ #ifdef XP_LINUX
+   MinidumpDescriptor descriptor(tempPath.get());
+ #endif
+ 
++#ifdef XP_WIN
++  NotePreviousUnhandledExceptionFilter();
++#endif
++
+   gExceptionHandler = new google_breakpad::
+     ExceptionHandler(
+ #ifdef XP_LINUX
+                      descriptor,
+ #else
+                      tempPath.get(),
+ #endif
+ 

@@ -1,0 +1,217 @@
+# --- Patch attachment: Bug-1121216---part-1---save-and-restore-errno-in-T.patch (id=8642561) ---
+# HG changeset patch
+# User Nathan Froyd <froydnj@gmail.com>
+
+Bug 1121216 - part 1 - save and restore errno in ThreadStackHelper's signal handler; r=BenWa
+
+diff --git a/xpcom/threads/ThreadStackHelper.cpp b/xpcom/threads/ThreadStackHelper.cpp
+index 7d97518..c06a549 100644
+--- a/xpcom/threads/ThreadStackHelper.cpp
++++ b/xpcom/threads/ThreadStackHelper.cpp
+@@ -482,21 +482,24 @@ ThreadStackHelper::GetNativeStack(Stack& aStack)
+ 
+ int ThreadStackHelper::sInitialized;
+ int ThreadStackHelper::sFillStackSignum;
+ 
+ void
+ ThreadStackHelper::FillStackHandler(int aSignal, siginfo_t* aInfo,
+                                     void* aContext)
+ {
++  // Avoid TSan warning about clobbering errno.
++  int savedErrno = errno;
+   ThreadStackHelper* const helper =
+     reinterpret_cast<ThreadStackHelper*>(aInfo->si_value.sival_ptr);
+   helper->FillStackBuffer();
+   helper->FillThreadContext(aContext);
+   ::sem_post(&helper->mSem);
++  errno = savedErrno;
+ }
+ 
+ #endif // XP_LINUX
+ 
+ bool
+ ThreadStackHelper::PrepareStackBuffer(Stack& aStack)
+ {
+   // Return false to skip getting the stack and return an empty stack
+
+
+# --- Patch attachment: Bug-1121216---part-2---add-TSan-blacklist-annotati.patch (id=8642562) ---
+# HG changeset patch
+# User Nathan Froyd <froydnj@gmail.com>
+
+Bug 1121216 - part 2 - add TSan blacklist annotations for many functions in ThreadStackHelper.cpp; r=BenWa
+
+diff --git a/xpcom/threads/ThreadStackHelper.cpp b/xpcom/threads/ThreadStackHelper.cpp
+index c06a549..88778b2 100644
+--- a/xpcom/threads/ThreadStackHelper.cpp
++++ b/xpcom/threads/ThreadStackHelper.cpp
+@@ -214,17 +214,22 @@ class ScopedSetPtr
+ private:
+   T*& mPtr;
+ public:
+   ScopedSetPtr(T*& p, T* val) : mPtr(p) { mPtr = val; }
+   ~ScopedSetPtr() { mPtr = nullptr; }
+ };
+ } // namespace
+ 
+-void
++// Many functions below are marked MOZ_TSAN_BLACKLIST because TSan
++// doesn't recognize that POSIX semaphores we use on Linux are
++// performing synchronization between the unwinding thread and the
++// thread being unwound.
++
++MOZ_TSAN_BLACKLIST void
+ ThreadStackHelper::GetStack(Stack& aStack)
+ {
+   // Always run PrepareStackBuffer first to clear aStack
+   if (!PrepareStackBuffer(aStack)) {
+     // Skip and return empty aStack
+     return;
+   }
+ 
+@@ -400,17 +405,17 @@ private:
+       return false;
+     }
+     *aValue = *reinterpret_cast<const T*>(&mStack[offset]);
+     return true;
+   }
+ };
+ #endif // MOZ_THREADSTACKHELPER_NATIVE
+ 
+-void
++MOZ_TSAN_BLACKLIST void
+ ThreadStackHelper::GetNativeStack(Stack& aStack)
+ {
+ #ifdef MOZ_THREADSTACKHELPER_NATIVE
+   ThreadContext context;
+   context.mStack = MakeUnique<uint8_t[]>(ThreadContext::kMaxStackSize);
+ 
+   ScopedSetPtr<ThreadContext> contextPtr(mContextToFill, &context);
+ 
+@@ -478,33 +483,33 @@ ThreadStackHelper::GetNativeStack(Stack& aStack)
+ #endif // MOZ_THREADSTACKHELPER_NATIVE
+ }
+ 
+ #ifdef XP_LINUX
+ 
+ int ThreadStackHelper::sInitialized;
+ int ThreadStackHelper::sFillStackSignum;
+ 
+-void
++MOZ_TSAN_BLACKLIST void
+ ThreadStackHelper::FillStackHandler(int aSignal, siginfo_t* aInfo,
+                                     void* aContext)
+ {
+   // Avoid TSan warning about clobbering errno.
+   int savedErrno = errno;
+   ThreadStackHelper* const helper =
+     reinterpret_cast<ThreadStackHelper*>(aInfo->si_value.sival_ptr);
+   helper->FillStackBuffer();
+   helper->FillThreadContext(aContext);
+   ::sem_post(&helper->mSem);
+   errno = savedErrno;
+ }
+ 
+ #endif // XP_LINUX
+ 
+-bool
++MOZ_TSAN_BLACKLIST bool
+ ThreadStackHelper::PrepareStackBuffer(Stack& aStack)
+ {
+   // Return false to skip getting the stack and return an empty stack
+   aStack.clear();
+ #ifdef MOZ_THREADSTACKHELPER_PSEUDO
+   /* Normally, provided the profiler is enabled, it would be an error if we
+      don't have a pseudostack here (the thread probably forgot to call
+      profiler_register_thread). However, on B2G, profiling secondary threads
+@@ -571,17 +576,17 @@ GetPathAfterComponent(const char* filename, const char (&component)[LEN]) {
+     // Resume searching before the separator '/'.
+     next = strstr(found - 1, component);
+   }
+   return found;
+ }
+ 
+ } // namespace
+ 
+-const char*
++MOZ_TSAN_BLACKLIST const char*
+ ThreadStackHelper::AppendJSEntry(const volatile StackEntry* aEntry,
+                                  intptr_t& aAvailableBufferSize,
+                                  const char* aPrevLabel)
+ {
+   // May be called from another thread or inside a signal handler.
+   // We assume querying the script is safe but we must not manupulate it.
+   // Also we must not allocate any memory from heap.
+   MOZ_ASSERT(aEntry->isJs());
+@@ -646,17 +651,17 @@ ThreadStackHelper::AppendJSEntry(const volatile StackEntry* aEntry,
+     return aPrevLabel;
+   }
+   mStackToFill->infallibleAppend(label);
+   return label;
+ }
+ 
+ #endif // MOZ_THREADSTACKHELPER_PSEUDO
+ 
+-void
++MOZ_TSAN_BLACKLIST void
+ ThreadStackHelper::FillStackBuffer()
+ {
+   MOZ_ASSERT(mStackToFill->empty());
+ 
+ #ifdef MOZ_THREADSTACKHELPER_PSEUDO
+   size_t reservedSize = mStackToFill->capacity();
+   size_t reservedBufferSize = mStackToFill->AvailableBufferSize();
+   intptr_t availableBufferSize = intptr_t(reservedBufferSize);
+@@ -697,17 +702,17 @@ ThreadStackHelper::FillStackBuffer()
+   // availableBufferSize < 0 if we needed a larger buffer than we reserved.
+   // Calculate a new reserve size for next time.
+   if (availableBufferSize < 0) {
+     mMaxBufferSize = reservedBufferSize - availableBufferSize;
+   }
+ #endif
+ }
+ 
+-MOZ_ASAN_BLACKLIST void
++MOZ_TSAN_BLACKLIST MOZ_ASAN_BLACKLIST void
+ ThreadStackHelper::FillThreadContext(void* aContext)
+ {
+ #ifdef MOZ_THREADSTACKHELPER_NATIVE
+   if (!mContextToFill) {
+     return;
+   }
+ 
+ #if defined(XP_LINUX)
+
+
+# --- Patch attachment: Bug-1121216---disable-BackgroundHangMonitor-for-TS.patch (id=8642601) ---
+# HG changeset patch
+# User Nathan Froyd <froydnj@gmail.com>
+
+Bug 1121216 - disable BackgroundHangMonitor for TSan builds; r=jchen
+
+diff --git a/xpcom/threads/moz.build b/xpcom/threads/moz.build
+index dd3289b..424db2a 100644
+--- a/xpcom/threads/moz.build
++++ b/xpcom/threads/moz.build
+@@ -57,16 +57,20 @@ LOCAL_INCLUDES += [
+     '/caps',
+     '/toolkit/crashreporter/google-breakpad/src',
+     '/tools/profiler',
+ ]
+ 
+ # BHR disabled for Release builds because of bug 965392.
+ # BHR disabled for debug builds because of bug 979069.
+ # BHR disabled on gonk because of bug 1180533
+-if CONFIG['MOZ_UPDATE_CHANNEL'] not in ('release') and not CONFIG['MOZ_DEBUG'] and not CONFIG['MOZ_WIDGET_TOOLKIT'] == 'gonk':
++# BHR disabled for TSan builds because of bug 1121216.
++if CONFIG['MOZ_UPDATE_CHANNEL'] not in ('release') and \
++   not CONFIG['MOZ_DEBUG'] and \
++   not CONFIG['MOZ_WIDGET_TOOLKIT'] == 'gonk' and \
++   not CONFIG['MOZ_TSAN']:
+     DEFINES['MOZ_ENABLE_BACKGROUND_HANG_MONITOR'] = 1
+ 
+ FAIL_ON_WARNINGS = True
+ 
+ FINAL_LIBRARY = 'xul'
+ 
+ include('/ipc/chromium/chromium-config.mozbuild')

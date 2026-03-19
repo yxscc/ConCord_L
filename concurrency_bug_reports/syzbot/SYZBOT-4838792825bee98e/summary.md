@@ -1,0 +1,71 @@
+# SYZBOT-4838792825bee98e - Syzbot Bug Report
+
+## Title
+KASAN: use-after-free Read in pid_nr_ns
+
+- **Crash Type**: KASAN
+- **Subsystem**: 
+- **Reproducer**: 19
+- **Bisect**: 
+- **Crash Count**: 
+
+## References
+- Syzbot: https://syzkaller.appspot.com/bug?id=4838792825bee98e8ab59f935376bb65b55fec2f
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=6c0afef5fb0c27758f4d52b2210c61b6bd8b4470 (ipv6/flowlabel: wait rcu grace period before put_pid())
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/pid.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n407 (kernel/pid.c:407)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/dump_stack.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n77 (lib/dump_stack.c:77)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/dump_stack.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n113 (lib/dump_stack.c:113)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/report.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n187 (mm/kasan/report.c:187)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/report.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n317 (mm/kasan/report.c:317)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/generic_report.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n131 (mm/kasan/generic_report.c:131)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/pid.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n407 (kernel/pid.c:407)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/ipv6/ip6_flowlabel.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n794 (net/ipv6/ip6_flowlabel.c:794)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/seq_file.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n268 (fs/seq_file.c:268)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/proc/inode.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n227 (fs/proc/inode.c:227)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/read_write.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n701 (fs/read_write.c:701)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/read_write.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n688 (fs/read_write.c:688)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/read_write.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n922 (fs/read_write.c:922)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/read_write.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n984 (fs/read_write.c:984)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/splice.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n358 (fs/splice.c:358)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/splice.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n413 (fs/splice.c:413)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/splice.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n876 (fs/splice.c:876)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/splice.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n953 (fs/splice.c:953)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/splice.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n1062 (fs/splice.c:1062)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/read_write.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n1443 (fs/read_write.c:1443)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/read_write.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n1498 (fs/read_write.c:1498)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/read_write.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n1490 (fs/read_write.c:1490)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/read_write.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n1490 (fs/read_write.c:1490)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n290 (arch/x86/entry/common.c:290)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n75 (mm/kasan/common.c:75)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n87 (mm/kasan/common.c:87)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n497 (mm/kasan/common.c:497)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n470 (mm/kasan/common.c:470)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n505 (mm/kasan/common.c:505)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slab.h?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n437 (mm/slab.h:437)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slab.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n3393 (mm/slab.c:3393)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slab.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n3555 (mm/slab.c:3555)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/pid.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n168 (kernel/pid.c:168)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/fork.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n1932 (kernel/fork.c:1932)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/fork.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n1709 (kernel/fork.c:1709)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/fork.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n2226 (kernel/fork.c:2226)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/fork.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n2333 (kernel/fork.c:2333)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/fork.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n2327 (kernel/fork.c:2327)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/fork.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n2327 (kernel/fork.c:2327)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n290 (arch/x86/entry/common.c:290)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n75 (mm/kasan/common.c:75)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n87 (mm/kasan/common.c:87)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n459 (mm/kasan/common.c:459)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/common.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n467 (mm/kasan/common.c:467)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slab.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n3499 (mm/slab.c:3499)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/slab.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n3765 (mm/slab.c:3765)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/pid.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n111 (kernel/pid.c:111)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/pid.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n105 (kernel/pid.c:105)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/ipv6/ip6_flowlabel.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n102 (net/ipv6/ip6_flowlabel.c:102)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/ipv6/ip6_flowlabel.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n152 (net/ipv6/ip6_flowlabel.c:152)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/time/timer.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n1325 (kernel/time/timer.c:1325)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/time/timer.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n1362 (kernel/time/timer.c:1362)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/time/timer.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n1681 (kernel/time/timer.c:1681)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/time/timer.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n1649 (kernel/time/timer.c:1649)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/time/timer.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n1694 (kernel/time/timer.c:1694)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/softirq.c?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e#n293 (kernel/softirq.c:293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=baf76f0c58aec435a3a864075b8f6d8ee5d1f17e (baf76f0c58ae)

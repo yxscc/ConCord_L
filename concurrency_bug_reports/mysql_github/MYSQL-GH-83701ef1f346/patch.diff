@@ -1,0 +1,57 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/83701ef1f3464a06e1fcabcd4ff1029767ddb9fd ---
+
+From 83701ef1f3464a06e1fcabcd4ff1029767ddb9fd Mon Sep 17 00:00:00 2001
+From: Jan Kneschke <jan.kneschke@oracle.com>
+Date: Tue, 8 Nov 2022 15:37:55 +0100
+Subject: [PATCH] Bug#34778746 use-after-free after async_send_tls() in
+ mock-server
+
+ASAN reports use-after-free around async_send_tls() when running
+the routertest_component_mock_server.
+
+async_send_tls() calls the completion function with net::defer()
+without a execution-context, which leads to net::system_executor being
+called which starts a new thread to run the completion function.
+
+That's not intended and leads to a data-race.
+
+Change
+------
+
+- net::defer() the execution of the completion function in the socket's
+  execution context instead to properly synchronize.
+
+Change-Id: I512c195adaa2a73210b541d18804b7d15a8d7f4e
+---
+ router/src/mock_server/src/statement_reader.h | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/router/src/mock_server/src/statement_reader.h b/router/src/mock_server/src/statement_reader.h
+index 235b2ab3129a..5ee51af8e1c3 100644
+--- a/router/src/mock_server/src/statement_reader.h
++++ b/router/src/mock_server/src/statement_reader.h
+@@ -147,16 +147,18 @@ class ProtocolBase {
+               async_send(std::move(compl_handler));
+             });
+       } else {
+-        net::defer([compl_handler = std::move(init.completion_handler),
++        net::defer(client_socket_.get_executor(),
++                   [compl_handler = std::move(init.completion_handler),
+                     ec = write_res.error()]() { compl_handler(ec, {}); });
+       }
+     } else {
+       net::dynamic_buffer(send_buffer_).consume(write_res.value());
+ 
+-      net::defer([compl_handler = std::move(init.completion_handler),
++      net::defer(client_socket_.get_executor(),
++                 [compl_handler = std::move(init.completion_handler),
+                   transferred = write_res.value()]() {
+-        compl_handler({}, transferred);
+-      });
++                   compl_handler({}, transferred);
++                 });
+     }
+ 
+     return init.result.get();

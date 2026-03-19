@@ -1,0 +1,82 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/918736d8bdcce951e2f02fe0fa6fab7bdf007275 ---
+
+From 918736d8bdcce951e2f02fe0fa6fab7bdf007275 Mon Sep 17 00:00:00 2001
+From: Yasufumi Kinoshita <yasufumi.kinoshita@oracle.com>
+Date: Tue, 26 Feb 2013 19:30:55 +0900
+Subject: [PATCH] Bug #16207700 : PURGE DOES NOT ALWAYS RUN INTO COMPLETION
+
+Fixes race condition for rare opportunity not to wake the purge thread up.
+It was not so serious for users, no lost of data, nothing for performance.
+The problem only affect for accurate testing around purge.
+
+rb#2036 approved by Sunny.
+---
+ storage/innobase/srv/srv0srv.cc   | 18 +++++++++++++++---
+ storage/innobase/trx/trx0purge.cc |  2 +-
+ 2 files changed, 16 insertions(+), 4 deletions(-)
+
+diff --git a/storage/innobase/srv/srv0srv.cc b/storage/innobase/srv/srv0srv.cc
+index 7312acca7d03..6bb87483caa5 100644
+--- a/storage/innobase/srv/srv0srv.cc
++++ b/storage/innobase/srv/srv0srv.cc
+@@ -2579,7 +2579,8 @@ srv_do_purge(
+ 
+ 		if (!(count++ % TRX_SYS_N_RSEGS)) {
+ 			/* Force a truncate of the history list. */
+-			trx_purge(1, srv_purge_batch_size, true);
++			n_pages_purged += trx_purge(
++				1, srv_purge_batch_size, true);
+ 		}
+ 
+ 		*n_total_purged += n_pages_purged;
+@@ -2608,9 +2609,10 @@ srv_purge_coordinator_suspend(
+ 	/** Maximum wait time on the purge event, in micro-seconds. */
+ 	static const ulint SRV_PURGE_MAX_TIMEOUT = 10000;
+ 
++	ib_int64_t	sig_count = srv_suspend_thread(slot);
++
+ 	do {
+ 		ulint		ret;
+-		ib_int64_t	sig_count = srv_suspend_thread(slot);
+ 
+ 		rw_lock_x_lock(&purge_sys->latch);
+ 
+@@ -2647,6 +2649,8 @@ srv_purge_coordinator_suspend(
+ 
+ 		srv_sys_mutex_exit();
+ 
++		sig_count = srv_suspend_thread(slot);
++
+ 		rw_lock_x_lock(&purge_sys->latch);
+ 
+ 		stop = (purge_sys->state == PURGE_STATE_STOP);
+@@ -2680,7 +2684,15 @@ srv_purge_coordinator_suspend(
+ 
+ 	} while (stop);
+ 
+-	ut_a(!slot->suspended);
++	srv_sys_mutex_enter();
++
++	if (slot->suspended) {
++		slot->suspended = FALSE;
++		++srv_sys->n_threads_active[slot->type];
++		ut_a(srv_sys->n_threads_active[slot->type] == 1);
++	}
++
++	srv_sys_mutex_exit();
+ }
+ 
+ /*********************************************************************//**
+diff --git a/storage/innobase/trx/trx0purge.cc b/storage/innobase/trx/trx0purge.cc
+index f6d8dfc6b408..a22afd90f969 100644
+--- a/storage/innobase/trx/trx0purge.cc
++++ b/storage/innobase/trx/trx0purge.cc
+@@ -1399,5 +1399,5 @@ trx_purge_run(void)
+ 
+ 	rw_lock_x_unlock(&purge_sys->latch);
+ 
+-	srv_wake_purge_thread_if_not_active();
++	srv_purge_wakeup();
+ }

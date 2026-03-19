@@ -1,0 +1,2246 @@
+# --- Patch attachment: bug1278821.patch (id=8930223) ---
+diff --git a/toolkit/components/telemetry/TelemetryHistogram.cpp b/toolkit/components/telemetry/TelemetryHistogram.cpp
+--- a/toolkit/components/telemetry/TelemetryHistogram.cpp
++++ b/toolkit/components/telemetry/TelemetryHistogram.cpp
+@@ -1135,7 +1135,12 @@ internal_JSHistogram_Add(JSContext *cx, 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++  }
++
+   uint32_t type = gHistogramInfos[id].histogramType;
+ 
+   JS::CallArgs args = CallArgsFromVp(argc, vp);
+@@ -1143,8 +1148,11 @@ internal_JSHistogram_Add(JSContext *cx, 
+   // rather report failures using the console.
+   args.rval().setUndefined();
+ 
+-  if (!internal_CanRecordBase()) {
+-    return true;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    if (!internal_CanRecordBase()) {
++      return true;
++    }
+   }
+ 
+   uint32_t value = 0;
+@@ -1208,20 +1216,31 @@ internal_JSHistogram_Snapshot(JSContext 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++  Histogram* h = nullptr;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  Histogram* h = internal_GetHistogramById(id, ProcessID::Parent, SessionType::Session);
+-  MOZ_ASSERT(h);
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    h = internal_GetHistogramById(id, ProcessID::Parent, SessionType::Session);
++    MOZ_ASSERT(h);
++  }
+ 
+   JS::Rooted<JSObject*> snapshot(cx, JS_NewPlainObject(cx));
+   if (!snapshot) {
+     return false;
+   }
+ 
+-  switch (internal_ReflectHistogramSnapshot(cx, snapshot, h)) {
++  reflectStatus status;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    status = internal_ReflectHistogramSnapshot(cx, snapshot, h);
++  }
++
++  switch (status) {
+   case REFLECT_FAILURE:
+     return false;
+   case REFLECT_OK:
+@@ -1247,7 +1266,11 @@ internal_JSHistogram_Clear(JSContext *cx
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++  }
+ 
+   bool onlySubsession = false;
+   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+@@ -1266,7 +1289,10 @@ internal_JSHistogram_Clear(JSContext *cx
+   }
+ #endif
+ 
+-  internal_ClearHistogram(id, onlySubsession);
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    internal_ClearHistogram(id, onlySubsession);
++  }
+ 
+   return true;
+ }
+@@ -1446,7 +1472,11 @@ internal_JSKeyedHistogram_Add(JSContext 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++  }
+ 
+   JS::CallArgs args = CallArgsFromVp(argc, vp);
+   // This function should always return |undefined| and never fail but
+@@ -1518,7 +1548,10 @@ internal_JSKeyedHistogram_Add(JSContext 
+     }
+   }
+ 
+-  internal_Accumulate(id, NS_ConvertUTF16toUTF8(key), value);
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    internal_Accumulate(id, NS_ConvertUTF16toUTF8(key), value);
++  }
+ 
+   return true;
+ }
+@@ -1536,12 +1569,22 @@ internal_JSKeyedHistogram_Keys(JSContext
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++  }
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  KeyedHistogram* keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++  KeyedHistogram* keyed = nullptr;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++  }
++
+   MOZ_ASSERT(keyed);
+   if (!keyed) {
+     return false;
+@@ -1554,6 +1597,7 @@ internal_JSKeyedHistogram_Keys(JSContext
+ bool
+ internal_JSKeyedHistogram_Snapshot(JSContext *cx, unsigned argc, JS::Value *vp)
+ {
++  StaticMutexAutoLock locker(gTelemetryHistogramMutex);
+   return internal_KeyedHistogram_SnapshotImpl(cx, argc, vp, false, false);
+ }
+ 
+@@ -1562,6 +1606,7 @@ bool
+ internal_JSKeyedHistogram_SubsessionSnapshot(JSContext *cx,
+                                              unsigned argc, JS::Value *vp)
+ {
++  StaticMutexAutoLock locker(gTelemetryHistogramMutex);
+   return internal_KeyedHistogram_SnapshotImpl(cx, argc, vp, true, false);
+ }
+ #endif
+@@ -1577,6 +1622,7 @@ internal_JSKeyedHistogram_SnapshotSubses
+     JS_ReportErrorASCII(cx, "No key arguments supported for snapshotSubsessionAndClear");
+   }
+ 
++  StaticMutexAutoLock locker(gTelemetryHistogramMutex);
+   return internal_KeyedHistogram_SnapshotImpl(cx, argc, vp, true, true);
+ }
+ #endif
+@@ -1594,17 +1640,26 @@ internal_JSKeyedHistogram_Clear(JSContex
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++  }
+ 
+   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+   // This function should always return |undefined| and never fail but
+   // rather report failures using the console.
+   args.rval().setUndefined();
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  KeyedHistogram* keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent, /* instantiate = */ false);
++  KeyedHistogram* keyed = nullptr;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent, /* instantiate = */ false);
++  }
++
+   if (!keyed) {
+     return true;
+   }
+@@ -2118,20 +2173,31 @@ TelemetryHistogram::CreateHistogramSnaps
+         continue;
+       }
+ 
+-      bool shouldInstantiate =
+-        info.histogramType == nsITelemetry::HISTOGRAM_FLAG;
+-      Histogram* h = internal_GetHistogramById(id, ProcessID(process),
+-                                               sessionType,
+-                                               shouldInstantiate);
+-      if (!h || internal_IsExpired(h) || !internal_ShouldReflectHistogram(h, id)) {
+-        continue;
++      Histogram* h = nullptr;
++      {
++        StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++
++        bool shouldInstantiate =
++          info.histogramType == nsITelemetry::HISTOGRAM_FLAG;
++        h = internal_GetHistogramById(id, ProcessID(process),sessionType,
++                                      shouldInstantiate);
++        if (!h || internal_IsExpired(h) || !internal_ShouldReflectHistogram(h, id)) {
++          continue;
++        }
+       }
+ 
+       JS::Rooted<JSObject*> hobj(aCx, JS_NewPlainObject(aCx));
+       if (!hobj) {
+         return NS_ERROR_FAILURE;
+       }
+-      switch (internal_ReflectHistogramSnapshot(aCx, hobj, h)) {
++
++      reflectStatus status;
++      {
++        StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++        status  = internal_ReflectHistogramSnapshot(aCx, hobj, h);
++      }
++
++      switch (status) {
+       case REFLECT_FAILURE:
+         return NS_ERROR_FAILURE;
+       case REFLECT_OK:
+@@ -2201,9 +2267,14 @@ TelemetryHistogram::GetKeyedHistogramSna
+         continue;
+       }
+ 
+-      KeyedHistogram* keyed = internal_GetKeyedHistogramById(HistogramID(id),
+-                                                             ProcessID(process),
+-                                                             /* instantiate = */ false);
++      KeyedHistogram* keyed = nullptr;
++      {
++        StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++        keyed = internal_GetKeyedHistogramById(HistogramID(id),
++                                              ProcessID(process),
++                          /* instantiate = */ false);
++      }
++
+       if (!keyed) {
+         continue;
+       }
+
+
+# --- Patch attachment: bug1278821.patch (id=8933911) ---
+diff --git a/toolkit/components/telemetry/TelemetryHistogram.cpp b/toolkit/components/telemetry/TelemetryHistogram.cpp
+--- a/toolkit/components/telemetry/TelemetryHistogram.cpp
++++ b/toolkit/components/telemetry/TelemetryHistogram.cpp
+@@ -1135,25 +1135,23 @@ internal_JSHistogram_Add(JSContext *cx, 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
++
+   MOZ_ASSERT(internal_IsHistogramEnumId(id));
+-  uint32_t type = gHistogramInfos[id].histogramType;
+ 
+   JS::CallArgs args = CallArgsFromVp(argc, vp);
+   // This function should always return |undefined| and never fail but
+   // rather report failures using the console.
+   args.rval().setUndefined();
+ 
+-  if (!internal_CanRecordBase()) {
+-    return true;
+-  }
+-
++  uint32_t type = gHistogramInfos[id].histogramType;
++  // If we don't have an argument for the count histogram, assume an increment of 1.
+   uint32_t value = 0;
+   if ((type == nsITelemetry::HISTOGRAM_COUNT) && (args.length() == 0)) {
+     // If we don't have an argument for the count histogram, assume an increment of 1.
+     // Otherwise, make sure to run some sanity checks on the argument.
+     value = 1;
+   } else if ((args.length() > 0) && args[0].isString() &&
+-             gHistogramInfos[id].histogramType == nsITelemetry::HISTOGRAM_CATEGORICAL) {
++             type == nsITelemetry::HISTOGRAM_CATEGORICAL) {
+     // For categorical histograms we allow passing a string argument that specifies the label.
+     nsAutoJSString label;
+     if (!label.init(cx, args[0])) {
+@@ -1190,7 +1188,6 @@ internal_JSHistogram_Add(JSContext *cx, 
+     StaticMutexAutoLock locker(gTelemetryHistogramMutex);
+     internal_Accumulate(id, value);
+   }
+-
+   return true;
+ }
+ 
+@@ -1208,20 +1205,29 @@ internal_JSHistogram_Snapshot(JSContext 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
+-
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  Histogram* h = internal_GetHistogramById(id, ProcessID::Parent, SessionType::Session);
+-  MOZ_ASSERT(h);
+ 
+   JS::Rooted<JSObject*> snapshot(cx, JS_NewPlainObject(cx));
+   if (!snapshot) {
+     return false;
+   }
+ 
+-  switch (internal_ReflectHistogramSnapshot(cx, snapshot, h)) {
++  Histogram* h = nullptr;
++  Histogram::SampleSet ss;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    h = internal_GetHistogramById(id, ProcessID::Parent, SessionType::Session);
++    MOZ_ASSERT(h);
++    h->SnapshotSample(&ss);
++  }
++
++  reflectStatus status = internal_ReflectHistogramAndSamples(cx, snapshot, h, ss);
++
++  switch (status) {
+   case REFLECT_FAILURE:
+     return false;
+   case REFLECT_OK:
+@@ -1246,8 +1252,6 @@ internal_JSHistogram_Clear(JSContext *cx
+ 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+-  HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+   bool onlySubsession = false;
+   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+@@ -1266,7 +1270,13 @@ internal_JSHistogram_Clear(JSContext *cx
+   }
+ #endif
+ 
+-  internal_ClearHistogram(id, onlySubsession);
++  HistogramID id = data->histogramId;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++    internal_ClearHistogram(id, onlySubsession);
++  }
+ 
+   return true;
+ }
+@@ -1446,6 +1456,7 @@ internal_JSKeyedHistogram_Add(JSContext 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
++
+   MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+   JS::CallArgs args = CallArgsFromVp(argc, vp);
+@@ -1518,7 +1529,10 @@ internal_JSKeyedHistogram_Add(JSContext 
+     }
+   }
+ 
+-  internal_Accumulate(id, NS_ConvertUTF16toUTF8(key), value);
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    internal_Accumulate(id, NS_ConvertUTF16toUTF8(key), value);
++  }
+ 
+   return true;
+ }
+@@ -1536,12 +1550,18 @@ internal_JSKeyedHistogram_Keys(JSContext
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++  KeyedHistogram* keyed = nullptr;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  KeyedHistogram* keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++  }
++
+   MOZ_ASSERT(keyed);
+   if (!keyed) {
+     return false;
+@@ -1594,38 +1614,40 @@ internal_JSKeyedHistogram_Clear(JSContex
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+   // This function should always return |undefined| and never fail but
+   // rather report failures using the console.
+   args.rval().setUndefined();
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  KeyedHistogram* keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent, /* instantiate = */ false);
+-  if (!keyed) {
+-    return true;
+-  }
++  bool onlySubsession = false;
++  #if !defined(MOZ_WIDGET_ANDROID)
++    if (args.length() >= 1) {
++      if (!(args[0].isNumber() || args[0].isBoolean())) {
++        JS_ReportErrorASCII(cx, "Not a boolean");
++        return false;
++      }
++      onlySubsession = JS::ToBoolean(args[0]);
++    }
++  #endif
+ 
+-#if !defined(MOZ_WIDGET_ANDROID)
+-  bool onlySubsession = false;
++  KeyedHistogram* keyed = nullptr;
++  {
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
+ 
+-  if (args.length() >= 1) {
+-    if (!(args[0].isNumber() || args[0].isBoolean())) {
+-      JS_ReportErrorASCII(cx, "Not a boolean");
+-      return false;
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent, /* instantiate = */ false);
++
++    if (!keyed) {
++      return true;
+     }
+ 
+-    onlySubsession = JS::ToBoolean(args[0]);
++     keyed->Clear(onlySubsession);
+   }
+ 
+-  keyed->Clear(onlySubsession);
+-#else
+-  keyed->Clear(false);
+-#endif
+-
+   return true;
+ }
+ 
+@@ -2062,6 +2084,14 @@ TelemetryHistogram::GetHistogramName(His
+   return h.name();
+ }
+ 
++// Struct used to keep information about the histograms for which a
++// snapshot should be created
++struct HistogramProcessInfo {
++  Histogram* h;
++  Histogram::SampleSet ss;
++  size_t index;
++};
++
+ nsresult
+ TelemetryHistogram::CreateHistogramSnapshots(JSContext* aCx,
+                                              JS::MutableHandleValue aResult,
+@@ -2091,7 +2121,54 @@ TelemetryHistogram::CreateHistogramSnaps
+ 
+   SessionType sessionType = SessionType(aSubsession);
+ 
+-  for (uint32_t process = 0; process < static_cast<uint32_t>(ProcessID::Count); ++process) {
++  // Only lock the mutex while accessing our internal data. Copy all the
++  // histograms for all the processes, and make the JS calls later
++  nsTArray<nsTArray<HistogramProcessInfo>>
++          processHistArray(static_cast<uint32_t>(ProcessID::Count));
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    for (uint32_t process = 0; process < static_cast<uint32_t>(ProcessID::Count); ++process) {
++      nsTArray<HistogramProcessInfo>* hArray = processHistArray.AppendElement();
++      if(!hArray) {
++        return NS_ERROR_FAILURE;
++      }
++
++      for (size_t i = 0; i < HistogramCount; ++i) {
++        const HistogramInfo& info = gHistogramInfos[i];
++        if (info.keyed) {
++          continue;
++        }
++
++        HistogramID id = HistogramID(i);
++
++        if (!CanRecordInProcess(info.record_in_processes, ProcessID(process)) ||
++          ((ProcessID(process) == ProcessID::Gpu) && !includeGPUProcess)) {
++          continue;
++        }
++
++        if (!IsInDataset(info.dataset, aDataset)) {
++          continue;
++        }
++
++        bool shouldInstantiate =
++          info.histogramType == nsITelemetry::HISTOGRAM_FLAG;
++        Histogram* h = internal_GetHistogramById(id, ProcessID(process),sessionType,
++                                      shouldInstantiate);
++        if (!h || internal_IsExpired(h) || !internal_ShouldReflectHistogram(h, id)) {
++          continue;
++        }
++
++        Histogram::SampleSet ss;
++        h->SnapshotSample(&ss);
++        if(!hArray->AppendElement(HistogramProcessInfo{h, ss, i})) {
++          return NS_ERROR_FAILURE;
++        }
++      }
++    }
++  }
++
++  // Make the JS calls on the stashed histograms for every process
++  for (uint32_t process = 0; process < processHistArray.Length(); ++process) {
+     JS::Rooted<JSObject*> processObject(aCx, JS_NewPlainObject(aCx));
+     if (!processObject) {
+       return NS_ERROR_FAILURE;
+@@ -2101,37 +2178,23 @@ TelemetryHistogram::CreateHistogramSnaps
+                            processObject, JSPROP_ENUMERATE)) {
+       return NS_ERROR_FAILURE;
+     }
+-    for (size_t i = 0; i < HistogramCount; ++i) {
+-      const HistogramInfo& info = gHistogramInfos[i];
+-      if (info.keyed) {
+-        continue;
+-      }
+-
+-      HistogramID id = HistogramID(i);
+-
+-      if (!CanRecordInProcess(info.record_in_processes, ProcessID(process)) ||
+-        ((ProcessID(process) == ProcessID::Gpu) && !includeGPUProcess)) {
+-        continue;
+-      }
+ 
+-      if (!IsInDataset(info.dataset, aDataset)) {
+-        continue;
+-      }
++    const nsTArray<HistogramProcessInfo>& hArray = processHistArray.ElementAt(process);
++    for (size_t i = 0; i < hArray.Length(); ++i) {
++      const HistogramProcessInfo& hData = hArray.ElementAt(i);
++      uint32_t histogramIndex = hData.index;
+ 
+-      bool shouldInstantiate =
+-        info.histogramType == nsITelemetry::HISTOGRAM_FLAG;
+-      Histogram* h = internal_GetHistogramById(id, ProcessID(process),
+-                                               sessionType,
+-                                               shouldInstantiate);
+-      if (!h || internal_IsExpired(h) || !internal_ShouldReflectHistogram(h, id)) {
+-        continue;
+-      }
++      HistogramID id = HistogramID(histogramIndex);
+ 
+       JS::Rooted<JSObject*> hobj(aCx, JS_NewPlainObject(aCx));
+       if (!hobj) {
+         return NS_ERROR_FAILURE;
+       }
+-      switch (internal_ReflectHistogramSnapshot(aCx, hobj, h)) {
++
++      Histogram* h = hData.h;
++      reflectStatus status =  internal_ReflectHistogramAndSamples(aCx, hobj, h,
++                                                                  hData.ss);
++      switch (status) {
+       case REFLECT_FAILURE:
+         return NS_ERROR_FAILURE;
+       case REFLECT_OK:
+@@ -2177,13 +2240,11 @@ TelemetryHistogram::GetKeyedHistogramSna
+     includeGPUProcess = gpm->AttemptedGPUProcess();
+   }
+ 
++  using KeyedHistogramDataPair = mozilla::Pair<KeyedHistogram*, size_t>;
++  nsTArray<nsTArray<KeyedHistogramDataPair>> processHistArray;
+   for (uint32_t process = 0; process < static_cast<uint32_t>(ProcessID::Count); ++process) {
+-    JS::Rooted<JSObject*> processObject(aCx, JS_NewPlainObject(aCx));
+-    if (!processObject) {
+-      return NS_ERROR_FAILURE;
+-    }
+-    if (!JS_DefineProperty(aCx, obj, GetNameForProcessID(ProcessID(process)),
+-                           processObject, JSPROP_ENUMERATE)) {
++    nsTArray<KeyedHistogramDataPair>* hArray = processHistArray.AppendElement();
++    if(!hArray) {
+       return NS_ERROR_FAILURE;
+     }
+     for (size_t id = 0; id < HistogramCount; ++id) {
+@@ -2201,18 +2262,40 @@ TelemetryHistogram::GetKeyedHistogramSna
+         continue;
+       }
+ 
++      StaticMutexAutoLock locker(gTelemetryHistogramMutex);
+       KeyedHistogram* keyed = internal_GetKeyedHistogramById(HistogramID(id),
+-                                                             ProcessID(process),
+-                                                             /* instantiate = */ false);
++                                              ProcessID(process),
++                          /* instantiate = */ false);
++
+       if (!keyed) {
+         continue;
+       }
++      if(!hArray->AppendElement(mozilla::MakePair(keyed, id))) {
++        return NS_ERROR_FAILURE;
++      }
++    }
++  }
+ 
++  for (uint32_t process = 0; process < static_cast<uint32_t>(ProcessID::Count); ++process) {
++    JS::Rooted<JSObject*> processObject(aCx, JS_NewPlainObject(aCx));
++    if (!processObject) {
++      return NS_ERROR_FAILURE;
++    }
++    if (!JS_DefineProperty(aCx, obj, GetNameForProcessID(ProcessID(process)),
++                           processObject, JSPROP_ENUMERATE)) {
++      return NS_ERROR_FAILURE;
++    }
++    const nsTArray<KeyedHistogramDataPair>& hArray = processHistArray.ElementAt(process);
++    for (size_t i = 0; i < hArray.Length(); ++i) {
+       JS::RootedObject snapshot(aCx, JS_NewPlainObject(aCx));
+       if (!snapshot) {
+         return NS_ERROR_FAILURE;
+       }
+ 
++      const KeyedHistogramDataPair dataPair = hArray.ElementAt(i);
++      const uint32_t id = dataPair.second();
++      KeyedHistogram* keyed = dataPair.first();
++
+       if (!NS_SUCCEEDED(keyed->GetJSSnapshot(aCx, snapshot, aSubsession,
+                                              aClearSubsession))) {
+         return NS_ERROR_FAILURE;
+
+
+# --- Patch attachment: bug1278821.patch (id=8940548) ---
+diff --git a/toolkit/components/telemetry/TelemetryHistogram.cpp b/toolkit/components/telemetry/TelemetryHistogram.cpp
+--- a/toolkit/components/telemetry/TelemetryHistogram.cpp
++++ b/toolkit/components/telemetry/TelemetryHistogram.cpp
+@@ -1143,17 +1143,13 @@ internal_JSHistogram_Add(JSContext *cx, 
+   // rather report failures using the console.
+   args.rval().setUndefined();
+ 
+-  if (!internal_CanRecordBase()) {
+-    return true;
+-  }
+-
+   uint32_t value = 0;
+   if ((type == nsITelemetry::HISTOGRAM_COUNT) && (args.length() == 0)) {
+     // If we don't have an argument for the count histogram, assume an increment of 1.
+     // Otherwise, make sure to run some sanity checks on the argument.
+     value = 1;
+   } else if ((args.length() > 0) && args[0].isString() &&
+-             gHistogramInfos[id].histogramType == nsITelemetry::HISTOGRAM_CATEGORICAL) {
++             type == nsITelemetry::HISTOGRAM_CATEGORICAL) {
+     // For categorical histograms we allow passing a string argument that specifies the label.
+     nsAutoJSString label;
+     if (!label.init(cx, args[0])) {
+@@ -1208,20 +1204,31 @@ internal_JSHistogram_Snapshot(JSContext 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
+-
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  Histogram* h = internal_GetHistogramById(id, ProcessID::Parent, SessionType::Session);
+-  MOZ_ASSERT(h);
+ 
+   JS::Rooted<JSObject*> snapshot(cx, JS_NewPlainObject(cx));
+   if (!snapshot) {
+     return false;
+   }
+ 
+-  switch (internal_ReflectHistogramSnapshot(cx, snapshot, h)) {
++  Histogram* h = nullptr;
++  Histogram::SampleSet ss;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    h = internal_GetHistogramById(id, ProcessID::Parent, SessionType::Session);
++    // Take a snapshot of Histogram::SampleSet here, protected by the lock,
++    // and then, outside of the lock protection, mirror it to a JS structure
++    MOZ_ASSERT(h);
++    h->SnapshotSample(&ss);
++  }
++
++  reflectStatus status = internal_ReflectHistogramAndSamples(cx, snapshot, h, ss);
++
++  switch (status) {
+   case REFLECT_FAILURE:
+     return false;
+   case REFLECT_OK:
+@@ -1246,8 +1253,6 @@ internal_JSHistogram_Clear(JSContext *cx
+ 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+-  HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+   bool onlySubsession = false;
+   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+@@ -1266,7 +1271,13 @@ internal_JSHistogram_Clear(JSContext *cx
+   }
+ #endif
+ 
+-  internal_ClearHistogram(id, onlySubsession);
++  HistogramID id = data->histogramId;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++    internal_ClearHistogram(id, onlySubsession);
++  }
+ 
+   return true;
+ }
+@@ -1518,7 +1529,10 @@ internal_JSKeyedHistogram_Add(JSContext 
+     }
+   }
+ 
+-  internal_Accumulate(id, NS_ConvertUTF16toUTF8(key), value);
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    internal_Accumulate(id, NS_ConvertUTF16toUTF8(key), value);
++  }
+ 
+   return true;
+ }
+@@ -1536,12 +1550,18 @@ internal_JSKeyedHistogram_Keys(JSContext
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++  KeyedHistogram* keyed = nullptr;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  KeyedHistogram* keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++  }
++
+   MOZ_ASSERT(keyed);
+   if (!keyed) {
+     return false;
+@@ -1594,38 +1614,40 @@ internal_JSKeyedHistogram_Clear(JSContex
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+   // This function should always return |undefined| and never fail but
+   // rather report failures using the console.
+   args.rval().setUndefined();
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  KeyedHistogram* keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent, /* instantiate = */ false);
+-  if (!keyed) {
+-    return true;
+-  }
++  bool onlySubsession = false;
++  #if !defined(MOZ_WIDGET_ANDROID)
++    if (args.length() >= 1) {
++      if (!(args[0].isNumber() || args[0].isBoolean())) {
++        JS_ReportErrorASCII(cx, "Not a boolean");
++        return false;
++      }
++      onlySubsession = JS::ToBoolean(args[0]);
++    }
++  #endif
+ 
+-#if !defined(MOZ_WIDGET_ANDROID)
+-  bool onlySubsession = false;
++  KeyedHistogram* keyed = nullptr;
++  {
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
+ 
+-  if (args.length() >= 1) {
+-    if (!(args[0].isNumber() || args[0].isBoolean())) {
+-      JS_ReportErrorASCII(cx, "Not a boolean");
+-      return false;
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent, /* instantiate = */ false);
++
++    if (!keyed) {
++      return true;
+     }
+ 
+-    onlySubsession = JS::ToBoolean(args[0]);
++    keyed->Clear(onlySubsession);
+   }
+ 
+-  keyed->Clear(onlySubsession);
+-#else
+-  keyed->Clear(false);
+-#endif
+-
+   return true;
+ }
+ 
+@@ -2062,6 +2084,14 @@ TelemetryHistogram::GetHistogramName(His
+   return h.name();
+ }
+ 
++// Struct used to keep information about the histograms for which a
++// snapshot should be created
++struct HistogramProcessInfo {
++  Histogram* h;
++  Histogram::SampleSet ss;
++  size_t index;
++};
++
+ nsresult
+ TelemetryHistogram::CreateHistogramSnapshots(JSContext* aCx,
+                                              JS::MutableHandleValue aResult,
+@@ -2091,7 +2121,61 @@ TelemetryHistogram::CreateHistogramSnaps
+ 
+   SessionType sessionType = SessionType(aSubsession);
+ 
+-  for (uint32_t process = 0; process < static_cast<uint32_t>(ProcessID::Count); ++process) {
++  // Only lock the mutex while accessing our internal data. Copy all the
++  // histograms for all the processes, and make the JS calls later
++  nsTArray<nsTArray<HistogramProcessInfo>>
++    processHistArray(static_cast<uint32_t>(ProcessID::Count));
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    for (uint32_t process = 0; process < static_cast<uint32_t>(ProcessID::Count); ++process) {
++      nsTArray<HistogramProcessInfo>* hArray = processHistArray.AppendElement();
++      if (!hArray) {
++        return NS_ERROR_FAILURE;
++      }
++
++      for (size_t i = 0; i < HistogramCount; ++i) {
++        const HistogramInfo& info = gHistogramInfos[i];
++        if (info.keyed) {
++          continue;
++        }
++
++        HistogramID id = HistogramID(i);
++
++        if (!CanRecordInProcess(info.record_in_processes, ProcessID(process)) ||
++            ((ProcessID(process) == ProcessID::Gpu) && !includeGPUProcess)) {
++          continue;
++        }
++
++        if (!IsInDataset(info.dataset, aDataset)) {
++          continue;
++        }
++
++        bool shouldInstantiate =
++          info.histogramType == nsITelemetry::HISTOGRAM_FLAG;
++        Histogram* h = internal_GetHistogramById(id, ProcessID(process),
++                                                 sessionType,
++                                                 shouldInstantiate);
++        if (!h || internal_IsExpired(h) || !internal_ShouldReflectHistogram(h, id)) {
++          continue;
++        }
++
++        Histogram::SampleSet ss;
++        h->SnapshotSample(&ss);
++        if (!hArray->AppendElement(HistogramProcessInfo{h, ss, i})) {
++          return NS_ERROR_FAILURE;
++        }
++
++#if !defined(MOZ_WIDGET_ANDROID)
++        if ((sessionType == SessionType::Subsession) && aClearSubsession) {
++          h->Clear();
++        }
++#endif
++      }
++    }
++  }
++
++  // Make the JS calls on the stashed histograms for every process
++  for (uint32_t process = 0; process < processHistArray.Length(); ++process) {
+     JS::Rooted<JSObject*> processObject(aCx, JS_NewPlainObject(aCx));
+     if (!processObject) {
+       return NS_ERROR_FAILURE;
+@@ -2101,37 +2185,23 @@ TelemetryHistogram::CreateHistogramSnaps
+                            processObject, JSPROP_ENUMERATE)) {
+       return NS_ERROR_FAILURE;
+     }
+-    for (size_t i = 0; i < HistogramCount; ++i) {
+-      const HistogramInfo& info = gHistogramInfos[i];
+-      if (info.keyed) {
+-        continue;
+-      }
+-
+-      HistogramID id = HistogramID(i);
+-
+-      if (!CanRecordInProcess(info.record_in_processes, ProcessID(process)) ||
+-        ((ProcessID(process) == ProcessID::Gpu) && !includeGPUProcess)) {
+-        continue;
+-      }
+ 
+-      if (!IsInDataset(info.dataset, aDataset)) {
+-        continue;
+-      }
++    const nsTArray<HistogramProcessInfo>& hArray = processHistArray.ElementAt(process);
++    for (size_t i = 0; i < hArray.Length(); ++i) {
++      const HistogramProcessInfo& hData = hArray.ElementAt(i);
++      uint32_t histogramIndex = hData.index;
+ 
+-      bool shouldInstantiate =
+-        info.histogramType == nsITelemetry::HISTOGRAM_FLAG;
+-      Histogram* h = internal_GetHistogramById(id, ProcessID(process),
+-                                               sessionType,
+-                                               shouldInstantiate);
+-      if (!h || internal_IsExpired(h) || !internal_ShouldReflectHistogram(h, id)) {
+-        continue;
+-      }
++      HistogramID id = HistogramID(histogramIndex);
+ 
+       JS::Rooted<JSObject*> hobj(aCx, JS_NewPlainObject(aCx));
+       if (!hobj) {
+         return NS_ERROR_FAILURE;
+       }
+-      switch (internal_ReflectHistogramSnapshot(aCx, hobj, h)) {
++
++      Histogram* h = hData.h;
++      reflectStatus status =  internal_ReflectHistogramAndSamples(aCx, hobj, h,
++                                                                  hData.ss);
++      switch (status) {
+       case REFLECT_FAILURE:
+         return NS_ERROR_FAILURE;
+       case REFLECT_OK:
+
+
+# --- Patch attachment: bug1278821.patch (id=8940819) ---
+diff --git a/toolkit/components/telemetry/TelemetryHistogram.cpp b/toolkit/components/telemetry/TelemetryHistogram.cpp
+--- a/toolkit/components/telemetry/TelemetryHistogram.cpp
++++ b/toolkit/components/telemetry/TelemetryHistogram.cpp
+@@ -1143,17 +1143,13 @@ internal_JSHistogram_Add(JSContext *cx, 
+   // rather report failures using the console.
+   args.rval().setUndefined();
+ 
+-  if (!internal_CanRecordBase()) {
+-    return true;
+-  }
+-
+   uint32_t value = 0;
+   if ((type == nsITelemetry::HISTOGRAM_COUNT) && (args.length() == 0)) {
+     // If we don't have an argument for the count histogram, assume an increment of 1.
+     // Otherwise, make sure to run some sanity checks on the argument.
+     value = 1;
+   } else if ((args.length() > 0) && args[0].isString() &&
+-             gHistogramInfos[id].histogramType == nsITelemetry::HISTOGRAM_CATEGORICAL) {
++             type == nsITelemetry::HISTOGRAM_CATEGORICAL) {
+     // For categorical histograms we allow passing a string argument that specifies the label.
+     nsAutoJSString label;
+     if (!label.init(cx, args[0])) {
+@@ -1208,20 +1204,31 @@ internal_JSHistogram_Snapshot(JSContext 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++  Histogram* h = nullptr;
++  Histogram::SampleSet ss;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  Histogram* h = internal_GetHistogramById(id, ProcessID::Parent, SessionType::Session);
+-  MOZ_ASSERT(h);
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    h = internal_GetHistogramById(id, ProcessID::Parent, SessionType::Session);
++    // Take a snapshot of Histogram::SampleSet here, protected by the lock,
++    // and then, outside of the lock protection, mirror it to a JS structure
++    MOZ_ASSERT(h);
++    h->SnapshotSample(&ss);
++  }
+ 
+   JS::Rooted<JSObject*> snapshot(cx, JS_NewPlainObject(cx));
+   if (!snapshot) {
+     return false;
+   }
+ 
+-  switch (internal_ReflectHistogramSnapshot(cx, snapshot, h)) {
++  reflectStatus status = internal_ReflectHistogramAndSamples(cx, snapshot, h, ss);
++
++  switch (status) {
+   case REFLECT_FAILURE:
+     return false;
+   case REFLECT_OK:
+@@ -1246,8 +1253,6 @@ internal_JSHistogram_Clear(JSContext *cx
+ 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+-  HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+   bool onlySubsession = false;
+   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+@@ -1266,7 +1271,13 @@ internal_JSHistogram_Clear(JSContext *cx
+   }
+ #endif
+ 
+-  internal_ClearHistogram(id, onlySubsession);
++  HistogramID id = data->histogramId;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++    internal_ClearHistogram(id, onlySubsession);
++  }
+ 
+   return true;
+ }
+@@ -1518,7 +1529,10 @@ internal_JSKeyedHistogram_Add(JSContext 
+     }
+   }
+ 
+-  internal_Accumulate(id, NS_ConvertUTF16toUTF8(key), value);
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    internal_Accumulate(id, NS_ConvertUTF16toUTF8(key), value);
++  }
+ 
+   return true;
+ }
+@@ -1536,12 +1550,18 @@ internal_JSKeyedHistogram_Keys(JSContext
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++  KeyedHistogram* keyed = nullptr;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  KeyedHistogram* keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++  }
++
+   MOZ_ASSERT(keyed);
+   if (!keyed) {
+     return false;
+@@ -1594,38 +1614,40 @@ internal_JSKeyedHistogram_Clear(JSContex
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+   // This function should always return |undefined| and never fail but
+   // rather report failures using the console.
+   args.rval().setUndefined();
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  KeyedHistogram* keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent, /* instantiate = */ false);
+-  if (!keyed) {
+-    return true;
+-  }
++  bool onlySubsession = false;
++  #if !defined(MOZ_WIDGET_ANDROID)
++    if (args.length() >= 1) {
++      if (!(args[0].isNumber() || args[0].isBoolean())) {
++        JS_ReportErrorASCII(cx, "Not a boolean");
++        return false;
++      }
++      onlySubsession = JS::ToBoolean(args[0]);
++    }
++  #endif
+ 
+-#if !defined(MOZ_WIDGET_ANDROID)
+-  bool onlySubsession = false;
++  KeyedHistogram* keyed = nullptr;
++  {
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
+ 
+-  if (args.length() >= 1) {
+-    if (!(args[0].isNumber() || args[0].isBoolean())) {
+-      JS_ReportErrorASCII(cx, "Not a boolean");
+-      return false;
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent, /* instantiate = */ false);
++
++    if (!keyed) {
++      return true;
+     }
+ 
+-    onlySubsession = JS::ToBoolean(args[0]);
++    keyed->Clear(onlySubsession);
+   }
+ 
+-  keyed->Clear(onlySubsession);
+-#else
+-  keyed->Clear(false);
+-#endif
+-
+   return true;
+ }
+ 
+@@ -2091,7 +2113,67 @@ TelemetryHistogram::CreateHistogramSnaps
+ 
+   SessionType sessionType = SessionType(aSubsession);
+ 
+-  for (uint32_t process = 0; process < static_cast<uint32_t>(ProcessID::Count); ++process) {
++  // Struct used to keep information about the histograms for which a
++  // snapshot should be created
++  struct HistogramProcessInfo {
++    Histogram* h;
++    Histogram::SampleSet ss;
++    size_t index;
++  };
++
++  nsTArray<nsTArray<HistogramProcessInfo>>
++    processHistArray(static_cast<uint32_t>(ProcessID::Count));
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    for (uint32_t process = 0; process < static_cast<uint32_t>(ProcessID::Count); ++process) {
++      nsTArray<HistogramProcessInfo>* hArray = processHistArray.AppendElement();
++      if (!hArray) {
++        return NS_ERROR_FAILURE;
++      }
++
++      for (size_t i = 0; i < HistogramCount; ++i) {
++        const HistogramInfo& info = gHistogramInfos[i];
++        if (info.keyed) {
++          continue;
++        }
++
++        HistogramID id = HistogramID(i);
++
++        if (!CanRecordInProcess(info.record_in_processes, ProcessID(process)) ||
++            ((ProcessID(process) == ProcessID::Gpu) && !includeGPUProcess)) {
++          continue;
++        }
++
++        if (!IsInDataset(info.dataset, aDataset)) {
++          continue;
++        }
++
++        bool shouldInstantiate =
++          info.histogramType == nsITelemetry::HISTOGRAM_FLAG;
++        Histogram* h = internal_GetHistogramById(id, ProcessID(process),
++                                                 sessionType,
++                                                 shouldInstantiate);
++        if (!h || internal_IsExpired(h) || !internal_ShouldReflectHistogram(h, id)) {
++          continue;
++        }
++
++        Histogram::SampleSet ss;
++        h->SnapshotSample(&ss);
++        if (!hArray->AppendElement(HistogramProcessInfo{h, ss, i})) {
++          return NS_ERROR_FAILURE;
++        }
++
++#if !defined(MOZ_WIDGET_ANDROID)
++        if ((sessionType == SessionType::Subsession) && aClearSubsession) {
++          h->Clear();
++        }
++#endif
++      }
++    }
++  }
++
++  // Make the JS calls on the stashed histograms for every process
++  for (uint32_t process = 0; process < processHistArray.Length(); ++process) {
+     JS::Rooted<JSObject*> processObject(aCx, JS_NewPlainObject(aCx));
+     if (!processObject) {
+       return NS_ERROR_FAILURE;
+@@ -2101,37 +2183,23 @@ TelemetryHistogram::CreateHistogramSnaps
+                            processObject, JSPROP_ENUMERATE)) {
+       return NS_ERROR_FAILURE;
+     }
+-    for (size_t i = 0; i < HistogramCount; ++i) {
+-      const HistogramInfo& info = gHistogramInfos[i];
+-      if (info.keyed) {
+-        continue;
+-      }
+-
+-      HistogramID id = HistogramID(i);
+-
+-      if (!CanRecordInProcess(info.record_in_processes, ProcessID(process)) ||
+-        ((ProcessID(process) == ProcessID::Gpu) && !includeGPUProcess)) {
+-        continue;
+-      }
+ 
+-      if (!IsInDataset(info.dataset, aDataset)) {
+-        continue;
+-      }
++    const nsTArray<HistogramProcessInfo>& hArray = processHistArray.ElementAt(process);
++    for (size_t i = 0; i < hArray.Length(); ++i) {
++      const HistogramProcessInfo& hData = hArray.ElementAt(i);
++      uint32_t histogramIndex = hData.index;
+ 
+-      bool shouldInstantiate =
+-        info.histogramType == nsITelemetry::HISTOGRAM_FLAG;
+-      Histogram* h = internal_GetHistogramById(id, ProcessID(process),
+-                                               sessionType,
+-                                               shouldInstantiate);
+-      if (!h || internal_IsExpired(h) || !internal_ShouldReflectHistogram(h, id)) {
+-        continue;
+-      }
++      HistogramID id = HistogramID(histogramIndex);
+ 
+       JS::Rooted<JSObject*> hobj(aCx, JS_NewPlainObject(aCx));
+       if (!hobj) {
+         return NS_ERROR_FAILURE;
+       }
+-      switch (internal_ReflectHistogramSnapshot(aCx, hobj, h)) {
++
++      Histogram* h = hData.h;
++      reflectStatus status =  internal_ReflectHistogramAndSamples(aCx, hobj, h,
++                                                                  hData.ss);
++      switch (status) {
+       case REFLECT_FAILURE:
+         return NS_ERROR_FAILURE;
+       case REFLECT_OK:
+@@ -2140,12 +2208,6 @@ TelemetryHistogram::CreateHistogramSnaps
+           return NS_ERROR_FAILURE;
+         }
+       }
+-
+-#if !defined(MOZ_WIDGET_ANDROID)
+-      if ((sessionType == SessionType::Subsession) && aClearSubsession) {
+-        h->Clear();
+-      }
+-#endif
+     }
+   }
+   return NS_OK;
+
+
+# --- Patch attachment: bug1278821.patch (id=8941164) ---
+# HG changeset patch
+# User fernando <mortificador@gmail.com>
+# Date 1515524045 0
+#      Tue Jan 09 18:54:05 2018 +0000
+# Node ID afdd2190b874011089e21465685f02f88d569bfc
+# Parent  ca379fcca95b1f4a3744242ea8647004b99b3507
+Bug 1278821 - Re-factor JS-exposed functions in TelemetryHistogram.cpp to avoid deadlocks. r=Dexter
+
+diff --git a/toolkit/components/telemetry/TelemetryHistogram.cpp b/toolkit/components/telemetry/TelemetryHistogram.cpp
+--- a/toolkit/components/telemetry/TelemetryHistogram.cpp
++++ b/toolkit/components/telemetry/TelemetryHistogram.cpp
+@@ -1143,17 +1143,13 @@ internal_JSHistogram_Add(JSContext *cx, 
+   // rather report failures using the console.
+   args.rval().setUndefined();
+ 
+-  if (!internal_CanRecordBase()) {
+-    return true;
+-  }
+-
+   uint32_t value = 0;
+   if ((type == nsITelemetry::HISTOGRAM_COUNT) && (args.length() == 0)) {
+     // If we don't have an argument for the count histogram, assume an increment of 1.
+     // Otherwise, make sure to run some sanity checks on the argument.
+     value = 1;
+   } else if ((args.length() > 0) && args[0].isString() &&
+-             gHistogramInfos[id].histogramType == nsITelemetry::HISTOGRAM_CATEGORICAL) {
++             type == nsITelemetry::HISTOGRAM_CATEGORICAL) {
+     // For categorical histograms we allow passing a string argument that specifies the label.
+     nsAutoJSString label;
+     if (!label.init(cx, args[0])) {
+@@ -1208,20 +1204,31 @@ internal_JSHistogram_Snapshot(JSContext 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++  Histogram* h = nullptr;
++  Histogram::SampleSet ss;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  Histogram* h = internal_GetHistogramById(id, ProcessID::Parent, SessionType::Session);
+-  MOZ_ASSERT(h);
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    h = internal_GetHistogramById(id, ProcessID::Parent, SessionType::Session);
++    // Take a snapshot of Histogram::SampleSet here, protected by the lock,
++    // and then, outside of the lock protection, mirror it to a JS structure
++    MOZ_ASSERT(h);
++    h->SnapshotSample(&ss);
++  }
+ 
+   JS::Rooted<JSObject*> snapshot(cx, JS_NewPlainObject(cx));
+   if (!snapshot) {
+     return false;
+   }
+ 
+-  switch (internal_ReflectHistogramSnapshot(cx, snapshot, h)) {
++  reflectStatus status = internal_ReflectHistogramAndSamples(cx, snapshot, h, ss);
++
++  switch (status) {
+   case REFLECT_FAILURE:
+     return false;
+   case REFLECT_OK:
+@@ -1246,8 +1253,6 @@ internal_JSHistogram_Clear(JSContext *cx
+ 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+-  HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+   bool onlySubsession = false;
+   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+@@ -1266,7 +1271,13 @@ internal_JSHistogram_Clear(JSContext *cx
+   }
+ #endif
+ 
+-  internal_ClearHistogram(id, onlySubsession);
++  HistogramID id = data->histogramId;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++    internal_ClearHistogram(id, onlySubsession);
++  }
+ 
+   return true;
+ }
+@@ -1518,7 +1529,10 @@ internal_JSKeyedHistogram_Add(JSContext 
+     }
+   }
+ 
+-  internal_Accumulate(id, NS_ConvertUTF16toUTF8(key), value);
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    internal_Accumulate(id, NS_ConvertUTF16toUTF8(key), value);
++  }
+ 
+   return true;
+ }
+@@ -1536,12 +1550,18 @@ internal_JSKeyedHistogram_Keys(JSContext
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++  KeyedHistogram* keyed = nullptr;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  KeyedHistogram* keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++  }
++
+   MOZ_ASSERT(keyed);
+   if (!keyed) {
+     return false;
+@@ -1594,38 +1614,40 @@ internal_JSKeyedHistogram_Clear(JSContex
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+   // This function should always return |undefined| and never fail but
+   // rather report failures using the console.
+   args.rval().setUndefined();
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  KeyedHistogram* keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent, /* instantiate = */ false);
+-  if (!keyed) {
+-    return true;
+-  }
++  bool onlySubsession = false;
++  #if !defined(MOZ_WIDGET_ANDROID)
++    if (args.length() >= 1) {
++      if (!(args[0].isNumber() || args[0].isBoolean())) {
++        JS_ReportErrorASCII(cx, "Not a boolean");
++        return false;
++      }
++      onlySubsession = JS::ToBoolean(args[0]);
++    }
++  #endif
+ 
+-#if !defined(MOZ_WIDGET_ANDROID)
+-  bool onlySubsession = false;
++  KeyedHistogram* keyed = nullptr;
++  {
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
+ 
+-  if (args.length() >= 1) {
+-    if (!(args[0].isNumber() || args[0].isBoolean())) {
+-      JS_ReportErrorASCII(cx, "Not a boolean");
+-      return false;
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent, /* instantiate = */ false);
++
++    if (!keyed) {
++      return true;
+     }
+ 
+-    onlySubsession = JS::ToBoolean(args[0]);
++    keyed->Clear(onlySubsession);
+   }
+ 
+-  keyed->Clear(onlySubsession);
+-#else
+-  keyed->Clear(false);
+-#endif
+-
+   return true;
+ }
+ 
+@@ -2091,7 +2113,67 @@ TelemetryHistogram::CreateHistogramSnaps
+ 
+   SessionType sessionType = SessionType(aSubsession);
+ 
+-  for (uint32_t process = 0; process < static_cast<uint32_t>(ProcessID::Count); ++process) {
++  // Struct used to keep information about the histograms for which a
++  // snapshot should be created
++  struct HistogramProcessInfo {
++    Histogram* h;
++    Histogram::SampleSet ss;
++    size_t index;
++  };
++
++  nsTArray<nsTArray<HistogramProcessInfo>>
++    processHistArray(static_cast<uint32_t>(ProcessID::Count));
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    for (uint32_t process = 0; process < static_cast<uint32_t>(ProcessID::Count); ++process) {
++      nsTArray<HistogramProcessInfo>* hArray = processHistArray.AppendElement();
++      if (!hArray) {
++        return NS_ERROR_FAILURE;
++      }
++
++      for (size_t i = 0; i < HistogramCount; ++i) {
++        const HistogramInfo& info = gHistogramInfos[i];
++        if (info.keyed) {
++          continue;
++        }
++
++        HistogramID id = HistogramID(i);
++
++        if (!CanRecordInProcess(info.record_in_processes, ProcessID(process)) ||
++            ((ProcessID(process) == ProcessID::Gpu) && !includeGPUProcess)) {
++          continue;
++        }
++
++        if (!IsInDataset(info.dataset, aDataset)) {
++          continue;
++        }
++
++        bool shouldInstantiate =
++          info.histogramType == nsITelemetry::HISTOGRAM_FLAG;
++        Histogram* h = internal_GetHistogramById(id, ProcessID(process),
++                                                 sessionType,
++                                                 shouldInstantiate);
++        if (!h || internal_IsExpired(h) || !internal_ShouldReflectHistogram(h, id)) {
++          continue;
++        }
++
++        Histogram::SampleSet ss;
++        h->SnapshotSample(&ss);
++        if (!hArray->AppendElement(HistogramProcessInfo{h, ss, i})) {
++          return NS_ERROR_FAILURE;
++        }
++
++#if !defined(MOZ_WIDGET_ANDROID)
++        if ((sessionType == SessionType::Subsession) && aClearSubsession) {
++          h->Clear();
++        }
++#endif
++      }
++    }
++  }
++
++  // Make the JS calls on the stashed histograms for every process
++  for (uint32_t process = 0; process < processHistArray.Length(); ++process) {
+     JS::Rooted<JSObject*> processObject(aCx, JS_NewPlainObject(aCx));
+     if (!processObject) {
+       return NS_ERROR_FAILURE;
+@@ -2101,37 +2183,23 @@ TelemetryHistogram::CreateHistogramSnaps
+                            processObject, JSPROP_ENUMERATE)) {
+       return NS_ERROR_FAILURE;
+     }
+-    for (size_t i = 0; i < HistogramCount; ++i) {
+-      const HistogramInfo& info = gHistogramInfos[i];
+-      if (info.keyed) {
+-        continue;
+-      }
+-
+-      HistogramID id = HistogramID(i);
+-
+-      if (!CanRecordInProcess(info.record_in_processes, ProcessID(process)) ||
+-        ((ProcessID(process) == ProcessID::Gpu) && !includeGPUProcess)) {
+-        continue;
+-      }
+ 
+-      if (!IsInDataset(info.dataset, aDataset)) {
+-        continue;
+-      }
++    const nsTArray<HistogramProcessInfo>& hArray = processHistArray.ElementAt(process);
++    for (size_t i = 0; i < hArray.Length(); ++i) {
++      const HistogramProcessInfo& hData = hArray.ElementAt(i);
++      uint32_t histogramIndex = hData.index;
+ 
+-      bool shouldInstantiate =
+-        info.histogramType == nsITelemetry::HISTOGRAM_FLAG;
+-      Histogram* h = internal_GetHistogramById(id, ProcessID(process),
+-                                               sessionType,
+-                                               shouldInstantiate);
+-      if (!h || internal_IsExpired(h) || !internal_ShouldReflectHistogram(h, id)) {
+-        continue;
+-      }
++      HistogramID id = HistogramID(histogramIndex);
+ 
+       JS::Rooted<JSObject*> hobj(aCx, JS_NewPlainObject(aCx));
+       if (!hobj) {
+         return NS_ERROR_FAILURE;
+       }
+-      switch (internal_ReflectHistogramSnapshot(aCx, hobj, h)) {
++
++      Histogram* h = hData.h;
++      reflectStatus status =  internal_ReflectHistogramAndSamples(aCx, hobj, h,
++                                                                  hData.ss);
++      switch (status) {
+       case REFLECT_FAILURE:
+         return NS_ERROR_FAILURE;
+       case REFLECT_OK:
+@@ -2140,12 +2208,6 @@ TelemetryHistogram::CreateHistogramSnaps
+           return NS_ERROR_FAILURE;
+         }
+       }
+-
+-#if !defined(MOZ_WIDGET_ANDROID)
+-      if ((sessionType == SessionType::Subsession) && aClearSubsession) {
+-        h->Clear();
+-      }
+-#endif
+     }
+   }
+   return NS_OK;
+
+
+# --- Patch attachment: bug1278821.patch (id=8941615) ---
+# HG changeset patch
+# User fernando <mortificador@gmail.com>
+# Date 1515620383 0
+#      Wed Jan 10 21:39:43 2018 +0000
+# Node ID 21f7d2d127f9fc5cba6386215e782d2fa431b663
+# Parent  d97ff9ec96fc3310ff5c6043f5137bbcab7a8fe6
+Bug 1278821 - Re-factor JS-exposed functions in TelemetryHistogram.cpp to avoid deadlocks. r=Dexter
+
+diff --git a/toolkit/components/telemetry/TelemetryHistogram.cpp b/toolkit/components/telemetry/TelemetryHistogram.cpp
+--- a/toolkit/components/telemetry/TelemetryHistogram.cpp
++++ b/toolkit/components/telemetry/TelemetryHistogram.cpp
+@@ -1143,17 +1143,13 @@ internal_JSHistogram_Add(JSContext *cx, 
+   // rather report failures using the console.
+   args.rval().setUndefined();
+ 
+-  if (!internal_CanRecordBase()) {
+-    return true;
+-  }
+-
+   uint32_t value = 0;
+   if ((type == nsITelemetry::HISTOGRAM_COUNT) && (args.length() == 0)) {
+     // If we don't have an argument for the count histogram, assume an increment of 1.
+     // Otherwise, make sure to run some sanity checks on the argument.
+     value = 1;
+   } else if ((args.length() > 0) && args[0].isString() &&
+-             gHistogramInfos[id].histogramType == nsITelemetry::HISTOGRAM_CATEGORICAL) {
++             type == nsITelemetry::HISTOGRAM_CATEGORICAL) {
+     // For categorical histograms we allow passing a string argument that specifies the label.
+     nsAutoJSString label;
+     if (!label.init(cx, args[0])) {
+@@ -1208,20 +1204,31 @@ internal_JSHistogram_Snapshot(JSContext 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++  Histogram* h = nullptr;
++  Histogram::SampleSet ss;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  Histogram* h = internal_GetHistogramById(id, ProcessID::Parent, SessionType::Session);
+-  MOZ_ASSERT(h);
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    h = internal_GetHistogramById(id, ProcessID::Parent, SessionType::Session);
++    // Take a snapshot of Histogram::SampleSet here, protected by the lock,
++    // and then, outside of the lock protection, mirror it to a JS structure
++    MOZ_ASSERT(h);
++    h->SnapshotSample(&ss);
++  }
+ 
+   JS::Rooted<JSObject*> snapshot(cx, JS_NewPlainObject(cx));
+   if (!snapshot) {
+     return false;
+   }
+ 
+-  switch (internal_ReflectHistogramSnapshot(cx, snapshot, h)) {
++  reflectStatus status = internal_ReflectHistogramAndSamples(cx, snapshot, h, ss);
++
++  switch (status) {
+   case REFLECT_FAILURE:
+     return false;
+   case REFLECT_OK:
+@@ -1246,8 +1253,6 @@ internal_JSHistogram_Clear(JSContext *cx
+ 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+-  HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+   bool onlySubsession = false;
+   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+@@ -1266,7 +1271,13 @@ internal_JSHistogram_Clear(JSContext *cx
+   }
+ #endif
+ 
+-  internal_ClearHistogram(id, onlySubsession);
++  HistogramID id = data->histogramId;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++    internal_ClearHistogram(id, onlySubsession);
++  }
+ 
+   return true;
+ }
+@@ -1518,7 +1529,10 @@ internal_JSKeyedHistogram_Add(JSContext 
+     }
+   }
+ 
+-  internal_Accumulate(id, NS_ConvertUTF16toUTF8(key), value);
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    internal_Accumulate(id, NS_ConvertUTF16toUTF8(key), value);
++  }
+ 
+   return true;
+ }
+@@ -1536,12 +1550,18 @@ internal_JSKeyedHistogram_Keys(JSContext
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++  KeyedHistogram* keyed = nullptr;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  KeyedHistogram* keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++  }
++
+   MOZ_ASSERT(keyed);
+   if (!keyed) {
+     return false;
+@@ -1594,38 +1614,40 @@ internal_JSKeyedHistogram_Clear(JSContex
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+   // This function should always return |undefined| and never fail but
+   // rather report failures using the console.
+   args.rval().setUndefined();
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  KeyedHistogram* keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent, /* instantiate = */ false);
+-  if (!keyed) {
+-    return true;
+-  }
++  bool onlySubsession = false;
++  #if !defined(MOZ_WIDGET_ANDROID)
++    if (args.length() >= 1) {
++      if (!(args[0].isNumber() || args[0].isBoolean())) {
++        JS_ReportErrorASCII(cx, "Not a boolean");
++        return false;
++      }
++      onlySubsession = JS::ToBoolean(args[0]);
++    }
++  #endif
+ 
+-#if !defined(MOZ_WIDGET_ANDROID)
+-  bool onlySubsession = false;
++  KeyedHistogram* keyed = nullptr;
++  {
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
+ 
+-  if (args.length() >= 1) {
+-    if (!(args[0].isNumber() || args[0].isBoolean())) {
+-      JS_ReportErrorASCII(cx, "Not a boolean");
+-      return false;
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent, /* instantiate = */ false);
++
++    if (!keyed) {
++      return true;
+     }
+ 
+-    onlySubsession = JS::ToBoolean(args[0]);
++    keyed->Clear(onlySubsession);
+   }
+ 
+-  keyed->Clear(onlySubsession);
+-#else
+-  keyed->Clear(false);
+-#endif
+-
+   return true;
+ }
+ 
+@@ -2107,7 +2129,62 @@ TelemetryHistogram::CreateHistogramSnaps
+ 
+   SessionType sessionType = SessionType(aSubsession);
+ 
+-  for (uint32_t process = 0; process < static_cast<uint32_t>(ProcessID::Count); ++process) {
++  // Struct used to keep information about the histograms for which a
++  // snapshot should be created
++  struct MOZ_NON_MEMMOVABLE HistogramProcessInfo {
++    Histogram* h;
++    Histogram::SampleSet ss;
++    size_t index;
++  };
++
++  std::vector<std::vector<HistogramProcessInfo>>
++    processHistArray(static_cast<uint32_t>(ProcessID::Count));
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    for (uint32_t process = 0; process < static_cast<uint32_t>(ProcessID::Count); ++process) {
++      std::vector<HistogramProcessInfo>& hArray = processHistArray[process];
++
++      for (size_t i = 0; i < HistogramCount; ++i) {
++        const HistogramInfo& info = gHistogramInfos[i];
++        if (info.keyed) {
++          continue;
++        }
++
++        HistogramID id = HistogramID(i);
++
++        if (!CanRecordInProcess(info.record_in_processes, ProcessID(process)) ||
++            ((ProcessID(process) == ProcessID::Gpu) && !includeGPUProcess)) {
++          continue;
++        }
++
++        if (!IsInDataset(info.dataset, aDataset)) {
++          continue;
++        }
++
++        bool shouldInstantiate =
++          info.histogramType == nsITelemetry::HISTOGRAM_FLAG;
++        Histogram* h = internal_GetHistogramById(id, ProcessID(process),
++                                                 sessionType,
++                                                 shouldInstantiate);
++        if (!h || internal_IsExpired(h) || !internal_ShouldReflectHistogram(h, id)) {
++          continue;
++        }
++
++        Histogram::SampleSet ss;
++        h->SnapshotSample(&ss);
++        hArray.push_back(HistogramProcessInfo{h, ss, i});
++
++#if !defined(MOZ_WIDGET_ANDROID)
++        if ((sessionType == SessionType::Subsession) && aClearSubsession) {
++          h->Clear();
++        }
++#endif
++      }
++    }
++  }
++
++  // Make the JS calls on the stashed histograms for every process
++  for (uint32_t process = 0; process < processHistArray.size(); ++process) {
+     JS::Rooted<JSObject*> processObject(aCx, JS_NewPlainObject(aCx));
+     if (!processObject) {
+       return NS_ERROR_FAILURE;
+@@ -2117,37 +2194,23 @@ TelemetryHistogram::CreateHistogramSnaps
+                            processObject, JSPROP_ENUMERATE)) {
+       return NS_ERROR_FAILURE;
+     }
+-    for (size_t i = 0; i < HistogramCount; ++i) {
+-      const HistogramInfo& info = gHistogramInfos[i];
+-      if (info.keyed) {
+-        continue;
+-      }
+-
+-      HistogramID id = HistogramID(i);
+-
+-      if (!CanRecordInProcess(info.record_in_processes, ProcessID(process)) ||
+-        ((ProcessID(process) == ProcessID::Gpu) && !includeGPUProcess)) {
+-        continue;
+-      }
+ 
+-      if (!IsInDataset(info.dataset, aDataset)) {
+-        continue;
+-      }
++    const std::vector<HistogramProcessInfo>& hArray = processHistArray[process];
++    for (size_t i = 0; i < hArray.size(); ++i) {
++      const HistogramProcessInfo& hData = hArray[i];
++      uint32_t histogramIndex = hData.index;
+ 
+-      bool shouldInstantiate =
+-        info.histogramType == nsITelemetry::HISTOGRAM_FLAG;
+-      Histogram* h = internal_GetHistogramById(id, ProcessID(process),
+-                                               sessionType,
+-                                               shouldInstantiate);
+-      if (!h || internal_IsExpired(h) || !internal_ShouldReflectHistogram(h, id)) {
+-        continue;
+-      }
++      HistogramID id = HistogramID(histogramIndex);
+ 
+       JS::Rooted<JSObject*> hobj(aCx, JS_NewPlainObject(aCx));
+       if (!hobj) {
+         return NS_ERROR_FAILURE;
+       }
+-      switch (internal_ReflectHistogramSnapshot(aCx, hobj, h)) {
++
++      Histogram* h = hData.h;
++      reflectStatus status =  internal_ReflectHistogramAndSamples(aCx, hobj, h,
++                                                                  hData.ss);
++      switch (status) {
+       case REFLECT_FAILURE:
+         return NS_ERROR_FAILURE;
+       case REFLECT_OK:
+@@ -2156,12 +2219,6 @@ TelemetryHistogram::CreateHistogramSnaps
+           return NS_ERROR_FAILURE;
+         }
+       }
+-
+-#if !defined(MOZ_WIDGET_ANDROID)
+-      if ((sessionType == SessionType::Subsession) && aClearSubsession) {
+-        h->Clear();
+-      }
+-#endif
+     }
+   }
+   return NS_OK;
+
+
+# --- Patch attachment: bug1278821.patch (id=8941976) ---
+# HG changeset patch
+# User fernando <mortificador@gmail.com>
+# Date 1515708075 0
+#      Thu Jan 11 22:01:15 2018 +0000
+# Node ID e45ed7acfc4968417d343fafb34ffc75498a15a0
+# Parent  d97ff9ec96fc3310ff5c6043f5137bbcab7a8fe6
+Bug 1278821 - Re-factor JS-exposed functions in TelemetryHistogram.cpp to avoid deadlocks. r=Dexter
+
+diff --git a/toolkit/components/telemetry/TelemetryHistogram.cpp b/toolkit/components/telemetry/TelemetryHistogram.cpp
+--- a/toolkit/components/telemetry/TelemetryHistogram.cpp
++++ b/toolkit/components/telemetry/TelemetryHistogram.cpp
+@@ -1143,17 +1143,13 @@ internal_JSHistogram_Add(JSContext *cx, 
+   // rather report failures using the console.
+   args.rval().setUndefined();
+ 
+-  if (!internal_CanRecordBase()) {
+-    return true;
+-  }
+-
+   uint32_t value = 0;
+   if ((type == nsITelemetry::HISTOGRAM_COUNT) && (args.length() == 0)) {
+     // If we don't have an argument for the count histogram, assume an increment of 1.
+     // Otherwise, make sure to run some sanity checks on the argument.
+     value = 1;
+   } else if ((args.length() > 0) && args[0].isString() &&
+-             gHistogramInfos[id].histogramType == nsITelemetry::HISTOGRAM_CATEGORICAL) {
++             type == nsITelemetry::HISTOGRAM_CATEGORICAL) {
+     // For categorical histograms we allow passing a string argument that specifies the label.
+     nsAutoJSString label;
+     if (!label.init(cx, args[0])) {
+@@ -1208,20 +1204,31 @@ internal_JSHistogram_Snapshot(JSContext 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++  Histogram* h = nullptr;
++  Histogram::SampleSet ss;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  Histogram* h = internal_GetHistogramById(id, ProcessID::Parent, SessionType::Session);
+-  MOZ_ASSERT(h);
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    h = internal_GetHistogramById(id, ProcessID::Parent, SessionType::Session);
++    // Take a snapshot of Histogram::SampleSet here, protected by the lock,
++    // and then, outside of the lock protection, mirror it to a JS structure
++    MOZ_ASSERT(h);
++    h->SnapshotSample(&ss);
++  }
+ 
+   JS::Rooted<JSObject*> snapshot(cx, JS_NewPlainObject(cx));
+   if (!snapshot) {
+     return false;
+   }
+ 
+-  switch (internal_ReflectHistogramSnapshot(cx, snapshot, h)) {
++  reflectStatus status = internal_ReflectHistogramAndSamples(cx, snapshot, h, ss);
++
++  switch (status) {
+   case REFLECT_FAILURE:
+     return false;
+   case REFLECT_OK:
+@@ -1246,8 +1253,6 @@ internal_JSHistogram_Clear(JSContext *cx
+ 
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+-  HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+   bool onlySubsession = false;
+   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+@@ -1266,7 +1271,13 @@ internal_JSHistogram_Clear(JSContext *cx
+   }
+ #endif
+ 
+-  internal_ClearHistogram(id, onlySubsession);
++  HistogramID id = data->histogramId;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++    internal_ClearHistogram(id, onlySubsession);
++  }
+ 
+   return true;
+ }
+@@ -1518,7 +1529,10 @@ internal_JSKeyedHistogram_Add(JSContext 
+     }
+   }
+ 
+-  internal_Accumulate(id, NS_ConvertUTF16toUTF8(key), value);
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    internal_Accumulate(id, NS_ConvertUTF16toUTF8(key), value);
++  }
+ 
+   return true;
+ }
+@@ -1536,12 +1550,18 @@ internal_JSKeyedHistogram_Keys(JSContext
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
++
++  KeyedHistogram* keyed = nullptr;
++  {
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  KeyedHistogram* keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++  }
++
+   MOZ_ASSERT(keyed);
+   if (!keyed) {
+     return false;
+@@ -1594,38 +1614,40 @@ internal_JSKeyedHistogram_Clear(JSContex
+   JSHistogramData* data = static_cast<JSHistogramData*>(JS_GetPrivate(obj));
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+-  MOZ_ASSERT(internal_IsHistogramEnumId(id));
+ 
+   JS::CallArgs args = JS::CallArgsFromVp(argc, vp);
+   // This function should always return |undefined| and never fail but
+   // rather report failures using the console.
+   args.rval().setUndefined();
+ 
+-  // This is not good standard behavior given that we have histogram instances
+-  // covering multiple processes and two session types.
+-  // However, changing this requires some broader changes to callers.
+-  KeyedHistogram* keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent, /* instantiate = */ false);
+-  if (!keyed) {
+-    return true;
+-  }
++  bool onlySubsession = false;
++  #if !defined(MOZ_WIDGET_ANDROID)
++    if (args.length() >= 1) {
++      if (!(args[0].isNumber() || args[0].isBoolean())) {
++        JS_ReportErrorASCII(cx, "Not a boolean");
++        return false;
++      }
++      onlySubsession = JS::ToBoolean(args[0]);
++    }
++  #endif
+ 
+-#if !defined(MOZ_WIDGET_ANDROID)
+-  bool onlySubsession = false;
++  KeyedHistogram* keyed = nullptr;
++  {
++    MOZ_ASSERT(internal_IsHistogramEnumId(id));
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
+ 
+-  if (args.length() >= 1) {
+-    if (!(args[0].isNumber() || args[0].isBoolean())) {
+-      JS_ReportErrorASCII(cx, "Not a boolean");
+-      return false;
++    // This is not good standard behavior given that we have histogram instances
++    // covering multiple processes and two session types.
++    // However, changing this requires some broader changes to callers.
++    keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent, /* instantiate = */ false);
++
++    if (!keyed) {
++      return true;
+     }
+ 
+-    onlySubsession = JS::ToBoolean(args[0]);
++    keyed->Clear(onlySubsession);
+   }
+ 
+-  keyed->Clear(onlySubsession);
+-#else
+-  keyed->Clear(false);
+-#endif
+-
+   return true;
+ }
+ 
+@@ -2107,7 +2129,68 @@ TelemetryHistogram::CreateHistogramSnaps
+ 
+   SessionType sessionType = SessionType(aSubsession);
+ 
+-  for (uint32_t process = 0; process < static_cast<uint32_t>(ProcessID::Count); ++process) {
++  // Struct used to keep information about the histograms for which a
++  // snapshot should be created
++  struct MOZ_NON_MEMMOVABLE HistogramProcessInfo {
++    Histogram* h;
++    Histogram::SampleSet ss;
++    size_t index;
++  };
++
++  mozilla::Vector<mozilla::Vector<HistogramProcessInfo>>
++    processHistArray;
++  {
++    if (!processHistArray.resize(static_cast<uint32_t>(ProcessID::Count))) {
++      return NS_ERROR_OUT_OF_MEMORY;
++    }
++
++    StaticMutexAutoLock locker(gTelemetryHistogramMutex);
++    for (uint32_t process = 0; process < static_cast<uint32_t>(ProcessID::Count); ++process) {
++      mozilla::Vector<HistogramProcessInfo>& hArray = processHistArray[process];
++
++      for (size_t i = 0; i < HistogramCount; ++i) {
++        const HistogramInfo& info = gHistogramInfos[i];
++        if (info.keyed) {
++          continue;
++        }
++
++        HistogramID id = HistogramID(i);
++
++        if (!CanRecordInProcess(info.record_in_processes, ProcessID(process)) ||
++            ((ProcessID(process) == ProcessID::Gpu) && !includeGPUProcess)) {
++          continue;
++        }
++
++        if (!IsInDataset(info.dataset, aDataset)) {
++          continue;
++        }
++
++        bool shouldInstantiate =
++          info.histogramType == nsITelemetry::HISTOGRAM_FLAG;
++        Histogram* h = internal_GetHistogramById(id, ProcessID(process),
++                                                 sessionType,
++                                                 shouldInstantiate);
++        if (!h || internal_IsExpired(h) || !internal_ShouldReflectHistogram(h, id)) {
++          continue;
++        }
++
++        Histogram::SampleSet ss;
++        h->SnapshotSample(&ss);
++        if (!hArray.emplaceBack(HistogramProcessInfo{h, ss, i})) {
++          return NS_ERROR_OUT_OF_MEMORY;
++        }
++
++#if !defined(MOZ_WIDGET_ANDROID)
++        if ((sessionType == SessionType::Subsession) && aClearSubsession) {
++          h->Clear();
++        }
++#endif
++      }
++    }
++  }
++
++  // Make the JS calls on the stashed histograms for every process
++  for (uint32_t process = 0; process < processHistArray.length(); ++process) {
+     JS::Rooted<JSObject*> processObject(aCx, JS_NewPlainObject(aCx));
+     if (!processObject) {
+       return NS_ERROR_FAILURE;
+@@ -2117,37 +2200,23 @@ TelemetryHistogram::CreateHistogramSnaps
+                            processObject, JSPROP_ENUMERATE)) {
+       return NS_ERROR_FAILURE;
+     }
+-    for (size_t i = 0; i < HistogramCount; ++i) {
+-      const HistogramInfo& info = gHistogramInfos[i];
+-      if (info.keyed) {
+-        continue;
+-      }
+-
+-      HistogramID id = HistogramID(i);
+-
+-      if (!CanRecordInProcess(info.record_in_processes, ProcessID(process)) ||
+-        ((ProcessID(process) == ProcessID::Gpu) && !includeGPUProcess)) {
+-        continue;
+-      }
+ 
+-      if (!IsInDataset(info.dataset, aDataset)) {
+-        continue;
+-      }
++    const mozilla::Vector<HistogramProcessInfo>& hArray = processHistArray[process];
++    for (size_t i = 0; i < hArray.length(); ++i) {
++      const HistogramProcessInfo& hData = hArray[i];
++      uint32_t histogramIndex = hData.index;
+ 
+-      bool shouldInstantiate =
+-        info.histogramType == nsITelemetry::HISTOGRAM_FLAG;
+-      Histogram* h = internal_GetHistogramById(id, ProcessID(process),
+-                                               sessionType,
+-                                               shouldInstantiate);
+-      if (!h || internal_IsExpired(h) || !internal_ShouldReflectHistogram(h, id)) {
+-        continue;
+-      }
++      HistogramID id = HistogramID(histogramIndex);
+ 
+       JS::Rooted<JSObject*> hobj(aCx, JS_NewPlainObject(aCx));
+       if (!hobj) {
+         return NS_ERROR_FAILURE;
+       }
+-      switch (internal_ReflectHistogramSnapshot(aCx, hobj, h)) {
++
++      Histogram* h = hData.h;
++      reflectStatus status =  internal_ReflectHistogramAndSamples(aCx, hobj, h,
++                                                                  hData.ss);
++      switch (status) {
+       case REFLECT_FAILURE:
+         return NS_ERROR_FAILURE;
+       case REFLECT_OK:
+@@ -2156,12 +2225,6 @@ TelemetryHistogram::CreateHistogramSnaps
+           return NS_ERROR_FAILURE;
+         }
+       }
+-
+-#if !defined(MOZ_WIDGET_ANDROID)
+-      if ((sessionType == SessionType::Subsession) && aClearSubsession) {
+-        h->Clear();
+-      }
+-#endif
+     }
+   }
+   return NS_OK;

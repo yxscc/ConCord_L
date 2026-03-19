@@ -1,0 +1,133 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "mm/vma.c",
+          "changed_lines": [
+            "+\t/* An existing merge can never be used by the mremap() logic. */",
+            "+\tVM_WARN_ON_VMG(vmg->copied_from, vmg);",
+            "+/*",
+            "+ * vma_merge_copied_range - Attempt to merge a VMA that is being copied by",
+            "+ * mremap()",
+            "+ *",
+            "+ * @vmg: Describes the VMA we are adding, in the copied-to range @vmg->start to",
+            "+ *       @vmg->end (exclusive), which we try to merge with any adjacent VMAs if",
+            "+ *       possible.",
+            "+ *",
+            "+ * vmg->prev, next, start, end, pgoff should all be relative to the COPIED TO",
+            "+ * range, i.e. the target range for the VMA.",
+            "+ *",
+            "+ * Returns: In instances where no merge was possible, NULL. Otherwise, a pointer",
+            "+ *          to the VMA we expanded.",
+            "+ *",
+            "+ * ASSUMPTIONS: Same as vma_merge_new_range(), except vmg->middle must contain",
+            "+ *              the copied-from VMA.",
+            "+ */",
+            "+static struct vm_area_struct *vma_merge_copied_range(struct vma_merge_struct *vmg)",
+            "+{",
+            "+\t/* We must have a copied-from VMA. */",
+            "+\tVM_WARN_ON_VMG(!vmg->middle, vmg);",
+            "+",
+            "+\tvmg->copied_from = vmg->middle;",
+            "+\tvmg->middle = NULL;",
+            "+\treturn vma_merge_new_range(vmg);",
+            "+}",
+            "+",
+            "-\tbool remove_next = false;",
+            "+\tbool remove_next = false;",
+            "-",
+            "-\tsticky_flags = vmg->vm_flags & VM_STICKY;",
+            "-\tsticky_flags |= target->vm_flags & VM_STICKY;",
+            "-",
+            "-\tVM_WARN_ON_VMG(!target, vmg);",
+            "+\tint ret = 0;",
+            "-",
+            "-\tif (next && (target != next) && (vmg->end == next->vm_end)) {",
+            "-\t\tint ret;",
+            "-\t\tsticky_flags |= next->vm_flags & VM_STICKY;",
+            "+\tif (next && target != next && vmg->end == next->vm_end)",
+            "-\t\t/* This should already have been checked by this point. */",
+            "-\t\tVM_WARN_ON_VMG(!can_merge_remove_vma(next), vmg);",
+            "-\t\tvma_start_write(next);",
+            "-\t\t/*",
+            "-\t\t * In this case we don't report OOM, so vmg->give_up_on_mm is",
+            "-\t\t * safe.",
+            "-\t\t */",
+            "-\t\tret = dup_anon_vma(target, next, &anon_dup);",
+            "-\t\tif (ret)",
+            "-\t\t\treturn ret;",
+            "-\t}",
+            "+\t/* We must have a target. */",
+            "+\tVM_WARN_ON_VMG(!target, vmg);",
+            "+\t/* This should have already been checked by this point. */",
+            "+\tVM_WARN_ON_VMG(remove_next && !can_merge_remove_vma(next), vmg);",
+            "-\t/* Only handles expanding */",
+            "+\t/* Only handles expanding. */",
+            "+\tsticky_flags = vmg->vm_flags & VM_STICKY;",
+            "+\tsticky_flags |= target->vm_flags & VM_STICKY;",
+            "-\t\tvmg->__remove_next = true;",
+            "+\t\tsticky_flags |= next->vm_flags & VM_STICKY;",
+            "+\t/*",
+            "+\t * If we are removing the next VMA or copying from a VMA",
+            "+\t * (e.g. mremap()'ing), we must propagate anon_vma state.",
+            "+\t *",
+            "+\t * Note that, by convention, callers ignore OOM for this case, so",
+            "+\t * we don't need to account for vmg->give_up_on_mm here.",
+            "+\t */",
+            "+\tif (remove_next)",
+            "+\t\tret = dup_anon_vma(target, next, &anon_dup);",
+            "+\tif (!ret && vmg->copied_from)",
+            "+\t\tret = dup_anon_vma(target, vmg->copied_from, &anon_dup);",
+            "+\tif (ret)",
+            "+\t\treturn ret;",
+            "+",
+            "+\tif (remove_next) {",
+            "+\t\tvma_start_write(next);",
+            "+\t\tvmg->__remove_next = true;",
+            "+\t}",
+            "-\tvmg.middle = NULL; /* New VMA range. */",
+            "-\tnew_vma = vma_merge_new_range(&vmg);",
+            "+\tnew_vma = vma_merge_copied_range(&vmg);"
+          ],
+          "hunks": [
+            {
+              "old_start": 829,
+              "new_start": 829
+            },
+            {
+              "old_start": 1098,
+              "new_start": 1100
+            },
+            {
+              "old_start": 1117,
+              "new_start": 1146
+            },
+            {
+              "old_start": 1828,
+              "new_start": 1863
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "mm/vma.h",
+          "changed_lines": [
+            "+\t/* If copied from (i.e. mremap()'d) the VMA from which we are copying. */",
+            "+\tstruct vm_area_struct *copied_from;",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 106,
+              "new_start": 106
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] mm/vma: fix anon_vma UAF on mremap() faulted, unfaulted merge\n\nPatch series \"mm/vma: fix anon_vma UAF on mremap() faulted, unfaulted\nmerge\", v2.\n\nCommit 879bca0a2c4f (\"mm/vma: fix incorrectly disallowed anonymous VMA\nmerges\") introduced the ability to merge previously unavailable VMA merge\nscenarios.\n\nHowever, it is handling merges incorrectly when it comes to mremap() of a\nfaulted VMA adjacent to an unfaulted VMA.  The issues arise in three\ncases:\n\n1. Previous VMA unfaulted:\n\n              copied -----|\n                          v\n\t|-----------|.............|\n\t| unfaulted |(faulted VMA)|\n\t|-----------|.............|\n\t     prev\n\n2. Next VMA unfaulted:\n\n              copied -----|\n                          v\n\t            |.............|-----------|\n\t            |(faulted VMA)| unfaulted |\n                    |.............|-----------|\n\t\t                      next\n\n3. Both adjacent VMAs unfaulted:\n\n              copied -----|\n                          v\n\t|-----------|.............|-----------|\n\t| unfaulted |(faulted VMA)| unfaulted |\n\t|-----------|.............|-----------|\n\t     prev                      next\n\nThis series fixes each of these cases, and introduces self tests to assert\nthat the issues are corrected.\n\nI also test a further case which was already handled, to assert that my\nchanges continues to correctly handle it:\n\n4. prev unfaulted, next faulted:\n\n              copied -----|\n                          v\n\t|-----------|.............|-----------|\n\t| unfaulted |(faulted VMA)|  faulted  |\n\t|-----------|.............|-----------|\n\t     prev                      next\n\nThis bug was discovered via a syzbot report, linked to in the first patch\nin the series, I confirmed that this series fixes the bug.\n\nI also discovered that we are failing to check that the faulted VMA was\nnot forked when merging a copied VMA in cases 1-3 above, an issue this\nseries also addresses.\n\nI also added self tests to assert that this is resolved (and confirmed\nthat the tests fail",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=61f67c230a5e7c741c352349ea80147fbe65bfae"
+    }
+  ]
+}

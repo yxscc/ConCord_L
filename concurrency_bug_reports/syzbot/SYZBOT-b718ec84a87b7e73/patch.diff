@@ -1,0 +1,2448 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=c54b245d011855ea91c5beff07f1db74143ce614 ---
+
+From f9c82a4ea89c384d49ce03768ba88d049ed3f1f0 Mon Sep 17 00:00:00 2001
+From: Alexey Gladkov <legion@kernel.org>
+Date: Thu, 22 Apr 2021 14:27:08 +0200
+Subject: [PATCH 01/11] Increase size of ucounts to atomic_long_t
+
+RLIMIT_MSGQUEUE and RLIMIT_MEMLOCK use unsigned long to store their
+counters. As a preparation for moving rlimits based on ucounts, we need
+to increase the size of the variable to long.
+
+Signed-off-by: Alexey Gladkov <legion@kernel.org>
+Link: https://lkml.kernel.org/r/257aa5fb1a7d81cf0f4c34f39ada2320c4284771.1619094428.git.legion@kernel.org
+Signed-off-by: Eric W. Biederman <ebiederm@xmission.com>
+---
+ include/linux/user_namespace.h |  4 ++--
+ kernel/ucount.c                | 16 ++++++++--------
+ 2 files changed, 10 insertions(+), 10 deletions(-)
+
+diff --git a/include/linux/user_namespace.h b/include/linux/user_namespace.h
+index f6c5f784be5aba..c242c10906c502 100644
+--- a/include/linux/user_namespace.h
++++ b/include/linux/user_namespace.h
+@@ -88,7 +88,7 @@ struct user_namespace {
+ 	struct ctl_table_header *sysctls;
+ #endif
+ 	struct ucounts		*ucounts;
+-	int ucount_max[UCOUNT_COUNTS];
++	long ucount_max[UCOUNT_COUNTS];
+ } __randomize_layout;
+ 
+ struct ucounts {
+@@ -96,7 +96,7 @@ struct ucounts {
+ 	struct user_namespace *ns;
+ 	kuid_t uid;
+ 	int count;
+-	atomic_t ucount[UCOUNT_COUNTS];
++	atomic_long_t ucount[UCOUNT_COUNTS];
+ };
+ 
+ extern struct user_namespace init_user_ns;
+diff --git a/kernel/ucount.c b/kernel/ucount.c
+index 11b1596e2542a5..04c561751af1e8 100644
+--- a/kernel/ucount.c
++++ b/kernel/ucount.c
+@@ -175,14 +175,14 @@ static void put_ucounts(struct ucounts *ucounts)
+ 	kfree(ucounts);
+ }
+ 
+-static inline bool atomic_inc_below(atomic_t *v, int u)
++static inline bool atomic_long_inc_below(atomic_long_t *v, int u)
+ {
+-	int c, old;
+-	c = atomic_read(v);
++	long c, old;
++	c = atomic_long_read(v);
+ 	for (;;) {
+ 		if (unlikely(c >= u))
+ 			return false;
+-		old = atomic_cmpxchg(v, c, c+1);
++		old = atomic_long_cmpxchg(v, c, c+1);
+ 		if (likely(old == c))
+ 			return true;
+ 		c = old;
+@@ -196,17 +196,17 @@ struct ucounts *inc_ucount(struct user_namespace *ns, kuid_t uid,
+ 	struct user_namespace *tns;
+ 	ucounts = get_ucounts(ns, uid);
+ 	for (iter = ucounts; iter; iter = tns->ucounts) {
+-		int max;
++		long max;
+ 		tns = iter->ns;
+ 		max = READ_ONCE(tns->ucount_max[type]);
+-		if (!atomic_inc_below(&iter->ucount[type], max))
++		if (!atomic_long_inc_below(&iter->ucount[type], max))
+ 			goto fail;
+ 	}
+ 	return ucounts;
+ fail:
+ 	bad = iter;
+ 	for (iter = ucounts; iter != bad; iter = iter->ns->ucounts)
+-		atomic_dec(&iter->ucount[type]);
++		atomic_long_dec(&iter->ucount[type]);
+ 
+ 	put_ucounts(ucounts);
+ 	return NULL;
+@@ -216,7 +216,7 @@ void dec_ucount(struct ucounts *ucounts, enum ucount_type type)
+ {
+ 	struct ucounts *iter;
+ 	for (iter = ucounts; iter; iter = iter->ns->ucounts) {
+-		int dec = atomic_dec_if_positive(&iter->ucount[type]);
++		long dec = atomic_long_dec_if_positive(&iter->ucount[type]);
+ 		WARN_ON_ONCE(dec < 0);
+ 	}
+ 	put_ucounts(ucounts);
+
+From 905ae01c4ae2ae3df05bb141801b1db4b7d83c61 Mon Sep 17 00:00:00 2001
+From: Alexey Gladkov <legion@kernel.org>
+Date: Thu, 22 Apr 2021 14:27:09 +0200
+Subject: [PATCH 02/11] Add a reference to ucounts for each cred
+
+For RLIMIT_NPROC and some other rlimits the user_struct that holds the
+global limit is kept alive for the lifetime of a process by keeping it
+in struct cred. Adding a pointer to ucounts in the struct cred will
+allow to track RLIMIT_NPROC not only for user in the system, but for
+user in the user_namespace.
+
+Updating ucounts may require memory allocation which may fail. So, we
+cannot change cred.ucounts in the commit_creds() because this function
+cannot fail and it should always return 0. For this reason, we modify
+cred.ucounts before calling the commit_creds().
+
+Changelog
+
+v6:
+* Fix null-ptr-deref in is_ucounts_overlimit() detected by trinity. This
+  error was caused by the fact that cred_alloc_blank() left the ucounts
+  pointer empty.
+
+Reported-by: kernel test robot <oliver.sang@intel.com>
+Signed-off-by: Alexey Gladkov <legion@kernel.org>
+Link: https://lkml.kernel.org/r/b37aaef28d8b9b0d757e07ba6dd27281bbe39259.1619094428.git.legion@kernel.org
+Signed-off-by: Eric W. Biederman <ebiederm@xmission.com>
+---
+ fs/exec.c                      |  4 ++++
+ include/linux/cred.h           |  2 ++
+ include/linux/user_namespace.h |  4 ++++
+ kernel/cred.c                  | 40 ++++++++++++++++++++++++++++++++++
+ kernel/fork.c                  |  6 +++++
+ kernel/sys.c                   | 12 ++++++++++
+ kernel/ucount.c                | 40 +++++++++++++++++++++++++++++++---
+ kernel/user_namespace.c        |  3 +++
+ 8 files changed, 108 insertions(+), 3 deletions(-)
+
+diff --git a/fs/exec.c b/fs/exec.c
+index 18594f11c31fe1..d7c4187ca023e2 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1360,6 +1360,10 @@ int begin_new_exec(struct linux_binprm * bprm)
+ 	WRITE_ONCE(me->self_exec_id, me->self_exec_id + 1);
+ 	flush_signal_handlers(me, 0);
+ 
++	retval = set_cred_ucounts(bprm->cred);
++	if (retval < 0)
++		goto out_unlock;
++
+ 	/*
+ 	 * install the new credentials for this executable
+ 	 */
+diff --git a/include/linux/cred.h b/include/linux/cred.h
+index 4c635050369777..66436e65503285 100644
+--- a/include/linux/cred.h
++++ b/include/linux/cred.h
+@@ -144,6 +144,7 @@ struct cred {
+ #endif
+ 	struct user_struct *user;	/* real user ID subscription */
+ 	struct user_namespace *user_ns; /* user_ns the caps and keyrings are relative to. */
++	struct ucounts *ucounts;
+ 	struct group_info *group_info;	/* supplementary groups for euid/fsgid */
+ 	/* RCU deletion */
+ 	union {
+@@ -170,6 +171,7 @@ extern int set_security_override_from_ctx(struct cred *, const char *);
+ extern int set_create_files_as(struct cred *, struct inode *);
+ extern int cred_fscmp(const struct cred *, const struct cred *);
+ extern void __init cred_init(void);
++extern int set_cred_ucounts(struct cred *);
+ 
+ /*
+  * check for validity of credentials
+diff --git a/include/linux/user_namespace.h b/include/linux/user_namespace.h
+index c242c10906c502..7919b80d57ed09 100644
+--- a/include/linux/user_namespace.h
++++ b/include/linux/user_namespace.h
+@@ -100,11 +100,15 @@ struct ucounts {
+ };
+ 
+ extern struct user_namespace init_user_ns;
++extern struct ucounts init_ucounts;
+ 
+ bool setup_userns_sysctls(struct user_namespace *ns);
+ void retire_userns_sysctls(struct user_namespace *ns);
+ struct ucounts *inc_ucount(struct user_namespace *ns, kuid_t uid, enum ucount_type type);
+ void dec_ucount(struct ucounts *ucounts, enum ucount_type type);
++struct ucounts *alloc_ucounts(struct user_namespace *ns, kuid_t uid);
++struct ucounts *get_ucounts(struct ucounts *ucounts);
++void put_ucounts(struct ucounts *ucounts);
+ 
+ #ifdef CONFIG_USER_NS
+ 
+diff --git a/kernel/cred.c b/kernel/cred.c
+index 421b1149c65160..58a8a9e24347d4 100644
+--- a/kernel/cred.c
++++ b/kernel/cred.c
+@@ -60,6 +60,7 @@ struct cred init_cred = {
+ 	.user			= INIT_USER,
+ 	.user_ns		= &init_user_ns,
+ 	.group_info		= &init_groups,
++	.ucounts		= &init_ucounts,
+ };
+ 
+ static inline void set_cred_subscribers(struct cred *cred, int n)
+@@ -119,6 +120,8 @@ static void put_cred_rcu(struct rcu_head *rcu)
+ 	if (cred->group_info)
+ 		put_group_info(cred->group_info);
+ 	free_uid(cred->user);
++	if (cred->ucounts)
++		put_ucounts(cred->ucounts);
+ 	put_user_ns(cred->user_ns);
+ 	kmem_cache_free(cred_jar, cred);
+ }
+@@ -222,6 +225,7 @@ struct cred *cred_alloc_blank(void)
+ #ifdef CONFIG_DEBUG_CREDENTIALS
+ 	new->magic = CRED_MAGIC;
+ #endif
++	new->ucounts = get_ucounts(&init_ucounts);
+ 
+ 	if (security_cred_alloc_blank(new, GFP_KERNEL_ACCOUNT) < 0)
+ 		goto error;
+@@ -284,6 +288,11 @@ struct cred *prepare_creds(void)
+ 
+ 	if (security_prepare_creds(new, old, GFP_KERNEL_ACCOUNT) < 0)
+ 		goto error;
++
++	new->ucounts = get_ucounts(new->ucounts);
++	if (!new->ucounts)
++		goto error;
++
+ 	validate_creds(new);
+ 	return new;
+ 
+@@ -363,6 +372,8 @@ int copy_creds(struct task_struct *p, unsigned long clone_flags)
+ 		ret = create_user_ns(new);
+ 		if (ret < 0)
+ 			goto error_put;
++		if (set_cred_ucounts(new) < 0)
++			goto error_put;
+ 	}
+ 
+ #ifdef CONFIG_KEYS
+@@ -653,6 +664,31 @@ int cred_fscmp(const struct cred *a, const struct cred *b)
+ }
+ EXPORT_SYMBOL(cred_fscmp);
+ 
++int set_cred_ucounts(struct cred *new)
++{
++	struct task_struct *task = current;
++	const struct cred *old = task->real_cred;
++	struct ucounts *old_ucounts = new->ucounts;
++
++	if (new->user == old->user && new->user_ns == old->user_ns)
++		return 0;
++
++	/*
++	 * This optimization is needed because alloc_ucounts() uses locks
++	 * for table lookups.
++	 */
++	if (old_ucounts && old_ucounts->ns == new->user_ns && uid_eq(old_ucounts->uid, new->euid))
++		return 0;
++
++	if (!(new->ucounts = alloc_ucounts(new->user_ns, new->euid)))
++		return -EAGAIN;
++
++	if (old_ucounts)
++		put_ucounts(old_ucounts);
++
++	return 0;
++}
++
+ /*
+  * initialise the credentials stuff
+  */
+@@ -719,6 +755,10 @@ struct cred *prepare_kernel_cred(struct task_struct *daemon)
+ 	if (security_prepare_creds(new, old, GFP_KERNEL_ACCOUNT) < 0)
+ 		goto error;
+ 
++	new->ucounts = get_ucounts(new->ucounts);
++	if (!new->ucounts)
++		goto error;
++
+ 	put_cred(old);
+ 	validate_creds(new);
+ 	return new;
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 426cd0c51f9ebb..321a5e31d817e1 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -2995,6 +2995,12 @@ int ksys_unshare(unsigned long unshare_flags)
+ 	if (err)
+ 		goto bad_unshare_cleanup_cred;
+ 
++	if (new_cred) {
++		err = set_cred_ucounts(new_cred);
++		if (err)
++			goto bad_unshare_cleanup_cred;
++	}
++
+ 	if (new_fs || new_fd || do_sysvsem || new_cred || new_nsproxy) {
+ 		if (do_sysvsem) {
+ 			/*
+diff --git a/kernel/sys.c b/kernel/sys.c
+index 2e2e3f378d97f6..cabfc5b8617548 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -552,6 +552,10 @@ long __sys_setreuid(uid_t ruid, uid_t euid)
+ 	if (retval < 0)
+ 		goto error;
+ 
++	retval = set_cred_ucounts(new);
++	if (retval < 0)
++		goto error;
++
+ 	return commit_creds(new);
+ 
+ error:
+@@ -610,6 +614,10 @@ long __sys_setuid(uid_t uid)
+ 	if (retval < 0)
+ 		goto error;
+ 
++	retval = set_cred_ucounts(new);
++	if (retval < 0)
++		goto error;
++
+ 	return commit_creds(new);
+ 
+ error:
+@@ -685,6 +693,10 @@ long __sys_setresuid(uid_t ruid, uid_t euid, uid_t suid)
+ 	if (retval < 0)
+ 		goto error;
+ 
++	retval = set_cred_ucounts(new);
++	if (retval < 0)
++		goto error;
++
+ 	return commit_creds(new);
+ 
+ error:
+diff --git a/kernel/ucount.c b/kernel/ucount.c
+index 04c561751af1e8..50cc1dfb7d28aa 100644
+--- a/kernel/ucount.c
++++ b/kernel/ucount.c
+@@ -8,6 +8,12 @@
+ #include <linux/kmemleak.h>
+ #include <linux/user_namespace.h>
+ 
++struct ucounts init_ucounts = {
++	.ns    = &init_user_ns,
++	.uid   = GLOBAL_ROOT_UID,
++	.count = 1,
++};
++
+ #define UCOUNTS_HASHTABLE_BITS 10
+ static struct hlist_head ucounts_hashtable[(1 << UCOUNTS_HASHTABLE_BITS)];
+ static DEFINE_SPINLOCK(ucounts_lock);
+@@ -125,7 +131,15 @@ static struct ucounts *find_ucounts(struct user_namespace *ns, kuid_t uid, struc
+ 	return NULL;
+ }
+ 
+-static struct ucounts *get_ucounts(struct user_namespace *ns, kuid_t uid)
++static void hlist_add_ucounts(struct ucounts *ucounts)
++{
++	struct hlist_head *hashent = ucounts_hashentry(ucounts->ns, ucounts->uid);
++	spin_lock_irq(&ucounts_lock);
++	hlist_add_head(&ucounts->node, hashent);
++	spin_unlock_irq(&ucounts_lock);
++}
++
++struct ucounts *alloc_ucounts(struct user_namespace *ns, kuid_t uid)
+ {
+ 	struct hlist_head *hashent = ucounts_hashentry(ns, uid);
+ 	struct ucounts *ucounts, *new;
+@@ -160,7 +174,26 @@ static struct ucounts *get_ucounts(struct user_namespace *ns, kuid_t uid)
+ 	return ucounts;
+ }
+ 
+-static void put_ucounts(struct ucounts *ucounts)
++struct ucounts *get_ucounts(struct ucounts *ucounts)
++{
++	unsigned long flags;
++
++	if (!ucounts)
++		return NULL;
++
++	spin_lock_irqsave(&ucounts_lock, flags);
++	if (ucounts->count == INT_MAX) {
++		WARN_ONCE(1, "ucounts: counter has reached its maximum value");
++		ucounts = NULL;
++	} else {
++		ucounts->count += 1;
++	}
++	spin_unlock_irqrestore(&ucounts_lock, flags);
++
++	return ucounts;
++}
++
++void put_ucounts(struct ucounts *ucounts)
+ {
+ 	unsigned long flags;
+ 
+@@ -194,7 +227,7 @@ struct ucounts *inc_ucount(struct user_namespace *ns, kuid_t uid,
+ {
+ 	struct ucounts *ucounts, *iter, *bad;
+ 	struct user_namespace *tns;
+-	ucounts = get_ucounts(ns, uid);
++	ucounts = alloc_ucounts(ns, uid);
+ 	for (iter = ucounts; iter; iter = tns->ucounts) {
+ 		long max;
+ 		tns = iter->ns;
+@@ -237,6 +270,7 @@ static __init int user_namespace_sysctl_init(void)
+ 	BUG_ON(!user_header);
+ 	BUG_ON(!setup_userns_sysctls(&init_user_ns));
+ #endif
++	hlist_add_ucounts(&init_ucounts);
+ 	return 0;
+ }
+ subsys_initcall(user_namespace_sysctl_init);
+diff --git a/kernel/user_namespace.c b/kernel/user_namespace.c
+index 9a4b980d695b8f..f1b7b4b8ffa256 100644
+--- a/kernel/user_namespace.c
++++ b/kernel/user_namespace.c
+@@ -1340,6 +1340,9 @@ static int userns_install(struct nsset *nsset, struct ns_common *ns)
+ 	put_user_ns(cred->user_ns);
+ 	set_cred_user_ns(cred, get_user_ns(user_ns));
+ 
++	if (set_cred_ucounts(cred) < 0)
++		return -EINVAL;
++
+ 	return 0;
+ }
+ 
+
+From b6c336528926ef73b0f70260f2636de2c3b94c14 Mon Sep 17 00:00:00 2001
+From: Alexey Gladkov <legion@kernel.org>
+Date: Thu, 22 Apr 2021 14:27:10 +0200
+Subject: [PATCH 03/11] Use atomic_t for ucounts reference counting
+
+The current implementation of the ucounts reference counter requires the
+use of spin_lock. We're going to use get_ucounts() in more performance
+critical areas like a handling of RLIMIT_SIGPENDING.
+
+Now we need to use spin_lock only if we want to change the hashtable.
+
+v10:
+* Always try to put ucounts in case we cannot increase ucounts->count.
+  This will allow to cover the case when all consumers will return
+  ucounts at once.
+
+v9:
+* Use a negative value to check that the ucounts->count is close to
+  overflow.
+
+Signed-off-by: Alexey Gladkov <legion@kernel.org>
+Link: https://lkml.kernel.org/r/94d1dbecab060a6b116b0a2d1accd8ca1bbb4f5f.1619094428.git.legion@kernel.org
+Signed-off-by: Eric W. Biederman <ebiederm@xmission.com>
+---
+ include/linux/user_namespace.h |  4 +--
+ kernel/ucount.c                | 53 ++++++++++++----------------------
+ 2 files changed, 21 insertions(+), 36 deletions(-)
+
+diff --git a/include/linux/user_namespace.h b/include/linux/user_namespace.h
+index 7919b80d57ed09..80b5bf12feaeb7 100644
+--- a/include/linux/user_namespace.h
++++ b/include/linux/user_namespace.h
+@@ -95,7 +95,7 @@ struct ucounts {
+ 	struct hlist_node node;
+ 	struct user_namespace *ns;
+ 	kuid_t uid;
+-	int count;
++	atomic_t count;
+ 	atomic_long_t ucount[UCOUNT_COUNTS];
+ };
+ 
+@@ -107,7 +107,7 @@ void retire_userns_sysctls(struct user_namespace *ns);
+ struct ucounts *inc_ucount(struct user_namespace *ns, kuid_t uid, enum ucount_type type);
+ void dec_ucount(struct ucounts *ucounts, enum ucount_type type);
+ struct ucounts *alloc_ucounts(struct user_namespace *ns, kuid_t uid);
+-struct ucounts *get_ucounts(struct ucounts *ucounts);
++struct ucounts * __must_check get_ucounts(struct ucounts *ucounts);
+ void put_ucounts(struct ucounts *ucounts);
+ 
+ #ifdef CONFIG_USER_NS
+diff --git a/kernel/ucount.c b/kernel/ucount.c
+index 50cc1dfb7d28aa..365865f368ecd9 100644
+--- a/kernel/ucount.c
++++ b/kernel/ucount.c
+@@ -11,7 +11,7 @@
+ struct ucounts init_ucounts = {
+ 	.ns    = &init_user_ns,
+ 	.uid   = GLOBAL_ROOT_UID,
+-	.count = 1,
++	.count = ATOMIC_INIT(1),
+ };
+ 
+ #define UCOUNTS_HASHTABLE_BITS 10
+@@ -139,6 +139,15 @@ static void hlist_add_ucounts(struct ucounts *ucounts)
+ 	spin_unlock_irq(&ucounts_lock);
+ }
+ 
++struct ucounts *get_ucounts(struct ucounts *ucounts)
++{
++	if (ucounts && atomic_add_negative(1, &ucounts->count)) {
++		put_ucounts(ucounts);
++		ucounts = NULL;
++	}
++	return ucounts;
++}
++
+ struct ucounts *alloc_ucounts(struct user_namespace *ns, kuid_t uid)
+ {
+ 	struct hlist_head *hashent = ucounts_hashentry(ns, uid);
+@@ -155,7 +164,7 @@ struct ucounts *alloc_ucounts(struct user_namespace *ns, kuid_t uid)
+ 
+ 		new->ns = ns;
+ 		new->uid = uid;
+-		new->count = 0;
++		atomic_set(&new->count, 1);
+ 
+ 		spin_lock_irq(&ucounts_lock);
+ 		ucounts = find_ucounts(ns, uid, hashent);
+@@ -163,33 +172,12 @@ struct ucounts *alloc_ucounts(struct user_namespace *ns, kuid_t uid)
+ 			kfree(new);
+ 		} else {
+ 			hlist_add_head(&new->node, hashent);
+-			ucounts = new;
++			spin_unlock_irq(&ucounts_lock);
++			return new;
+ 		}
+ 	}
+-	if (ucounts->count == INT_MAX)
+-		ucounts = NULL;
+-	else
+-		ucounts->count += 1;
+ 	spin_unlock_irq(&ucounts_lock);
+-	return ucounts;
+-}
+-
+-struct ucounts *get_ucounts(struct ucounts *ucounts)
+-{
+-	unsigned long flags;
+-
+-	if (!ucounts)
+-		return NULL;
+-
+-	spin_lock_irqsave(&ucounts_lock, flags);
+-	if (ucounts->count == INT_MAX) {
+-		WARN_ONCE(1, "ucounts: counter has reached its maximum value");
+-		ucounts = NULL;
+-	} else {
+-		ucounts->count += 1;
+-	}
+-	spin_unlock_irqrestore(&ucounts_lock, flags);
+-
++	ucounts = get_ucounts(ucounts);
+ 	return ucounts;
+ }
+ 
+@@ -197,15 +185,12 @@ void put_ucounts(struct ucounts *ucounts)
+ {
+ 	unsigned long flags;
+ 
+-	spin_lock_irqsave(&ucounts_lock, flags);
+-	ucounts->count -= 1;
+-	if (!ucounts->count)
++	if (atomic_dec_and_test(&ucounts->count)) {
++		spin_lock_irqsave(&ucounts_lock, flags);
+ 		hlist_del_init(&ucounts->node);
+-	else
+-		ucounts = NULL;
+-	spin_unlock_irqrestore(&ucounts_lock, flags);
+-
+-	kfree(ucounts);
++		spin_unlock_irqrestore(&ucounts_lock, flags);
++		kfree(ucounts);
++	}
+ }
+ 
+ static inline bool atomic_long_inc_below(atomic_long_t *v, int u)
+
+From 21d1c5e386bc751f1953b371d72cd5b7d9c9e270 Mon Sep 17 00:00:00 2001
+From: Alexey Gladkov <legion@kernel.org>
+Date: Thu, 22 Apr 2021 14:27:11 +0200
+Subject: [PATCH 04/11] Reimplement RLIMIT_NPROC on top of ucounts
+
+The rlimit counter is tied to uid in the user_namespace. This allows
+rlimit values to be specified in userns even if they are already
+globally exceeded by the user. However, the value of the previous
+user_namespaces cannot be exceeded.
+
+To illustrate the impact of rlimits, let's say there is a program that
+does not fork. Some service-A wants to run this program as user X in
+multiple containers. Since the program never fork the service wants to
+set RLIMIT_NPROC=1.
+
+service-A
+ \- program (uid=1000, container1, rlimit_nproc=1)
+ \- program (uid=1000, container2, rlimit_nproc=1)
+
+The service-A sets RLIMIT_NPROC=1 and runs the program in container1.
+When the service-A tries to run a program with RLIMIT_NPROC=1 in
+container2 it fails since user X already has one running process.
+
+We cannot use existing inc_ucounts / dec_ucounts because they do not
+allow us to exceed the maximum for the counter. Some rlimits can be
+overlimited by root or if the user has the appropriate capability.
+
+Changelog
+
+v11:
+* Change inc_rlimit_ucounts() which now returns top value of ucounts.
+* Drop inc_rlimit_ucounts_and_test() because the return code of
+  inc_rlimit_ucounts() can be checked.
+
+Signed-off-by: Alexey Gladkov <legion@kernel.org>
+Link: https://lkml.kernel.org/r/c5286a8aa16d2d698c222f7532f3d735c82bc6bc.1619094428.git.legion@kernel.org
+Signed-off-by: Eric W. Biederman <ebiederm@xmission.com>
+---
+ fs/exec.c                      |  2 +-
+ include/linux/cred.h           |  2 ++
+ include/linux/sched/user.h     |  1 -
+ include/linux/user_namespace.h | 12 ++++++++++
+ kernel/cred.c                  | 10 ++++----
+ kernel/exit.c                  |  2 +-
+ kernel/fork.c                  |  9 +++----
+ kernel/sys.c                   |  2 +-
+ kernel/ucount.c                | 44 ++++++++++++++++++++++++++++++++++
+ kernel/user.c                  |  1 -
+ kernel/user_namespace.c        |  3 ++-
+ 11 files changed, 73 insertions(+), 15 deletions(-)
+
+diff --git a/fs/exec.c b/fs/exec.c
+index d7c4187ca023e2..f2bcdbeb3afb7a 100644
+--- a/fs/exec.c
++++ b/fs/exec.c
+@@ -1878,7 +1878,7 @@ static int do_execveat_common(int fd, struct filename *filename,
+ 	 * whether NPROC limit is still exceeded.
+ 	 */
+ 	if ((current->flags & PF_NPROC_EXCEEDED) &&
+-	    atomic_read(&current_user()->processes) > rlimit(RLIMIT_NPROC)) {
++	    is_ucounts_overlimit(current_ucounts(), UCOUNT_RLIMIT_NPROC, rlimit(RLIMIT_NPROC))) {
+ 		retval = -EAGAIN;
+ 		goto out_ret;
+ 	}
+diff --git a/include/linux/cred.h b/include/linux/cred.h
+index 66436e65503285..5ca1e8a1d03541 100644
+--- a/include/linux/cred.h
++++ b/include/linux/cred.h
+@@ -372,6 +372,7 @@ static inline void put_cred(const struct cred *_cred)
+ 
+ #define task_uid(task)		(task_cred_xxx((task), uid))
+ #define task_euid(task)		(task_cred_xxx((task), euid))
++#define task_ucounts(task)	(task_cred_xxx((task), ucounts))
+ 
+ #define current_cred_xxx(xxx)			\
+ ({						\
+@@ -388,6 +389,7 @@ static inline void put_cred(const struct cred *_cred)
+ #define current_fsgid() 	(current_cred_xxx(fsgid))
+ #define current_cap()		(current_cred_xxx(cap_effective))
+ #define current_user()		(current_cred_xxx(user))
++#define current_ucounts()	(current_cred_xxx(ucounts))
+ 
+ extern struct user_namespace init_user_ns;
+ #ifdef CONFIG_USER_NS
+diff --git a/include/linux/sched/user.h b/include/linux/sched/user.h
+index a8ec3b6093fcbd..d33d867ad6c12f 100644
+--- a/include/linux/sched/user.h
++++ b/include/linux/sched/user.h
+@@ -12,7 +12,6 @@
+  */
+ struct user_struct {
+ 	refcount_t __count;	/* reference count */
+-	atomic_t processes;	/* How many processes does this user have? */
+ 	atomic_t sigpending;	/* How many pending signals does this user have? */
+ #ifdef CONFIG_FANOTIFY
+ 	atomic_t fanotify_listeners;
+diff --git a/include/linux/user_namespace.h b/include/linux/user_namespace.h
+index 80b5bf12feaeb7..4a97acc3599038 100644
+--- a/include/linux/user_namespace.h
++++ b/include/linux/user_namespace.h
+@@ -50,9 +50,12 @@ enum ucount_type {
+ 	UCOUNT_INOTIFY_INSTANCES,
+ 	UCOUNT_INOTIFY_WATCHES,
+ #endif
++	UCOUNT_RLIMIT_NPROC,
+ 	UCOUNT_COUNTS,
+ };
+ 
++#define MAX_PER_NAMESPACE_UCOUNTS UCOUNT_RLIMIT_NPROC
++
+ struct user_namespace {
+ 	struct uid_gid_map	uid_map;
+ 	struct uid_gid_map	gid_map;
+@@ -110,6 +113,15 @@ struct ucounts *alloc_ucounts(struct user_namespace *ns, kuid_t uid);
+ struct ucounts * __must_check get_ucounts(struct ucounts *ucounts);
+ void put_ucounts(struct ucounts *ucounts);
+ 
++static inline long get_ucounts_value(struct ucounts *ucounts, enum ucount_type type)
++{
++	return atomic_long_read(&ucounts->ucount[type]);
++}
++
++long inc_rlimit_ucounts(struct ucounts *ucounts, enum ucount_type type, long v);
++bool dec_rlimit_ucounts(struct ucounts *ucounts, enum ucount_type type, long v);
++bool is_ucounts_overlimit(struct ucounts *ucounts, enum ucount_type type, unsigned long max);
++
+ #ifdef CONFIG_USER_NS
+ 
+ static inline struct user_namespace *get_user_ns(struct user_namespace *ns)
+diff --git a/kernel/cred.c b/kernel/cred.c
+index 58a8a9e24347d4..dcfa30b337c5a7 100644
+--- a/kernel/cred.c
++++ b/kernel/cred.c
+@@ -360,7 +360,7 @@ int copy_creds(struct task_struct *p, unsigned long clone_flags)
+ 		kdebug("share_creds(%p{%d,%d})",
+ 		       p->cred, atomic_read(&p->cred->usage),
+ 		       read_cred_subscribers(p->cred));
+-		atomic_inc(&p->cred->user->processes);
++		inc_rlimit_ucounts(task_ucounts(p), UCOUNT_RLIMIT_NPROC, 1);
+ 		return 0;
+ 	}
+ 
+@@ -395,8 +395,8 @@ int copy_creds(struct task_struct *p, unsigned long clone_flags)
+ 	}
+ #endif
+ 
+-	atomic_inc(&new->user->processes);
+ 	p->cred = p->real_cred = get_cred(new);
++	inc_rlimit_ucounts(task_ucounts(p), UCOUNT_RLIMIT_NPROC, 1);
+ 	alter_cred_subscribers(new, 2);
+ 	validate_creds(new);
+ 	return 0;
+@@ -496,12 +496,12 @@ int commit_creds(struct cred *new)
+ 	 * in set_user().
+ 	 */
+ 	alter_cred_subscribers(new, 2);
+-	if (new->user != old->user)
+-		atomic_inc(&new->user->processes);
++	if (new->user != old->user || new->user_ns != old->user_ns)
++		inc_rlimit_ucounts(new->ucounts, UCOUNT_RLIMIT_NPROC, 1);
+ 	rcu_assign_pointer(task->real_cred, new);
+ 	rcu_assign_pointer(task->cred, new);
+ 	if (new->user != old->user)
+-		atomic_dec(&old->user->processes);
++		dec_rlimit_ucounts(old->ucounts, UCOUNT_RLIMIT_NPROC, 1);
+ 	alter_cred_subscribers(old, -2);
+ 
+ 	/* send notifications */
+diff --git a/kernel/exit.c b/kernel/exit.c
+index 04029e35e69af4..61c0fe902b508e 100644
+--- a/kernel/exit.c
++++ b/kernel/exit.c
+@@ -188,7 +188,7 @@ void release_task(struct task_struct *p)
+ 	/* don't need to get the RCU readlock here - the process is dead and
+ 	 * can't be modifying its own credentials. But shut RCU-lockdep up */
+ 	rcu_read_lock();
+-	atomic_dec(&__task_cred(p)->user->processes);
++	dec_rlimit_ucounts(task_ucounts(p), UCOUNT_RLIMIT_NPROC, 1);
+ 	rcu_read_unlock();
+ 
+ 	cgroup_release(p);
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 321a5e31d817e1..ed7dfb07178d34 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -819,9 +819,11 @@ void __init fork_init(void)
+ 	init_task.signal->rlim[RLIMIT_SIGPENDING] =
+ 		init_task.signal->rlim[RLIMIT_NPROC];
+ 
+-	for (i = 0; i < UCOUNT_COUNTS; i++)
++	for (i = 0; i < MAX_PER_NAMESPACE_UCOUNTS; i++)
+ 		init_user_ns.ucount_max[i] = max_threads/2;
+ 
++	init_user_ns.ucount_max[UCOUNT_RLIMIT_NPROC] = task_rlimit(&init_task, RLIMIT_NPROC);
++
+ #ifdef CONFIG_VMAP_STACK
+ 	cpuhp_setup_state(CPUHP_BP_PREPARE_DYN, "fork:vm_stack_cache",
+ 			  NULL, free_vm_stack_cache);
+@@ -1978,8 +1980,7 @@ static __latent_entropy struct task_struct *copy_process(
+ 	DEBUG_LOCKS_WARN_ON(!p->softirqs_enabled);
+ #endif
+ 	retval = -EAGAIN;
+-	if (atomic_read(&p->real_cred->user->processes) >=
+-			task_rlimit(p, RLIMIT_NPROC)) {
++	if (is_ucounts_overlimit(task_ucounts(p), UCOUNT_RLIMIT_NPROC, rlimit(RLIMIT_NPROC))) {
+ 		if (p->real_cred->user != INIT_USER &&
+ 		    !capable(CAP_SYS_RESOURCE) && !capable(CAP_SYS_ADMIN))
+ 			goto bad_fork_free;
+@@ -2382,7 +2383,7 @@ static __latent_entropy struct task_struct *copy_process(
+ #endif
+ 	delayacct_tsk_free(p);
+ bad_fork_cleanup_count:
+-	atomic_dec(&p->cred->user->processes);
++	dec_rlimit_ucounts(task_ucounts(p), UCOUNT_RLIMIT_NPROC, 1);
+ 	exit_creds(p);
+ bad_fork_free:
+ 	p->state = TASK_DEAD;
+diff --git a/kernel/sys.c b/kernel/sys.c
+index cabfc5b8617548..00266a65a0006a 100644
+--- a/kernel/sys.c
++++ b/kernel/sys.c
+@@ -473,7 +473,7 @@ static int set_user(struct cred *new)
+ 	 * for programs doing set*uid()+execve() by harmlessly deferring the
+ 	 * failure to the execve() stage.
+ 	 */
+-	if (atomic_read(&new_user->processes) >= rlimit(RLIMIT_NPROC) &&
++	if (is_ucounts_overlimit(new->ucounts, UCOUNT_RLIMIT_NPROC, rlimit(RLIMIT_NPROC)) &&
+ 			new_user != INIT_USER)
+ 		current->flags |= PF_NPROC_EXCEEDED;
+ 	else
+diff --git a/kernel/ucount.c b/kernel/ucount.c
+index 365865f368ecd9..6caa56f7dec855 100644
+--- a/kernel/ucount.c
++++ b/kernel/ucount.c
+@@ -80,6 +80,7 @@ static struct ctl_table user_table[] = {
+ 	UCOUNT_ENTRY("max_inotify_instances"),
+ 	UCOUNT_ENTRY("max_inotify_watches"),
+ #endif
++	{ },
+ 	{ }
+ };
+ #endif /* CONFIG_SYSCTL */
+@@ -240,6 +241,48 @@ void dec_ucount(struct ucounts *ucounts, enum ucount_type type)
+ 	put_ucounts(ucounts);
+ }
+ 
++long inc_rlimit_ucounts(struct ucounts *ucounts, enum ucount_type type, long v)
++{
++	struct ucounts *iter;
++	long ret = 0;
++
++	for (iter = ucounts; iter; iter = iter->ns->ucounts) {
++		long max = READ_ONCE(iter->ns->ucount_max[type]);
++		long new = atomic_long_add_return(v, &iter->ucount[type]);
++		if (new < 0 || new > max)
++			ret = LONG_MAX;
++		else if (iter == ucounts)
++			ret = new;
++	}
++	return ret;
++}
++
++bool dec_rlimit_ucounts(struct ucounts *ucounts, enum ucount_type type, long v)
++{
++	struct ucounts *iter;
++	long new;
++	for (iter = ucounts; iter; iter = iter->ns->ucounts) {
++		long dec = atomic_long_add_return(-v, &iter->ucount[type]);
++		WARN_ON_ONCE(dec < 0);
++		if (iter == ucounts)
++			new = dec;
++	}
++	return (new == 0);
++}
++
++bool is_ucounts_overlimit(struct ucounts *ucounts, enum ucount_type type, unsigned long max)
++{
++	struct ucounts *iter;
++	if (get_ucounts_value(ucounts, type) > max)
++		return true;
++	for (iter = ucounts; iter; iter = iter->ns->ucounts) {
++		max = READ_ONCE(iter->ns->ucount_max[type]);
++		if (get_ucounts_value(iter, type) > max)
++			return true;
++	}
++	return false;
++}
++
+ static __init int user_namespace_sysctl_init(void)
+ {
+ #ifdef CONFIG_SYSCTL
+@@ -256,6 +299,7 @@ static __init int user_namespace_sysctl_init(void)
+ 	BUG_ON(!setup_userns_sysctls(&init_user_ns));
+ #endif
+ 	hlist_add_ucounts(&init_ucounts);
++	inc_rlimit_ucounts(&init_ucounts, UCOUNT_RLIMIT_NPROC, 1);
+ 	return 0;
+ }
+ subsys_initcall(user_namespace_sysctl_init);
+diff --git a/kernel/user.c b/kernel/user.c
+index a2478cddf536e4..7f5ff498207a77 100644
+--- a/kernel/user.c
++++ b/kernel/user.c
+@@ -98,7 +98,6 @@ static DEFINE_SPINLOCK(uidhash_lock);
+ /* root_user.__count is 1, for init task cred */
+ struct user_struct root_user = {
+ 	.__count	= REFCOUNT_INIT(1),
+-	.processes	= ATOMIC_INIT(1),
+ 	.sigpending	= ATOMIC_INIT(0),
+ 	.locked_shm     = 0,
+ 	.uid		= GLOBAL_ROOT_UID,
+diff --git a/kernel/user_namespace.c b/kernel/user_namespace.c
+index f1b7b4b8ffa256..e6577c83507207 100644
+--- a/kernel/user_namespace.c
++++ b/kernel/user_namespace.c
+@@ -119,9 +119,10 @@ int create_user_ns(struct cred *new)
+ 	ns->owner = owner;
+ 	ns->group = group;
+ 	INIT_WORK(&ns->work, free_user_ns);
+-	for (i = 0; i < UCOUNT_COUNTS; i++) {
++	for (i = 0; i < MAX_PER_NAMESPACE_UCOUNTS; i++) {
+ 		ns->ucount_max[i] = INT_MAX;
+ 	}
++	ns->ucount_max[UCOUNT_RLIMIT_NPROC] = rlimit(RLIMIT_NPROC);
+ 	ns->ucounts = ucounts;
+ 
+ 	/* Inherit USERNS_SETGROUPS_ALLOWED from our parent */
+
+From 6e52a9f0532f912af37bab4caf18b57d1b9845f4 Mon Sep 17 00:00:00 2001
+From: Alexey Gladkov <legion@kernel.org>
+Date: Thu, 22 Apr 2021 14:27:12 +0200
+Subject: [PATCH 05/11] Reimplement RLIMIT_MSGQUEUE on top of ucounts
+
+The rlimit counter is tied to uid in the user_namespace. This allows
+rlimit values to be specified in userns even if they are already
+globally exceeded by the user. However, the value of the previous
+user_namespaces cannot be exceeded.
+
+Signed-off-by: Alexey Gladkov <legion@kernel.org>
+Link: https://lkml.kernel.org/r/2531f42f7884bbfee56a978040b3e0d25cdf6cde.1619094428.git.legion@kernel.org
+Signed-off-by: Eric W. Biederman <ebiederm@xmission.com>
+---
+ include/linux/sched/user.h     |  4 ----
+ include/linux/user_namespace.h |  1 +
+ ipc/mqueue.c                   | 40 ++++++++++++++++++----------------
+ kernel/fork.c                  |  1 +
+ kernel/ucount.c                |  1 +
+ kernel/user_namespace.c        |  1 +
+ 6 files changed, 25 insertions(+), 23 deletions(-)
+
+diff --git a/include/linux/sched/user.h b/include/linux/sched/user.h
+index d33d867ad6c12f..8a34446681aa65 100644
+--- a/include/linux/sched/user.h
++++ b/include/linux/sched/user.h
+@@ -18,10 +18,6 @@ struct user_struct {
+ #endif
+ #ifdef CONFIG_EPOLL
+ 	atomic_long_t epoll_watches; /* The number of file descriptors currently watched */
+-#endif
+-#ifdef CONFIG_POSIX_MQUEUE
+-	/* protected by mq_lock	*/
+-	unsigned long mq_bytes;	/* How many bytes can be allocated to mqueue? */
+ #endif
+ 	unsigned long locked_shm; /* How many pages of mlocked shm ? */
+ 	unsigned long unix_inflight;	/* How many files in flight in unix sockets */
+diff --git a/include/linux/user_namespace.h b/include/linux/user_namespace.h
+index 4a97acc3599038..5eeb86b00e6861 100644
+--- a/include/linux/user_namespace.h
++++ b/include/linux/user_namespace.h
+@@ -51,6 +51,7 @@ enum ucount_type {
+ 	UCOUNT_INOTIFY_WATCHES,
+ #endif
+ 	UCOUNT_RLIMIT_NPROC,
++	UCOUNT_RLIMIT_MSGQUEUE,
+ 	UCOUNT_COUNTS,
+ };
+ 
+diff --git a/ipc/mqueue.c b/ipc/mqueue.c
+index 8031464ed4ae24..461fcf8c873dd1 100644
+--- a/ipc/mqueue.c
++++ b/ipc/mqueue.c
+@@ -144,7 +144,7 @@ struct mqueue_inode_info {
+ 	struct pid *notify_owner;
+ 	u32 notify_self_exec_id;
+ 	struct user_namespace *notify_user_ns;
+-	struct user_struct *user;	/* user who created, for accounting */
++	struct ucounts *ucounts;	/* user who created, for accounting */
+ 	struct sock *notify_sock;
+ 	struct sk_buff *notify_cookie;
+ 
+@@ -292,7 +292,6 @@ static struct inode *mqueue_get_inode(struct super_block *sb,
+ 		struct ipc_namespace *ipc_ns, umode_t mode,
+ 		struct mq_attr *attr)
+ {
+-	struct user_struct *u = current_user();
+ 	struct inode *inode;
+ 	int ret = -ENOMEM;
+ 
+@@ -321,7 +320,7 @@ static struct inode *mqueue_get_inode(struct super_block *sb,
+ 		info->notify_owner = NULL;
+ 		info->notify_user_ns = NULL;
+ 		info->qsize = 0;
+-		info->user = NULL;	/* set when all is ok */
++		info->ucounts = NULL;	/* set when all is ok */
+ 		info->msg_tree = RB_ROOT;
+ 		info->msg_tree_rightmost = NULL;
+ 		info->node_cache = NULL;
+@@ -371,19 +370,23 @@ static struct inode *mqueue_get_inode(struct super_block *sb,
+ 		if (mq_bytes + mq_treesize < mq_bytes)
+ 			goto out_inode;
+ 		mq_bytes += mq_treesize;
+-		spin_lock(&mq_lock);
+-		if (u->mq_bytes + mq_bytes < u->mq_bytes ||
+-		    u->mq_bytes + mq_bytes > rlimit(RLIMIT_MSGQUEUE)) {
++		info->ucounts = get_ucounts(current_ucounts());
++		if (info->ucounts) {
++			long msgqueue;
++
++			spin_lock(&mq_lock);
++			msgqueue = inc_rlimit_ucounts(info->ucounts, UCOUNT_RLIMIT_MSGQUEUE, mq_bytes);
++			if (msgqueue == LONG_MAX || msgqueue > rlimit(RLIMIT_MSGQUEUE)) {
++				dec_rlimit_ucounts(info->ucounts, UCOUNT_RLIMIT_MSGQUEUE, mq_bytes);
++				spin_unlock(&mq_lock);
++				put_ucounts(info->ucounts);
++				info->ucounts = NULL;
++				/* mqueue_evict_inode() releases info->messages */
++				ret = -EMFILE;
++				goto out_inode;
++			}
+ 			spin_unlock(&mq_lock);
+-			/* mqueue_evict_inode() releases info->messages */
+-			ret = -EMFILE;
+-			goto out_inode;
+ 		}
+-		u->mq_bytes += mq_bytes;
+-		spin_unlock(&mq_lock);
+-
+-		/* all is ok */
+-		info->user = get_uid(u);
+ 	} else if (S_ISDIR(mode)) {
+ 		inc_nlink(inode);
+ 		/* Some things misbehave if size == 0 on a directory */
+@@ -497,7 +500,6 @@ static void mqueue_free_inode(struct inode *inode)
+ static void mqueue_evict_inode(struct inode *inode)
+ {
+ 	struct mqueue_inode_info *info;
+-	struct user_struct *user;
+ 	struct ipc_namespace *ipc_ns;
+ 	struct msg_msg *msg, *nmsg;
+ 	LIST_HEAD(tmp_msg);
+@@ -520,8 +522,7 @@ static void mqueue_evict_inode(struct inode *inode)
+ 		free_msg(msg);
+ 	}
+ 
+-	user = info->user;
+-	if (user) {
++	if (info->ucounts) {
+ 		unsigned long mq_bytes, mq_treesize;
+ 
+ 		/* Total amount of bytes accounted for the mqueue */
+@@ -533,7 +534,7 @@ static void mqueue_evict_inode(struct inode *inode)
+ 					  info->attr.mq_msgsize);
+ 
+ 		spin_lock(&mq_lock);
+-		user->mq_bytes -= mq_bytes;
++		dec_rlimit_ucounts(info->ucounts, UCOUNT_RLIMIT_MSGQUEUE, mq_bytes);
+ 		/*
+ 		 * get_ns_from_inode() ensures that the
+ 		 * (ipc_ns = sb->s_fs_info) is either a valid ipc_ns
+@@ -543,7 +544,8 @@ static void mqueue_evict_inode(struct inode *inode)
+ 		if (ipc_ns)
+ 			ipc_ns->mq_queues_count--;
+ 		spin_unlock(&mq_lock);
+-		free_uid(user);
++		put_ucounts(info->ucounts);
++		info->ucounts = NULL;
+ 	}
+ 	if (ipc_ns)
+ 		put_ipc_ns(ipc_ns);
+diff --git a/kernel/fork.c b/kernel/fork.c
+index ed7dfb07178d34..a9c5097dfc860c 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -823,6 +823,7 @@ void __init fork_init(void)
+ 		init_user_ns.ucount_max[i] = max_threads/2;
+ 
+ 	init_user_ns.ucount_max[UCOUNT_RLIMIT_NPROC] = task_rlimit(&init_task, RLIMIT_NPROC);
++	init_user_ns.ucount_max[UCOUNT_RLIMIT_MSGQUEUE] = task_rlimit(&init_task, RLIMIT_MSGQUEUE);
+ 
+ #ifdef CONFIG_VMAP_STACK
+ 	cpuhp_setup_state(CPUHP_BP_PREPARE_DYN, "fork:vm_stack_cache",
+diff --git a/kernel/ucount.c b/kernel/ucount.c
+index 6caa56f7dec855..6e6f936a5963a2 100644
+--- a/kernel/ucount.c
++++ b/kernel/ucount.c
+@@ -80,6 +80,7 @@ static struct ctl_table user_table[] = {
+ 	UCOUNT_ENTRY("max_inotify_instances"),
+ 	UCOUNT_ENTRY("max_inotify_watches"),
+ #endif
++	{ },
+ 	{ },
+ 	{ }
+ };
+diff --git a/kernel/user_namespace.c b/kernel/user_namespace.c
+index e6577c83507207..7eccc4f84549fa 100644
+--- a/kernel/user_namespace.c
++++ b/kernel/user_namespace.c
+@@ -123,6 +123,7 @@ int create_user_ns(struct cred *new)
+ 		ns->ucount_max[i] = INT_MAX;
+ 	}
+ 	ns->ucount_max[UCOUNT_RLIMIT_NPROC] = rlimit(RLIMIT_NPROC);
++	ns->ucount_max[UCOUNT_RLIMIT_MSGQUEUE] = rlimit(RLIMIT_MSGQUEUE);
+ 	ns->ucounts = ucounts;
+ 
+ 	/* Inherit USERNS_SETGROUPS_ALLOWED from our parent */
+
+From d64696905554e919321e31afc210606653b8f6a4 Mon Sep 17 00:00:00 2001
+From: Alexey Gladkov <legion@kernel.org>
+Date: Thu, 22 Apr 2021 14:27:13 +0200
+Subject: [PATCH 06/11] Reimplement RLIMIT_SIGPENDING on top of ucounts
+
+The rlimit counter is tied to uid in the user_namespace. This allows
+rlimit values to be specified in userns even if they are already
+globally exceeded by the user. However, the value of the previous
+user_namespaces cannot be exceeded.
+
+Changelog
+
+v11:
+* Revert most of changes to fix performance issues.
+
+v10:
+* Fix memory leak on get_ucounts failure.
+
+Signed-off-by: Alexey Gladkov <legion@kernel.org>
+Link: https://lkml.kernel.org/r/df9d7764dddd50f28616b7840de74ec0f81711a8.1619094428.git.legion@kernel.org
+Signed-off-by: Eric W. Biederman <ebiederm@xmission.com>
+---
+ fs/proc/array.c                |  2 +-
+ include/linux/sched/user.h     |  1 -
+ include/linux/signal_types.h   |  4 +++-
+ include/linux/user_namespace.h |  1 +
+ kernel/fork.c                  |  1 +
+ kernel/signal.c                | 25 +++++++++++++------------
+ kernel/ucount.c                |  1 +
+ kernel/user.c                  |  1 -
+ kernel/user_namespace.c        |  1 +
+ 9 files changed, 21 insertions(+), 16 deletions(-)
+
+diff --git a/fs/proc/array.c b/fs/proc/array.c
+index bb87e4d89cd8fc..74b0ea4b7e385b 100644
+--- a/fs/proc/array.c
++++ b/fs/proc/array.c
+@@ -284,7 +284,7 @@ static inline void task_sig(struct seq_file *m, struct task_struct *p)
+ 		collect_sigign_sigcatch(p, &ignored, &caught);
+ 		num_threads = get_nr_threads(p);
+ 		rcu_read_lock();  /* FIXME: is this correct? */
+-		qsize = atomic_read(&__task_cred(p)->user->sigpending);
++		qsize = get_ucounts_value(task_ucounts(p), UCOUNT_RLIMIT_SIGPENDING);
+ 		rcu_read_unlock();
+ 		qlim = task_rlimit(p, RLIMIT_SIGPENDING);
+ 		unlock_task_sighand(p, &flags);
+diff --git a/include/linux/sched/user.h b/include/linux/sched/user.h
+index 8a34446681aa65..8ba9cec4fb99b5 100644
+--- a/include/linux/sched/user.h
++++ b/include/linux/sched/user.h
+@@ -12,7 +12,6 @@
+  */
+ struct user_struct {
+ 	refcount_t __count;	/* reference count */
+-	atomic_t sigpending;	/* How many pending signals does this user have? */
+ #ifdef CONFIG_FANOTIFY
+ 	atomic_t fanotify_listeners;
+ #endif
+diff --git a/include/linux/signal_types.h b/include/linux/signal_types.h
+index 68e06c75c5b22a..34cb28b8f16cae 100644
+--- a/include/linux/signal_types.h
++++ b/include/linux/signal_types.h
+@@ -13,6 +13,8 @@ typedef struct kernel_siginfo {
+ 	__SIGINFO;
+ } kernel_siginfo_t;
+ 
++struct ucounts;
++
+ /*
+  * Real Time signals may be queued.
+  */
+@@ -21,7 +23,7 @@ struct sigqueue {
+ 	struct list_head list;
+ 	int flags;
+ 	kernel_siginfo_t info;
+-	struct user_struct *user;
++	struct ucounts *ucounts;
+ };
+ 
+ /* flags values. */
+diff --git a/include/linux/user_namespace.h b/include/linux/user_namespace.h
+index 5eeb86b00e6861..58f41798647260 100644
+--- a/include/linux/user_namespace.h
++++ b/include/linux/user_namespace.h
+@@ -52,6 +52,7 @@ enum ucount_type {
+ #endif
+ 	UCOUNT_RLIMIT_NPROC,
+ 	UCOUNT_RLIMIT_MSGQUEUE,
++	UCOUNT_RLIMIT_SIGPENDING,
+ 	UCOUNT_COUNTS,
+ };
+ 
+diff --git a/kernel/fork.c b/kernel/fork.c
+index a9c5097dfc860c..03119926b27ddf 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -824,6 +824,7 @@ void __init fork_init(void)
+ 
+ 	init_user_ns.ucount_max[UCOUNT_RLIMIT_NPROC] = task_rlimit(&init_task, RLIMIT_NPROC);
+ 	init_user_ns.ucount_max[UCOUNT_RLIMIT_MSGQUEUE] = task_rlimit(&init_task, RLIMIT_MSGQUEUE);
++	init_user_ns.ucount_max[UCOUNT_RLIMIT_SIGPENDING] = task_rlimit(&init_task, RLIMIT_SIGPENDING);
+ 
+ #ifdef CONFIG_VMAP_STACK
+ 	cpuhp_setup_state(CPUHP_BP_PREPARE_DYN, "fork:vm_stack_cache",
+diff --git a/kernel/signal.c b/kernel/signal.c
+index f2718350bf4b52..9a6dab712123ee 100644
+--- a/kernel/signal.c
++++ b/kernel/signal.c
+@@ -413,8 +413,8 @@ static struct sigqueue *
+ __sigqueue_alloc(int sig, struct task_struct *t, gfp_t flags, int override_rlimit)
+ {
+ 	struct sigqueue *q = NULL;
+-	struct user_struct *user;
+-	int sigpending;
++	struct ucounts *ucounts = NULL;
++	long sigpending;
+ 
+ 	/*
+ 	 * Protect access to @t credentials. This can go away when all
+@@ -425,27 +425,26 @@ __sigqueue_alloc(int sig, struct task_struct *t, gfp_t flags, int override_rlimi
+ 	 * changes from/to zero.
+ 	 */
+ 	rcu_read_lock();
+-	user = __task_cred(t)->user;
+-	sigpending = atomic_inc_return(&user->sigpending);
++	ucounts = task_ucounts(t);
++	sigpending = inc_rlimit_ucounts(ucounts, UCOUNT_RLIMIT_SIGPENDING, 1);
+ 	if (sigpending == 1)
+-		get_uid(user);
++		ucounts = get_ucounts(ucounts);
+ 	rcu_read_unlock();
+ 
+-	if (override_rlimit || likely(sigpending <= task_rlimit(t, RLIMIT_SIGPENDING))) {
++	if (override_rlimit || (sigpending < LONG_MAX && sigpending <= task_rlimit(t, RLIMIT_SIGPENDING))) {
+ 		q = kmem_cache_alloc(sigqueue_cachep, flags);
+ 	} else {
+ 		print_dropped_signal(sig);
+ 	}
+ 
+ 	if (unlikely(q == NULL)) {
+-		if (atomic_dec_and_test(&user->sigpending))
+-			free_uid(user);
++		if (ucounts && dec_rlimit_ucounts(ucounts, UCOUNT_RLIMIT_SIGPENDING, 1))
++			put_ucounts(ucounts);
+ 	} else {
+ 		INIT_LIST_HEAD(&q->list);
+ 		q->flags = 0;
+-		q->user = user;
++		q->ucounts = ucounts;
+ 	}
+-
+ 	return q;
+ }
+ 
+@@ -453,8 +452,10 @@ static void __sigqueue_free(struct sigqueue *q)
+ {
+ 	if (q->flags & SIGQUEUE_PREALLOC)
+ 		return;
+-	if (atomic_dec_and_test(&q->user->sigpending))
+-		free_uid(q->user);
++	if (q->ucounts && dec_rlimit_ucounts(q->ucounts, UCOUNT_RLIMIT_SIGPENDING, 1)) {
++		put_ucounts(q->ucounts);
++		q->ucounts = NULL;
++	}
+ 	kmem_cache_free(sigqueue_cachep, q);
+ }
+ 
+diff --git a/kernel/ucount.c b/kernel/ucount.c
+index 6e6f936a5963a2..8ce62da6a62c57 100644
+--- a/kernel/ucount.c
++++ b/kernel/ucount.c
+@@ -80,6 +80,7 @@ static struct ctl_table user_table[] = {
+ 	UCOUNT_ENTRY("max_inotify_instances"),
+ 	UCOUNT_ENTRY("max_inotify_watches"),
+ #endif
++	{ },
+ 	{ },
+ 	{ },
+ 	{ }
+diff --git a/kernel/user.c b/kernel/user.c
+index 7f5ff498207a77..6737327f83beb7 100644
+--- a/kernel/user.c
++++ b/kernel/user.c
+@@ -98,7 +98,6 @@ static DEFINE_SPINLOCK(uidhash_lock);
+ /* root_user.__count is 1, for init task cred */
+ struct user_struct root_user = {
+ 	.__count	= REFCOUNT_INIT(1),
+-	.sigpending	= ATOMIC_INIT(0),
+ 	.locked_shm     = 0,
+ 	.uid		= GLOBAL_ROOT_UID,
+ 	.ratelimit	= RATELIMIT_STATE_INIT(root_user.ratelimit, 0, 0),
+diff --git a/kernel/user_namespace.c b/kernel/user_namespace.c
+index 7eccc4f84549fa..822eacee458855 100644
+--- a/kernel/user_namespace.c
++++ b/kernel/user_namespace.c
+@@ -124,6 +124,7 @@ int create_user_ns(struct cred *new)
+ 	}
+ 	ns->ucount_max[UCOUNT_RLIMIT_NPROC] = rlimit(RLIMIT_NPROC);
+ 	ns->ucount_max[UCOUNT_RLIMIT_MSGQUEUE] = rlimit(RLIMIT_MSGQUEUE);
++	ns->ucount_max[UCOUNT_RLIMIT_SIGPENDING] = rlimit(RLIMIT_SIGPENDING);
+ 	ns->ucounts = ucounts;
+ 
+ 	/* Inherit USERNS_SETGROUPS_ALLOWED from our parent */
+
+From d7c9e99aee48e6bc0b427f3e3c658a6aba15001e Mon Sep 17 00:00:00 2001
+From: Alexey Gladkov <legion@kernel.org>
+Date: Thu, 22 Apr 2021 14:27:14 +0200
+Subject: [PATCH 07/11] Reimplement RLIMIT_MEMLOCK on top of ucounts
+
+The rlimit counter is tied to uid in the user_namespace. This allows
+rlimit values to be specified in userns even if they are already
+globally exceeded by the user. However, the value of the previous
+user_namespaces cannot be exceeded.
+
+Changelog
+
+v11:
+* Fix issue found by lkp robot.
+
+v8:
+* Fix issues found by lkp-tests project.
+
+v7:
+* Keep only ucounts for RLIMIT_MEMLOCK checks instead of struct cred.
+
+v6:
+* Fix bug in hugetlb_file_setup() detected by trinity.
+
+Reported-by: kernel test robot <oliver.sang@intel.com>
+Reported-by: kernel test robot <lkp@intel.com>
+Signed-off-by: Alexey Gladkov <legion@kernel.org>
+Link: https://lkml.kernel.org/r/970d50c70c71bfd4496e0e8d2a0a32feebebb350.1619094428.git.legion@kernel.org
+Signed-off-by: Eric W. Biederman <ebiederm@xmission.com>
+---
+ fs/hugetlbfs/inode.c           | 16 ++++++++--------
+ include/linux/hugetlb.h        |  4 ++--
+ include/linux/mm.h             |  4 ++--
+ include/linux/sched/user.h     |  1 -
+ include/linux/shmem_fs.h       |  2 +-
+ include/linux/user_namespace.h |  1 +
+ ipc/shm.c                      | 26 +++++++++++++-------------
+ kernel/fork.c                  |  1 +
+ kernel/ucount.c                |  1 +
+ kernel/user.c                  |  1 -
+ kernel/user_namespace.c        |  1 +
+ mm/memfd.c                     |  4 ++--
+ mm/mlock.c                     | 22 ++++++++++++++--------
+ mm/mmap.c                      |  4 ++--
+ mm/shmem.c                     | 10 +++++-----
+ 15 files changed, 53 insertions(+), 45 deletions(-)
+
+diff --git a/fs/hugetlbfs/inode.c b/fs/hugetlbfs/inode.c
+index 701c82c3613833..be519fc9559a30 100644
+--- a/fs/hugetlbfs/inode.c
++++ b/fs/hugetlbfs/inode.c
+@@ -1443,7 +1443,7 @@ static int get_hstate_idx(int page_size_log)
+  * otherwise hugetlb_reserve_pages reserves one less hugepages than intended.
+  */
+ struct file *hugetlb_file_setup(const char *name, size_t size,
+-				vm_flags_t acctflag, struct user_struct **user,
++				vm_flags_t acctflag, struct ucounts **ucounts,
+ 				int creat_flags, int page_size_log)
+ {
+ 	struct inode *inode;
+@@ -1455,20 +1455,20 @@ struct file *hugetlb_file_setup(const char *name, size_t size,
+ 	if (hstate_idx < 0)
+ 		return ERR_PTR(-ENODEV);
+ 
+-	*user = NULL;
++	*ucounts = NULL;
+ 	mnt = hugetlbfs_vfsmount[hstate_idx];
+ 	if (!mnt)
+ 		return ERR_PTR(-ENOENT);
+ 
+ 	if (creat_flags == HUGETLB_SHMFS_INODE && !can_do_hugetlb_shm()) {
+-		*user = current_user();
+-		if (user_shm_lock(size, *user)) {
++		*ucounts = current_ucounts();
++		if (user_shm_lock(size, *ucounts)) {
+ 			task_lock(current);
+ 			pr_warn_once("%s (%d): Using mlock ulimits for SHM_HUGETLB is deprecated\n",
+ 				current->comm, current->pid);
+ 			task_unlock(current);
+ 		} else {
+-			*user = NULL;
++			*ucounts = NULL;
+ 			return ERR_PTR(-EPERM);
+ 		}
+ 	}
+@@ -1495,9 +1495,9 @@ struct file *hugetlb_file_setup(const char *name, size_t size,
+ 
+ 	iput(inode);
+ out:
+-	if (*user) {
+-		user_shm_unlock(size, *user);
+-		*user = NULL;
++	if (*ucounts) {
++		user_shm_unlock(size, *ucounts);
++		*ucounts = NULL;
+ 	}
+ 	return file;
+ }
+diff --git a/include/linux/hugetlb.h b/include/linux/hugetlb.h
+index cccd1aab69dd13..96d63dbdec65c9 100644
+--- a/include/linux/hugetlb.h
++++ b/include/linux/hugetlb.h
+@@ -434,7 +434,7 @@ static inline struct hugetlbfs_inode_info *HUGETLBFS_I(struct inode *inode)
+ extern const struct file_operations hugetlbfs_file_operations;
+ extern const struct vm_operations_struct hugetlb_vm_ops;
+ struct file *hugetlb_file_setup(const char *name, size_t size, vm_flags_t acct,
+-				struct user_struct **user, int creat_flags,
++				struct ucounts **ucounts, int creat_flags,
+ 				int page_size_log);
+ 
+ static inline bool is_file_hugepages(struct file *file)
+@@ -454,7 +454,7 @@ static inline struct hstate *hstate_inode(struct inode *i)
+ #define is_file_hugepages(file)			false
+ static inline struct file *
+ hugetlb_file_setup(const char *name, size_t size, vm_flags_t acctflag,
+-		struct user_struct **user, int creat_flags,
++		struct ucounts **ucounts, int creat_flags,
+ 		int page_size_log)
+ {
+ 	return ERR_PTR(-ENOSYS);
+diff --git a/include/linux/mm.h b/include/linux/mm.h
+index 8ba434287387b7..3b4e24738ce45c 100644
+--- a/include/linux/mm.h
++++ b/include/linux/mm.h
+@@ -1670,8 +1670,8 @@ extern bool can_do_mlock(void);
+ #else
+ static inline bool can_do_mlock(void) { return false; }
+ #endif
+-extern int user_shm_lock(size_t, struct user_struct *);
+-extern void user_shm_unlock(size_t, struct user_struct *);
++extern int user_shm_lock(size_t, struct ucounts *);
++extern void user_shm_unlock(size_t, struct ucounts *);
+ 
+ /*
+  * Parameter block passed down to zap_pte_range in exceptional cases.
+diff --git a/include/linux/sched/user.h b/include/linux/sched/user.h
+index 8ba9cec4fb99b5..82bd2532da6bca 100644
+--- a/include/linux/sched/user.h
++++ b/include/linux/sched/user.h
+@@ -18,7 +18,6 @@ struct user_struct {
+ #ifdef CONFIG_EPOLL
+ 	atomic_long_t epoll_watches; /* The number of file descriptors currently watched */
+ #endif
+-	unsigned long locked_shm; /* How many pages of mlocked shm ? */
+ 	unsigned long unix_inflight;	/* How many files in flight in unix sockets */
+ 	atomic_long_t pipe_bufs;  /* how many pages are allocated in pipe buffers */
+ 
+diff --git a/include/linux/shmem_fs.h b/include/linux/shmem_fs.h
+index d82b6f39658859..aa77dcd1646fbf 100644
+--- a/include/linux/shmem_fs.h
++++ b/include/linux/shmem_fs.h
+@@ -65,7 +65,7 @@ extern struct file *shmem_file_setup_with_mnt(struct vfsmount *mnt,
+ extern int shmem_zero_setup(struct vm_area_struct *);
+ extern unsigned long shmem_get_unmapped_area(struct file *, unsigned long addr,
+ 		unsigned long len, unsigned long pgoff, unsigned long flags);
+-extern int shmem_lock(struct file *file, int lock, struct user_struct *user);
++extern int shmem_lock(struct file *file, int lock, struct ucounts *ucounts);
+ #ifdef CONFIG_SHMEM
+ extern const struct address_space_operations shmem_aops;
+ static inline bool shmem_mapping(struct address_space *mapping)
+diff --git a/include/linux/user_namespace.h b/include/linux/user_namespace.h
+index 58f41798647260..2a3177b9b8bfb4 100644
+--- a/include/linux/user_namespace.h
++++ b/include/linux/user_namespace.h
+@@ -53,6 +53,7 @@ enum ucount_type {
+ 	UCOUNT_RLIMIT_NPROC,
+ 	UCOUNT_RLIMIT_MSGQUEUE,
+ 	UCOUNT_RLIMIT_SIGPENDING,
++	UCOUNT_RLIMIT_MEMLOCK,
+ 	UCOUNT_COUNTS,
+ };
+ 
+diff --git a/ipc/shm.c b/ipc/shm.c
+index febd88daba8c68..003234fbbd176d 100644
+--- a/ipc/shm.c
++++ b/ipc/shm.c
+@@ -60,7 +60,7 @@ struct shmid_kernel /* private to the kernel */
+ 	time64_t		shm_ctim;
+ 	struct pid		*shm_cprid;
+ 	struct pid		*shm_lprid;
+-	struct user_struct	*mlock_user;
++	struct ucounts		*mlock_ucounts;
+ 
+ 	/* The task created the shm object.  NULL if the task is dead. */
+ 	struct task_struct	*shm_creator;
+@@ -286,10 +286,10 @@ static void shm_destroy(struct ipc_namespace *ns, struct shmid_kernel *shp)
+ 	shm_rmid(ns, shp);
+ 	shm_unlock(shp);
+ 	if (!is_file_hugepages(shm_file))
+-		shmem_lock(shm_file, 0, shp->mlock_user);
+-	else if (shp->mlock_user)
++		shmem_lock(shm_file, 0, shp->mlock_ucounts);
++	else if (shp->mlock_ucounts)
+ 		user_shm_unlock(i_size_read(file_inode(shm_file)),
+-				shp->mlock_user);
++				shp->mlock_ucounts);
+ 	fput(shm_file);
+ 	ipc_update_pid(&shp->shm_cprid, NULL);
+ 	ipc_update_pid(&shp->shm_lprid, NULL);
+@@ -625,7 +625,7 @@ static int newseg(struct ipc_namespace *ns, struct ipc_params *params)
+ 
+ 	shp->shm_perm.key = key;
+ 	shp->shm_perm.mode = (shmflg & S_IRWXUGO);
+-	shp->mlock_user = NULL;
++	shp->mlock_ucounts = NULL;
+ 
+ 	shp->shm_perm.security = NULL;
+ 	error = security_shm_alloc(&shp->shm_perm);
+@@ -650,7 +650,7 @@ static int newseg(struct ipc_namespace *ns, struct ipc_params *params)
+ 		if (shmflg & SHM_NORESERVE)
+ 			acctflag = VM_NORESERVE;
+ 		file = hugetlb_file_setup(name, hugesize, acctflag,
+-				  &shp->mlock_user, HUGETLB_SHMFS_INODE,
++				  &shp->mlock_ucounts, HUGETLB_SHMFS_INODE,
+ 				(shmflg >> SHM_HUGE_SHIFT) & SHM_HUGE_MASK);
+ 	} else {
+ 		/*
+@@ -698,8 +698,8 @@ static int newseg(struct ipc_namespace *ns, struct ipc_params *params)
+ no_id:
+ 	ipc_update_pid(&shp->shm_cprid, NULL);
+ 	ipc_update_pid(&shp->shm_lprid, NULL);
+-	if (is_file_hugepages(file) && shp->mlock_user)
+-		user_shm_unlock(size, shp->mlock_user);
++	if (is_file_hugepages(file) && shp->mlock_ucounts)
++		user_shm_unlock(size, shp->mlock_ucounts);
+ 	fput(file);
+ 	ipc_rcu_putref(&shp->shm_perm, shm_rcu_free);
+ 	return error;
+@@ -1105,12 +1105,12 @@ static int shmctl_do_lock(struct ipc_namespace *ns, int shmid, int cmd)
+ 		goto out_unlock0;
+ 
+ 	if (cmd == SHM_LOCK) {
+-		struct user_struct *user = current_user();
++		struct ucounts *ucounts = current_ucounts();
+ 
+-		err = shmem_lock(shm_file, 1, user);
++		err = shmem_lock(shm_file, 1, ucounts);
+ 		if (!err && !(shp->shm_perm.mode & SHM_LOCKED)) {
+ 			shp->shm_perm.mode |= SHM_LOCKED;
+-			shp->mlock_user = user;
++			shp->mlock_ucounts = ucounts;
+ 		}
+ 		goto out_unlock0;
+ 	}
+@@ -1118,9 +1118,9 @@ static int shmctl_do_lock(struct ipc_namespace *ns, int shmid, int cmd)
+ 	/* SHM_UNLOCK */
+ 	if (!(shp->shm_perm.mode & SHM_LOCKED))
+ 		goto out_unlock0;
+-	shmem_lock(shm_file, 0, shp->mlock_user);
++	shmem_lock(shm_file, 0, shp->mlock_ucounts);
+ 	shp->shm_perm.mode &= ~SHM_LOCKED;
+-	shp->mlock_user = NULL;
++	shp->mlock_ucounts = NULL;
+ 	get_file(shm_file);
+ 	ipc_unlock_object(&shp->shm_perm);
+ 	rcu_read_unlock();
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 03119926b27ddf..610fd4de60d76e 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -825,6 +825,7 @@ void __init fork_init(void)
+ 	init_user_ns.ucount_max[UCOUNT_RLIMIT_NPROC] = task_rlimit(&init_task, RLIMIT_NPROC);
+ 	init_user_ns.ucount_max[UCOUNT_RLIMIT_MSGQUEUE] = task_rlimit(&init_task, RLIMIT_MSGQUEUE);
+ 	init_user_ns.ucount_max[UCOUNT_RLIMIT_SIGPENDING] = task_rlimit(&init_task, RLIMIT_SIGPENDING);
++	init_user_ns.ucount_max[UCOUNT_RLIMIT_MEMLOCK] = task_rlimit(&init_task, RLIMIT_MEMLOCK);
+ 
+ #ifdef CONFIG_VMAP_STACK
+ 	cpuhp_setup_state(CPUHP_BP_PREPARE_DYN, "fork:vm_stack_cache",
+diff --git a/kernel/ucount.c b/kernel/ucount.c
+index 8ce62da6a62c57..d316bac3e5200d 100644
+--- a/kernel/ucount.c
++++ b/kernel/ucount.c
+@@ -83,6 +83,7 @@ static struct ctl_table user_table[] = {
+ 	{ },
+ 	{ },
+ 	{ },
++	{ },
+ 	{ }
+ };
+ #endif /* CONFIG_SYSCTL */
+diff --git a/kernel/user.c b/kernel/user.c
+index 6737327f83beb7..c82399c1618a64 100644
+--- a/kernel/user.c
++++ b/kernel/user.c
+@@ -98,7 +98,6 @@ static DEFINE_SPINLOCK(uidhash_lock);
+ /* root_user.__count is 1, for init task cred */
+ struct user_struct root_user = {
+ 	.__count	= REFCOUNT_INIT(1),
+-	.locked_shm     = 0,
+ 	.uid		= GLOBAL_ROOT_UID,
+ 	.ratelimit	= RATELIMIT_STATE_INIT(root_user.ratelimit, 0, 0),
+ };
+diff --git a/kernel/user_namespace.c b/kernel/user_namespace.c
+index 822eacee458855..892da1360862aa 100644
+--- a/kernel/user_namespace.c
++++ b/kernel/user_namespace.c
+@@ -125,6 +125,7 @@ int create_user_ns(struct cred *new)
+ 	ns->ucount_max[UCOUNT_RLIMIT_NPROC] = rlimit(RLIMIT_NPROC);
+ 	ns->ucount_max[UCOUNT_RLIMIT_MSGQUEUE] = rlimit(RLIMIT_MSGQUEUE);
+ 	ns->ucount_max[UCOUNT_RLIMIT_SIGPENDING] = rlimit(RLIMIT_SIGPENDING);
++	ns->ucount_max[UCOUNT_RLIMIT_MEMLOCK] = rlimit(RLIMIT_MEMLOCK);
+ 	ns->ucounts = ucounts;
+ 
+ 	/* Inherit USERNS_SETGROUPS_ALLOWED from our parent */
+diff --git a/mm/memfd.c b/mm/memfd.c
+index 2647c898990c80..081dd33e6a61b4 100644
+--- a/mm/memfd.c
++++ b/mm/memfd.c
+@@ -297,9 +297,9 @@ SYSCALL_DEFINE2(memfd_create,
+ 	}
+ 
+ 	if (flags & MFD_HUGETLB) {
+-		struct user_struct *user = NULL;
++		struct ucounts *ucounts = NULL;
+ 
+-		file = hugetlb_file_setup(name, 0, VM_NORESERVE, &user,
++		file = hugetlb_file_setup(name, 0, VM_NORESERVE, &ucounts,
+ 					HUGETLB_ANONHUGE_INODE,
+ 					(flags >> MFD_HUGE_SHIFT) &
+ 					MFD_HUGE_MASK);
+diff --git a/mm/mlock.c b/mm/mlock.c
+index f8f8cc32d03d0b..dd411aabf695b7 100644
+--- a/mm/mlock.c
++++ b/mm/mlock.c
+@@ -817,9 +817,10 @@ SYSCALL_DEFINE0(munlockall)
+  */
+ static DEFINE_SPINLOCK(shmlock_user_lock);
+ 
+-int user_shm_lock(size_t size, struct user_struct *user)
++int user_shm_lock(size_t size, struct ucounts *ucounts)
+ {
+ 	unsigned long lock_limit, locked;
++	long memlock;
+ 	int allowed = 0;
+ 
+ 	locked = (size + PAGE_SIZE - 1) >> PAGE_SHIFT;
+@@ -828,21 +829,26 @@ int user_shm_lock(size_t size, struct user_struct *user)
+ 		allowed = 1;
+ 	lock_limit >>= PAGE_SHIFT;
+ 	spin_lock(&shmlock_user_lock);
+-	if (!allowed &&
+-	    locked + user->locked_shm > lock_limit && !capable(CAP_IPC_LOCK))
++	memlock = inc_rlimit_ucounts(ucounts, UCOUNT_RLIMIT_MEMLOCK, locked);
++
++	if (!allowed && (memlock == LONG_MAX || memlock > lock_limit) && !capable(CAP_IPC_LOCK)) {
++		dec_rlimit_ucounts(ucounts, UCOUNT_RLIMIT_MEMLOCK, locked);
++		goto out;
++	}
++	if (!get_ucounts(ucounts)) {
++		dec_rlimit_ucounts(ucounts, UCOUNT_RLIMIT_MEMLOCK, locked);
+ 		goto out;
+-	get_uid(user);
+-	user->locked_shm += locked;
++	}
+ 	allowed = 1;
+ out:
+ 	spin_unlock(&shmlock_user_lock);
+ 	return allowed;
+ }
+ 
+-void user_shm_unlock(size_t size, struct user_struct *user)
++void user_shm_unlock(size_t size, struct ucounts *ucounts)
+ {
+ 	spin_lock(&shmlock_user_lock);
+-	user->locked_shm -= (size + PAGE_SIZE - 1) >> PAGE_SHIFT;
++	dec_rlimit_ucounts(ucounts, UCOUNT_RLIMIT_MEMLOCK, (size + PAGE_SIZE - 1) >> PAGE_SHIFT);
+ 	spin_unlock(&shmlock_user_lock);
+-	free_uid(user);
++	put_ucounts(ucounts);
+ }
+diff --git a/mm/mmap.c b/mm/mmap.c
+index 3f287599a7a301..99f97d200aa4da 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -1605,7 +1605,7 @@ unsigned long ksys_mmap_pgoff(unsigned long addr, unsigned long len,
+ 			goto out_fput;
+ 		}
+ 	} else if (flags & MAP_HUGETLB) {
+-		struct user_struct *user = NULL;
++		struct ucounts *ucounts = NULL;
+ 		struct hstate *hs;
+ 
+ 		hs = hstate_sizelog((flags >> MAP_HUGE_SHIFT) & MAP_HUGE_MASK);
+@@ -1621,7 +1621,7 @@ unsigned long ksys_mmap_pgoff(unsigned long addr, unsigned long len,
+ 		 */
+ 		file = hugetlb_file_setup(HUGETLB_ANON_FILE, len,
+ 				VM_NORESERVE,
+-				&user, HUGETLB_ANONHUGE_INODE,
++				&ucounts, HUGETLB_ANONHUGE_INODE,
+ 				(flags >> MAP_HUGE_SHIFT) & MAP_HUGE_MASK);
+ 		if (IS_ERR(file))
+ 			return PTR_ERR(file);
+diff --git a/mm/shmem.c b/mm/shmem.c
+index b2db4ed0fbc7c9..7ee6d27222e9ee 100644
+--- a/mm/shmem.c
++++ b/mm/shmem.c
+@@ -2227,7 +2227,7 @@ static struct mempolicy *shmem_get_policy(struct vm_area_struct *vma,
+ }
+ #endif
+ 
+-int shmem_lock(struct file *file, int lock, struct user_struct *user)
++int shmem_lock(struct file *file, int lock, struct ucounts *ucounts)
+ {
+ 	struct inode *inode = file_inode(file);
+ 	struct shmem_inode_info *info = SHMEM_I(inode);
+@@ -2239,13 +2239,13 @@ int shmem_lock(struct file *file, int lock, struct user_struct *user)
+ 	 * no serialization needed when called from shm_destroy().
+ 	 */
+ 	if (lock && !(info->flags & VM_LOCKED)) {
+-		if (!user_shm_lock(inode->i_size, user))
++		if (!user_shm_lock(inode->i_size, ucounts))
+ 			goto out_nomem;
+ 		info->flags |= VM_LOCKED;
+ 		mapping_set_unevictable(file->f_mapping);
+ 	}
+-	if (!lock && (info->flags & VM_LOCKED) && user) {
+-		user_shm_unlock(inode->i_size, user);
++	if (!lock && (info->flags & VM_LOCKED) && ucounts) {
++		user_shm_unlock(inode->i_size, ucounts);
+ 		info->flags &= ~VM_LOCKED;
+ 		mapping_clear_unevictable(file->f_mapping);
+ 	}
+@@ -4093,7 +4093,7 @@ int shmem_unuse(unsigned int type, bool frontswap,
+ 	return 0;
+ }
+ 
+-int shmem_lock(struct file *file, int lock, struct user_struct *user)
++int shmem_lock(struct file *file, int lock, struct ucounts *ucounts)
+ {
+ 	return 0;
+ }
+
+From e4aebf06695c32d49f1007f9d252f97b5b2998a7 Mon Sep 17 00:00:00 2001
+From: Alexey Gladkov <legion@kernel.org>
+Date: Thu, 22 Apr 2021 14:27:15 +0200
+Subject: [PATCH 08/11] kselftests: Add test to check for rlimit changes in
+ different user namespaces
+
+The testcase runs few instances of the program with RLIMIT_NPROC=1 from
+user uid=60000, in different user namespaces.
+
+Signed-off-by: Alexey Gladkov <legion@kernel.org>
+Link: https://lkml.kernel.org/r/28cafdcdd4abd8494b34a27f1970b666b30de8bf.1619094428.git.legion@kernel.org
+Signed-off-by: Eric W. Biederman <ebiederm@xmission.com>
+---
+ tools/testing/selftests/Makefile              |   1 +
+ tools/testing/selftests/rlimits/.gitignore    |   2 +
+ tools/testing/selftests/rlimits/Makefile      |   6 +
+ tools/testing/selftests/rlimits/config        |   1 +
+ .../selftests/rlimits/rlimits-per-userns.c    | 161 ++++++++++++++++++
+ 5 files changed, 171 insertions(+)
+ create mode 100644 tools/testing/selftests/rlimits/.gitignore
+ create mode 100644 tools/testing/selftests/rlimits/Makefile
+ create mode 100644 tools/testing/selftests/rlimits/config
+ create mode 100644 tools/testing/selftests/rlimits/rlimits-per-userns.c
+
+diff --git a/tools/testing/selftests/Makefile b/tools/testing/selftests/Makefile
+index 6c575cf34a71f3..a4ea1481bd9acd 100644
+--- a/tools/testing/selftests/Makefile
++++ b/tools/testing/selftests/Makefile
+@@ -48,6 +48,7 @@ TARGETS += proc
+ TARGETS += pstore
+ TARGETS += ptrace
+ TARGETS += openat2
++TARGETS += rlimits
+ TARGETS += rseq
+ TARGETS += rtc
+ TARGETS += seccomp
+diff --git a/tools/testing/selftests/rlimits/.gitignore b/tools/testing/selftests/rlimits/.gitignore
+new file mode 100644
+index 00000000000000..091021f255b347
+--- /dev/null
++++ b/tools/testing/selftests/rlimits/.gitignore
+@@ -0,0 +1,2 @@
++# SPDX-License-Identifier: GPL-2.0-only
++rlimits-per-userns
+diff --git a/tools/testing/selftests/rlimits/Makefile b/tools/testing/selftests/rlimits/Makefile
+new file mode 100644
+index 00000000000000..03aadb4062121d
+--- /dev/null
++++ b/tools/testing/selftests/rlimits/Makefile
+@@ -0,0 +1,6 @@
++# SPDX-License-Identifier: GPL-2.0-or-later
++
++CFLAGS += -Wall -O2 -g
++TEST_GEN_PROGS := rlimits-per-userns
++
++include ../lib.mk
+diff --git a/tools/testing/selftests/rlimits/config b/tools/testing/selftests/rlimits/config
+new file mode 100644
+index 00000000000000..416bd53ce98287
+--- /dev/null
++++ b/tools/testing/selftests/rlimits/config
+@@ -0,0 +1 @@
++CONFIG_USER_NS=y
+diff --git a/tools/testing/selftests/rlimits/rlimits-per-userns.c b/tools/testing/selftests/rlimits/rlimits-per-userns.c
+new file mode 100644
+index 00000000000000..26dc949e93eae3
+--- /dev/null
++++ b/tools/testing/selftests/rlimits/rlimits-per-userns.c
+@@ -0,0 +1,161 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++/*
++ * Author: Alexey Gladkov <gladkov.alexey@gmail.com>
++ */
++#define _GNU_SOURCE
++#include <sys/types.h>
++#include <sys/wait.h>
++#include <sys/time.h>
++#include <sys/resource.h>
++#include <sys/prctl.h>
++#include <sys/stat.h>
++
++#include <unistd.h>
++#include <stdlib.h>
++#include <stdio.h>
++#include <string.h>
++#include <sched.h>
++#include <signal.h>
++#include <limits.h>
++#include <fcntl.h>
++#include <errno.h>
++#include <err.h>
++
++#define NR_CHILDS 2
++
++static char *service_prog;
++static uid_t user   = 60000;
++static uid_t group  = 60000;
++
++static void setrlimit_nproc(rlim_t n)
++{
++	pid_t pid = getpid();
++	struct rlimit limit = {
++		.rlim_cur = n,
++		.rlim_max = n
++	};
++
++	warnx("(pid=%d): Setting RLIMIT_NPROC=%ld", pid, n);
++
++	if (setrlimit(RLIMIT_NPROC, &limit) < 0)
++		err(EXIT_FAILURE, "(pid=%d): setrlimit(RLIMIT_NPROC)", pid);
++}
++
++static pid_t fork_child(void)
++{
++	pid_t pid = fork();
++
++	if (pid < 0)
++		err(EXIT_FAILURE, "fork");
++
++	if (pid > 0)
++		return pid;
++
++	pid = getpid();
++
++	warnx("(pid=%d): New process starting ...", pid);
++
++	if (prctl(PR_SET_PDEATHSIG, SIGKILL) < 0)
++		err(EXIT_FAILURE, "(pid=%d): prctl(PR_SET_PDEATHSIG)", pid);
++
++	signal(SIGUSR1, SIG_DFL);
++
++	warnx("(pid=%d): Changing to uid=%d, gid=%d", pid, user, group);
++
++	if (setgid(group) < 0)
++		err(EXIT_FAILURE, "(pid=%d): setgid(%d)", pid, group);
++	if (setuid(user) < 0)
++		err(EXIT_FAILURE, "(pid=%d): setuid(%d)", pid, user);
++
++	warnx("(pid=%d): Service running ...", pid);
++
++	warnx("(pid=%d): Unshare user namespace", pid);
++	if (unshare(CLONE_NEWUSER) < 0)
++		err(EXIT_FAILURE, "unshare(CLONE_NEWUSER)");
++
++	char *const argv[] = { "service", NULL };
++	char *const envp[] = { "I_AM_SERVICE=1", NULL };
++
++	warnx("(pid=%d): Executing real service ...", pid);
++
++	execve(service_prog, argv, envp);
++	err(EXIT_FAILURE, "(pid=%d): execve", pid);
++}
++
++int main(int argc, char **argv)
++{
++	size_t i;
++	pid_t child[NR_CHILDS];
++	int wstatus[NR_CHILDS];
++	int childs = NR_CHILDS;
++	pid_t pid;
++
++	if (getenv("I_AM_SERVICE")) {
++		pause();
++		exit(EXIT_SUCCESS);
++	}
++
++	service_prog = argv[0];
++	pid = getpid();
++
++	warnx("(pid=%d) Starting testcase", pid);
++
++	/*
++	 * This rlimit is not a problem for root because it can be exceeded.
++	 */
++	setrlimit_nproc(1);
++
++	for (i = 0; i < NR_CHILDS; i++) {
++		child[i] = fork_child();
++		wstatus[i] = 0;
++		usleep(250000);
++	}
++
++	while (1) {
++		for (i = 0; i < NR_CHILDS; i++) {
++			if (child[i] <= 0)
++				continue;
++
++			errno = 0;
++			pid_t ret = waitpid(child[i], &wstatus[i], WNOHANG);
++
++			if (!ret || (!WIFEXITED(wstatus[i]) && !WIFSIGNALED(wstatus[i])))
++				continue;
++
++			if (ret < 0 && errno != ECHILD)
++				warn("(pid=%d): waitpid(%d)", pid, child[i]);
++
++			child[i] *= -1;
++			childs -= 1;
++		}
++
++		if (!childs)
++			break;
++
++		usleep(250000);
++
++		for (i = 0; i < NR_CHILDS; i++) {
++			if (child[i] <= 0)
++				continue;
++			kill(child[i], SIGUSR1);
++		}
++	}
++
++	for (i = 0; i < NR_CHILDS; i++) {
++		if (WIFEXITED(wstatus[i]))
++			warnx("(pid=%d): pid %d exited, status=%d",
++				pid, -child[i], WEXITSTATUS(wstatus[i]));
++		else if (WIFSIGNALED(wstatus[i]))
++			warnx("(pid=%d): pid %d killed by signal %d",
++				pid, -child[i], WTERMSIG(wstatus[i]));
++
++		if (WIFSIGNALED(wstatus[i]) && WTERMSIG(wstatus[i]) == SIGUSR1)
++			continue;
++
++		warnx("(pid=%d): Test failed", pid);
++		exit(EXIT_FAILURE);
++	}
++
++	warnx("(pid=%d): Test passed", pid);
++	exit(EXIT_SUCCESS);
++}
+
+From c1ada3dc7219b02b3467aa906c2f5f8b098578d1 Mon Sep 17 00:00:00 2001
+From: Alexey Gladkov <legion@kernel.org>
+Date: Thu, 22 Apr 2021 14:27:16 +0200
+Subject: [PATCH 09/11] ucounts: Set ucount_max to the largest positive value
+ the type can hold
+
+The ns->ucount_max[] is signed long which is less than the rlimit size.
+We have to protect ucount_max[] from overflow and only use the largest
+value that we can hold.
+
+On 32bit using "long" instead of "unsigned long" to hold the counts has
+the downside that RLIMIT_MSGQUEUE and RLIMIT_MEMLOCK are limited to 2GiB
+instead of 4GiB. I don't think anyone cares but it should be mentioned
+in case someone does.
+
+The RLIMIT_NPROC and RLIMIT_SIGPENDING used atomic_t so their maximum
+hasn't changed.
+
+Signed-off-by: Alexey Gladkov <legion@kernel.org>
+Link: https://lkml.kernel.org/r/1825a5dfa18bc5a570e79feb05e2bd07fd57e7e3.1619094428.git.legion@kernel.org
+Signed-off-by: Eric W. Biederman <ebiederm@xmission.com>
+---
+ include/linux/user_namespace.h | 6 ++++++
+ kernel/fork.c                  | 8 ++++----
+ kernel/user_namespace.c        | 8 ++++----
+ 3 files changed, 14 insertions(+), 8 deletions(-)
+
+diff --git a/include/linux/user_namespace.h b/include/linux/user_namespace.h
+index 2a3177b9b8bfb4..61794ae32fa8f2 100644
+--- a/include/linux/user_namespace.h
++++ b/include/linux/user_namespace.h
+@@ -125,6 +125,12 @@ long inc_rlimit_ucounts(struct ucounts *ucounts, enum ucount_type type, long v);
+ bool dec_rlimit_ucounts(struct ucounts *ucounts, enum ucount_type type, long v);
+ bool is_ucounts_overlimit(struct ucounts *ucounts, enum ucount_type type, unsigned long max);
+ 
++static inline void set_rlimit_ucount_max(struct user_namespace *ns,
++		enum ucount_type type, unsigned long max)
++{
++	ns->ucount_max[type] = max <= LONG_MAX ? max : LONG_MAX;
++}
++
+ #ifdef CONFIG_USER_NS
+ 
+ static inline struct user_namespace *get_user_ns(struct user_namespace *ns)
+diff --git a/kernel/fork.c b/kernel/fork.c
+index 610fd4de60d76e..c41820481b2e1c 100644
+--- a/kernel/fork.c
++++ b/kernel/fork.c
+@@ -822,10 +822,10 @@ void __init fork_init(void)
+ 	for (i = 0; i < MAX_PER_NAMESPACE_UCOUNTS; i++)
+ 		init_user_ns.ucount_max[i] = max_threads/2;
+ 
+-	init_user_ns.ucount_max[UCOUNT_RLIMIT_NPROC] = task_rlimit(&init_task, RLIMIT_NPROC);
+-	init_user_ns.ucount_max[UCOUNT_RLIMIT_MSGQUEUE] = task_rlimit(&init_task, RLIMIT_MSGQUEUE);
+-	init_user_ns.ucount_max[UCOUNT_RLIMIT_SIGPENDING] = task_rlimit(&init_task, RLIMIT_SIGPENDING);
+-	init_user_ns.ucount_max[UCOUNT_RLIMIT_MEMLOCK] = task_rlimit(&init_task, RLIMIT_MEMLOCK);
++	set_rlimit_ucount_max(&init_user_ns, UCOUNT_RLIMIT_NPROC, task_rlimit(&init_task, RLIMIT_NPROC));
++	set_rlimit_ucount_max(&init_user_ns, UCOUNT_RLIMIT_MSGQUEUE, task_rlimit(&init_task, RLIMIT_MSGQUEUE));
++	set_rlimit_ucount_max(&init_user_ns, UCOUNT_RLIMIT_SIGPENDING, task_rlimit(&init_task, RLIMIT_SIGPENDING));
++	set_rlimit_ucount_max(&init_user_ns, UCOUNT_RLIMIT_MEMLOCK, task_rlimit(&init_task, RLIMIT_MEMLOCK));
+ 
+ #ifdef CONFIG_VMAP_STACK
+ 	cpuhp_setup_state(CPUHP_BP_PREPARE_DYN, "fork:vm_stack_cache",
+diff --git a/kernel/user_namespace.c b/kernel/user_namespace.c
+index 892da1360862aa..d4a545bbab7f55 100644
+--- a/kernel/user_namespace.c
++++ b/kernel/user_namespace.c
+@@ -122,10 +122,10 @@ int create_user_ns(struct cred *new)
+ 	for (i = 0; i < MAX_PER_NAMESPACE_UCOUNTS; i++) {
+ 		ns->ucount_max[i] = INT_MAX;
+ 	}
+-	ns->ucount_max[UCOUNT_RLIMIT_NPROC] = rlimit(RLIMIT_NPROC);
+-	ns->ucount_max[UCOUNT_RLIMIT_MSGQUEUE] = rlimit(RLIMIT_MSGQUEUE);
+-	ns->ucount_max[UCOUNT_RLIMIT_SIGPENDING] = rlimit(RLIMIT_SIGPENDING);
+-	ns->ucount_max[UCOUNT_RLIMIT_MEMLOCK] = rlimit(RLIMIT_MEMLOCK);
++	set_rlimit_ucount_max(ns, UCOUNT_RLIMIT_NPROC, rlimit(RLIMIT_NPROC));
++	set_rlimit_ucount_max(ns, UCOUNT_RLIMIT_MSGQUEUE, rlimit(RLIMIT_MSGQUEUE));
++	set_rlimit_ucount_max(ns, UCOUNT_RLIMIT_SIGPENDING, rlimit(RLIMIT_SIGPENDING));
++	set_rlimit_ucount_max(ns, UCOUNT_RLIMIT_MEMLOCK, rlimit(RLIMIT_MEMLOCK));
+ 	ns->ucounts = ucounts;
+ 
+ 	/* Inherit USERNS_SETGROUPS_ALLOWED from our parent */
+
+From f928ef685db5d9b82c1c1e24e229c167426c5a1f Mon Sep 17 00:00:00 2001
+From: "Eric W. Biederman" <ebiederm@xmission.com>
+Date: Fri, 30 Apr 2021 13:00:26 -0500
+Subject: [PATCH 10/11] ucounts: Silence warning in dec_rlimit_ucounts
+
+Dan Carpenter <dan.carpenter@oracle.com> wrote:
+>
+> url:    https://github.com/0day-ci/linux/commits/legion-kernel-org/Count-rlimits-in-each-user-namespace/20210427-162857
+> base:   https://git.kernel.org/pub/scm/linux/kernel/git/shuah/linux-kselftest.git next
+> config: arc-randconfig-m031-20210426 (attached as .config)
+> compiler: arceb-elf-gcc (GCC) 9.3.0
+>
+> If you fix the issue, kindly add following tag as appropriate
+> Reported-by: kernel test robot <lkp@intel.com>
+> Reported-by: Dan Carpenter <dan.carpenter@oracle.com>
+>
+> smatch warnings:
+> kernel/ucount.c:270 dec_rlimit_ucounts() error: uninitialized symbol 'new'.
+>
+> vim +/new +270 kernel/ucount.c
+>
+> 176ec2b092cc22 Alexey Gladkov 2021-04-22  260  bool dec_rlimit_ucounts(struct ucounts *ucounts, enum ucount_type type, long v)
+> 176ec2b092cc22 Alexey Gladkov 2021-04-22  261  {
+> 176ec2b092cc22 Alexey Gladkov 2021-04-22  262   struct ucounts *iter;
+> 176ec2b092cc22 Alexey Gladkov 2021-04-22  263   long new;
+>                                                 ^^^^^^^^
+>
+> 176ec2b092cc22 Alexey Gladkov 2021-04-22  264   for (iter = ucounts; iter; iter = iter->ns->ucounts) {
+> 176ec2b092cc22 Alexey Gladkov 2021-04-22  265    long dec = atomic_long_add_return(-v, &iter->ucount[type]);
+> 176ec2b092cc22 Alexey Gladkov 2021-04-22  266    WARN_ON_ONCE(dec < 0);
+> 176ec2b092cc22 Alexey Gladkov 2021-04-22  267    if (iter == ucounts)
+> 176ec2b092cc22 Alexey Gladkov 2021-04-22  268     new = dec;
+> 176ec2b092cc22 Alexey Gladkov 2021-04-22  269   }
+> 176ec2b092cc22 Alexey Gladkov 2021-04-22 @270   return (new == 0);
+>                                                         ^^^^^^^^
+> I don't know if this is a bug or not, but I can definitely tell why the
+> static checker complains about it.
+>
+> 176ec2b092cc22 Alexey Gladkov 2021-04-22  271  }
+
+In the only two cases that care about the return value of
+dec_rlimit_ucounts the code first tests to see that ucounts is not
+NULL.  In those cases it is guaranteed at least one iteration of the
+loop will execute guaranteeing the variable new will be initialized.
+
+Initialize new to -1 so that the return value is well defined even
+when the loop does not execute and the static checker is silenced.
+
+Link: https://lkml.kernel.org/r/m1tunny77w.fsf@fess.ebiederm.org
+Signed-off-by: "Eric W. Biederman" <ebiederm@xmission.com>
+---
+ kernel/ucount.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/kernel/ucount.c b/kernel/ucount.c
+index d316bac3e5200d..df84a2a6392697 100644
+--- a/kernel/ucount.c
++++ b/kernel/ucount.c
+@@ -263,7 +263,7 @@ long inc_rlimit_ucounts(struct ucounts *ucounts, enum ucount_type type, long v)
+ bool dec_rlimit_ucounts(struct ucounts *ucounts, enum ucount_type type, long v)
+ {
+ 	struct ucounts *iter;
+-	long new;
++	long new = -1; /* Silence compiler warning */
+ 	for (iter = ucounts; iter; iter = iter->ns->ucounts) {
+ 		long dec = atomic_long_add_return(-v, &iter->ucount[type]);
+ 		WARN_ON_ONCE(dec < 0);
+
+From 5e6b8a50a7cec5686ee2c4bda1d49899c79a7eae Mon Sep 17 00:00:00 2001
+From: Yang Yingliang <yangyingliang@huawei.com>
+Date: Wed, 26 May 2021 22:38:05 +0800
+Subject: [PATCH 11/11] cred: add missing return error code when
+ set_cred_ucounts() failed
+
+If set_cred_ucounts() failed, we need return the error code.
+
+Fixes: 905ae01c4ae2 ("Add a reference to ucounts for each cred")
+Reported-by: Hulk Robot <hulkci@huawei.com>
+Signed-off-by: Yang Yingliang <yangyingliang@huawei.com>
+Link: https://lkml.kernel.org/r/20210526143805.2549649-1-yangyingliang@huawei.com
+Reviewed-by: Alexey Gladkov <legion@kernel.org>
+Signed-off-by: Eric W. Biederman <ebiederm@xmission.com>
+---
+ kernel/cred.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/cred.c b/kernel/cred.c
+index dcfa30b337c5a7..5a1d9702658ea4 100644
+--- a/kernel/cred.c
++++ b/kernel/cred.c
+@@ -372,7 +372,8 @@ int copy_creds(struct task_struct *p, unsigned long clone_flags)
+ 		ret = create_user_ns(new);
+ 		if (ret < 0)
+ 			goto error_put;
+-		if (set_cred_ucounts(new) < 0)
++		ret = set_cred_ucounts(new);
++		if (ret < 0)
+ 			goto error_put;
+ 	}
+ 
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=43f70c960180c11d64ee3e9e53075fe1acd43ff1 ---
+
+From ab13a9218c9883d1f51940b9e720c63ef54a2c07 Mon Sep 17 00:00:00 2001
+From: Guenter Roeck <linux@roeck-us.net>
+Date: Thu, 18 Jan 2018 18:40:25 -0800
+Subject: [PATCH 1/3] ecryptfs: lookup: Don't check if mount_crypt_stat is NULL
+
+mount_crypt_stat is assigned to
+&ecryptfs_superblock_to_private(ecryptfs_dentry->d_sb)->mount_crypt_stat,
+and mount_crypt_stat is not the first object in struct ecryptfs_sb_info.
+mount_crypt_stat is therefore never NULL. At the same time, no crash
+in ecryptfs_lookup() has been reported, and the lookup functions in
+other file systems don't check if d_sb is NULL either.
+Given that, remove the NULL check.
+
+Signed-off-by: Guenter Roeck <linux@roeck-us.net>
+Signed-off-by: Tyler Hicks <tyhicks@canonical.com>
+---
+ fs/ecryptfs/inode.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/fs/ecryptfs/inode.c b/fs/ecryptfs/inode.c
+index 847904aa63a9a6..97d17eaeba0731 100644
+--- a/fs/ecryptfs/inode.c
++++ b/fs/ecryptfs/inode.c
+@@ -395,8 +395,7 @@ static struct dentry *ecryptfs_lookup(struct inode *ecryptfs_dir_inode,
+ 
+ 	mount_crypt_stat = &ecryptfs_superblock_to_private(
+ 				ecryptfs_dentry->d_sb)->mount_crypt_stat;
+-	if (mount_crypt_stat
+-	    && (mount_crypt_stat->flags & ECRYPTFS_GLOBAL_ENCRYPT_FILENAMES)) {
++	if (mount_crypt_stat->flags & ECRYPTFS_GLOBAL_ENCRYPT_FILENAMES) {
+ 		rc = ecryptfs_encrypt_and_encode_filename(
+ 			&encrypted_and_encoded_name, &len,
+ 			mount_crypt_stat, name, len);
+
+From f62fd7a77717350e850f3c4a5373fe8e64871025 Mon Sep 17 00:00:00 2001
+From: Colin Ian King <colin.king@canonical.com>
+Date: Fri, 2 Mar 2018 09:07:08 +0000
+Subject: [PATCH 2/3] ecryptfs: fix spelling mistake: "cadidate" -> "candidate"
+
+Trivial fix to spelling mistake in debug message text.
+
+Signed-off-by: Colin Ian King <colin.king@canonical.com>
+Signed-off-by: Tyler Hicks <tyhicks@canonical.com>
+---
+ fs/ecryptfs/keystore.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/fs/ecryptfs/keystore.c b/fs/ecryptfs/keystore.c
+index c89a58cfc991c2..e74fe84d088687 100644
+--- a/fs/ecryptfs/keystore.c
++++ b/fs/ecryptfs/keystore.c
+@@ -1880,7 +1880,7 @@ int ecryptfs_parse_packet_set(struct ecryptfs_crypt_stat *crypt_stat,
+ 		candidate_auth_tok = &auth_tok_list_item->auth_tok;
+ 		if (unlikely(ecryptfs_verbosity > 0)) {
+ 			ecryptfs_printk(KERN_DEBUG,
+-					"Considering cadidate auth tok:\n");
++					"Considering candidate auth tok:\n");
+ 			ecryptfs_dump_auth_tok(candidate_auth_tok);
+ 		}
+ 		rc = ecryptfs_get_auth_tok_sig(&candidate_auth_tok_sig,
+
+From e86281e700cca8a773f9a572fa406adf2784ba5c Mon Sep 17 00:00:00 2001
+From: Tyler Hicks <tyhicks@canonical.com>
+Date: Wed, 28 Mar 2018 23:41:52 +0000
+Subject: [PATCH 3/3] eCryptfs: don't pass up plaintext names when using
+ filename encryption
+
+Both ecryptfs_filldir() and ecryptfs_readlink_lower() use
+ecryptfs_decode_and_decrypt_filename() to translate lower filenames to
+upper filenames. The function correctly passes up lower filenames,
+unchanged, when filename encryption isn't in use. However, it was also
+passing up lower filenames when the filename wasn't encrypted or
+when decryption failed. Since 88ae4ab9802e, eCryptfs refuses to lookup
+lower plaintext names when filename encryption is enabled so this
+resulted in a situation where userspace would see lower plaintext
+filenames in calls to getdents(2) but then not be able to lookup those
+filenames.
+
+An example of this can be seen when enabling filename encryption on an
+eCryptfs mount at the root directory of an Ext4 filesystem:
+
+$ ls -1i /lower
+12 ECRYPTFS_FNEK_ENCRYPTED.FWYZD8TcW.5FV-TKTEYOHsheiHX9a-w.NURCCYIMjI8pn5BDB9-h3fXwrE--
+11 lost+found
+$ ls -1i /upper
+ls: cannot access '/upper/lost+found': No such file or directory
+ ? lost+found
+12 test
+
+With this change, the lower lost+found dentry is ignored:
+
+$ ls -1i /lower
+12 ECRYPTFS_FNEK_ENCRYPTED.FWYZD8TcW.5FV-TKTEYOHsheiHX9a-w.NURCCYIMjI8pn5BDB9-h3fXwrE--
+11 lost+found
+$ ls -1i /upper
+12 test
+
+Additionally, some potentially noisy error/info messages in the related
+code paths are turned into debug messages so that the logs can't be
+easily filled.
+
+Fixes: 88ae4ab9802e ("ecryptfs_lookup(): try either only encrypted or plaintext name")
+Reported-by: Guenter Roeck <linux@roeck-us.net>
+Cc: Al Viro <viro@zeniv.linux.org.uk>
+Signed-off-by: Tyler Hicks <tyhicks@canonical.com>
+---
+ fs/ecryptfs/crypto.c | 41 ++++++++++++++++++++++++++++-------------
+ fs/ecryptfs/file.c   | 21 ++++++++++++++++-----
+ 2 files changed, 44 insertions(+), 18 deletions(-)
+
+diff --git a/fs/ecryptfs/crypto.c b/fs/ecryptfs/crypto.c
+index 846ca150d52e92..4dd842f7284655 100644
+--- a/fs/ecryptfs/crypto.c
++++ b/fs/ecryptfs/crypto.c
+@@ -1997,6 +1997,16 @@ int ecryptfs_encrypt_and_encode_filename(
+ 	return rc;
+ }
+ 
++static bool is_dot_dotdot(const char *name, size_t name_size)
++{
++	if (name_size == 1 && name[0] == '.')
++		return true;
++	else if (name_size == 2 && name[0] == '.' && name[1] == '.')
++		return true;
++
++	return false;
++}
++
+ /**
+  * ecryptfs_decode_and_decrypt_filename - converts the encoded cipher text name to decoded plaintext
+  * @plaintext_name: The plaintext name
+@@ -2021,13 +2031,21 @@ int ecryptfs_decode_and_decrypt_filename(char **plaintext_name,
+ 	size_t packet_size;
+ 	int rc = 0;
+ 
+-	if ((mount_crypt_stat->flags & ECRYPTFS_GLOBAL_ENCRYPT_FILENAMES)
+-	    && !(mount_crypt_stat->flags & ECRYPTFS_ENCRYPTED_VIEW_ENABLED)
+-	    && (name_size > ECRYPTFS_FNEK_ENCRYPTED_FILENAME_PREFIX_SIZE)
+-	    && (strncmp(name, ECRYPTFS_FNEK_ENCRYPTED_FILENAME_PREFIX,
+-			ECRYPTFS_FNEK_ENCRYPTED_FILENAME_PREFIX_SIZE) == 0)) {
+-		const char *orig_name = name;
+-		size_t orig_name_size = name_size;
++	if ((mount_crypt_stat->flags & ECRYPTFS_GLOBAL_ENCRYPT_FILENAMES) &&
++	    !(mount_crypt_stat->flags & ECRYPTFS_ENCRYPTED_VIEW_ENABLED)) {
++		if (is_dot_dotdot(name, name_size)) {
++			rc = ecryptfs_copy_filename(plaintext_name,
++						    plaintext_name_size,
++						    name, name_size);
++			goto out;
++		}
++
++		if (name_size <= ECRYPTFS_FNEK_ENCRYPTED_FILENAME_PREFIX_SIZE ||
++		    strncmp(name, ECRYPTFS_FNEK_ENCRYPTED_FILENAME_PREFIX,
++			    ECRYPTFS_FNEK_ENCRYPTED_FILENAME_PREFIX_SIZE)) {
++			rc = -EINVAL;
++			goto out;
++		}
+ 
+ 		name += ECRYPTFS_FNEK_ENCRYPTED_FILENAME_PREFIX_SIZE;
+ 		name_size -= ECRYPTFS_FNEK_ENCRYPTED_FILENAME_PREFIX_SIZE;
+@@ -2047,12 +2065,9 @@ int ecryptfs_decode_and_decrypt_filename(char **plaintext_name,
+ 						  decoded_name,
+ 						  decoded_name_size);
+ 		if (rc) {
+-			printk(KERN_INFO "%s: Could not parse tag 70 packet "
+-			       "from filename; copying through filename "
+-			       "as-is\n", __func__);
+-			rc = ecryptfs_copy_filename(plaintext_name,
+-						    plaintext_name_size,
+-						    orig_name, orig_name_size);
++			ecryptfs_printk(KERN_DEBUG,
++					"%s: Could not parse tag 70 packet from filename\n",
++					__func__);
+ 			goto out_free;
+ 		}
+ 	} else {
+diff --git a/fs/ecryptfs/file.c b/fs/ecryptfs/file.c
+index c74ed3ca3372f8..b76a9853325e70 100644
+--- a/fs/ecryptfs/file.c
++++ b/fs/ecryptfs/file.c
+@@ -82,17 +82,28 @@ ecryptfs_filldir(struct dir_context *ctx, const char *lower_name,
+ 						  buf->sb, lower_name,
+ 						  lower_namelen);
+ 	if (rc) {
+-		printk(KERN_ERR "%s: Error attempting to decode and decrypt "
+-		       "filename [%s]; rc = [%d]\n", __func__, lower_name,
+-		       rc);
+-		goto out;
++		if (rc != -EINVAL) {
++			ecryptfs_printk(KERN_DEBUG,
++					"%s: Error attempting to decode and decrypt filename [%s]; rc = [%d]\n",
++					__func__, lower_name, rc);
++			return rc;
++		}
++
++		/* Mask -EINVAL errors as these are most likely due a plaintext
++		 * filename present in the lower filesystem despite filename
++		 * encryption being enabled. One unavoidable example would be
++		 * the "lost+found" dentry in the root directory of an Ext4
++		 * filesystem.
++		 */
++		return 0;
+ 	}
++
+ 	buf->caller->pos = buf->ctx.pos;
+ 	rc = !dir_emit(buf->caller, name, name_size, ino, d_type);
+ 	kfree(name);
+ 	if (!rc)
+ 		buf->entries_written++;
+-out:
++
+ 	return rc;
+ }
+ 
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=b3b2177a2d795e35dc11597b2609eb1e7e57e570 ---
+
+From b3b2177a2d795e35dc11597b2609eb1e7e57e570 Mon Sep 17 00:00:00 2001
+From: Desmond Cheong Zhi Xi <desmondcheongzx@gmail.com>
+Date: Wed, 14 Jul 2021 21:27:08 -0700
+Subject: [PATCH] hfs: add lock nesting notation to hfs_find_init
+
+Syzbot reports a possible recursive lock in [1].
+
+This happens due to missing lock nesting information.  From the logs, we
+see that a call to hfs_fill_super is made to mount the hfs filesystem.
+While searching for the root inode, the lock on the catalog btree is
+grabbed.  Then, when the parent of the root isn't found, a call to
+__hfs_bnode_create is made to create the parent of the root.  This
+eventually leads to a call to hfs_ext_read_extent which grabs a lock on
+the extents btree.
+
+Since the order of locking is catalog btree -> extents btree, this lock
+hierarchy does not lead to a deadlock.
+
+To tell lockdep that this locking is safe, we add nesting notation to
+distinguish between catalog btrees, extents btrees, and attributes
+btrees (for HFS+).  This has already been done in hfsplus.
+
+Link: https://syzkaller.appspot.com/bug?id=f007ef1d7a31a469e3be7aeb0fde0769b18585db [1]
+Link: https://lkml.kernel.org/r/20210701030756.58760-4-desmondcheongzx@gmail.com
+Signed-off-by: Desmond Cheong Zhi Xi <desmondcheongzx@gmail.com>
+Reported-by: syzbot+b718ec84a87b7e73ade4@syzkaller.appspotmail.com
+Tested-by: syzbot+b718ec84a87b7e73ade4@syzkaller.appspotmail.com
+Reviewed-by: Viacheslav Dubeyko <slava@dubeyko.com>
+Cc: Al Viro <viro@zeniv.linux.org.uk>
+Cc: Greg Kroah-Hartman <gregkh@linuxfoundation.org>
+Cc: Gustavo A. R. Silva <gustavoars@kernel.org>
+Cc: Shuah Khan <skhan@linuxfoundation.org>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ fs/hfs/bfind.c | 14 +++++++++++++-
+ fs/hfs/btree.h |  7 +++++++
+ 2 files changed, 20 insertions(+), 1 deletion(-)
+
+diff --git a/fs/hfs/bfind.c b/fs/hfs/bfind.c
+index 4af318fbda774c..ef9498a6e88acd 100644
+--- a/fs/hfs/bfind.c
++++ b/fs/hfs/bfind.c
+@@ -25,7 +25,19 @@ int hfs_find_init(struct hfs_btree *tree, struct hfs_find_data *fd)
+ 	fd->key = ptr + tree->max_key_len + 2;
+ 	hfs_dbg(BNODE_REFS, "find_init: %d (%p)\n",
+ 		tree->cnid, __builtin_return_address(0));
+-	mutex_lock(&tree->tree_lock);
++	switch (tree->cnid) {
++	case HFS_CAT_CNID:
++		mutex_lock_nested(&tree->tree_lock, CATALOG_BTREE_MUTEX);
++		break;
++	case HFS_EXT_CNID:
++		mutex_lock_nested(&tree->tree_lock, EXTENTS_BTREE_MUTEX);
++		break;
++	case HFS_ATTR_CNID:
++		mutex_lock_nested(&tree->tree_lock, ATTR_BTREE_MUTEX);
++		break;
++	default:
++		return -EINVAL;
++	}
+ 	return 0;
+ }
+ 
+diff --git a/fs/hfs/btree.h b/fs/hfs/btree.h
+index 4ba45caf593929..0e6baee932453b 100644
+--- a/fs/hfs/btree.h
++++ b/fs/hfs/btree.h
+@@ -13,6 +13,13 @@ typedef int (*btree_keycmp)(const btree_key *, const btree_key *);
+ 
+ #define NODE_HASH_SIZE  256
+ 
++/* B-tree mutex nested subclasses */
++enum hfs_btree_mutex_classes {
++	CATALOG_BTREE_MUTEX,
++	EXTENTS_BTREE_MUTEX,
++	ATTR_BTREE_MUTEX,
++};
++
+ /* A HFS BTree held in memory */
+ struct hfs_btree {
+ 	struct super_block *sb;

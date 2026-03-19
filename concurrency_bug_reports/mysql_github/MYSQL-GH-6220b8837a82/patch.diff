@@ -1,0 +1,58 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/6220b8837a82fe106c6205fae0f6ae7aa5cb38ad ---
+
+From 6220b8837a82fe106c6205fae0f6ae7aa5cb38ad Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Jakub=20=C5=81opusza=C5=84ski?=
+ <jakub.lopuszanski@oracle.com>
+Date: Wed, 20 Mar 2024 15:05:56 +0100
+Subject: [PATCH] Bug#36425219 log_writer_write_buffer must double-check
+ log.write_lsn after reacquiring mutex
+
+The log_writer_write_buffer calls various functions which could
+temporarily release log.writer_mutex, which in case of
+--innodb_log_writer_threads=OFF
+could lead to other threads writing to redo log in between.
+In such case the value of log.write_lsn stored in a local variable would
+not longer be valid.
+
+This patch lets log_writer_write_buffer return (so that the caller can
+retry) in case log.write_lsn has changed value meanwhile.
+
+Change-Id: Ieae034d059a97927e8aaef32d2c119a1295e25c6
+---
+ storage/innobase/log/log0write.cc | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/storage/innobase/log/log0write.cc b/storage/innobase/log/log0write.cc
+index 66c9c3a42b3b..15a0f1fbb0a2 100644
+--- a/storage/innobase/log/log0write.cc
++++ b/storage/innobase/log/log0write.cc
+@@ -732,7 +732,8 @@ static void log_writer_write_failed(log_t &log, dberr_t err);
+ 
+ /** Writes fragment of the log buffer, not further than up to provided lsn.
+ Stops after the first call to log_data_blocks_write() or after producing
+-a new log file. If some data was written, the log.write_lsn is advanced.
++a new log file or if it notices that some other thread has written to the
++redo log meanwhile. If some data was written, the log.write_lsn is advanced.
+ For more details see @see log_write_buffer().
+ @param[in]  log             redo log
+ @param[in]  next_write_lsn  write up to this lsn value */
+@@ -2183,6 +2184,17 @@ static void log_writer_write_buffer(log_t &log, lsn_t next_write_lsn) {
+ 
+   log_writer_wait_on_consumers(log, next_write_lsn);
+   ut_ad(log_writer_mutex_own(log));
++  /* We do hold the log->writer_mutex now, but log_writer_wait_on_checkpoint(),
++  log_writer_wait_on_archiver(), or log_writer_wait_on_consumers() could have
++  released it for a moment. So, in case --innodb_log_writer_threads=OFF, another
++  thread could have already performed a write to the redo log, in which case we
++  should not even try to (over)write it again. In extreme case, the log buffer
++  already contains a different range of lsns, we might have moved to another
++  file, or even removed the old one, etc. If we detect that any write has
++  happened, we let the caller retry.*/
++  if (last_write_lsn != log.write_lsn.load()) {
++    return;
++  }
+ 
+   DBUG_PRINT("ib_log",
+              ("write " LSN_PF " to " LSN_PF, last_write_lsn, next_write_lsn));

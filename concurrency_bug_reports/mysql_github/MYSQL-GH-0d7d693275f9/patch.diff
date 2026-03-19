@@ -1,0 +1,263 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/0d7d693275f966bab6ef267b07c89110e8c4b8fb ---
+
+From 0d7d693275f966bab6ef267b07c89110e8c4b8fb Mon Sep 17 00:00:00 2001
+From: mayank prasad <mayank.prasad@oracle.com>
+Date: Tue, 26 Nov 2013 10:30:27 +0530
+Subject: [PATCH] Bug #17637970 	ASSERT IN READ_IDENTIFIER
+
+Issue:
+       There was a race condition between threas where one thread having
+       digest data of a statement to be computed to report to PS tables
+       is being modified by other thread collecting statistics for a
+       different statement. Other thread start using the buffers which is
+       used by previous thread therefore corrupting data of previous thread.
+
+Fix:
+       Fix is to make sure that the first thread, which is computing digest
+       for a statement, uses the corrct data buffer which is not corrupted
+       by some other thread.
+---
+ storage/perfschema/pfs.cc                     |  5 ++
+ storage/perfschema/table_events_statements.cc | 83 +++++++++++++++++--
+ storage/perfschema/table_events_statements.h  | 13 ++-
+ 3 files changed, 91 insertions(+), 10 deletions(-)
+
+diff --git a/storage/perfschema/pfs.cc b/storage/perfschema/pfs.cc
+index ec0f3fd9eda2..072bb9fa5d3e 100644
+--- a/storage/perfschema/pfs.cc
++++ b/storage/perfschema/pfs.cc
+@@ -4418,6 +4418,7 @@ get_thread_statement_locker_v1(PSI_statement_locker_state *state,
+         return NULL;
+       }
+ 
++      pfs_thread->m_stmt_lock.allocated_to_dirty();
+       PFS_events_statements *pfs= & pfs_thread->m_statement_stack[pfs_thread->m_events_statements_count];
+       /* m_thread_internal_id is immutable and already set */
+       DBUG_ASSERT(pfs->m_thread_internal_id == pfs_thread->m_thread_internal_id);
+@@ -4468,6 +4469,7 @@ get_thread_statement_locker_v1(PSI_statement_locker_state *state,
+       flags|= STATE_FLAG_EVENT;
+ 
+       pfs_thread->m_events_statements_count++;
++      pfs_thread->m_stmt_lock.dirty_to_allocated();
+     }
+   }
+   else
+@@ -4806,6 +4808,8 @@ static void end_statement_v1(PSI_statement_locker *locker, void *stmt_da)
+       PFS_events_statements *pfs= reinterpret_cast<PFS_events_statements*> (state->m_statement);
+       DBUG_ASSERT(pfs != NULL);
+ 
++      thread->m_stmt_lock.allocated_to_dirty();
++
+       switch(da->status())
+       {
+         case Diagnostics_area::DA_EMPTY:
+@@ -4851,6 +4855,7 @@ static void end_statement_v1(PSI_statement_locker *locker, void *stmt_da)
+ 
+       DBUG_ASSERT(thread->m_events_statements_count > 0);
+       thread->m_events_statements_count--;
++      thread->m_stmt_lock.dirty_to_allocated();
+     }
+   }
+   else
+diff --git a/storage/perfschema/table_events_statements.cc b/storage/perfschema/table_events_statements.cc
+index 08649574fe99..84bad033ec3d 100644
+--- a/storage/perfschema/table_events_statements.cc
++++ b/storage/perfschema/table_events_statements.cc
+@@ -301,7 +301,8 @@ table_events_statements_common::table_events_statements_common
+   Build a row.
+   @param statement                      the statement the cursor is reading
+ */
+-void table_events_statements_common::make_row(PFS_events_statements *statement)
++void table_events_statements_common::make_row_part_1(PFS_events_statements *statement,
++                                                     PSI_digest_storage *digest)
+ {
+   const char *base;
+   const char *safe_source_file;
+@@ -367,10 +368,20 @@ void table_events_statements_common::make_row(PFS_events_statements *statement)
+   m_row.m_no_index_used= statement->m_no_index_used;
+   m_row.m_no_good_index_used= statement->m_no_good_index_used;
+   /* 
+-    Filling up statement digest information.
++    Making a copy of digest storage.
+   */
+-  PSI_digest_storage *digest= & statement->m_digest_storage;
++  digest_copy(digest, & statement->m_digest_storage);
++
++  m_row_exists= true;
++  return;
++}
+ 
++
++void table_events_statements_common::make_row_part_2(PSI_digest_storage *digest)
++{
++  /*
++    Filling up statement digest information.
++  */
+   int safe_byte_count= digest->m_byte_count;
+   if (safe_byte_count > 0 &&
+       safe_byte_count <= PSI_MAX_DIGEST_STORAGE_SIZE)
+@@ -398,7 +409,6 @@ void table_events_statements_common::make_row(PFS_events_statements *statement)
+     m_row.m_digest.m_digest_text_length= 0;
+   }
+ 
+-  m_row_exists= true;
+   return;
+ }
+ 
+@@ -651,7 +661,7 @@ int table_events_statements_current::rnd_next(void)
+ 
+     statement= &pfs_thread->m_statement_stack[m_pos.m_index_2];
+ 
+-    make_row(statement);
++    make_row(pfs_thread, statement);
+     m_next_pos.set_after(&m_pos);
+     return 0;
+   }
+@@ -693,10 +703,35 @@ int table_events_statements_current::rnd_pos(const void *pos)
+   if (statement->m_class == NULL)
+     return HA_ERR_RECORD_DELETED;
+ 
+-  make_row(statement);
++  make_row(pfs_thread, statement);
+   return 0;
+ }
+ 
++void table_events_statements_current::make_row(PFS_thread *pfs_thread,
++                                               PFS_events_statements *statement)
++{
++  PSI_digest_storage digest;
++  pfs_lock lock;
++  pfs_lock stmt_lock;
++
++  digest_reset(&digest);
++  /* Protect this reader against thread termination. */
++  pfs_thread->m_lock.begin_optimistic_lock(&lock);
++  /* Protect this reader against writing on statement information. */
++  pfs_thread->m_stmt_lock.begin_optimistic_lock(&stmt_lock);
++
++  table_events_statements_common::make_row_part_1(statement, &digest);
++
++  if (!pfs_thread->m_stmt_lock.end_optimistic_lock(&stmt_lock) ||
++      !pfs_thread->m_lock.end_optimistic_lock(&lock))
++  {
++    m_row_exists= false;
++    return;
++  }
++  table_events_statements_common::make_row_part_2(&digest);
++  return;
++}
++
+ int table_events_statements_current::delete_all_rows(void)
+ {
+   reset_events_statements_current();
+@@ -762,7 +797,7 @@ int table_events_statements_history::rnd_next(void)
+ 
+     if (statement->m_class != NULL)
+     {
+-      make_row(statement);
++      make_row(pfs_thread, statement);
+       /* Next iteration, look for the next history in this thread */
+       m_next_pos.set_after(&m_pos);
+       return 0;
+@@ -796,10 +831,31 @@ int table_events_statements_history::rnd_pos(const void *pos)
+   if (statement->m_class == NULL)
+     return HA_ERR_RECORD_DELETED;
+ 
+-  make_row(statement);
++  make_row(pfs_thread, statement);
+   return 0;
+ }
+ 
++void table_events_statements_history::make_row(PFS_thread *pfs_thread,
++                                               PFS_events_statements *statement)
++{
++  PSI_digest_storage digest;
++  pfs_lock lock;
++
++  digest_reset(&digest);
++  /* Protect this reader against thread termination. */
++  pfs_thread->m_lock.begin_optimistic_lock(&lock);
++
++  table_events_statements_common::make_row_part_1(statement, &digest);
++
++  if (!pfs_thread->m_lock.end_optimistic_lock(&lock))
++  {
++    m_row_exists= false;
++    return;
++  }
++  table_events_statements_common::make_row_part_2(&digest);
++  return; 
++}
++
+ int table_events_statements_history::delete_all_rows(void)
+ {
+   reset_events_statements_history();
+@@ -884,6 +940,17 @@ int table_events_statements_history_long::rnd_pos(const void *pos)
+   return 0;
+ }
+ 
++void table_events_statements_history_long::make_row(PFS_events_statements *statement)
++{
++  PSI_digest_storage digest;
++
++  digest_reset(&digest);
++  table_events_statements_common::make_row_part_1(statement, &digest);
++
++  table_events_statements_common::make_row_part_2(&digest);
++  return;
++}
++
+ int table_events_statements_history_long::delete_all_rows(void)
+ {
+   reset_events_statements_history_long();
+diff --git a/storage/perfschema/table_events_statements.h b/storage/perfschema/table_events_statements.h
+index dcc6611f555c..e33c6b505bde 100644
+--- a/storage/perfschema/table_events_statements.h
++++ b/storage/perfschema/table_events_statements.h
+@@ -1,4 +1,4 @@
+-/* Copyright (c) 2010, 2011, Oracle and/or its affiliates. All rights reserved.
++/* Copyright (c) 2010, 2013, Oracle and/or its affiliates. All rights reserved.
+ 
+   This program is free software; you can redistribute it and/or modify
+   it under the terms of the GNU General Public License as published by
+@@ -174,7 +174,10 @@ class table_events_statements_common : public PFS_engine_table
+   ~table_events_statements_common()
+   {}
+ 
+-  void make_row(PFS_events_statements *statement);
++  void make_row_part_1(PFS_events_statements *statement,
++                       PSI_digest_storage *digest);
++
++  void make_row_part_2(PSI_digest_storage *digest);
+ 
+   /** Current row. */
+   row_events_statements m_row;
+@@ -216,6 +219,8 @@ class table_events_statements_current : public table_events_statements_common
+   */
+   static TABLE_FIELD_DEF m_field_def;
+ 
++  void make_row(PFS_thread* pfs_thread, PFS_events_statements *statement);
++
+   /** Current position. */
+   pos_events_statements_current m_pos;
+   /** Next position. */
+@@ -247,6 +252,8 @@ class table_events_statements_history : public table_events_statements_common
+   /** Table share lock. */
+   static THR_LOCK m_table_lock;
+ 
++  void make_row(PFS_thread* pfs_thread, PFS_events_statements *statement);
++
+   /** Current position. */
+   pos_events_statements_history m_pos;
+   /** Next position. */
+@@ -278,6 +285,8 @@ class table_events_statements_history_long : public table_events_statements_comm
+   /** Table share lock. */
+   static THR_LOCK m_table_lock;
+ 
++  void make_row(PFS_events_statements *statement);
++
+   /** Current position. */
+   PFS_simple_index m_pos;
+   /** Next position. */

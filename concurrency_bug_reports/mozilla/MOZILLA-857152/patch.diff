@@ -1,0 +1,772 @@
+# --- Patch attachment: Bug-857152---Make-IPC-channels-more-robust-against.patch (id=733082) ---
+# HG changeset patch
+# User Justin Lebar <justin.lebar@gmail.com>
+
+Bug 857152 - Make IPC channels more robust against use after being closed.
+
+diff --git a/ipc/chromium/src/base/message_loop.cc b/ipc/chromium/src/base/message_loop.cc
+index b5e88ec..4c899f9 100644
+--- a/ipc/chromium/src/base/message_loop.cc
++++ b/ipc/chromium/src/base/message_loop.cc
+@@ -7,16 +7,17 @@
+ #include <algorithm>
+ 
+ #include "base/compiler_specific.h"
+ #include "base/lazy_instance.h"
+ #include "base/logging.h"
+ #include "base/message_pump_default.h"
+ #include "base/string_util.h"
+ #include "base/thread_local.h"
++#include "base/atomic_sequence_num.h"
+ 
+ #if defined(OS_MACOSX)
+ #include "base/message_pump_mac.h"
+ #endif
+ #if defined(OS_POSIX)
+ #include "base/message_pump_libevent.h"
+ #endif
+ #if defined(OS_LINUX) || defined(OS_BSD)
+@@ -81,26 +82,29 @@ static LPTOP_LEVEL_EXCEPTION_FILTER GetTopSEHFilter() {
+ // static
+ MessageLoop* MessageLoop::current() {
+   // TODO(darin): sadly, we cannot enable this yet since people call us even
+   // when they have no intention of using us.
+   //DCHECK(loop) << "Ouch, did you forget to initialize me?";
+   return lazy_tls_ptr.Pointer()->Get();
+ }
+ 
++base::AtomicSequenceNumber message_loop_id_seq(base::LINKER_INITIALIZED);
++
+ MessageLoop::MessageLoop(Type type)
+     : type_(type),
+       nestable_tasks_allowed_(true),
+       exception_restoration_(false),
+       state_(NULL),
+       run_depth_base_(1),
+ #ifdef OS_WIN
+       os_modal_loop_(false),
+ #endif  // OS_WIN
+-      next_sequence_num_(0) {
++      next_sequence_num_(0),
++      id_(message_loop_id_seq.GetNext()) {
+   DCHECK(!current()) << "should only have one message loop per thread";
+   lazy_tls_ptr.Pointer()->Set(this);
+   if (type_ == TYPE_MOZILLA_UI) {
+     pump_ = new mozilla::ipc::MessagePump();
+     return;
+   }
+   if (type_ == TYPE_MOZILLA_CHILD) {
+     pump_ = new mozilla::ipc::MessagePumpForChildProcess();
+diff --git a/ipc/chromium/src/base/message_loop.h b/ipc/chromium/src/base/message_loop.h
+index a7c48fe..bda9a92 100644
+--- a/ipc/chromium/src/base/message_loop.h
++++ b/ipc/chromium/src/base/message_loop.h
+@@ -214,16 +214,19 @@ public:
+   // Normally, it is not necessary to instantiate a MessageLoop.  Instead, it
+   // is typical to make use of the current thread's MessageLoop instance.
+   explicit MessageLoop(Type type = TYPE_DEFAULT);
+   ~MessageLoop();
+ 
+   // Returns the type passed to the constructor.
+   Type type() const { return type_; }
+ 
++  // Unique, non-repeating ID for this message loop.
++  int id() const { return id_; }
++
+   // Optional call to connect the thread name with this loop.
+   void set_thread_name(const std::string& thread_name) {
+     DCHECK(thread_name_.empty()) << "Should not rename this thread!";
+     thread_name_ = thread_name;
+   }
+   const std::string& thread_name() const { return thread_name_; }
+ 
+   // Returns the MessageLoop object for the current thread, or null if none.
+@@ -369,16 +372,17 @@ public:
+                        int delay_ms, bool nestable);
+ 
+   // base::MessagePump::Delegate methods:
+   virtual bool DoWork();
+   virtual bool DoDelayedWork(base::TimeTicks* next_delayed_work_time);
+   virtual bool DoIdleWork();
+ 
+   Type type_;
++  int id_;
+ 
+   // A list of tasks that need to be processed by this instance.  Note that
+   // this queue is only accessed (push/pop) by our current thread.
+   TaskQueue work_queue_;
+ 
+   // Contains delayed tasks, sorted by their 'delayed_run_time' property.
+   DelayedTaskQueue delayed_work_queue_;
+ 
+diff --git a/ipc/glue/AsyncChannel.cpp b/ipc/glue/AsyncChannel.cpp
+index c025c17..82d2a6d 100644
+--- a/ipc/glue/AsyncChannel.cpp
++++ b/ipc/glue/AsyncChannel.cpp
+@@ -266,22 +266,23 @@ AsyncChannel::ThreadLink::SendClose()
+     // The I/O thread would then invoke OnChannelErrorFromLink().
+     // As usual, we skip that process and just invoke the
+     // OnChannelErrorFromLink() method directly.
+     if (mTargetChan)
+         mTargetChan->OnChannelErrorFromLink();
+ }
+ 
+ AsyncChannel::AsyncChannel(AsyncListener* aListener)
+-  : mListener(aListener),
++  : mListener(aListener->asWeakPtr()),
+     mChannelState(ChannelClosed),
+     mWorkerLoop(),
+     mChild(false),
+     mChannelErrorTask(NULL),
+-    mLink(NULL)
++    mLink(NULL),
++    mWorkerLoopID(-1)
+ {
+     MOZ_COUNT_CTOR(AsyncChannel);
+ }
+ 
+ AsyncChannel::~AsyncChannel()
+ {
+     MOZ_COUNT_DTOR(AsyncChannel);
+     Clear();
+@@ -291,16 +292,17 @@ bool
+ AsyncChannel::Open(Transport* aTransport,
+                    MessageLoop* aIOLoop,
+                    AsyncChannel::Side aSide)
+ {
+     ProcessLink *link;
+     NS_PRECONDITION(!mLink, "Open() called > once");
+     mMonitor = new RefCountedMonitor();
+     mWorkerLoop = MessageLoop::current();
++    mWorkerLoopID = mWorkerLoop->id();
+     mLink = link = new ProcessLink(this);
+     link->Open(aTransport, aIOLoop, aSide); // n.b.: sets mChild
+     return true;
+ }
+ 
+ /* Opens a connection to another thread in the same process.
+ 
+    This handshake proceeds as follows:
+@@ -348,16 +350,17 @@ AsyncChannel::Open(AsyncChannel *aTargetChan,
+     NS_ASSERTION(ChannelConnected == mChannelState, "not connected when awoken");
+     return (ChannelConnected == mChannelState);
+ }
+ 
+ void 
+ AsyncChannel::CommonThreadOpenInit(AsyncChannel *aTargetChan, Side aSide)
+ {
+     mWorkerLoop = MessageLoop::current();
++    mWorkerLoopID = mWorkerLoop->id();
+     mLink = new ThreadLink(this, aTargetChan);
+     mChild = (aSide == Child); 
+ }
+ 
+ // Invoked when the other side has begun the open.
+ void
+ AsyncChannel::OnOpenAsSlave(AsyncChannel *aTargetChan, Side aSide)
+ {
+@@ -378,32 +381,27 @@ AsyncChannel::OnOpenAsSlave(AsyncChannel *aTargetChan, Side aSide)
+ }
+ 
+ void
+ AsyncChannel::Close()
+ {
+     AssertWorkerThread();
+ 
+     {
+-        // n.b.: We increase the ref count of monitor temporarily
+-        //       for the duration of this block.  Otherwise, the
+-        //       function NotifyMaybeChannelError() will call
+-        //       ::Clear() which can free the monitor.
+-        nsRefPtr<RefCountedMonitor> monitor(mMonitor);
+-        MonitorAutoLock lock(*monitor);
++        MonitorAutoLock lock(*mMonitor);
+ 
+         if (ChannelError == mChannelState ||
+             ChannelTimeout == mChannelState) {
+             // See bug 538586: if the listener gets deleted while the
+             // IO thread's NotifyChannelError event is still enqueued
+             // and subsequently deletes us, then the error event will
+             // also be deleted and the listener will never be notified
+             // of the channel error.
+             if (mListener) {
+-                MonitorAutoUnlock unlock(*monitor);
++                MonitorAutoUnlock unlock(*mMonitor);
+                 NotifyMaybeChannelError();
+             }
+             return;
+         }
+ 
+         if (ChannelConnected != mChannelState)
+             // XXX be strict about this until there's a compelling reason
+             // to relax
+@@ -570,22 +568,30 @@ AsyncChannel::NotifyMaybeChannelError()
+     mListener->OnChannelError();
+ 
+     Clear();
+ }
+ 
+ void
+ AsyncChannel::Clear()
+ {
+-    mListener = 0;
++    // Don't clear mWorkerLoopID; we use it in AssertLinkThread() and
++    // AssertWorkerThread().
++    //
++    // Also don't clear mListener.  If we clear it, then sending a message
++    // through this channel after it's Clear()'ed can cause this process to
++    // crash.
++    //
++    // In practice, mListener owns the channel, so the channel gets deleted
++    // before mListener.  But just to be safe, mListener is a weak pointer.
++
+     mWorkerLoop = 0;
+ 
+     delete mLink;
+     mLink = 0;
+-    mMonitor = 0;
+ 
+     if (mChannelErrorTask) {
+         mChannelErrorTask->Cancel();
+         mChannelErrorTask = NULL;
+     }
+ }
+ 
+ static void
+diff --git a/ipc/glue/AsyncChannel.h b/ipc/glue/AsyncChannel.h
+index e07c899..5b69e71 100644
+--- a/ipc/glue/AsyncChannel.h
++++ b/ipc/glue/AsyncChannel.h
+@@ -6,16 +6,17 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #ifndef ipc_glue_AsyncChannel_h
+ #define ipc_glue_AsyncChannel_h 1
+ 
+ #include "base/basictypes.h"
+ #include "base/message_loop.h"
+ 
++#include "mozilla/WeakPtr.h"
+ #include "mozilla/Monitor.h"
+ #include "mozilla/ipc/Transport.h"
+ 
+ //-----------------------------------------------------------------------------
+ 
+ namespace mozilla {
+ namespace ipc {
+ 
+@@ -57,17 +58,19 @@ protected:
+         ChannelClosing,
+         ChannelError
+     };
+ 
+ public:
+     typedef IPC::Message Message;
+     typedef mozilla::ipc::Transport Transport;
+ 
+-    class /*NS_INTERFACE_CLASS*/ AsyncListener: protected HasResultCodes
++    class /*NS_INTERFACE_CLASS*/ AsyncListener
++        : protected HasResultCodes
++        , public mozilla::SupportsWeakPtr<AsyncListener>
+     {
+     public:
+         virtual ~AsyncListener() { }
+ 
+         virtual void OnChannelClose() = 0;
+         virtual void OnChannelError() = 0;
+         virtual Result OnMessageReceived(const Message& aMessage) = 0;
+         virtual void OnProcessingError(Result aError) = 0;
+@@ -194,24 +197,24 @@ public:
+     };
+ 
+ protected:
+     // The "link" thread is either the I/O thread (ProcessLink) or the
+     // other actor's work thread (ThreadLink).  In either case, it is
+     // NOT our worker thread.
+     void AssertLinkThread() const
+     {
+-        NS_ABORT_IF_FALSE(mWorkerLoop != MessageLoop::current(),
++        NS_ABORT_IF_FALSE(mWorkerLoopID != MessageLoop::current()->id(),
+                           "on worker thread but should not be!");
+     }
+ 
+     // Can be run on either thread
+     void AssertWorkerThread() const
+     {
+-        NS_ABORT_IF_FALSE(mWorkerLoop == MessageLoop::current(),
++        NS_ABORT_IF_FALSE(mWorkerLoopID == MessageLoop::current()->id(),
+                           "not on worker thread!");
+     }
+ 
+     bool Connected() const {
+         mMonitor->AssertCurrentThreadOwns();
+         // The transport layer allows us to send messages before
+         // receiving the "connected" ack from the remote side.
+         return (ChannelOpening == mChannelState ||
+@@ -253,20 +256,24 @@ protected:
+     }
+     void NotifyChannelClosed();
+     void NotifyMaybeChannelError();
+     void OnOpenAsSlave(AsyncChannel *aTargetChan, Side aSide);
+     void CommonThreadOpenInit(AsyncChannel *aTargetChan, Side aSide);
+ 
+     virtual void Clear();
+ 
+-    AsyncListener* mListener;
++    mozilla::WeakPtr<AsyncListener> mListener;
+     ChannelState mChannelState;
+     nsRefPtr<RefCountedMonitor> mMonitor;
+     MessageLoop* mWorkerLoop;   // thread where work is done
+     bool mChild;                // am I the child or parent?
+     CancelableTask* mChannelErrorTask; // NotifyMaybeChannelError runnable
+     Link *mLink;                // link to other thread/process
++
++    // id() of mWorkerLoop.  This persists even after mWorkerLoop is cleared
++    // during channel shutdown.
++    int mWorkerLoopID;
+ };
+ 
+ } // namespace ipc
+ } // namespace mozilla
+ #endif  // ifndef ipc_glue_AsyncChannel_h
+diff --git a/ipc/glue/RPCChannel.h b/ipc/glue/RPCChannel.h
+index 77d7fc8..b6dfe3f 100644
+--- a/ipc/glue/RPCChannel.h
++++ b/ipc/glue/RPCChannel.h
+@@ -147,17 +147,17 @@ protected:
+ protected:
+     virtual void OnMessageReceivedFromLink(const Message& msg) MOZ_OVERRIDE;
+     virtual void OnChannelErrorFromLink() MOZ_OVERRIDE;
+ 
+ private:
+     // Called on worker thread only
+ 
+     RPCListener* Listener() const {
+-        return static_cast<RPCListener*>(mListener);
++        return static_cast<RPCListener*>(mListener.get());
+     }
+ 
+     virtual bool ShouldDeferNotifyMaybeError() const MOZ_OVERRIDE {
+         return IsOnCxxStack();
+     }
+ 
+     bool EventOccurred() const;
+ 
+diff --git a/ipc/glue/SyncChannel.cpp b/ipc/glue/SyncChannel.cpp
+index 2eedc57..09279d3 100644
+--- a/ipc/glue/SyncChannel.cpp
++++ b/ipc/glue/SyncChannel.cpp
+@@ -137,17 +137,17 @@ SyncChannel::OnDispatchMessage(const Message& msg)
+     AssertWorkerThread();
+     NS_ABORT_IF_FALSE(msg.is_sync(), "only sync messages here");
+     NS_ABORT_IF_FALSE(!msg.is_reply(), "wasn't awaiting reply");
+ 
+     Message* reply = 0;
+ 
+     mProcessingSyncMessage = true;
+     Result rv =
+-        static_cast<SyncListener*>(mListener)->OnMessageReceived(msg, reply);
++        static_cast<SyncListener*>(mListener.get())->OnMessageReceived(msg, reply);
+     mProcessingSyncMessage = false;
+ 
+     if (!MaybeHandleError(rv, "SyncChannel")) {
+         // FIXME/cjones: error handling; OnError()?
+         delete reply;
+         reply = new Message();
+         reply->set_sync();
+         reply->set_reply();
+@@ -226,17 +226,17 @@ bool
+ SyncChannel::ShouldContinueFromTimeout()
+ {
+     AssertWorkerThread();
+     mMonitor->AssertCurrentThreadOwns();
+ 
+     bool cont;
+     {
+         MonitorAutoUnlock unlock(*mMonitor);
+-        cont = static_cast<SyncListener*>(mListener)->OnReplyTimeout();
++        cont = static_cast<SyncListener*>(mListener.get())->OnReplyTimeout();
+     }
+ 
+     if (!cont) {
+         // NB: there's a sublety here.  If parents were allowed to
+         // send sync messages to children, then it would be possible
+         // for this synchronous close-on-timeout to race with async
+         // |OnMessageReceived| tasks arriving from the child, posted
+         // to the worker thread's event loop.  This would complicate
+
+
+# --- Patch attachment: Bug-857152---Make-IPC-channels-more-robust-against.patch (id=737892) ---
+# HG changeset patch
+# User Justin Lebar <justin.lebar@gmail.com>
+# Date 1364997240 -7200
+# Node ID 44890abda1aad689ed9c8785e0b710425e7a5f06
+# Parent  1d9c510b3742cfb00df7307fe8a7c93f39f8eba3
+Bug 857152 - Make IPC channels more robust against use after being closed.
+
+diff --git a/ipc/chromium/src/base/message_loop.cc b/ipc/chromium/src/base/message_loop.cc
+--- a/ipc/chromium/src/base/message_loop.cc
++++ b/ipc/chromium/src/base/message_loop.cc
+@@ -81,26 +81,29 @@ static LPTOP_LEVEL_EXCEPTION_FILTER GetT
+ // static
+ MessageLoop* MessageLoop::current() {
+   // TODO(darin): sadly, we cannot enable this yet since people call us even
+   // when they have no intention of using us.
+   //DCHECK(loop) << "Ouch, did you forget to initialize me?";
+   return lazy_tls_ptr.Pointer()->Get();
+ }
+ 
++PRInt32 message_loop_id_seq = 0;
++
+ MessageLoop::MessageLoop(Type type)
+     : type_(type),
+       nestable_tasks_allowed_(true),
+       exception_restoration_(false),
+       state_(NULL),
+       run_depth_base_(1),
+ #ifdef OS_WIN
+       os_modal_loop_(false),
+ #endif  // OS_WIN
+-      next_sequence_num_(0) {
++      next_sequence_num_(0),
++      id_(PR_AtomicIncrement(&message_loop_id_seq)) {
+   DCHECK(!current()) << "should only have one message loop per thread";
+   lazy_tls_ptr.Pointer()->Set(this);
+   if (type_ == TYPE_MOZILLA_UI) {
+     pump_ = new mozilla::ipc::MessagePump();
+     return;
+   }
+   if (type_ == TYPE_MOZILLA_CHILD) {
+     pump_ = new mozilla::ipc::MessagePumpForChildProcess();
+diff --git a/ipc/chromium/src/base/message_loop.h b/ipc/chromium/src/base/message_loop.h
+--- a/ipc/chromium/src/base/message_loop.h
++++ b/ipc/chromium/src/base/message_loop.h
+@@ -214,16 +214,19 @@ public:
+   // Normally, it is not necessary to instantiate a MessageLoop.  Instead, it
+   // is typical to make use of the current thread's MessageLoop instance.
+   explicit MessageLoop(Type type = TYPE_DEFAULT);
+   ~MessageLoop();
+ 
+   // Returns the type passed to the constructor.
+   Type type() const { return type_; }
+ 
++  // Unique, non-repeating ID for this message loop.
++  PRInt32 id() const { return id_; }
++
+   // Optional call to connect the thread name with this loop.
+   void set_thread_name(const std::string& thread_name) {
+     DCHECK(thread_name_.empty()) << "Should not rename this thread!";
+     thread_name_ = thread_name;
+   }
+   const std::string& thread_name() const { return thread_name_; }
+ 
+   // Returns the MessageLoop object for the current thread, or null if none.
+@@ -369,16 +372,17 @@ public:
+                        int delay_ms, bool nestable);
+ 
+   // base::MessagePump::Delegate methods:
+   virtual bool DoWork();
+   virtual bool DoDelayedWork(base::TimeTicks* next_delayed_work_time);
+   virtual bool DoIdleWork();
+ 
+   Type type_;
++  PRInt32 id_;
+ 
+   // A list of tasks that need to be processed by this instance.  Note that
+   // this queue is only accessed (push/pop) by our current thread.
+   TaskQueue work_queue_;
+ 
+   // Contains delayed tasks, sorted by their 'delayed_run_time' property.
+   DelayedTaskQueue delayed_work_queue_;
+ 
+diff --git a/ipc/glue/AsyncChannel.cpp b/ipc/glue/AsyncChannel.cpp
+--- a/ipc/glue/AsyncChannel.cpp
++++ b/ipc/glue/AsyncChannel.cpp
+@@ -266,22 +266,23 @@ AsyncChannel::ThreadLink::SendClose()
+     // The I/O thread would then invoke OnChannelErrorFromLink().
+     // As usual, we skip that process and just invoke the
+     // OnChannelErrorFromLink() method directly.
+     if (mTargetChan)
+         mTargetChan->OnChannelErrorFromLink();
+ }
+ 
+ AsyncChannel::AsyncChannel(AsyncListener* aListener)
+-  : mListener(aListener),
++  : mListener(aListener->asWeakPtr()),
+     mChannelState(ChannelClosed),
+     mWorkerLoop(),
+     mChild(false),
+     mChannelErrorTask(NULL),
+-    mLink(NULL)
++    mLink(NULL),
++    mWorkerLoopID(-1)
+ {
+     MOZ_COUNT_CTOR(AsyncChannel);
+ }
+ 
+ AsyncChannel::~AsyncChannel()
+ {
+     MOZ_COUNT_DTOR(AsyncChannel);
+     Clear();
+@@ -291,16 +292,17 @@ bool
+ AsyncChannel::Open(Transport* aTransport,
+                    MessageLoop* aIOLoop,
+                    AsyncChannel::Side aSide)
+ {
+     ProcessLink *link;
+     NS_PRECONDITION(!mLink, "Open() called > once");
+     mMonitor = new RefCountedMonitor();
+     mWorkerLoop = MessageLoop::current();
++    mWorkerLoopID = mWorkerLoop->id();
+     mLink = link = new ProcessLink(this);
+     link->Open(aTransport, aIOLoop, aSide); // n.b.: sets mChild
+     return true;
+ }
+ 
+ /* Opens a connection to another thread in the same process.
+ 
+    This handshake proceeds as follows:
+@@ -348,16 +350,17 @@ AsyncChannel::Open(AsyncChannel *aTarget
+     NS_ASSERTION(ChannelConnected == mChannelState, "not connected when awoken");
+     return (ChannelConnected == mChannelState);
+ }
+ 
+ void 
+ AsyncChannel::CommonThreadOpenInit(AsyncChannel *aTargetChan, Side aSide)
+ {
+     mWorkerLoop = MessageLoop::current();
++    mWorkerLoopID = mWorkerLoop->id();
+     mLink = new ThreadLink(this, aTargetChan);
+     mChild = (aSide == Child); 
+ }
+ 
+ // Invoked when the other side has begun the open.
+ void
+ AsyncChannel::OnOpenAsSlave(AsyncChannel *aTargetChan, Side aSide)
+ {
+@@ -378,32 +381,27 @@ AsyncChannel::OnOpenAsSlave(AsyncChannel
+ }
+ 
+ void
+ AsyncChannel::Close()
+ {
+     AssertWorkerThread();
+ 
+     {
+-        // n.b.: We increase the ref count of monitor temporarily
+-        //       for the duration of this block.  Otherwise, the
+-        //       function NotifyMaybeChannelError() will call
+-        //       ::Clear() which can free the monitor.
+-        nsRefPtr<RefCountedMonitor> monitor(mMonitor);
+-        MonitorAutoLock lock(*monitor);
++        MonitorAutoLock lock(*mMonitor);
+ 
+         if (ChannelError == mChannelState ||
+             ChannelTimeout == mChannelState) {
+             // See bug 538586: if the listener gets deleted while the
+             // IO thread's NotifyChannelError event is still enqueued
+             // and subsequently deletes us, then the error event will
+             // also be deleted and the listener will never be notified
+             // of the channel error.
+             if (mListener) {
+-                MonitorAutoUnlock unlock(*monitor);
++                MonitorAutoUnlock unlock(*mMonitor);
+                 NotifyMaybeChannelError();
+             }
+             return;
+         }
+ 
+         if (ChannelConnected != mChannelState)
+             // XXX be strict about this until there's a compelling reason
+             // to relax
+@@ -570,22 +568,30 @@ AsyncChannel::NotifyMaybeChannelError()
+     mListener->OnChannelError();
+ 
+     Clear();
+ }
+ 
+ void
+ AsyncChannel::Clear()
+ {
+-    mListener = 0;
++    // Don't clear mWorkerLoopID; we use it in AssertLinkThread() and
++    // AssertWorkerThread().
++    //
++    // Also don't clear mListener.  If we clear it, then sending a message
++    // through this channel after it's Clear()'ed can cause this process to
++    // crash.
++    //
++    // In practice, mListener owns the channel, so the channel gets deleted
++    // before mListener.  But just to be safe, mListener is a weak pointer.
++
+     mWorkerLoop = 0;
+ 
+     delete mLink;
+     mLink = 0;
+-    mMonitor = 0;
+ 
+     if (mChannelErrorTask) {
+         mChannelErrorTask->Cancel();
+         mChannelErrorTask = NULL;
+     }
+ }
+ 
+ static void
+diff --git a/ipc/glue/AsyncChannel.h b/ipc/glue/AsyncChannel.h
+--- a/ipc/glue/AsyncChannel.h
++++ b/ipc/glue/AsyncChannel.h
+@@ -6,16 +6,17 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #ifndef ipc_glue_AsyncChannel_h
+ #define ipc_glue_AsyncChannel_h 1
+ 
+ #include "base/basictypes.h"
+ #include "base/message_loop.h"
+ 
++#include "mozilla/WeakPtr.h"
+ #include "mozilla/Monitor.h"
+ #include "mozilla/ipc/Transport.h"
+ 
+ //-----------------------------------------------------------------------------
+ 
+ namespace mozilla {
+ namespace ipc {
+ 
+@@ -57,17 +58,19 @@ protected:
+         ChannelClosing,
+         ChannelError
+     };
+ 
+ public:
+     typedef IPC::Message Message;
+     typedef mozilla::ipc::Transport Transport;
+ 
+-    class /*NS_INTERFACE_CLASS*/ AsyncListener: protected HasResultCodes
++    class /*NS_INTERFACE_CLASS*/ AsyncListener
++        : protected HasResultCodes
++        , public mozilla::SupportsWeakPtr<AsyncListener>
+     {
+     public:
+         virtual ~AsyncListener() { }
+ 
+         virtual void OnChannelClose() = 0;
+         virtual void OnChannelError() = 0;
+         virtual Result OnMessageReceived(const Message& aMessage) = 0;
+         virtual void OnProcessingError(Result aError) = 0;
+@@ -194,24 +197,24 @@ public:
+     };
+ 
+ protected:
+     // The "link" thread is either the I/O thread (ProcessLink) or the
+     // other actor's work thread (ThreadLink).  In either case, it is
+     // NOT our worker thread.
+     void AssertLinkThread() const
+     {
+-        NS_ABORT_IF_FALSE(mWorkerLoop != MessageLoop::current(),
++        NS_ABORT_IF_FALSE(mWorkerLoopID != MessageLoop::current()->id(),
+                           "on worker thread but should not be!");
+     }
+ 
+     // Can be run on either thread
+     void AssertWorkerThread() const
+     {
+-        NS_ABORT_IF_FALSE(mWorkerLoop == MessageLoop::current(),
++        NS_ABORT_IF_FALSE(mWorkerLoopID == MessageLoop::current()->id(),
+                           "not on worker thread!");
+     }
+ 
+     bool Connected() const {
+         mMonitor->AssertCurrentThreadOwns();
+         // The transport layer allows us to send messages before
+         // receiving the "connected" ack from the remote side.
+         return (ChannelOpening == mChannelState ||
+@@ -253,20 +256,24 @@ protected:
+     }
+     void NotifyChannelClosed();
+     void NotifyMaybeChannelError();
+     void OnOpenAsSlave(AsyncChannel *aTargetChan, Side aSide);
+     void CommonThreadOpenInit(AsyncChannel *aTargetChan, Side aSide);
+ 
+     virtual void Clear();
+ 
+-    AsyncListener* mListener;
++    mozilla::WeakPtr<AsyncListener> mListener;
+     ChannelState mChannelState;
+     nsRefPtr<RefCountedMonitor> mMonitor;
+     MessageLoop* mWorkerLoop;   // thread where work is done
+     bool mChild;                // am I the child or parent?
+     CancelableTask* mChannelErrorTask; // NotifyMaybeChannelError runnable
+     Link *mLink;                // link to other thread/process
++
++    // id() of mWorkerLoop.  This persists even after mWorkerLoop is cleared
++    // during channel shutdown.
++    int mWorkerLoopID;
+ };
+ 
+ } // namespace ipc
+ } // namespace mozilla
+ #endif  // ifndef ipc_glue_AsyncChannel_h
+diff --git a/ipc/glue/RPCChannel.h b/ipc/glue/RPCChannel.h
+--- a/ipc/glue/RPCChannel.h
++++ b/ipc/glue/RPCChannel.h
+@@ -147,17 +147,17 @@ protected:
+ protected:
+     virtual void OnMessageReceivedFromLink(const Message& msg) MOZ_OVERRIDE;
+     virtual void OnChannelErrorFromLink() MOZ_OVERRIDE;
+ 
+ private:
+     // Called on worker thread only
+ 
+     RPCListener* Listener() const {
+-        return static_cast<RPCListener*>(mListener);
++        return static_cast<RPCListener*>(mListener.get());
+     }
+ 
+     virtual bool ShouldDeferNotifyMaybeError() const MOZ_OVERRIDE {
+         return IsOnCxxStack();
+     }
+ 
+     bool EventOccurred() const;
+ 
+diff --git a/ipc/glue/SyncChannel.cpp b/ipc/glue/SyncChannel.cpp
+--- a/ipc/glue/SyncChannel.cpp
++++ b/ipc/glue/SyncChannel.cpp
+@@ -137,17 +137,17 @@ SyncChannel::OnDispatchMessage(const Mes
+     AssertWorkerThread();
+     NS_ABORT_IF_FALSE(msg.is_sync(), "only sync messages here");
+     NS_ABORT_IF_FALSE(!msg.is_reply(), "wasn't awaiting reply");
+ 
+     Message* reply = 0;
+ 
+     mProcessingSyncMessage = true;
+     Result rv =
+-        static_cast<SyncListener*>(mListener)->OnMessageReceived(msg, reply);
++        static_cast<SyncListener*>(mListener.get())->OnMessageReceived(msg, reply);
+     mProcessingSyncMessage = false;
+ 
+     if (!MaybeHandleError(rv, "SyncChannel")) {
+         // FIXME/cjones: error handling; OnError()?
+         delete reply;
+         reply = new Message();
+         reply->set_sync();
+         reply->set_reply();
+@@ -226,17 +226,17 @@ bool
+ SyncChannel::ShouldContinueFromTimeout()
+ {
+     AssertWorkerThread();
+     mMonitor->AssertCurrentThreadOwns();
+ 
+     bool cont;
+     {
+         MonitorAutoUnlock unlock(*mMonitor);
+-        cont = static_cast<SyncListener*>(mListener)->OnReplyTimeout();
++        cont = static_cast<SyncListener*>(mListener.get())->OnReplyTimeout();
+     }
+ 
+     if (!cont) {
+         // NB: there's a sublety here.  If parents were allowed to
+         // send sync messages to children, then it would be possible
+         // for this synchronous close-on-timeout to race with async
+         // |OnMessageReceived| tasks arriving from the child, posted
+         // to the worker thread's event loop.  This would complicate

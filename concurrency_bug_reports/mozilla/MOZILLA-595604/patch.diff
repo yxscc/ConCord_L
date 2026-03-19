@@ -1,0 +1,470 @@
+# --- Patch attachment: fix-pk.diff (id=475265) ---
+# HG changeset patch
+# Parent d71cdbe5c06b3d44986c32f78da92fb46df3032f
+# User David Mandelin <dmandelin@mozilla.com>
+
+diff --git a/js/src/methodjit/Compiler.cpp b/js/src/methodjit/Compiler.cpp
+--- a/js/src/methodjit/Compiler.cpp
++++ b/js/src/methodjit/Compiler.cpp
+@@ -466,16 +466,17 @@ mjit::Compiler::finishThisUp()
+         JS_ASSERT(script->callICs[i].slowJoinOffset == offset);
+ 
+         /* Compute the join point offset for continuing on the hot path. */
+         offset = stubCode.locationOf(callICs[i].hotPathLabel) -
+                  stubCode.locationOf(callICs[i].funGuard);
+         script->callICs[i].hotPathOffset = offset;
+         JS_ASSERT(script->callICs[i].hotPathOffset == offset);
+ 
++        script->callICs[i].pc = callICs[i].pc;
+         script->callICs[i].argc = callICs[i].argc;
+         script->callICs[i].funObjReg = callICs[i].funObjReg;
+         script->callICs[i].funPtrReg = callICs[i].funPtrReg;
+         script->callICs[i].frameDepth = callICs[i].frameDepth;
+     }
+ #endif /* JS_MONOIC */
+ 
+ #if defined JS_POLYIC
+@@ -1900,16 +1901,17 @@ mjit::Compiler::inlineCallHelper(uint32 
+ 
+     CallGenInfo callIC(argc);
+     uint32 callICIndex = callICs.length();
+ 
+     /*
+      * Save constant |this| to optimize thisv stores for common call cases
+      * like CALL[LOCAL, GLOBAL, ARG] which push NULL.
+      */
++    callIC.pc = PC;
+     callIC.frameDepth = frame.frameDepth();
+ 
+     /* Grab type and data registers up-front. */
+     MaybeRegisterID typeReg;
+     frame.ensureFullRegs(fe);
+ 
+     if (!fe->isTypeKnown()) {
+         typeReg = frame.tempRegForType(fe);
+@@ -2049,17 +2051,17 @@ mjit::Compiler::inlineCallHelper(uint32 
+         masm.move(Imm32(argc), Registers::ArgReg1);
+         stubCall(stubs::NewObject);
+     }
+ 
+     uint32 flags = 0;
+     if (callingNew)
+         flags |= JSFRAME_CONSTRUCTING;
+ 
+-    InlineFrameAssembler inlFrame(masm, callIC, PC, flags);
++    InlineFrameAssembler inlFrame(masm, callIC, flags);
+     inlFrame.assemble();
+ 
+     callIC.hotCall = masm.call();
+     stubcc.crossJump(oolCallDone, masm.label());
+ 
+     callIC.joinPoint = masm.label();
+ 
+     /*
+diff --git a/js/src/methodjit/Compiler.h b/js/src/methodjit/Compiler.h
+--- a/js/src/methodjit/Compiler.h
++++ b/js/src/methodjit/Compiler.h
+@@ -109,16 +109,17 @@ class Compiler
+         CallGenInfo(uint32 argc)
+           : argc(argc)
+         { }
+ 
+         /*
+          * These members map to members in CallICInfo. See that structure for
+          * more comments.
+          */
++        jsbytecode   *pc;
+         uint32       argc;
+         DataLabelPtr funGuard;
+         Jump         funJump;
+         Call         hotCall;
+         Call         oolCall;
+         Label        joinPoint;
+         Label        slowJoinPoint;
+         Label        slowPathStart;
+diff --git a/js/src/methodjit/InlineFrameAssembler.h b/js/src/methodjit/InlineFrameAssembler.h
+--- a/js/src/methodjit/InlineFrameAssembler.h
++++ b/js/src/methodjit/InlineFrameAssembler.h
+@@ -81,29 +81,28 @@ class InlineFrameAssembler {
+ 
+   public:
+     /*
+      * Register state, so consumers of this class can restrict which registers
+      * can and can't be clobbered.
+      */
+     Registers  tempRegs;
+ 
+-    InlineFrameAssembler(Assembler &masm, JSContext *cx, ic::CallICInfo &ic, uint32 flags)
+-      : masm(masm), flags(flags)
++    InlineFrameAssembler(Assembler &masm, ic::CallICInfo &ic, uint32 flags)
++      : masm(masm), pc(ic.pc), flags(flags)
+     {
+         frameDepth = ic.frameDepth;
+         argc = ic.argc;
+         funObjReg = ic.funObjReg;
+-        pc = cx->regs->pc;
+         tempRegs.takeReg(ic.funPtrReg);
+         tempRegs.takeReg(funObjReg);
+     }
+ 
+-    InlineFrameAssembler(Assembler &masm, Compiler::CallGenInfo &gen, jsbytecode *pc, uint32 flags)
+-      : masm(masm), pc(pc), flags(flags)
++    InlineFrameAssembler(Assembler &masm, Compiler::CallGenInfo &gen, uint32 flags)
++      : masm(masm), pc(gen.pc), flags(flags)
+     {
+         frameDepth = gen.frameDepth;
+         argc = gen.argc;
+         funObjReg = gen.funObjReg;
+         tempRegs.takeReg(funObjReg);
+     }
+ 
+     inline void assemble()
+diff --git a/js/src/methodjit/InvokeHelpers.cpp b/js/src/methodjit/InvokeHelpers.cpp
+--- a/js/src/methodjit/InvokeHelpers.cpp
++++ b/js/src/methodjit/InvokeHelpers.cpp
+@@ -467,70 +467,86 @@ UncachedInlineCall(VMFrame &f, uint32 fl
+ 
+     *pret = NULL;
+     return ok;
+ }
+ 
+ void * JS_FASTCALL
+ stubs::UncachedNew(VMFrame &f, uint32 argc)
+ {
++    UncachedCallResult ucr;
++    UncachedNewHelper(f, argc, &ucr);
++    return ucr.codeAddr;
++}
++
++void
++stubs::UncachedNewHelper(VMFrame &f, uint32 argc, UncachedCallResult *ucr)
++{
++    ucr->init();
++
+     JSContext *cx = f.cx;
+     Value *vp = f.regs.sp - (argc + 2);
+ 
+     /* Try to do a fast inline call before the general Invoke path. */
+-    JSFunction *fun;
+-    if (IsFunctionObject(*vp, &fun) && fun->isInterpreted() && !fun->script()->isEmpty()) {
+-        void *ret;
+-        if (!UncachedInlineCall(f, JSFRAME_CONSTRUCTING, &ret, argc))
+-            THROWV(NULL);
+-        return ret;
++    if (IsFunctionObject(*vp, &ucr->fun) && ucr->fun->isInterpreted() && 
++        !ucr->fun->script()->isEmpty()) {
++        ucr->callee = &vp->toObject();
++        if (!UncachedInlineCall(f, JSFRAME_CONSTRUCTING, &ucr->codeAddr, argc))
++            THROW();
++        return;
+     }
+ 
+     if (!InvokeConstructor(cx, InvokeArgsAlreadyOnTheStack(vp, argc)))
+-        THROWV(NULL);
+-    return NULL;
++        THROW();
++    return;
+ }
+ 
+ void * JS_FASTCALL
+ stubs::UncachedCall(VMFrame &f, uint32 argc)
+ {
++    UncachedCallResult ucr;
++    UncachedCallHelper(f, argc, &ucr);
++    return ucr.codeAddr;
++}
++
++void
++stubs::UncachedCallHelper(VMFrame &f, uint32 argc, UncachedCallResult *ucr)
++{
++    ucr->init();
++
+     JSContext *cx = f.cx;
+-
+     Value *vp = f.regs.sp - (argc + 2);
+ 
+-    JSObject *obj;
+-    if (IsFunctionObject(*vp, &obj)) {
+-        JSFunction *fun = GET_FUNCTION_PRIVATE(cx, obj);
++    if (IsFunctionObject(*vp, &ucr->callee)) {
++        ucr->callee = &vp->toObject();
++        ucr->fun = GET_FUNCTION_PRIVATE(cx, ucr->callee);
+ 
+-        if (fun->isInterpreted()) {
+-            void *ret;
+-
+-            if (fun->u.i.script->isEmpty()) {
++        if (ucr->fun->isInterpreted()) {
++            if (ucr->fun->u.i.script->isEmpty()) {
+                 vp->setUndefined();
+                 f.regs.sp = vp + 1;
+-                return NULL;
++                return;
+             }
+ 
+-            if (!UncachedInlineCall(f, 0, &ret, argc))
+-                THROWV(NULL);
+-
+-            return ret;
++            if (!UncachedInlineCall(f, 0, &ucr->codeAddr, argc))
++                THROW();
++            return;
+         }
+ 
+-        if (fun->isNative()) {
+-            if (!fun->u.n.native(cx, argc, vp))
+-                THROWV(NULL);
+-            return NULL;
++        if (ucr->fun->isNative()) {
++            if (!ucr->fun->u.n.native(cx, argc, vp))
++                THROW();
++            return;
+         }
+     }
+ 
+     if (!Invoke(f.cx, InvokeArgsAlreadyOnTheStack(vp, argc), 0))
+-        THROWV(NULL);
++        THROW();
+ 
+-    return NULL;
++    return;
+ }
+ 
+ void JS_FASTCALL
+ stubs::PutCallObject(VMFrame &f)
+ {
+     JS_ASSERT(f.fp()->hasCallObj());
+     js_PutCallObject(f.cx, f.fp());
+ }
+diff --git a/js/src/methodjit/MonoIC.cpp b/js/src/methodjit/MonoIC.cpp
+--- a/js/src/methodjit/MonoIC.cpp
++++ b/js/src/methodjit/MonoIC.cpp
+@@ -303,17 +303,17 @@ class CallCompiler
+     {
+         /*
+          * Create a stub that works with arity mismatches. Like the fast-path,
+          * this allocates a frame on the caller side, but also performs extra
+          * checks for compilability. Perhaps this should be a separate, shared
+          * trampoline, but for now we generate it dynamically.
+          */
+         Assembler masm;
+-        InlineFrameAssembler inlFrame(masm, cx, ic, flags);
++        InlineFrameAssembler inlFrame(masm, ic, flags);
+         RegisterID t0 = inlFrame.tempRegs.takeAnyReg();
+ 
+         /* Generate the inline frame creation. */
+         inlFrame.assemble();
+ 
+         /* funPtrReg is still valid. Check if a compilation is needed. */
+         Address scriptAddr(ic.funPtrReg, offsetof(JSFunction, u) +
+                            offsetof(JSFunction::U::Scripted, script));
+@@ -592,98 +592,72 @@ class CallCompiler
+ 
+         ic.fastGuardedNative = obj;
+ 
+         return true;
+     }
+ 
+     void *update()
+     {
+-        JSObject *obj;
+-        if (!IsFunctionObject(*vp, &obj) || !(cx->options & JSOPTION_METHODJIT)) {
+-            /* Ugh. Can't do anything with this! */
+-            if (callingNew)
+-                stubs::SlowNew(f, ic.argc);
+-            else
+-                stubs::SlowCall(f, ic.argc);
+-            return NULL;
+-        }
++        stubs::UncachedCallResult ucr;
++        if (callingNew)
++            stubs::UncachedNewHelper(f, ic.argc, &ucr);
++        else
++            stubs::UncachedCallHelper(f, ic.argc, &ucr);
+ 
+-        JSFunction *fun = obj->getFunctionPrivate();
+-        JSObject *scopeChain = obj->getParent();
+-
+-        /* The slow path guards against natives. */
+-        JS_ASSERT(fun->isInterpreted());
+-        JSScript *script = fun->u.i.script;
+-
+-        if (!script->ncode && !script->isEmpty()) {
+-            if (mjit::TryCompile(cx, script, fun, scopeChain) == Compile_Error)
+-                THROWV(NULL);
+-        }
+-        JS_ASSERT(script->isEmpty() || script->ncode);
+-
+-        if (script->ncode == JS_UNJITTABLE_METHOD || script->isEmpty()) {
+-            /* This should always go to a slow path, sadly. */
++        // If the function cannot be jitted (generally unjittable or empty script),
++        // patch this site to go to a slow path always.
++        if (!ucr.codeAddr) {
+             JSC::CodeLocationCall oolCall = ic.slowPathStart.callAtOffset(ic.oolCallOffset);
+             uint8 *start = (uint8 *)oolCall.executableAddress();
+             JSC::RepatchBuffer repatch(start - 32, 64);
+             JSC::FunctionPtr fptr = callingNew
+                                     ? JSC::FunctionPtr(JS_FUNC_TO_DATA_PTR(void *, SlowNewFromIC))
+                                     : JSC::FunctionPtr(JS_FUNC_TO_DATA_PTR(void *, SlowCallFromIC));
+             repatch.relink(oolCall, fptr);
+-            if (callingNew)
+-                stubs::SlowNew(f, ic.argc);
+-            else
+-                stubs::SlowCall(f, ic.argc);
+             return NULL;
+         }
++            
++        JSFunction *fun = ucr.fun;
++        JS_ASSERT(fun);
++        JSScript *script = fun->script();
++        JS_ASSERT(script);
++        JSObject *callee = ucr.callee;
++        JS_ASSERT(callee);
+ 
+         uint32 flags = callingNew ? JSFRAME_CONSTRUCTING : 0;
+-        if (callingNew)
+-            stubs::NewObject(f, ic.argc);
+ 
++        // TODO check on this condition.
+         if (!ic.hit) {
+-            if (ic.argc != fun->nargs) {
++            ic.hit = true;
++            return ucr.codeAddr;
++        }
++
++        if (ic.argc != fun->nargs) {
++            if (!generateFullCallStub(script, flags))
++                THROWV(NULL);
++        } else {
++            if (!ic.fastGuardedObject) {
++                patchInlinePath(script, callee);
++            } else if (!ic.hasJsFunCheck &&
++                       !ic.fastGuardedNative &&
++                       ic.fastGuardedObject->getFunctionPrivate() == fun) {
++                /*
++                 * Note: Multiple "function guard" stubs are not yet
++                 * supported, thus the fastGuardedNative check.
++                 */
++                if (!generateStubForClosures(callee))
++                    THROWV(NULL);
++            } else {
+                 if (!generateFullCallStub(script, flags))
+                     THROWV(NULL);
+-            } else {
+-                if (!ic.fastGuardedObject) {
+-                    patchInlinePath(script, obj);
+-                } else if (!ic.hasJsFunCheck &&
+-                           !ic.fastGuardedNative &&
+-                           ic.fastGuardedObject->getFunctionPrivate() == fun) {
+-                    /*
+-                     * Note: Multiple "function guard" stubs are not yet
+-                     * supported, thus the fastGuardedNative check.
+-                     */
+-                    if (!generateStubForClosures(obj))
+-                        THROWV(NULL);
+-                } else {
+-                    if (!generateFullCallStub(script, flags))
+-                        THROWV(NULL);
+-                }
+             }
+-        } else {
+-            ic.hit = true;
+         }
+ 
+-        /*
+-         * We are about to jump into the callee's prologue, so push the frame as
+-         * if we had been executing in the caller's inline call path. In theory,
+-         * we could actually jump to the inline call path, but doing it from
+-         * C++ allows JSStackFrame::initCallFrameCallerHalf to serve as a
+-         * reference for what the jitted path should be doing.
+-         */
+-        JSStackFrame *fp = (JSStackFrame *)f.regs.sp;
+-        fp->initCallFrameCallerHalf(cx, *scopeChain, ic.argc, flags);
+-        f.regs.fp = fp;
+-
+-        if (ic.argc == fun->nargs)
+-            return script->ncode;
+-        return script->jit->arityCheck;
++        return ucr.codeAddr;
+     }
+ };
+ 
+ void * JS_FASTCALL
+ ic::Call(VMFrame &f, uint32 index)
+ {
+     JSScript *oldscript = f.fp()->script();
+     CallICInfo &ic = oldscript->callICs[index];
+diff --git a/js/src/methodjit/MonoIC.h b/js/src/methodjit/MonoIC.h
+--- a/js/src/methodjit/MonoIC.h
++++ b/js/src/methodjit/MonoIC.h
+@@ -120,16 +120,19 @@ struct CallICInfo {
+     };
+ 
+     JSC::ExecutablePool *pools[Total_Pools];
+ 
+     /* Used for rooting and reification. */
+     JSObject *fastGuardedObject;
+     JSObject *fastGuardedNative;
+ 
++    /* PC at the call site. */
++    jsbytecode *pc;
++
+     uint32 argc : 16;
+     uint32 frameDepth : 16;
+ 
+     /* Function object identity guard. */
+     JSC::CodeLocationDataLabelPtr funGuard;
+ 
+     /* Starting point for all slow call paths. */
+     JSC::CodeLocationLabel slowPathStart;
+diff --git a/js/src/methodjit/StubCalls.h b/js/src/methodjit/StubCalls.h
+--- a/js/src/methodjit/StubCalls.h
++++ b/js/src/methodjit/StubCalls.h
+@@ -62,16 +62,47 @@ void JS_FASTCALL InitMethod(VMFrame &f, 
+ void JS_FASTCALL HitStackQuota(VMFrame &f);
+ void * JS_FASTCALL FixupArity(VMFrame &f, uint32 argc);
+ void * JS_FASTCALL CompileFunction(VMFrame &f, uint32 argc);
+ void JS_FASTCALL SlowNew(VMFrame &f, uint32 argc);
+ void JS_FASTCALL SlowCall(VMFrame &f, uint32 argc);
+ void * JS_FASTCALL UncachedNew(VMFrame &f, uint32 argc);
+ void * JS_FASTCALL UncachedCall(VMFrame &f, uint32 argc);
+ 
++/*
++ * Result struct for UncachedXHelper.
++ *
++ * These functions can have one of two results:
++ *
++ *   (1) The function was executed in the interpreter. Then all fields
++ *       are NULL.
++ *
++ *   (2) The function was not executed, and the function has been compiled
++ *       to JM native code. Then all fields are non-NULL.
++ */
++struct UncachedCallResult {
++    JSObject   *callee;       // callee object
++    JSFunction *fun;          // callee function
++    void       *codeAddr;     // code address of compiled callee function
++
++    void init() {
++        callee = NULL;
++        fun = NULL;
++        codeAddr = NULL;
++    }        
++};
++
++/*
++ * Helper functions for stubs and IC functions for calling functions.
++ * These functions either execute the function, return a native code
++ * pointer that can be used to call the function, or throw.
++ */
++void UncachedCallHelper(VMFrame &f, uint32 argc, UncachedCallResult *ucr);
++void UncachedNewHelper(VMFrame &f, uint32 argc, UncachedCallResult *ucr);
++
+ JSBool JS_FASTCALL NewObject(VMFrame &f, uint32 argc);
+ void JS_FASTCALL Throw(VMFrame &f);
+ void JS_FASTCALL PutCallObject(VMFrame &f);
+ void JS_FASTCALL PutActivationObjects(VMFrame &f);
+ void JS_FASTCALL GetCallObject(VMFrame &f);
+ void JS_FASTCALL WrapPrimitiveThis(VMFrame &f);
+ #if JS_MONOIC
+ void * JS_FASTCALL InvokeTracer(VMFrame &f, uint32 index);

@@ -1,0 +1,101 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "arch/powerpc/platforms/powernv/memtrace.c",
+          "changed_lines": [
+            "+\tunsigned long ent_nrpages = ent->size >> PAGE_SHIFT;",
+            "+\tunsigned long vma_nrpages = vma_pages(vma);",
+            "-\tif (ent->size < vma->vm_end - vma->vm_start)",
+            "+\t/* The requested page offset should be within object's page count */",
+            "+\tif (vma->vm_pgoff >= ent_nrpages)",
+            "-\tif (vma->vm_pgoff << PAGE_SHIFT >= ent->size)",
+            "+\t/* The requested mapping range should remain within the bounds */",
+            "+\tif (vma_nrpages > ent_nrpages - vma->vm_pgoff)"
+          ],
+          "hunks": [
+            {
+              "old_start": 48,
+              "new_start": 48
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "arch/powerpc/platforms/book3s/vas-api.c",
+          "changed_lines": [
+            "+\t/*",
+            "+\t * Map complete page to the paste address. So the user",
+            "+\t * space should pass 0ULL to the offset parameter.",
+            "+\t */",
+            "+\tif (vma->vm_pgoff) {",
+            "+\t\tpr_debug(\"Page offset unsupported to map paste address\\n\");",
+            "+\t\treturn -EINVAL;",
+            "+\t}",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 521,
+              "new_start": 521
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH 1/2] powerpc/powernv/memtrace: Fix out of bounds issue in\n memtrace mmap\n\nmemtrace mmap issue has an out of bounds issue. This patch fixes the by\nchecking that the requested mapping region size should stay within the\nallocated region size.\n\nReported-by: Jonathan Greental <yonatan02greental@gmail.com>\nFixes: 08a022ad3dfa (\"powerpc/powernv/memtrace: Allow mmaping trace buffers\")\nSigned-off-by: Ritesh Harjani (IBM) <ritesh.list@gmail.com>\nSigned-off-by: Madhavan Srinivasan <maddy@linux.ibm.com>\nLink: https://patch.msgid.link/20250610021227.361980-1-maddy@linux.ibm.com\n---\n arch/powerpc/platforms/powernv/memtrace.c | 8 ++++++--\n 1 file changed, 6 insertions(+), 2 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f09079bd04a924c72d555cd97942d5f8d7eca98c"
+    },
+    {
+      "files": [
+        {
+          "path": "net/core/link_watch.c",
+          "changed_lines": [
+            "-\t/* Note: our callers are responsible for calling netdev_tracker_free().",
+            "-\t * This is the reason we use __dev_put() instead of dev_put().",
+            "-\t */",
+            "-\t__dev_put(dev);",
+            "+\t\t/* Use __dev_put() because netdev_tracker_free() was already",
+            "+\t\t * called above. Must be after netdev_unlock_ops() to prevent",
+            "+\t\t * netdev_run_todo() from freeing the device while still in use.",
+            "+\t\t */",
+            "+\t\t__dev_put(dev);",
+            "-\tif (linkwatch_clean_dev(dev))",
+            "+\tif (linkwatch_clean_dev(dev)) {",
+            "+\t\t/* Use __dev_put() because netdev_tracker_free() was already",
+            "+\t\t * called inside linkwatch_clean_dev().",
+            "+\t\t */",
+            "+\t\t__dev_put(dev);",
+            "+\t}",
+            "+\t\t/* Use __dev_put() because netdev_tracker_free() was already",
+            "+\t\t * called inside linkwatch_clean_dev().",
+            "+\t\t */",
+            "+\t\t__dev_put(dev);"
+          ],
+          "hunks": [
+            {
+              "old_start": 185,
+              "new_start": 185
+            },
+            {
+              "old_start": 243,
+              "new_start": 239
+            },
+            {
+              "old_start": 278,
+              "new_start": 279
+            },
+            {
+              "old_start": 288,
+              "new_start": 294
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] linkwatch: use __dev_put() in callers to prevent UAF\n\nAfter linkwatch_do_dev() calls __dev_put() to release the linkwatch\nreference, the device refcount may drop to 1. At this point,\nnetdev_run_todo() can proceed (since linkwatch_sync_dev() sees an\nempty list and returns without blocking), wait for the refcount to\nbecome 1 via netdev_wait_allrefs_any(), and then free the device\nvia kobject_put().\n\nThis creates a use-after-free when __linkwatch_run_queue() tries to\ncall netdev_unlock_ops() on the already-freed device.\n\nNote that adding netdev_lock_ops()/netdev_unlock_ops() pair in\nnetdev_run_todo() before kobject_put() would not work, because\nnetdev_lock_ops() is conditional - it only locks when\nnetdev_need_ops_lock() returns true. If the device doesn't require\nops_lock, linkwatch won't hold any lock, and netdev_run_todo()\nacquiring the lock won't provide synchronization.\n\nFix this by moving __dev_put() from linkwatch_do_dev() to its\ncallers. The device reference logically pairs with de-listing the\ndevice, so it's reasonable for the caller that did the de-listing\nto release it. This allows placing __dev_put() after all device\naccesses are complete, preventing UAF.\n\nThe bug can be reproduced by adding mdelay(2000) after\nlinkwatch_do_dev() in __linkwatch_run_queue(), then running:\n\n  ip tuntap add mode tun name tun_test\n  ip link set tun_test up\n  ip link set tun_test carrier off\n  ip link set tun_test carrier on\n  sleep 0.5\n  ip tuntap del mode tun name tun_test\n\nKASAN report:\n\n ==================================================================\n BUG: KASAN: use-after-free in netdev_need_ops_lock include/net/netdev_lock.h:33 [inline]\n BUG: KASAN: use-after-free in netdev_unlock_ops include/net/netdev_lock.h:47 [inline]\n BUG: KASAN: use-after-free in __linkwatch_run_queue+0x865/0x8a0 net/core/link_watch.c:245\n Read of size 8 at addr ffff88804de5c008 by task kworker/u32:10/8123\n\n CPU: 0 UID: 0 PID: 8123 Comm: kworker/u32:10 Not tainted syzkaller #0 PREEMPT(full)\n",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=83b67cc9be9223183caf91826d9c194d7fb128fa"
+    }
+  ]
+}

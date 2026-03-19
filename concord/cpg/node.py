@@ -38,6 +38,10 @@ class Node:
     _dfg_edges: Set['Edge'] = field(default_factory=set, repr=False)
     _cg_edges: Set['Edge'] = field(default_factory=set, repr=False)
     
+    # ACFG 新增边集合
+    _spawn_edges: Set['Edge'] = field(default_factory=set, repr=False)
+    _sync_barrier_edges: Set['Edge'] = field(default_factory=set, repr=False)
+    
     def __hash__(self):
         return hash(self.id)
     
@@ -60,7 +64,7 @@ class Node:
     
     def get_file_name(self) -> str:
         """获取文件名"""
-        return self.properties.get("belongFile", "")
+        return self.properties.get("belongFile") or self.properties.get("file") or ""
     
     def add_in_edge(self, edge: 'Edge'):
         """添加入边"""
@@ -81,6 +85,15 @@ class Node:
     def add_cg_edge(self, edge: 'Edge'):
         """添加 CG 边"""
         self._cg_edges.add(edge)
+        
+    def add_spawn_edge(self, edge: 'Edge'):
+        """添加 SPAWN 边（ACFG）"""
+        self._spawn_edges.add(edge)
+        
+    def add_sync_barrier_edge(self, edge: 'Edge'):
+        """添加 SYNC_BARRIER 边（ACFG）"""
+        self._sync_barrier_edges.add(edge)
+
     
     def get_in_edges(self) -> Set['Edge']:
         """获取所有入边"""
@@ -101,3 +114,11 @@ class Node:
     def get_cg_edges(self) -> Set['Edge']:
         """获取 CG 边"""
         return self._cg_edges
+    
+    def get_spawn_edges(self) -> Set['Edge']:
+        """获取 SPAWN 边（ACFG）"""
+        return self._spawn_edges
+    
+    def get_sync_barrier_edges(self) -> Set['Edge']:
+        """获取 SYNC_BARRIER 边（ACFG）"""
+        return self._sync_barrier_edges

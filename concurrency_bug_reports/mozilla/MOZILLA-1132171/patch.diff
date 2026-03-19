@@ -1,0 +1,69 @@
+# --- Patch attachment: bug1132171-tsan-cow-update (id=8565051) ---
+# HG changeset patch
+# Parent 44d89ddc145a2021fd150adb895ae394552de998
+# User Jon Coppeard <jcoppeard@mozilla.com>
+Bug 1132171 - Fix race updating object elements pointer after moving GC
+
+diff --git a/js/src/jsgc.cpp b/js/src/jsgc.cpp
+--- a/js/src/jsgc.cpp
++++ b/js/src/jsgc.cpp
+@@ -2070,18 +2070,18 @@ RelocateCell(Zone *zone, TenuredCell *sr
+             NativeObject *dstNative = &dstObj->as<NativeObject>();
+ 
+             // Fixup the pointer to inline object elements if necessary.
+             if (srcNative->hasFixedElements())
+                 dstNative->setFixedElements();
+ 
+             // For copy-on-write objects that own their elements, fix up the
+             // owner pointer to point to the relocated object.
+-            if (srcNative->hasDynamicElements() && srcNative->denseElementsAreCopyOnWrite()) {
+-                HeapPtrNativeObject &owner = srcNative->getElementsHeader()->ownerObject();
++            if (srcNative->denseElementsAreCopyOnWrite()) {
++                HeapPtrNativeObject &owner = dstNative->getElementsHeader()->ownerObject();
+                 if (owner == srcNative)
+                     owner = dstNative;
+             }
+         }
+ 
+         // Call object moved hook if present.
+         if (JSObjectMovedOp op = srcObj->getClass()->ext.objectMovedOp)
+             op(dstObj, srcObj);
+diff --git a/js/src/jsobj.cpp b/js/src/jsobj.cpp
+--- a/js/src/jsobj.cpp
++++ b/js/src/jsobj.cpp
+@@ -2575,26 +2575,25 @@ js_InitClass(JSContext *cx, HandleObject
+ 
+     return DefineConstructorAndPrototype(cx, obj, key, atom, protoProto, clasp, constructor, nargs,
+                                          ps, fs, static_ps, static_fs, ctorp, ctorKind);
+ }
+ 
+ void
+ JSObject::fixupAfterMovingGC()
+ {
+-    /*
+-     * If this is a copy-on-write elements we may need to fix up both the
+-     * elements' pointer back to the owner object, and the elements pointer
+-     * itself if it points to inline elements in another object.
+-     */
+-    if (is<NativeObject>() && as<NativeObject>().hasDynamicElements()) {
+-        ObjectElements *header = as<NativeObject>().getElementsHeader();
+-        if (header->isCopyOnWrite()) {
+-            NativeObject *owner = MaybeForwarded(header->ownerObject().get());
+-            as<NativeObject>().elements_ = owner->getElementsHeader()->elements();
++    // For copy-on-write objects that don't own their elements, fix up the
++    // elements pointer if it points to inline elements in the owning object.
++    if (is<NativeObject>()) {
++        NativeObject &obj = as<NativeObject>();
++        if (obj.denseElementsAreCopyOnWrite()) {
++            NativeObject *owner = MaybeForwarded(obj.getElementsHeader()->ownerObject().get());
++            if (owner != &obj && owner->hasFixedElements())
++                obj.elements_ = owner->getElementsHeader()->elements();
++            MOZ_ASSERT(!IsForwarded(obj.getElementsHeader()->ownerObject().get()));
+         }
+     }
+ }
+ 
+ bool
+ js::SetClassAndProto(JSContext *cx, HandleObject obj,
+                      const Class *clasp, Handle<js::TaggedProto> proto)
+ {

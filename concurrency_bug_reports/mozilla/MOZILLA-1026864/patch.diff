@@ -1,0 +1,385 @@
+# --- Patch attachment: 0001-Bug-1026864-prevent-malloc-from-calling-wrapped-pthr.patch (id=8441971) ---
+From c5c598da585feeba3d6f35cf4f7a32dc1baef12c Mon Sep 17 00:00:00 2001
+From: "Patrick Wang (Chih-Kai Wang)" <kk1fff@patrickz.net>
+Date: Wed, 18 Jun 2014 16:06:03 +0800
+Subject: [PATCH] Bug 1026864: prevent malloc from calling wrapped
+ pthread_mutex_lock and get rid of LibcAllocator
+
+---
+ memory/mozjemalloc/jemalloc.c | 14 +++++++++++++
+ mozglue/build/Nuwa.cpp        | 47 +------------------------------------------
+ 2 files changed, 15 insertions(+), 46 deletions(-)
+
+diff --git a/memory/mozjemalloc/jemalloc.c b/memory/mozjemalloc/jemalloc.c
+index cc51be4..c89b688 100644
+--- a/memory/mozjemalloc/jemalloc.c
++++ b/memory/mozjemalloc/jemalloc.c
+@@ -388,16 +388,22 @@ __FBSDID("$FreeBSD: head/lib/libc/stdlib/malloc.c 180599 2008-07-18 19:35:44Z ja
+ #endif
+ 
+ #endif
+ 
+ #include "jemalloc_types.h"
+ #include "linkedlist.h"
+ #include "mozmemory_wrap.h"
+ 
++#ifdef MOZ_NUWA_PROCESS
++#pragma GCC visibility push(default)
++int __real_pthread_mutex_lock(pthread_mutex_t *mtx);
++#pragma GCC visibility pop
++#endif
++
+ /* Some tools, such as /dev/dsp wrappers, LD_PRELOAD libraries that
+  * happen to override mmap() and call dlsym() from their overridden
+  * mmap(). The problem is that dlsym() calls malloc(), and this ends
+  * up in a dead lock in jemalloc.
+  * On these systems, we prefer to directly use the system call.
+  * We do that for Linux systems and kfreebsd with GNU userland.
+  * Note sanity checks are not done (alignment of offset, ...) because
+  * the uses of mmap are pretty limited, in jemalloc.
+@@ -1622,17 +1628,21 @@ static inline void
+ malloc_mutex_lock(malloc_mutex_t *mutex)
+ {
+ 
+ #if defined(MOZ_MEMORY_WINDOWS)
+ 	EnterCriticalSection(mutex);
+ #elif defined(MOZ_MEMORY_DARWIN)
+ 	OSSpinLockLock(&mutex->lock);
+ #elif defined(MOZ_MEMORY)
++#ifdef MOZ_NUWA_PROCESS
++	__real_pthread_mutex_lock(mutex);
++#else
+ 	pthread_mutex_lock(mutex);
++#endif
+ #else
+ 	if (isthreaded)
+ 		_SPINLOCK(&mutex->lock);
+ #endif
+ }
+ 
+ static inline void
+ malloc_mutex_unlock(malloc_mutex_t *mutex)
+@@ -1682,17 +1692,21 @@ static inline void
+ malloc_spin_lock(malloc_spinlock_t *lock)
+ {
+ 
+ #if defined(MOZ_MEMORY_WINDOWS)
+ 	EnterCriticalSection(lock);
+ #elif defined(MOZ_MEMORY_DARWIN)
+ 	OSSpinLockLock(&lock->lock);
+ #elif defined(MOZ_MEMORY)
++#ifdef MOZ_NUWA_PROCESS
++	__real_pthread_mutex_lock(lock);
++#else
+ 	pthread_mutex_lock(lock);
++#endif
+ #else
+ 	if (isthreaded)
+ 		_SPINLOCK(&lock->lock);
+ #endif
+ }
+ 
+ static inline void
+ malloc_spin_unlock(malloc_spinlock_t *lock)
+diff --git a/mozglue/build/Nuwa.cpp b/mozglue/build/Nuwa.cpp
+index 35113b5..2d8e053 100644
+--- a/mozglue/build/Nuwa.cpp
++++ b/mozglue/build/Nuwa.cpp
+@@ -85,62 +85,17 @@ static bool sIsFreezing = false; // Waiting for all threads getting frozen.
+ static bool sNuwaReady = false;  // Nuwa process is ready.
+ static bool sNuwaPendingSpawn = false; // Are there any pending spawn requests?
+ static bool sNuwaForking = false;
+ 
+ // Fds of transports of top level protocols.
+ static NuwaProtoFdInfo sProtoFdInfos[NUWA_TOPLEVEL_MAX];
+ static int sProtoFdInfosSize = 0;
+ 
+-template <typename T>
+-struct LibcAllocator: public std::allocator<T>
+-{
+-  LibcAllocator()
+-  {
+-    void* libcHandle = dlopen("libc.so", RTLD_LAZY);
+-    mMallocImpl = reinterpret_cast<void*(*)(size_t)>(dlsym(libcHandle, "malloc"));
+-    mFreeImpl = reinterpret_cast<void(*)(void*)>(dlsym(libcHandle, "free"));
+-
+-    if (!(mMallocImpl && mFreeImpl)) {
+-      // libc should be available, or we'll deadlock in using TLSInfoList.
+-      abort();
+-    }
+-  }
+-
+-  inline typename std::allocator<T>::pointer
+-  allocate(typename std::allocator<T>::size_type n,
+-           const void * = 0)
+-  {
+-    return reinterpret_cast<T *>(mMallocImpl(sizeof(T) * n));
+-  }
+-
+-  inline void
+-  deallocate(typename std::allocator<T>::pointer p,
+-             typename std::allocator<T>::size_type n)
+-  {
+-    mFreeImpl(p);
+-  }
+-
+-  template<typename U>
+-  struct rebind
+-  {
+-    typedef LibcAllocator<U> other;
+-  };
+-private:
+-  void* (*mMallocImpl)(size_t);
+-  void (*mFreeImpl)(void*);
+-};
+-
+-/**
+- * TLSInfoList should use malloc() and free() in libc to avoid the deadlock that
+- * jemalloc calls into __wrap_pthread_mutex_lock() and then deadlocks while
+- * the same thread already acquired sThreadCountLock.
+- */
+-typedef std::vector<std::pair<pthread_key_t, void *>,
+-                    LibcAllocator<std::pair<pthread_key_t, void *> > >
++typedef std::vector<std::pair<pthread_key_t, void *> >
+ TLSInfoList;
+ 
+ /**
+  * Return the system's page size
+  */
+ static size_t getPageSize(void) {
+ #ifdef HAVE_GETPAGESIZE
+   return getpagesize();
+-- 
+1.8.5
+
+
+
+# --- Patch attachment: 0001-Bug-1026864-prevent-malloc-from-calling-wrapped-pthr.patch (id=8442647) ---
+From 5ebc2ac3c89e123b9cee050057c1f0fd4dcd3013 Mon Sep 17 00:00:00 2001
+From: "Patrick Wang (Chih-Kai Wang)" <kk1fff@patrickz.net>
+Date: Wed, 18 Jun 2014 16:06:03 +0800
+Subject: [PATCH] Bug 1026864: prevent malloc from calling wrapped
+ pthread_mutex_lock and get rid of LibcAllocator
+
+---
+ memory/mozjemalloc/moz.build |  3 +++
+ mozglue/build/Nuwa.cpp       | 47 +-------------------------------------------
+ 2 files changed, 4 insertions(+), 46 deletions(-)
+
+diff --git a/memory/mozjemalloc/moz.build b/memory/mozjemalloc/moz.build
+index 7a04836..14cc9e4 100644
+--- a/memory/mozjemalloc/moz.build
++++ b/memory/mozjemalloc/moz.build
+@@ -27,12 +27,15 @@ if CONFIG['MOZ_REPLACE_MALLOC']:
+ 
+ DEFINES['MOZ_JEMALLOC_IMPL'] = True
+ 
+ #XXX: PGO on Linux causes problems here
+ # See bug 419470
+ if CONFIG['OS_TARGET'] == 'Linux':
+     NO_PGO = True
+ 
++if CONFIG['MOZ_NUWA_PROCESS'] != '':
++    DEFINES['pthread_mutex_lock'] = '__real_pthread_mutex_lock';
++
+ LOCAL_INCLUDES += [
+     '/memory/build',
+ ]
+ 
+diff --git a/mozglue/build/Nuwa.cpp b/mozglue/build/Nuwa.cpp
+index 35113b5..2d8e053 100644
+--- a/mozglue/build/Nuwa.cpp
++++ b/mozglue/build/Nuwa.cpp
+@@ -85,62 +85,17 @@ static bool sIsFreezing = false; // Waiting for all threads getting frozen.
+ static bool sNuwaReady = false;  // Nuwa process is ready.
+ static bool sNuwaPendingSpawn = false; // Are there any pending spawn requests?
+ static bool sNuwaForking = false;
+ 
+ // Fds of transports of top level protocols.
+ static NuwaProtoFdInfo sProtoFdInfos[NUWA_TOPLEVEL_MAX];
+ static int sProtoFdInfosSize = 0;
+ 
+-template <typename T>
+-struct LibcAllocator: public std::allocator<T>
+-{
+-  LibcAllocator()
+-  {
+-    void* libcHandle = dlopen("libc.so", RTLD_LAZY);
+-    mMallocImpl = reinterpret_cast<void*(*)(size_t)>(dlsym(libcHandle, "malloc"));
+-    mFreeImpl = reinterpret_cast<void(*)(void*)>(dlsym(libcHandle, "free"));
+-
+-    if (!(mMallocImpl && mFreeImpl)) {
+-      // libc should be available, or we'll deadlock in using TLSInfoList.
+-      abort();
+-    }
+-  }
+-
+-  inline typename std::allocator<T>::pointer
+-  allocate(typename std::allocator<T>::size_type n,
+-           const void * = 0)
+-  {
+-    return reinterpret_cast<T *>(mMallocImpl(sizeof(T) * n));
+-  }
+-
+-  inline void
+-  deallocate(typename std::allocator<T>::pointer p,
+-             typename std::allocator<T>::size_type n)
+-  {
+-    mFreeImpl(p);
+-  }
+-
+-  template<typename U>
+-  struct rebind
+-  {
+-    typedef LibcAllocator<U> other;
+-  };
+-private:
+-  void* (*mMallocImpl)(size_t);
+-  void (*mFreeImpl)(void*);
+-};
+-
+-/**
+- * TLSInfoList should use malloc() and free() in libc to avoid the deadlock that
+- * jemalloc calls into __wrap_pthread_mutex_lock() and then deadlocks while
+- * the same thread already acquired sThreadCountLock.
+- */
+-typedef std::vector<std::pair<pthread_key_t, void *>,
+-                    LibcAllocator<std::pair<pthread_key_t, void *> > >
++typedef std::vector<std::pair<pthread_key_t, void *> >
+ TLSInfoList;
+ 
+ /**
+  * Return the system's page size
+  */
+ static size_t getPageSize(void) {
+ #ifdef HAVE_GETPAGESIZE
+   return getpagesize();
+-- 
+1.8.5
+
+
+
+# --- Patch attachment: 0001-Bug-1026864-prevent-malloc-from-calling-wrapped-pthr.patch (id=8444930) ---
+From 896d6933ec414a8de6a3c2eb62597643a2be65a6 Mon Sep 17 00:00:00 2001
+From: "Patrick Wang (Chih-Kai Wang)" <kk1fff@patrickz.net>
+Date: Wed, 18 Jun 2014 16:06:03 +0800
+Subject: [PATCH] Bug 1026864: prevent malloc from calling wrapped
+ pthread_mutex_lock and get rid of LibcAllocator
+
+---
+ memory/jemalloc/moz.build    |  3 +++
+ memory/mozjemalloc/moz.build |  3 +++
+ mozglue/build/Nuwa.cpp       | 47 +-------------------------------------------
+ 3 files changed, 7 insertions(+), 46 deletions(-)
+
+diff --git a/memory/jemalloc/moz.build b/memory/jemalloc/moz.build
+index 5268831..d537297 100644
+--- a/memory/jemalloc/moz.build
++++ b/memory/jemalloc/moz.build
+@@ -45,12 +45,15 @@ if CONFIG['_MSC_VER']:
+     LOCAL_INCLUDES += ['src/include/msvc_compat']
+     if not CONFIG['HAVE_INTTYPES_H']:
+         LOCAL_INCLUDES += ['src/include/msvc_compat/C99']
+ 
+ if CONFIG['OS_TARGET'] == 'Linux':
+     # For mremap
+     DEFINES['_GNU_SOURCE'] = True
+ 
++if CONFIG['MOZ_NUWA_PROCESS'] and CONFIG['MOZ_JEMALLOC3']:
++    DEFINES['pthread_mutex_lock'] = '__real_pthread_mutex_lock';
++
+ DEFINES['abort'] = 'moz_abort'
+ 
+ GENERATED_INCLUDES += ['src/include']
+ LOCAL_INCLUDES += ['src/include']
+diff --git a/memory/mozjemalloc/moz.build b/memory/mozjemalloc/moz.build
+index 7a04836..e6eca94 100644
+--- a/memory/mozjemalloc/moz.build
++++ b/memory/mozjemalloc/moz.build
+@@ -27,12 +27,15 @@ if CONFIG['MOZ_REPLACE_MALLOC']:
+ 
+ DEFINES['MOZ_JEMALLOC_IMPL'] = True
+ 
+ #XXX: PGO on Linux causes problems here
+ # See bug 419470
+ if CONFIG['OS_TARGET'] == 'Linux':
+     NO_PGO = True
+ 
++if CONFIG['MOZ_NUWA_PROCESS']:
++    DEFINES['pthread_mutex_lock'] = '__real_pthread_mutex_lock';
++
+ LOCAL_INCLUDES += [
+     '/memory/build',
+ ]
+ 
+diff --git a/mozglue/build/Nuwa.cpp b/mozglue/build/Nuwa.cpp
+index 35113b5..2d8e053 100644
+--- a/mozglue/build/Nuwa.cpp
++++ b/mozglue/build/Nuwa.cpp
+@@ -85,62 +85,17 @@ static bool sIsFreezing = false; // Waiting for all threads getting frozen.
+ static bool sNuwaReady = false;  // Nuwa process is ready.
+ static bool sNuwaPendingSpawn = false; // Are there any pending spawn requests?
+ static bool sNuwaForking = false;
+ 
+ // Fds of transports of top level protocols.
+ static NuwaProtoFdInfo sProtoFdInfos[NUWA_TOPLEVEL_MAX];
+ static int sProtoFdInfosSize = 0;
+ 
+-template <typename T>
+-struct LibcAllocator: public std::allocator<T>
+-{
+-  LibcAllocator()
+-  {
+-    void* libcHandle = dlopen("libc.so", RTLD_LAZY);
+-    mMallocImpl = reinterpret_cast<void*(*)(size_t)>(dlsym(libcHandle, "malloc"));
+-    mFreeImpl = reinterpret_cast<void(*)(void*)>(dlsym(libcHandle, "free"));
+-
+-    if (!(mMallocImpl && mFreeImpl)) {
+-      // libc should be available, or we'll deadlock in using TLSInfoList.
+-      abort();
+-    }
+-  }
+-
+-  inline typename std::allocator<T>::pointer
+-  allocate(typename std::allocator<T>::size_type n,
+-           const void * = 0)
+-  {
+-    return reinterpret_cast<T *>(mMallocImpl(sizeof(T) * n));
+-  }
+-
+-  inline void
+-  deallocate(typename std::allocator<T>::pointer p,
+-             typename std::allocator<T>::size_type n)
+-  {
+-    mFreeImpl(p);
+-  }
+-
+-  template<typename U>
+-  struct rebind
+-  {
+-    typedef LibcAllocator<U> other;
+-  };
+-private:
+-  void* (*mMallocImpl)(size_t);
+-  void (*mFreeImpl)(void*);
+-};
+-
+-/**
+- * TLSInfoList should use malloc() and free() in libc to avoid the deadlock that
+- * jemalloc calls into __wrap_pthread_mutex_lock() and then deadlocks while
+- * the same thread already acquired sThreadCountLock.
+- */
+-typedef std::vector<std::pair<pthread_key_t, void *>,
+-                    LibcAllocator<std::pair<pthread_key_t, void *> > >
++typedef std::vector<std::pair<pthread_key_t, void *> >
+ TLSInfoList;
+ 
+ /**
+  * Return the system's page size
+  */
+ static size_t getPageSize(void) {
+ #ifdef HAVE_GETPAGESIZE
+   return getpagesize();
+-- 
+1.8.5
+

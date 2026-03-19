@@ -1,0 +1,473 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=763dede1b24886d327bfaed7cf59ee3c01c7913e ---
+
+From 4ab25ac8b2b5514151d5f91cf9514df08dd26938 Mon Sep 17 00:00:00 2001
+From: Richard Weinberger <richard@nod.at>
+Date: Sun, 19 Jan 2020 22:52:33 +0100
+Subject: [PATCH 1/7] ubifs: Fix ubifs_tnc_lookup() usage in do_kill_orphans()
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Orphans are allowed to point to deleted inodes.
+So -ENOENT is not a fatal error.
+
+Reported-by: Кочетков Максим <fido_max@inbox.ru>
+Reported-and-tested-by: "Christian Berger" <Christian.Berger@de.bosch.com>
+Tested-by: Karl Olsen <karl@micro-technic.com>
+Tested-by: Jef Driesen <jef.driesen@niko.eu>
+Fixes: ee1438ce5dc4 ("ubifs: Check link count of inodes when killing orphans.")
+Signed-off-by: Richard Weinberger <richard@nod.at>
+---
+ fs/ubifs/orphan.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/fs/ubifs/orphan.c b/fs/ubifs/orphan.c
+index edf43ddd7dce47..7dd740e3692daf 100644
+--- a/fs/ubifs/orphan.c
++++ b/fs/ubifs/orphan.c
+@@ -688,14 +688,14 @@ static int do_kill_orphans(struct ubifs_info *c, struct ubifs_scan_leb *sleb,
+ 
+ 			ino_key_init(c, &key1, inum);
+ 			err = ubifs_tnc_lookup(c, &key1, ino);
+-			if (err)
++			if (err && err != -ENOENT)
+ 				goto out_free;
+ 
+ 			/*
+ 			 * Check whether an inode can really get deleted.
+ 			 * linkat() with O_TMPFILE allows rebirth of an inode.
+ 			 */
+-			if (ino->nlink == 0) {
++			if (err == 0 && ino->nlink == 0) {
+ 				dbg_rcvry("deleting orphaned inode %lu",
+ 					  (unsigned long)inum);
+ 
+
+From 81423c78551654953d746250f1721300b470be0e Mon Sep 17 00:00:00 2001
+From: Zhihao Cheng <chengzhihao1@huawei.com>
+Date: Tue, 3 Mar 2020 17:40:22 +0800
+Subject: [PATCH 2/7] ubifs: ubifs_jnl_write_inode: Fix a memory leak bug
+
+When inodes with extended attributes are evicted, xent is not freed in one
+exit branch.
+
+Signed-off-by: Zhihao Cheng <chengzhihao1@huawei.com>
+Fixes: 9ca2d732644484488db3112 ("ubifs: Limit number of xattrs per inode")
+Signed-off-by: Richard Weinberger <richard@nod.at>
+---
+ fs/ubifs/journal.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/fs/ubifs/journal.c b/fs/ubifs/journal.c
+index 3bf8b1fda9d748..e5ec1afe1c6680 100644
+--- a/fs/ubifs/journal.c
++++ b/fs/ubifs/journal.c
+@@ -905,6 +905,7 @@ int ubifs_jnl_write_inode(struct ubifs_info *c, const struct inode *inode)
+ 				ubifs_err(c, "dead directory entry '%s', error %d",
+ 					  xent->name, err);
+ 				ubifs_ro_mode(c, err);
++				kfree(xent);
+ 				goto out_release;
+ 			}
+ 			ubifs_assert(c, ubifs_inode(xino)->xattr);
+
+From 927cc5cec35f01fe4f8af0ba80830a90b0533983 Mon Sep 17 00:00:00 2001
+From: Zhihao Cheng <chengzhihao1@huawei.com>
+Date: Tue, 3 Mar 2020 17:40:23 +0800
+Subject: [PATCH 3/7] ubifs: ubifs_add_orphan: Fix a memory leak bug
+
+Memory leak occurs when files with extended attributes are added to
+orphan list.
+
+Signed-off-by: Zhihao Cheng <chengzhihao1@huawei.com>
+Fixes: 988bec41318f3fa897e2f8 ("ubifs: orphan: Handle xattrs like files")
+Signed-off-by: Richard Weinberger <richard@nod.at>
+---
+ fs/ubifs/orphan.c | 9 +++++++--
+ 1 file changed, 7 insertions(+), 2 deletions(-)
+
+diff --git a/fs/ubifs/orphan.c b/fs/ubifs/orphan.c
+index 7dd740e3692daf..283f9eb48410d9 100644
+--- a/fs/ubifs/orphan.c
++++ b/fs/ubifs/orphan.c
+@@ -157,7 +157,7 @@ int ubifs_add_orphan(struct ubifs_info *c, ino_t inum)
+ 	int err = 0;
+ 	ino_t xattr_inum;
+ 	union ubifs_key key;
+-	struct ubifs_dent_node *xent;
++	struct ubifs_dent_node *xent, *pxent = NULL;
+ 	struct fscrypt_name nm = {0};
+ 	struct ubifs_orphan *xattr_orphan;
+ 	struct ubifs_orphan *orphan;
+@@ -181,11 +181,16 @@ int ubifs_add_orphan(struct ubifs_info *c, ino_t inum)
+ 		xattr_inum = le64_to_cpu(xent->inum);
+ 
+ 		xattr_orphan = orphan_add(c, xattr_inum, orphan);
+-		if (IS_ERR(xattr_orphan))
++		if (IS_ERR(xattr_orphan)) {
++			kfree(xent);
+ 			return PTR_ERR(xattr_orphan);
++		}
+ 
++		kfree(pxent);
++		pxent = xent;
+ 		key_read(c, &xent->key, &key);
+ 	}
++	kfree(pxent);
+ 
+ 	return 0;
+ }
+
+From c16f39d14a7e0ec59881fbdb22ae494907534384 Mon Sep 17 00:00:00 2001
+From: Hou Tao <houtao1@huawei.com>
+Date: Mon, 10 Feb 2020 21:26:34 +0800
+Subject: [PATCH 4/7] ubi: fastmap: Free unused fastmap anchor peb during
+ detach
+
+When CONFIG_MTD_UBI_FASTMAP is enabled, fm_anchor will be assigned
+a free PEB during ubi_wl_init() or ubi_update_fastmap(). However
+if fastmap is not used or disabled on the MTD device, ubi_wl_entry
+related with the PEB will not be freed during detach.
+
+So Fix it by freeing the unused fastmap anchor during detach.
+
+Fixes: f9c34bb52997 ("ubi: Fix producing anchor PEBs")
+Reported-by: syzbot+f317896aae32eb281a58@syzkaller.appspotmail.com
+Reviewed-by: Sascha Hauer <s.hauer@pengutronix.de>
+Signed-off-by: Hou Tao <houtao1@huawei.com>
+Signed-off-by: Richard Weinberger <richard@nod.at>
+---
+ drivers/mtd/ubi/fastmap-wl.c | 15 +++++++++++++--
+ 1 file changed, 13 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/mtd/ubi/fastmap-wl.c b/drivers/mtd/ubi/fastmap-wl.c
+index 426820ab9afe15..b486250923c5a3 100644
+--- a/drivers/mtd/ubi/fastmap-wl.c
++++ b/drivers/mtd/ubi/fastmap-wl.c
+@@ -39,6 +39,13 @@ static struct ubi_wl_entry *find_anchor_wl_entry(struct rb_root *root)
+ 	return victim;
+ }
+ 
++static inline void return_unused_peb(struct ubi_device *ubi,
++				     struct ubi_wl_entry *e)
++{
++	wl_tree_add(e, &ubi->free);
++	ubi->free_count++;
++}
++
+ /**
+  * return_unused_pool_pebs - returns unused PEB to the free tree.
+  * @ubi: UBI device description object
+@@ -52,8 +59,7 @@ static void return_unused_pool_pebs(struct ubi_device *ubi,
+ 
+ 	for (i = pool->used; i < pool->size; i++) {
+ 		e = ubi->lookuptbl[pool->pebs[i]];
+-		wl_tree_add(e, &ubi->free);
+-		ubi->free_count++;
++		return_unused_peb(ubi, e);
+ 	}
+ }
+ 
+@@ -361,6 +367,11 @@ static void ubi_fastmap_close(struct ubi_device *ubi)
+ 	return_unused_pool_pebs(ubi, &ubi->fm_pool);
+ 	return_unused_pool_pebs(ubi, &ubi->fm_wl_pool);
+ 
++	if (ubi->fm_anchor) {
++		return_unused_peb(ubi, ubi->fm_anchor);
++		ubi->fm_anchor = NULL;
++	}
++
+ 	if (ubi->fm) {
+ 		for (i = 0; i < ubi->fm->used_blocks; i++)
+ 			kfree(ubi->fm->e[i]);
+
+From 294a8dbe34d3b2f6e48eb9058ed21d7fe9348b6b Mon Sep 17 00:00:00 2001
+From: Hou Tao <houtao1@huawei.com>
+Date: Mon, 10 Feb 2020 21:26:35 +0800
+Subject: [PATCH 5/7] ubi: fastmap: Only produce the initial anchor PEB when
+ fastmap is used
+
+Don't produce the initial anchor PEB when ubi device is read-only
+or fastmap is disabled, else the resulting PEB will be unusable
+to any volume.
+
+Signed-off-by: Hou Tao <houtao1@huawei.com>
+Signed-off-by: Richard Weinberger <richard@nod.at>
+---
+ drivers/mtd/ubi/wl.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/mtd/ubi/wl.c b/drivers/mtd/ubi/wl.c
+index 837d690a8c60d3..5146cce5fe3211 100644
+--- a/drivers/mtd/ubi/wl.c
++++ b/drivers/mtd/ubi/wl.c
+@@ -1875,7 +1875,8 @@ int ubi_wl_init(struct ubi_device *ubi, struct ubi_attach_info *ai)
+ 		goto out_free;
+ 
+ #ifdef CONFIG_MTD_UBI_FASTMAP
+-	ubi_ensure_anchor_pebs(ubi);
++	if (!ubi->ro_mode && !ubi->fm_disabled)
++		ubi_ensure_anchor_pebs(ubi);
+ #endif
+ 	return 0;
+ 
+
+From acc5af3efa303d5f36cc8c0f61716161f6ca1384 Mon Sep 17 00:00:00 2001
+From: Liu Song <liu.song11@zte.com.cn>
+Date: Thu, 16 Jan 2020 23:36:07 +0800
+Subject: [PATCH 6/7] ubifs: Fix out-of-bounds memory access caused by abnormal
+ value of node_len
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+In “ubifs_check_node”, when the value of "node_len" is abnormal,
+the code will goto label of "out_len" for execution. Then, in the
+following "ubifs_dump_node", if inode type is "UBIFS_DATA_NODE",
+in "print_hex_dump", an out-of-bounds access may occur due to the
+wrong "ch->len".
+
+Therefore, when the value of "node_len" is abnormal, data length
+should to be adjusted to a reasonable safe range. At this time,
+structured data is not credible, so dump the corrupted data directly
+for analysis.
+
+Signed-off-by: Liu Song <liu.song11@zte.com.cn>
+Signed-off-by: Richard Weinberger <richard@nod.at>
+---
+ fs/ubifs/io.c | 16 ++++++++++++++--
+ 1 file changed, 14 insertions(+), 2 deletions(-)
+
+diff --git a/fs/ubifs/io.c b/fs/ubifs/io.c
+index 8ceb51478800b5..7e4bfaf2871fa0 100644
+--- a/fs/ubifs/io.c
++++ b/fs/ubifs/io.c
+@@ -225,7 +225,7 @@ int ubifs_is_mapped(const struct ubifs_info *c, int lnum)
+ int ubifs_check_node(const struct ubifs_info *c, const void *buf, int lnum,
+ 		     int offs, int quiet, int must_chk_crc)
+ {
+-	int err = -EINVAL, type, node_len;
++	int err = -EINVAL, type, node_len, dump_node = 1;
+ 	uint32_t crc, node_crc, magic;
+ 	const struct ubifs_ch *ch = buf;
+ 
+@@ -278,10 +278,22 @@ int ubifs_check_node(const struct ubifs_info *c, const void *buf, int lnum,
+ out_len:
+ 	if (!quiet)
+ 		ubifs_err(c, "bad node length %d", node_len);
++	if (type == UBIFS_DATA_NODE && node_len > UBIFS_DATA_NODE_SZ)
++		dump_node = 0;
+ out:
+ 	if (!quiet) {
+ 		ubifs_err(c, "bad node at LEB %d:%d", lnum, offs);
+-		ubifs_dump_node(c, buf);
++		if (dump_node) {
++			ubifs_dump_node(c, buf);
++		} else {
++			int safe_len = min3(node_len, c->leb_size - offs,
++				(int)UBIFS_MAX_DATA_NODE_SZ);
++			pr_err("\tprevent out-of-bounds memory access\n");
++			pr_err("\ttruncated data node length      %d\n", safe_len);
++			pr_err("\tcorrupted data node:\n");
++			print_hex_dump(KERN_ERR, "\t", DUMP_PREFIX_OFFSET, 32, 1,
++					buf, safe_len, 0);
++		}
+ 		dump_stack();
+ 	}
+ 	return err;
+
+From 3676f32a98cd6ed4481c21bceb8b4829d4b6d1cf Mon Sep 17 00:00:00 2001
+From: "Gustavo A. R. Silva" <gustavo@embeddedor.com>
+Date: Thu, 19 Mar 2020 17:44:35 -0500
+Subject: [PATCH 7/7] ubi: ubi-media.h: Replace zero-length array with
+ flexible-array member
+
+The current codebase makes use of the zero-length array language
+extension to the C90 standard, but the preferred mechanism to declare
+variable-length types such as these ones is a flexible array member[1][2],
+introduced in C99:
+
+struct foo {
+        int stuff;
+        struct boo array[];
+};
+
+By making use of the mechanism above, we will get a compiler warning
+in case the flexible array does not occur last in the structure, which
+will help us prevent some kind of undefined behavior bugs from being
+inadvertently introduced[3] to the codebase from now on.
+
+Also, notice that, dynamic memory allocations won't be affected by
+this change:
+
+"Flexible array members have incomplete type, and so the sizeof operator
+may not be applied. As a quirk of the original implementation of
+zero-length arrays, sizeof evaluates to zero."[1]
+
+This issue was found with the help of Coccinelle.
+
+[1] https://gcc.gnu.org/onlinedocs/gcc/Zero-Length.html
+[2] https://github.com/KSPP/linux/issues/21
+[3] commit 76497732932f ("cxgb3/l2t: Fix undefined behaviour")
+
+Signed-off-by: Gustavo A. R. Silva <gustavo@embeddedor.com>
+Signed-off-by: Richard Weinberger <richard@nod.at>
+---
+ drivers/mtd/ubi/ubi-media.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/mtd/ubi/ubi-media.h b/drivers/mtd/ubi/ubi-media.h
+index b5fe8f82281b8f..386db0598e954c 100644
+--- a/drivers/mtd/ubi/ubi-media.h
++++ b/drivers/mtd/ubi/ubi-media.h
+@@ -498,6 +498,6 @@ struct ubi_fm_volhdr {
+ struct ubi_fm_eba {
+ 	__be32 magic;
+ 	__be32 reserved_pebs;
+-	__be32 pnum[0];
++	__be32 pnum[];
+ } __packed;
+ #endif /* !__UBI_MEDIA_H__ */
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=c7b6a566b98524baea6a244186e665d22b633545 ---
+
+From c7b6a566b98524baea6a244186e665d22b633545 Mon Sep 17 00:00:00 2001
+From: Peter Xu <peterx@redhat.com>
+Date: Tue, 7 Apr 2020 21:40:10 -0400
+Subject: [PATCH] mm/gup: Mark lock taken only after a successful retake
+
+It's definitely incorrect to mark the lock as taken even if
+down_read_killable() failed.
+
+This wass overlooked when we switched from down_read() to
+down_read_killable() because down_read() won't fail while
+down_read_killable() could.
+
+Fixes: 71335f37c5e8 ("mm/gup: allow to react to fatal signals")
+Reported-by: syzbot+a8c70b7f3579fc0587dc@syzkaller.appspotmail.com
+Signed-off-by: Peter Xu <peterx@redhat.com>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ mm/gup.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/mm/gup.c b/mm/gup.c
+index a2123056952091..afce0bc47e7012 100644
+--- a/mm/gup.c
++++ b/mm/gup.c
+@@ -1329,7 +1329,6 @@ static __always_inline long __get_user_pages_locked(struct task_struct *tsk,
+ 		if (fatal_signal_pending(current))
+ 			break;
+ 
+-		*locked = 1;
+ 		ret = down_read_killable(&mm->mmap_sem);
+ 		if (ret) {
+ 			BUG_ON(ret > 0);
+@@ -1338,6 +1337,7 @@ static __always_inline long __get_user_pages_locked(struct task_struct *tsk,
+ 			break;
+ 		}
+ 
++		*locked = 1;
+ 		ret = __get_user_pages(tsk, mm, start, 1, flags | FOLL_TRIED,
+ 				       pages, NULL, locked);
+ 		if (!*locked) {
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=71335f37c5e8ec9225285206f7f875057b9737ad ---
+
+From 71335f37c5e8ec9225285206f7f875057b9737ad Mon Sep 17 00:00:00 2001
+From: Peter Xu <peterx@redhat.com>
+Date: Wed, 1 Apr 2020 21:08:53 -0700
+Subject: [PATCH] mm/gup: allow to react to fatal signals
+
+The existing gup code does not react to the fatal signals in many code
+paths.  For example, in one retry path of gup we're still using
+down_read() rather than down_read_killable().  Also, when doing page
+faults we don't pass in FAULT_FLAG_KILLABLE as well, which means that
+within the faulting process we'll wait in non-killable way as well.  These
+were spotted by Linus during the code review of some other patches.
+
+Let's allow the gup code to react to fatal signals to improve the
+responsiveness of threads when during gup and being killed.
+
+Signed-off-by: Peter Xu <peterx@redhat.com>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+Tested-by: Brian Geffon <bgeffon@google.com>
+Cc: Andrea Arcangeli <aarcange@redhat.com>
+Cc: Bobby Powers <bobbypowers@gmail.com>
+Cc: David Hildenbrand <david@redhat.com>
+Cc: Denis Plotnikov <dplotnikov@virtuozzo.com>
+Cc: "Dr . David Alan Gilbert" <dgilbert@redhat.com>
+Cc: Hugh Dickins <hughd@google.com>
+Cc: Jerome Glisse <jglisse@redhat.com>
+Cc: Johannes Weiner <hannes@cmpxchg.org>
+Cc: "Kirill A . Shutemov" <kirill@shutemov.name>
+Cc: Martin Cracauer <cracauer@cons.org>
+Cc: Marty McFadden <mcfadden8@llnl.gov>
+Cc: Matthew Wilcox <willy@infradead.org>
+Cc: Maya Gokhale <gokhale2@llnl.gov>
+Cc: Mel Gorman <mgorman@suse.de>
+Cc: Mike Kravetz <mike.kravetz@oracle.com>
+Cc: Mike Rapoport <rppt@linux.vnet.ibm.com>
+Cc: Pavel Emelyanov <xemul@openvz.org>
+Link: http://lkml.kernel.org/r/20200220160256.9887-1-peterx@redhat.com
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ mm/gup.c     | 12 +++++++++---
+ mm/hugetlb.c |  3 ++-
+ 2 files changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/mm/gup.c b/mm/gup.c
+index efe9038933d969..da3e031851443a 100644
+--- a/mm/gup.c
++++ b/mm/gup.c
+@@ -864,7 +864,7 @@ static int faultin_page(struct task_struct *tsk, struct vm_area_struct *vma,
+ 	if (*flags & FOLL_REMOTE)
+ 		fault_flags |= FAULT_FLAG_REMOTE;
+ 	if (locked)
+-		fault_flags |= FAULT_FLAG_ALLOW_RETRY;
++		fault_flags |= FAULT_FLAG_ALLOW_RETRY | FAULT_FLAG_KILLABLE;
+ 	if (*flags & FOLL_NOWAIT)
+ 		fault_flags |= FAULT_FLAG_ALLOW_RETRY | FAULT_FLAG_RETRY_NOWAIT;
+ 	if (*flags & FOLL_TRIED) {
+@@ -1207,7 +1207,7 @@ int fixup_user_fault(struct task_struct *tsk, struct mm_struct *mm,
+ 	address = untagged_addr(address);
+ 
+ 	if (unlocked)
+-		fault_flags |= FAULT_FLAG_ALLOW_RETRY;
++		fault_flags |= FAULT_FLAG_ALLOW_RETRY | FAULT_FLAG_KILLABLE;
+ 
+ retry:
+ 	vma = find_extend_vma(mm, address);
+@@ -1329,7 +1329,13 @@ static __always_inline long __get_user_pages_locked(struct task_struct *tsk,
+ 			break;
+ 
+ 		*locked = 1;
+-		down_read(&mm->mmap_sem);
++		ret = down_read_killable(&mm->mmap_sem);
++		if (ret) {
++			BUG_ON(ret > 0);
++			if (!pages_done)
++				pages_done = ret;
++			break;
++		}
+ 
+ 		ret = __get_user_pages(tsk, mm, start, 1, flags | FOLL_TRIED,
+ 				       pages, NULL, locked);
+diff --git a/mm/hugetlb.c b/mm/hugetlb.c
+index 0b15dc29e52980..249c92917eb409 100644
+--- a/mm/hugetlb.c
++++ b/mm/hugetlb.c
+@@ -4344,7 +4344,8 @@ long follow_hugetlb_page(struct mm_struct *mm, struct vm_area_struct *vma,
+ 			if (flags & FOLL_WRITE)
+ 				fault_flags |= FAULT_FLAG_WRITE;
+ 			if (locked)
+-				fault_flags |= FAULT_FLAG_ALLOW_RETRY;
++				fault_flags |= FAULT_FLAG_ALLOW_RETRY |
++					FAULT_FLAG_KILLABLE;
+ 			if (flags & FOLL_NOWAIT)
+ 				fault_flags |= FAULT_FLAG_ALLOW_RETRY |
+ 					FAULT_FLAG_RETRY_NOWAIT;

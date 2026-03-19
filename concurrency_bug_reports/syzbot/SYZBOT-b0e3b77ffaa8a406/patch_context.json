@@ -1,0 +1,130 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "include/linux/io_uring_types.h",
+          "changed_lines": [
+            "+\t/*",
+            "+\t * List of tctx nodes for this ctx, protected by tctx_lock. For",
+            "+\t * cancelation purposes, nests under uring_lock.",
+            "+\t */",
+            "+\tstruct list_head\t\ttctx_list;",
+            "+\tstruct mutex\t\t\ttctx_lock;",
+            "+",
+            "-\tstruct list_head\t\ttctx_list;"
+          ],
+          "hunks": [
+            {
+              "old_start": 424,
+              "new_start": 424
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "io_uring/cancel.c",
+          "changed_lines": [
+            "+\t__set_current_state(TASK_RUNNING);",
+            "+\tmutex_lock(&ctx->tctx_lock);",
+            "+\tmutex_unlock(&ctx->tctx_lock);",
+            "+\tmutex_lock(&ctx->tctx_lock);",
+            "+\tmutex_unlock(&ctx->tctx_lock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 184,
+              "new_start": 184
+            },
+            {
+              "old_start": 194,
+              "new_start": 196
+            },
+            {
+              "old_start": 484,
+              "new_start": 487
+            },
+            {
+              "old_start": 496,
+              "new_start": 500
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "io_uring/io_uring.c",
+          "changed_lines": [
+            "+\tmutex_init(&ctx->tctx_lock);",
+            "+\tmutex_lock(&ctx->tctx_lock);",
+            "+\t\tmutex_unlock(&ctx->tctx_lock);",
+            "+\t\tmutex_lock(&ctx->tctx_lock);",
+            "+\tmutex_unlock(&ctx->tctx_lock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 340,
+              "new_start": 340
+            },
+            {
+              "old_start": 3045,
+              "new_start": 3046
+            },
+            {
+              "old_start": 3056,
+              "new_start": 3058
+            },
+            {
+              "old_start": 3064,
+              "new_start": 3067
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "io_uring/register.c",
+          "changed_lines": [
+            "+\tmutex_lock(&ctx->tctx_lock);",
+            "+\tmutex_unlock(&ctx->tctx_lock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 320,
+              "new_start": 320
+            },
+            {
+              "old_start": 330,
+              "new_start": 331
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "io_uring/tctx.c",
+          "changed_lines": [
+            "-\t\tmutex_lock(&ctx->uring_lock);",
+            "+\t\tmutex_lock(&ctx->tctx_lock);",
+            "-\t\tmutex_unlock(&ctx->uring_lock);",
+            "+\t\tmutex_unlock(&ctx->tctx_lock);",
+            "-\tmutex_lock(&node->ctx->uring_lock);",
+            "+\tmutex_lock(&node->ctx->tctx_lock);",
+            "-\tmutex_unlock(&node->ctx->uring_lock);",
+            "+\tmutex_unlock(&node->ctx->tctx_lock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 136,
+              "new_start": 136
+            },
+            {
+              "old_start": 176,
+              "new_start": 176
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] io_uring/tctx: add separate lock for list of tctx's in ctx\n\nctx->tcxt_list holds the tasks using this ring, and it's currently\nprotected by the normal ctx->uring_lock. However, this can cause a\ncircular locking issue, as reported by syzbot, where cancelations off\nexec end up needing to remove an entry from this list:\n\n======================================================\nWARNING: possible circular locking dependency detected\nsyzkaller #0 Tainted: G             L\n------------------------------------------------------\nsyz.0.9999/12287 is trying to acquire lock:\nffff88805851c0a8 (&ctx->uring_lock){+.+.}-{4:4}, at: io_uring_del_tctx_node+0xf0/0x2c0 io_uring/tctx.c:179\n\nbut task is already holding lock:\nffff88802db5a2e0 (&sig->cred_guard_mutex){+.+.}-{4:4}, at: prepare_bprm_creds fs/exec.c:1360 [inline]\nffff88802db5a2e0 (&sig->cred_guard_mutex){+.+.}-{4:4}, at: bprm_execve+0xb9/0x1400 fs/exec.c:1733\n\nwhich lock already depends on the new lock.\n\nthe existing dependency chain (in reverse order) is:\n\n-> #2 (&sig->cred_guard_mutex){+.+.}-{4:4}:\n       __mutex_lock_common kernel/locking/mutex.c:614 [inline]\n       __mutex_lock+0x187/0x1350 kernel/locking/mutex.c:776\n       proc_pid_attr_write+0x547/0x630 fs/proc/base.c:2837\n       vfs_write+0x27e/0xb30 fs/read_write.c:684\n       ksys_write+0x145/0x250 fs/read_write.c:738\n       do_syscall_x64 arch/x86/entry/syscall_64.c:63 [inline]\n       do_syscall_64+0xec/0xf80 arch/x86/entry/syscall_64.c:94\n       entry_SYSCALL_64_after_hwframe+0x77/0x7f\n\n-> #1 (sb_writers#3){.+.+}-{0:0}:\n       percpu_down_read_internal include/linux/percpu-rwsem.h:53 [inline]\n       percpu_down_read_freezable include/linux/percpu-rwsem.h:83 [inline]\n       __sb_start_write include/linux/fs/super.h:19 [inline]\n       sb_start_write+0x4d/0x1c0 include/linux/fs/super.h:125\n       mnt_want_write+0x41/0x90 fs/namespace.c:499\n       open_last_lookups fs/namei.c:4529 [inline]\n       path_openat+0xadd/0x3dd0 fs/namei.c:4784\n       do_filp_open+0x1fa/0x4",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=5623eb1ed035f01dfa620366a82b667545b10c82"
+    }
+  ]
+}

@@ -1,0 +1,2238 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=3669558bdf354cd352be955ef2764cde6a9bf5ec ---
+
+From 2d6cd791e63ec0c68ae95ecd55dc6c50ac7829cf Mon Sep 17 00:00:00 2001
+From: Filipe Manana <fdmanana@suse.com>
+Date: Mon, 4 Sep 2023 12:10:31 +0100
+Subject: [PATCH 01/10] btrfs: fix race between finishing block group creation
+ and its item update
+
+Commit 675dfe1223a6 ("btrfs: fix block group item corruption after
+inserting new block group") fixed one race that resulted in not persisting
+a block group's item when its "used" bytes field decreases to zero.
+However there's another race that can happen in a much shorter time window
+that results in the same problem. The following sequence of steps explains
+how it can happen:
+
+1) Task A creates a metadata block group X, its "used" and "commit_used"
+   fields are initialized to 0;
+
+2) Two extents are allocated from block group X, so its "used" field is
+   updated to 32K, and its "commit_used" field remains as 0;
+
+3) Transaction commit starts, by some task B, and it enters
+   btrfs_start_dirty_block_groups(). There it tries to update the block
+   group item for block group X, which currently has its "used" field with
+   a value of 32K and its "commit_used" field with a value of 0. However
+   that fails since the block group item was not yet inserted, so at
+   update_block_group_item(), the btrfs_search_slot() call returns 1, and
+   then we set 'ret' to -ENOENT. Before jumping to the label 'fail'...
+
+4) The block group item is inserted by task A, when for example
+   btrfs_create_pending_block_groups() is called when releasing its
+   transaction handle. This results in insert_block_group_item() inserting
+   the block group item in the extent tree (or block group tree), with a
+   "used" field having a value of 32K and setting "commit_used", in struct
+   btrfs_block_group, to the same value (32K);
+
+5) Task B jumps to the 'fail' label and then resets the "commit_used"
+   field to 0. At btrfs_start_dirty_block_groups(), because -ENOENT was
+   returned from update_block_group_item(), we add the block group again
+   to the list of dirty block groups, so that we will try again in the
+   critical section of the transaction commit when calling
+   btrfs_write_dirty_block_groups();
+
+6) Later the two extents from block group X are freed, so its "used" field
+   becomes 0;
+
+7) If no more extents are allocated from block group X before we get into
+   btrfs_write_dirty_block_groups(), then when we call
+   update_block_group_item() again for block group X, we will not update
+   the block group item to reflect that it has 0 bytes used, because the
+   "used" and "commit_used" fields in struct btrfs_block_group have the
+   same value, a value of 0.
+
+   As a result after committing the transaction we have an empty block
+   group with its block group item having a 32K value for its "used" field.
+   This will trigger errors from fsck ("btrfs check" command) and after
+   mounting again the fs, the cleaner kthread will not automatically delete
+   the empty block group, since its "used" field is not 0. Possibly there
+   are other issues due to this inconsistency.
+
+   When this issue happens, the error reported by fsck is like this:
+
+     [1/7] checking root items
+     [2/7] checking extents
+     block group [1104150528 1073741824] used 39796736 but extent items used 0
+     ERROR: errors found in extent allocation tree or chunk allocation
+     (...)
+
+So fix this by not resetting the "commit_used" field of a block group when
+we don't find the block group item at update_block_group_item().
+
+Fixes: 7248e0cebbef ("btrfs: skip update of block group item if used bytes are the same")
+CC: stable@vger.kernel.org # 6.2+
+Reviewed-by: Qu Wenruo <wqu@suse.com>
+Signed-off-by: Filipe Manana <fdmanana@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+---
+ fs/btrfs/block-group.c | 12 ++++++++++--
+ 1 file changed, 10 insertions(+), 2 deletions(-)
+
+diff --git a/fs/btrfs/block-group.c b/fs/btrfs/block-group.c
+index 0cb1dee965a02a..b2e5107b7cecc4 100644
+--- a/fs/btrfs/block-group.c
++++ b/fs/btrfs/block-group.c
+@@ -3028,8 +3028,16 @@ static int update_block_group_item(struct btrfs_trans_handle *trans,
+ 	btrfs_mark_buffer_dirty(leaf);
+ fail:
+ 	btrfs_release_path(path);
+-	/* We didn't update the block group item, need to revert @commit_used. */
+-	if (ret < 0) {
++	/*
++	 * We didn't update the block group item, need to revert commit_used
++	 * unless the block group item didn't exist yet - this is to prevent a
++	 * race with a concurrent insertion of the block group item, with
++	 * insert_block_group_item(), that happened just after we attempted to
++	 * update. In that case we would reset commit_used to 0 just after the
++	 * insertion set it to a value greater than 0 - if the block group later
++	 * becomes with 0 used bytes, we would incorrectly skip its update.
++	 */
++	if (ret < 0 && ret != -ENOENT) {
+ 		spin_lock(&cache->lock);
+ 		cache->commit_used = old_commit_used;
+ 		spin_unlock(&cache->lock);
+
+From ee34a82e890a7babb5585daf1a6dd7d4d1cf142a Mon Sep 17 00:00:00 2001
+From: Filipe Manana <fdmanana@suse.com>
+Date: Sat, 26 Aug 2023 11:28:20 +0100
+Subject: [PATCH 02/10] btrfs: release path before inode lookup during the ino
+ lookup ioctl
+
+During the ino lookup ioctl we can end up calling btrfs_iget() to get an
+inode reference while we are holding on a root's btree. If btrfs_iget()
+needs to lookup the inode from the root's btree, because it's not
+currently loaded in memory, then it will need to lock another or the
+same path in the same root btree. This may result in a deadlock and
+trigger the following lockdep splat:
+
+  WARNING: possible circular locking dependency detected
+  6.5.0-rc7-syzkaller-00004-gf7757129e3de #0 Not tainted
+  ------------------------------------------------------
+  syz-executor277/5012 is trying to acquire lock:
+  ffff88802df41710 (btrfs-tree-01){++++}-{3:3}, at: __btrfs_tree_read_lock+0x2f/0x220 fs/btrfs/locking.c:136
+
+  but task is already holding lock:
+  ffff88802df418e8 (btrfs-tree-00){++++}-{3:3}, at: __btrfs_tree_read_lock+0x2f/0x220 fs/btrfs/locking.c:136
+
+  which lock already depends on the new lock.
+
+  the existing dependency chain (in reverse order) is:
+
+  -> #1 (btrfs-tree-00){++++}-{3:3}:
+         down_read_nested+0x49/0x2f0 kernel/locking/rwsem.c:1645
+         __btrfs_tree_read_lock+0x2f/0x220 fs/btrfs/locking.c:136
+         btrfs_search_slot+0x13a4/0x2f80 fs/btrfs/ctree.c:2302
+         btrfs_init_root_free_objectid+0x148/0x320 fs/btrfs/disk-io.c:4955
+         btrfs_init_fs_root fs/btrfs/disk-io.c:1128 [inline]
+         btrfs_get_root_ref+0x5ae/0xae0 fs/btrfs/disk-io.c:1338
+         btrfs_get_fs_root fs/btrfs/disk-io.c:1390 [inline]
+         open_ctree+0x29c8/0x3030 fs/btrfs/disk-io.c:3494
+         btrfs_fill_super+0x1c7/0x2f0 fs/btrfs/super.c:1154
+         btrfs_mount_root+0x7e0/0x910 fs/btrfs/super.c:1519
+         legacy_get_tree+0xef/0x190 fs/fs_context.c:611
+         vfs_get_tree+0x8c/0x270 fs/super.c:1519
+         fc_mount fs/namespace.c:1112 [inline]
+         vfs_kern_mount+0xbc/0x150 fs/namespace.c:1142
+         btrfs_mount+0x39f/0xb50 fs/btrfs/super.c:1579
+         legacy_get_tree+0xef/0x190 fs/fs_context.c:611
+         vfs_get_tree+0x8c/0x270 fs/super.c:1519
+         do_new_mount+0x28f/0xae0 fs/namespace.c:3335
+         do_mount fs/namespace.c:3675 [inline]
+         __do_sys_mount fs/namespace.c:3884 [inline]
+         __se_sys_mount+0x2d9/0x3c0 fs/namespace.c:3861
+         do_syscall_x64 arch/x86/entry/common.c:50 [inline]
+         do_syscall_64+0x41/0xc0 arch/x86/entry/common.c:80
+         entry_SYSCALL_64_after_hwframe+0x63/0xcd
+
+  -> #0 (btrfs-tree-01){++++}-{3:3}:
+         check_prev_add kernel/locking/lockdep.c:3142 [inline]
+         check_prevs_add kernel/locking/lockdep.c:3261 [inline]
+         validate_chain kernel/locking/lockdep.c:3876 [inline]
+         __lock_acquire+0x39ff/0x7f70 kernel/locking/lockdep.c:5144
+         lock_acquire+0x1e3/0x520 kernel/locking/lockdep.c:5761
+         down_read_nested+0x49/0x2f0 kernel/locking/rwsem.c:1645
+         __btrfs_tree_read_lock+0x2f/0x220 fs/btrfs/locking.c:136
+         btrfs_tree_read_lock fs/btrfs/locking.c:142 [inline]
+         btrfs_read_lock_root_node+0x292/0x3c0 fs/btrfs/locking.c:281
+         btrfs_search_slot_get_root fs/btrfs/ctree.c:1832 [inline]
+         btrfs_search_slot+0x4ff/0x2f80 fs/btrfs/ctree.c:2154
+         btrfs_lookup_inode+0xdc/0x480 fs/btrfs/inode-item.c:412
+         btrfs_read_locked_inode fs/btrfs/inode.c:3892 [inline]
+         btrfs_iget_path+0x2d9/0x1520 fs/btrfs/inode.c:5716
+         btrfs_search_path_in_tree_user fs/btrfs/ioctl.c:1961 [inline]
+         btrfs_ioctl_ino_lookup_user+0x77a/0xf50 fs/btrfs/ioctl.c:2105
+         btrfs_ioctl+0xb0b/0xd40 fs/btrfs/ioctl.c:4683
+         vfs_ioctl fs/ioctl.c:51 [inline]
+         __do_sys_ioctl fs/ioctl.c:870 [inline]
+         __se_sys_ioctl+0xf8/0x170 fs/ioctl.c:856
+         do_syscall_x64 arch/x86/entry/common.c:50 [inline]
+         do_syscall_64+0x41/0xc0 arch/x86/entry/common.c:80
+         entry_SYSCALL_64_after_hwframe+0x63/0xcd
+
+  other info that might help us debug this:
+
+   Possible unsafe locking scenario:
+
+         CPU0                    CPU1
+         ----                    ----
+    rlock(btrfs-tree-00);
+                                 lock(btrfs-tree-01);
+                                 lock(btrfs-tree-00);
+    rlock(btrfs-tree-01);
+
+   *** DEADLOCK ***
+
+  1 lock held by syz-executor277/5012:
+   #0: ffff88802df418e8 (btrfs-tree-00){++++}-{3:3}, at: __btrfs_tree_read_lock+0x2f/0x220 fs/btrfs/locking.c:136
+
+  stack backtrace:
+  CPU: 1 PID: 5012 Comm: syz-executor277 Not tainted 6.5.0-rc7-syzkaller-00004-gf7757129e3de #0
+  Hardware name: Google Google Compute Engine/Google Compute Engine, BIOS Google 07/26/2023
+  Call Trace:
+   <TASK>
+   __dump_stack lib/dump_stack.c:88 [inline]
+   dump_stack_lvl+0x1e7/0x2d0 lib/dump_stack.c:106
+   check_noncircular+0x375/0x4a0 kernel/locking/lockdep.c:2195
+   check_prev_add kernel/locking/lockdep.c:3142 [inline]
+   check_prevs_add kernel/locking/lockdep.c:3261 [inline]
+   validate_chain kernel/locking/lockdep.c:3876 [inline]
+   __lock_acquire+0x39ff/0x7f70 kernel/locking/lockdep.c:5144
+   lock_acquire+0x1e3/0x520 kernel/locking/lockdep.c:5761
+   down_read_nested+0x49/0x2f0 kernel/locking/rwsem.c:1645
+   __btrfs_tree_read_lock+0x2f/0x220 fs/btrfs/locking.c:136
+   btrfs_tree_read_lock fs/btrfs/locking.c:142 [inline]
+   btrfs_read_lock_root_node+0x292/0x3c0 fs/btrfs/locking.c:281
+   btrfs_search_slot_get_root fs/btrfs/ctree.c:1832 [inline]
+   btrfs_search_slot+0x4ff/0x2f80 fs/btrfs/ctree.c:2154
+   btrfs_lookup_inode+0xdc/0x480 fs/btrfs/inode-item.c:412
+   btrfs_read_locked_inode fs/btrfs/inode.c:3892 [inline]
+   btrfs_iget_path+0x2d9/0x1520 fs/btrfs/inode.c:5716
+   btrfs_search_path_in_tree_user fs/btrfs/ioctl.c:1961 [inline]
+   btrfs_ioctl_ino_lookup_user+0x77a/0xf50 fs/btrfs/ioctl.c:2105
+   btrfs_ioctl+0xb0b/0xd40 fs/btrfs/ioctl.c:4683
+   vfs_ioctl fs/ioctl.c:51 [inline]
+   __do_sys_ioctl fs/ioctl.c:870 [inline]
+   __se_sys_ioctl+0xf8/0x170 fs/ioctl.c:856
+   do_syscall_x64 arch/x86/entry/common.c:50 [inline]
+   do_syscall_64+0x41/0xc0 arch/x86/entry/common.c:80
+   entry_SYSCALL_64_after_hwframe+0x63/0xcd
+  RIP: 0033:0x7f0bec94ea39
+
+Fix this simply by releasing the path before calling btrfs_iget() as at
+point we don't need the path anymore.
+
+Reported-by: syzbot+bf66ad948981797d2f1d@syzkaller.appspotmail.com
+Link: https://lore.kernel.org/linux-btrfs/00000000000045fa140603c4a969@google.com/
+Fixes: 23d0b79dfaed ("btrfs: Add unprivileged version of ino_lookup ioctl")
+CC: stable@vger.kernel.org # 4.19+
+Reviewed-by: Josef Bacik <josef@toxicpanda.com>
+Signed-off-by: Filipe Manana <fdmanana@suse.com>
+Reviewed-by: David Sterba <dsterba@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+---
+ fs/btrfs/ioctl.c | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/fs/btrfs/ioctl.c b/fs/btrfs/ioctl.c
+index a895d105464b6a..d27b0d86b8e2c6 100644
+--- a/fs/btrfs/ioctl.c
++++ b/fs/btrfs/ioctl.c
+@@ -1958,6 +1958,13 @@ static int btrfs_search_path_in_tree_user(struct mnt_idmap *idmap,
+ 				goto out_put;
+ 			}
+ 
++			/*
++			 * We don't need the path anymore, so release it and
++			 * avoid deadlocks and lockdep warnings in case
++			 * btrfs_iget() needs to lookup the inode from its root
++			 * btree and lock the same leaf.
++			 */
++			btrfs_release_path(path);
+ 			temp_inode = btrfs_iget(sb, key2.objectid, root);
+ 			if (IS_ERR(temp_inode)) {
+ 				ret = PTR_ERR(temp_inode);
+@@ -1978,7 +1985,6 @@ static int btrfs_search_path_in_tree_user(struct mnt_idmap *idmap,
+ 				goto out_put;
+ 			}
+ 
+-			btrfs_release_path(path);
+ 			key.objectid = key.offset;
+ 			key.offset = (u64)-1;
+ 			dirid = key.objectid;
+
+From 77d20c685b6baeb942606a93ed861c191381b73e Mon Sep 17 00:00:00 2001
+From: Josef Bacik <josef@toxicpanda.com>
+Date: Thu, 24 Aug 2023 16:59:22 -0400
+Subject: [PATCH 03/10] btrfs: do not block starts waiting on previous
+ transaction commit
+
+Internally I got a report of very long stalls on normal operations like
+creating a new file when auto relocation was running.  The reporter used
+the 'bpf offcputime' tracer to show that we would get stuck in
+start_transaction for 5 to 30 seconds, and were always being woken up by
+the transaction commit.
+
+Using my timing-everything script, which times how long a function takes
+and what percentage of that total time is taken up by its children, I
+saw several traces like this
+
+1083 took 32812902424 ns
+        29929002926 ns 91.2110% wait_for_commit_duration
+        25568 ns 7.7920e-05% commit_fs_roots_duration
+        1007751 ns 0.00307% commit_cowonly_roots_duration
+        446855602 ns 1.36182% btrfs_run_delayed_refs_duration
+        271980 ns 0.00082% btrfs_run_delayed_items_duration
+        2008 ns 6.1195e-06% btrfs_apply_pending_changes_duration
+        9656 ns 2.9427e-05% switch_commit_roots_duration
+        1598 ns 4.8700e-06% btrfs_commit_device_sizes_duration
+        4314 ns 1.3147e-05% btrfs_free_log_root_tree_duration
+
+Here I was only tracing functions that happen where we are between
+START_COMMIT and UNBLOCKED in order to see what would be keeping us
+blocked for so long.  The wait_for_commit() we do is where we wait for a
+previous transaction that hasn't completed it's commit.  This can
+include all of the unpin work and other cleanups, which tends to be the
+longest part of our transaction commit.
+
+There is no reason we should be blocking new things from entering the
+transaction at this point, it just adds to random latency spikes for no
+reason.
+
+Fix this by adding a PREP stage.  This allows us to properly deal with
+multiple committers coming in at the same time, we retain the behavior
+that the winner waits on the previous transaction and the losers all
+wait for this transaction commit to occur.  Nothing else is blocked
+during the PREP stage, and then once the wait is complete we switch to
+COMMIT_START and all of the same behavior as before is maintained.
+
+Reviewed-by: Filipe Manana <fdmanana@suse.com>
+Signed-off-by: Josef Bacik <josef@toxicpanda.com>
+Reviewed-by: David Sterba <dsterba@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+---
+ fs/btrfs/disk-io.c     |  8 ++++----
+ fs/btrfs/locking.h     |  2 +-
+ fs/btrfs/transaction.c | 39 ++++++++++++++++++++++++---------------
+ fs/btrfs/transaction.h |  1 +
+ 4 files changed, 30 insertions(+), 20 deletions(-)
+
+diff --git a/fs/btrfs/disk-io.c b/fs/btrfs/disk-io.c
+index 0a96ea8c1d3a62..639f1e308e4c62 100644
+--- a/fs/btrfs/disk-io.c
++++ b/fs/btrfs/disk-io.c
+@@ -1547,7 +1547,7 @@ static int transaction_kthread(void *arg)
+ 
+ 		delta = ktime_get_seconds() - cur->start_time;
+ 		if (!test_and_clear_bit(BTRFS_FS_COMMIT_TRANS, &fs_info->flags) &&
+-		    cur->state < TRANS_STATE_COMMIT_START &&
++		    cur->state < TRANS_STATE_COMMIT_PREP &&
+ 		    delta < fs_info->commit_interval) {
+ 			spin_unlock(&fs_info->trans_lock);
+ 			delay -= msecs_to_jiffies((delta - 1) * 1000);
+@@ -2682,8 +2682,8 @@ void btrfs_init_fs_info(struct btrfs_fs_info *fs_info)
+ 	btrfs_lockdep_init_map(fs_info, btrfs_trans_num_extwriters);
+ 	btrfs_lockdep_init_map(fs_info, btrfs_trans_pending_ordered);
+ 	btrfs_lockdep_init_map(fs_info, btrfs_ordered_extent);
+-	btrfs_state_lockdep_init_map(fs_info, btrfs_trans_commit_start,
+-				     BTRFS_LOCKDEP_TRANS_COMMIT_START);
++	btrfs_state_lockdep_init_map(fs_info, btrfs_trans_commit_prep,
++				     BTRFS_LOCKDEP_TRANS_COMMIT_PREP);
+ 	btrfs_state_lockdep_init_map(fs_info, btrfs_trans_unblocked,
+ 				     BTRFS_LOCKDEP_TRANS_UNBLOCKED);
+ 	btrfs_state_lockdep_init_map(fs_info, btrfs_trans_super_committed,
+@@ -4870,7 +4870,7 @@ static int btrfs_cleanup_transaction(struct btrfs_fs_info *fs_info)
+ 	while (!list_empty(&fs_info->trans_list)) {
+ 		t = list_first_entry(&fs_info->trans_list,
+ 				     struct btrfs_transaction, list);
+-		if (t->state >= TRANS_STATE_COMMIT_START) {
++		if (t->state >= TRANS_STATE_COMMIT_PREP) {
+ 			refcount_inc(&t->use_count);
+ 			spin_unlock(&fs_info->trans_lock);
+ 			btrfs_wait_for_commit(fs_info, t->transid);
+diff --git a/fs/btrfs/locking.h b/fs/btrfs/locking.h
+index edb9b4a0dba15d..7d6ee1e609bf2b 100644
+--- a/fs/btrfs/locking.h
++++ b/fs/btrfs/locking.h
+@@ -79,7 +79,7 @@ enum btrfs_lock_nesting {
+ };
+ 
+ enum btrfs_lockdep_trans_states {
+-	BTRFS_LOCKDEP_TRANS_COMMIT_START,
++	BTRFS_LOCKDEP_TRANS_COMMIT_PREP,
+ 	BTRFS_LOCKDEP_TRANS_UNBLOCKED,
+ 	BTRFS_LOCKDEP_TRANS_SUPER_COMMITTED,
+ 	BTRFS_LOCKDEP_TRANS_COMPLETED,
+diff --git a/fs/btrfs/transaction.c b/fs/btrfs/transaction.c
+index ab09542f21708c..341363beaf108e 100644
+--- a/fs/btrfs/transaction.c
++++ b/fs/btrfs/transaction.c
+@@ -56,12 +56,17 @@ static struct kmem_cache *btrfs_trans_handle_cachep;
+  * |  Call btrfs_commit_transaction() on any trans handle attached to
+  * |  transaction N
+  * V
+- * Transaction N [[TRANS_STATE_COMMIT_START]]
++ * Transaction N [[TRANS_STATE_COMMIT_PREP]]
++ * |
++ * | If there are simultaneous calls to btrfs_commit_transaction() one will win
++ * | the race and the rest will wait for the winner to commit the transaction.
++ * |
++ * | The winner will wait for previous running transaction to completely finish
++ * | if there is one.
+  * |
+- * | Will wait for previous running transaction to completely finish if there
+- * | is one
++ * Transaction N [[TRANS_STATE_COMMIT_START]]
+  * |
+- * | Then one of the following happes:
++ * | Then one of the following happens:
+  * | - Wait for all other trans handle holders to release.
+  * |   The btrfs_commit_transaction() caller will do the commit work.
+  * | - Wait for current transaction to be committed by others.
+@@ -112,6 +117,7 @@ static struct kmem_cache *btrfs_trans_handle_cachep;
+  */
+ static const unsigned int btrfs_blocked_trans_types[TRANS_STATE_MAX] = {
+ 	[TRANS_STATE_RUNNING]		= 0U,
++	[TRANS_STATE_COMMIT_PREP]	= 0U,
+ 	[TRANS_STATE_COMMIT_START]	= (__TRANS_START | __TRANS_ATTACH),
+ 	[TRANS_STATE_COMMIT_DOING]	= (__TRANS_START |
+ 					   __TRANS_ATTACH |
+@@ -1983,7 +1989,7 @@ void btrfs_commit_transaction_async(struct btrfs_trans_handle *trans)
+ 	 * Wait for the current transaction commit to start and block
+ 	 * subsequent transaction joins
+ 	 */
+-	btrfs_might_wait_for_state(fs_info, BTRFS_LOCKDEP_TRANS_COMMIT_START);
++	btrfs_might_wait_for_state(fs_info, BTRFS_LOCKDEP_TRANS_COMMIT_PREP);
+ 	wait_event(fs_info->transaction_blocked_wait,
+ 		   cur_trans->state >= TRANS_STATE_COMMIT_START ||
+ 		   TRANS_ABORTED(cur_trans));
+@@ -2130,7 +2136,7 @@ static void add_pending_snapshot(struct btrfs_trans_handle *trans)
+ 		return;
+ 
+ 	lockdep_assert_held(&trans->fs_info->trans_lock);
+-	ASSERT(cur_trans->state >= TRANS_STATE_COMMIT_START);
++	ASSERT(cur_trans->state >= TRANS_STATE_COMMIT_PREP);
+ 
+ 	list_add(&trans->pending_snapshot->list, &cur_trans->pending_snapshots);
+ }
+@@ -2154,7 +2160,7 @@ int btrfs_commit_transaction(struct btrfs_trans_handle *trans)
+ 	ktime_t interval;
+ 
+ 	ASSERT(refcount_read(&trans->use_count) == 1);
+-	btrfs_trans_state_lockdep_acquire(fs_info, BTRFS_LOCKDEP_TRANS_COMMIT_START);
++	btrfs_trans_state_lockdep_acquire(fs_info, BTRFS_LOCKDEP_TRANS_COMMIT_PREP);
+ 
+ 	clear_bit(BTRFS_FS_NEED_TRANS_COMMIT, &fs_info->flags);
+ 
+@@ -2214,7 +2220,7 @@ int btrfs_commit_transaction(struct btrfs_trans_handle *trans)
+ 	}
+ 
+ 	spin_lock(&fs_info->trans_lock);
+-	if (cur_trans->state >= TRANS_STATE_COMMIT_START) {
++	if (cur_trans->state >= TRANS_STATE_COMMIT_PREP) {
+ 		enum btrfs_trans_state want_state = TRANS_STATE_COMPLETED;
+ 
+ 		add_pending_snapshot(trans);
+@@ -2226,7 +2232,7 @@ int btrfs_commit_transaction(struct btrfs_trans_handle *trans)
+ 			want_state = TRANS_STATE_SUPER_COMMITTED;
+ 
+ 		btrfs_trans_state_lockdep_release(fs_info,
+-						  BTRFS_LOCKDEP_TRANS_COMMIT_START);
++						  BTRFS_LOCKDEP_TRANS_COMMIT_PREP);
+ 		ret = btrfs_end_transaction(trans);
+ 		wait_for_commit(cur_trans, want_state);
+ 
+@@ -2238,9 +2244,9 @@ int btrfs_commit_transaction(struct btrfs_trans_handle *trans)
+ 		return ret;
+ 	}
+ 
+-	cur_trans->state = TRANS_STATE_COMMIT_START;
++	cur_trans->state = TRANS_STATE_COMMIT_PREP;
+ 	wake_up(&fs_info->transaction_blocked_wait);
+-	btrfs_trans_state_lockdep_release(fs_info, BTRFS_LOCKDEP_TRANS_COMMIT_START);
++	btrfs_trans_state_lockdep_release(fs_info, BTRFS_LOCKDEP_TRANS_COMMIT_PREP);
+ 
+ 	if (cur_trans->list.prev != &fs_info->trans_list) {
+ 		enum btrfs_trans_state want_state = TRANS_STATE_COMPLETED;
+@@ -2261,11 +2267,9 @@ int btrfs_commit_transaction(struct btrfs_trans_handle *trans)
+ 			btrfs_put_transaction(prev_trans);
+ 			if (ret)
+ 				goto lockdep_release;
+-		} else {
+-			spin_unlock(&fs_info->trans_lock);
++			spin_lock(&fs_info->trans_lock);
+ 		}
+ 	} else {
+-		spin_unlock(&fs_info->trans_lock);
+ 		/*
+ 		 * The previous transaction was aborted and was already removed
+ 		 * from the list of transactions at fs_info->trans_list. So we
+@@ -2273,11 +2277,16 @@ int btrfs_commit_transaction(struct btrfs_trans_handle *trans)
+ 		 * corrupt state (pointing to trees with unwritten nodes/leafs).
+ 		 */
+ 		if (BTRFS_FS_ERROR(fs_info)) {
++			spin_unlock(&fs_info->trans_lock);
+ 			ret = -EROFS;
+ 			goto lockdep_release;
+ 		}
+ 	}
+ 
++	cur_trans->state = TRANS_STATE_COMMIT_START;
++	wake_up(&fs_info->transaction_blocked_wait);
++	spin_unlock(&fs_info->trans_lock);
++
+ 	/*
+ 	 * Get the time spent on the work done by the commit thread and not
+ 	 * the time spent waiting on a previous commit
+@@ -2587,7 +2596,7 @@ int btrfs_commit_transaction(struct btrfs_trans_handle *trans)
+ 	goto cleanup_transaction;
+ 
+ lockdep_trans_commit_start_release:
+-	btrfs_trans_state_lockdep_release(fs_info, BTRFS_LOCKDEP_TRANS_COMMIT_START);
++	btrfs_trans_state_lockdep_release(fs_info, BTRFS_LOCKDEP_TRANS_COMMIT_PREP);
+ 	btrfs_end_transaction(trans);
+ 	return ret;
+ }
+diff --git a/fs/btrfs/transaction.h b/fs/btrfs/transaction.h
+index 8e9fa23bd7fed7..6b309f8a99a860 100644
+--- a/fs/btrfs/transaction.h
++++ b/fs/btrfs/transaction.h
+@@ -14,6 +14,7 @@
+ 
+ enum btrfs_trans_state {
+ 	TRANS_STATE_RUNNING,
++	TRANS_STATE_COMMIT_PREP,
+ 	TRANS_STATE_COMMIT_START,
+ 	TRANS_STATE_COMMIT_DOING,
+ 	TRANS_STATE_UNBLOCKED,
+
+From e110f8911ddb93e6f55da14ccbbe705397b30d0b Mon Sep 17 00:00:00 2001
+From: Filipe Manana <fdmanana@suse.com>
+Date: Tue, 29 Aug 2023 11:34:52 +0100
+Subject: [PATCH 04/10] btrfs: fix lockdep splat and potential deadlock after
+ failure running delayed items
+
+When running delayed items we are holding a delayed node's mutex and then
+we will attempt to modify a subvolume btree to insert/update/delete the
+delayed items. However if have an error during the insertions for example,
+btrfs_insert_delayed_items() may return with a path that has locked extent
+buffers (a leaf at the very least), and then we attempt to release the
+delayed node at __btrfs_run_delayed_items(), which requires taking the
+delayed node's mutex, causing an ABBA type of deadlock. This was reported
+by syzbot and the lockdep splat is the following:
+
+  WARNING: possible circular locking dependency detected
+  6.5.0-rc7-syzkaller-00024-g93f5de5f648d #0 Not tainted
+  ------------------------------------------------------
+  syz-executor.2/13257 is trying to acquire lock:
+  ffff88801835c0c0 (&delayed_node->mutex){+.+.}-{3:3}, at: __btrfs_release_delayed_node+0x9a/0xaa0 fs/btrfs/delayed-inode.c:256
+
+  but task is already holding lock:
+  ffff88802a5ab8e8 (btrfs-tree-00){++++}-{3:3}, at: __btrfs_tree_lock+0x3c/0x2a0 fs/btrfs/locking.c:198
+
+  which lock already depends on the new lock.
+
+  the existing dependency chain (in reverse order) is:
+
+  -> #1 (btrfs-tree-00){++++}-{3:3}:
+         __lock_release kernel/locking/lockdep.c:5475 [inline]
+         lock_release+0x36f/0x9d0 kernel/locking/lockdep.c:5781
+         up_write+0x79/0x580 kernel/locking/rwsem.c:1625
+         btrfs_tree_unlock_rw fs/btrfs/locking.h:189 [inline]
+         btrfs_unlock_up_safe+0x179/0x3b0 fs/btrfs/locking.c:239
+         search_leaf fs/btrfs/ctree.c:1986 [inline]
+         btrfs_search_slot+0x2511/0x2f80 fs/btrfs/ctree.c:2230
+         btrfs_insert_empty_items+0x9c/0x180 fs/btrfs/ctree.c:4376
+         btrfs_insert_delayed_item fs/btrfs/delayed-inode.c:746 [inline]
+         btrfs_insert_delayed_items fs/btrfs/delayed-inode.c:824 [inline]
+         __btrfs_commit_inode_delayed_items+0xd24/0x2410 fs/btrfs/delayed-inode.c:1111
+         __btrfs_run_delayed_items+0x1db/0x430 fs/btrfs/delayed-inode.c:1153
+         flush_space+0x269/0xe70 fs/btrfs/space-info.c:723
+         btrfs_async_reclaim_metadata_space+0x106/0x350 fs/btrfs/space-info.c:1078
+         process_one_work+0x92c/0x12c0 kernel/workqueue.c:2600
+         worker_thread+0xa63/0x1210 kernel/workqueue.c:2751
+         kthread+0x2b8/0x350 kernel/kthread.c:389
+         ret_from_fork+0x2e/0x60 arch/x86/kernel/process.c:145
+         ret_from_fork_asm+0x11/0x20 arch/x86/entry/entry_64.S:304
+
+  -> #0 (&delayed_node->mutex){+.+.}-{3:3}:
+         check_prev_add kernel/locking/lockdep.c:3142 [inline]
+         check_prevs_add kernel/locking/lockdep.c:3261 [inline]
+         validate_chain kernel/locking/lockdep.c:3876 [inline]
+         __lock_acquire+0x39ff/0x7f70 kernel/locking/lockdep.c:5144
+         lock_acquire+0x1e3/0x520 kernel/locking/lockdep.c:5761
+         __mutex_lock_common+0x1d8/0x2530 kernel/locking/mutex.c:603
+         __mutex_lock kernel/locking/mutex.c:747 [inline]
+         mutex_lock_nested+0x1b/0x20 kernel/locking/mutex.c:799
+         __btrfs_release_delayed_node+0x9a/0xaa0 fs/btrfs/delayed-inode.c:256
+         btrfs_release_delayed_node fs/btrfs/delayed-inode.c:281 [inline]
+         __btrfs_run_delayed_items+0x2b5/0x430 fs/btrfs/delayed-inode.c:1156
+         btrfs_commit_transaction+0x859/0x2ff0 fs/btrfs/transaction.c:2276
+         btrfs_sync_file+0xf56/0x1330 fs/btrfs/file.c:1988
+         vfs_fsync_range fs/sync.c:188 [inline]
+         vfs_fsync fs/sync.c:202 [inline]
+         do_fsync fs/sync.c:212 [inline]
+         __do_sys_fsync fs/sync.c:220 [inline]
+         __se_sys_fsync fs/sync.c:218 [inline]
+         __x64_sys_fsync+0x196/0x1e0 fs/sync.c:218
+         do_syscall_x64 arch/x86/entry/common.c:50 [inline]
+         do_syscall_64+0x41/0xc0 arch/x86/entry/common.c:80
+         entry_SYSCALL_64_after_hwframe+0x63/0xcd
+
+  other info that might help us debug this:
+
+   Possible unsafe locking scenario:
+
+         CPU0                    CPU1
+         ----                    ----
+    lock(btrfs-tree-00);
+                                 lock(&delayed_node->mutex);
+                                 lock(btrfs-tree-00);
+    lock(&delayed_node->mutex);
+
+   *** DEADLOCK ***
+
+  3 locks held by syz-executor.2/13257:
+   #0: ffff88802c1ee370 (btrfs_trans_num_writers){++++}-{0:0}, at: spin_unlock include/linux/spinlock.h:391 [inline]
+   #0: ffff88802c1ee370 (btrfs_trans_num_writers){++++}-{0:0}, at: join_transaction+0xb87/0xe00 fs/btrfs/transaction.c:287
+   #1: ffff88802c1ee398 (btrfs_trans_num_extwriters){++++}-{0:0}, at: join_transaction+0xbb2/0xe00 fs/btrfs/transaction.c:288
+   #2: ffff88802a5ab8e8 (btrfs-tree-00){++++}-{3:3}, at: __btrfs_tree_lock+0x3c/0x2a0 fs/btrfs/locking.c:198
+
+  stack backtrace:
+  CPU: 0 PID: 13257 Comm: syz-executor.2 Not tainted 6.5.0-rc7-syzkaller-00024-g93f5de5f648d #0
+  Hardware name: Google Google Compute Engine/Google Compute Engine, BIOS Google 07/26/2023
+  Call Trace:
+   <TASK>
+   __dump_stack lib/dump_stack.c:88 [inline]
+   dump_stack_lvl+0x1e7/0x2d0 lib/dump_stack.c:106
+   check_noncircular+0x375/0x4a0 kernel/locking/lockdep.c:2195
+   check_prev_add kernel/locking/lockdep.c:3142 [inline]
+   check_prevs_add kernel/locking/lockdep.c:3261 [inline]
+   validate_chain kernel/locking/lockdep.c:3876 [inline]
+   __lock_acquire+0x39ff/0x7f70 kernel/locking/lockdep.c:5144
+   lock_acquire+0x1e3/0x520 kernel/locking/lockdep.c:5761
+   __mutex_lock_common+0x1d8/0x2530 kernel/locking/mutex.c:603
+   __mutex_lock kernel/locking/mutex.c:747 [inline]
+   mutex_lock_nested+0x1b/0x20 kernel/locking/mutex.c:799
+   __btrfs_release_delayed_node+0x9a/0xaa0 fs/btrfs/delayed-inode.c:256
+   btrfs_release_delayed_node fs/btrfs/delayed-inode.c:281 [inline]
+   __btrfs_run_delayed_items+0x2b5/0x430 fs/btrfs/delayed-inode.c:1156
+   btrfs_commit_transaction+0x859/0x2ff0 fs/btrfs/transaction.c:2276
+   btrfs_sync_file+0xf56/0x1330 fs/btrfs/file.c:1988
+   vfs_fsync_range fs/sync.c:188 [inline]
+   vfs_fsync fs/sync.c:202 [inline]
+   do_fsync fs/sync.c:212 [inline]
+   __do_sys_fsync fs/sync.c:220 [inline]
+   __se_sys_fsync fs/sync.c:218 [inline]
+   __x64_sys_fsync+0x196/0x1e0 fs/sync.c:218
+   do_syscall_x64 arch/x86/entry/common.c:50 [inline]
+   do_syscall_64+0x41/0xc0 arch/x86/entry/common.c:80
+   entry_SYSCALL_64_after_hwframe+0x63/0xcd
+  RIP: 0033:0x7f3ad047cae9
+  Code: 28 00 00 00 75 (...)
+  RSP: 002b:00007f3ad12510c8 EFLAGS: 00000246 ORIG_RAX: 000000000000004a
+  RAX: ffffffffffffffda RBX: 00007f3ad059bf80 RCX: 00007f3ad047cae9
+  RDX: 0000000000000000 RSI: 0000000000000000 RDI: 0000000000000005
+  RBP: 00007f3ad04c847a R08: 0000000000000000 R09: 0000000000000000
+  R10: 0000000000000000 R11: 0000000000000246 R12: 0000000000000000
+  R13: 000000000000000b R14: 00007f3ad059bf80 R15: 00007ffe56af92f8
+   </TASK>
+  ------------[ cut here ]------------
+
+Fix this by releasing the path before releasing the delayed node in the
+error path at __btrfs_run_delayed_items().
+
+Reported-by: syzbot+a379155f07c134ea9879@syzkaller.appspotmail.com
+Link: https://lore.kernel.org/linux-btrfs/000000000000abba27060403b5bd@google.com/
+CC: stable@vger.kernel.org # 4.14+
+Signed-off-by: Filipe Manana <fdmanana@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+---
+ fs/btrfs/delayed-inode.c | 19 ++++++++++++++++---
+ 1 file changed, 16 insertions(+), 3 deletions(-)
+
+diff --git a/fs/btrfs/delayed-inode.c b/fs/btrfs/delayed-inode.c
+index 85dcf00241375f..9300e09d339b93 100644
+--- a/fs/btrfs/delayed-inode.c
++++ b/fs/btrfs/delayed-inode.c
+@@ -1153,20 +1153,33 @@ static int __btrfs_run_delayed_items(struct btrfs_trans_handle *trans, int nr)
+ 		ret = __btrfs_commit_inode_delayed_items(trans, path,
+ 							 curr_node);
+ 		if (ret) {
+-			btrfs_release_delayed_node(curr_node);
+-			curr_node = NULL;
+ 			btrfs_abort_transaction(trans, ret);
+ 			break;
+ 		}
+ 
+ 		prev_node = curr_node;
+ 		curr_node = btrfs_next_delayed_node(curr_node);
++		/*
++		 * See the comment below about releasing path before releasing
++		 * node. If the commit of delayed items was successful the path
++		 * should always be released, but in case of an error, it may
++		 * point to locked extent buffers (a leaf at the very least).
++		 */
++		ASSERT(path->nodes[0] == NULL);
+ 		btrfs_release_delayed_node(prev_node);
+ 	}
+ 
++	/*
++	 * Release the path to avoid a potential deadlock and lockdep splat when
++	 * releasing the delayed node, as that requires taking the delayed node's
++	 * mutex. If another task starts running delayed items before we take
++	 * the mutex, it will first lock the mutex and then it may try to lock
++	 * the same btree path (leaf).
++	 */
++	btrfs_free_path(path);
++
+ 	if (curr_node)
+ 		btrfs_release_delayed_node(curr_node);
+-	btrfs_free_path(path);
+ 	trans->block_rsv = block_rsv;
+ 
+ 	return ret;
+
+From 4ca8e03cf2bfaeef7c85939fa1ea0c749cd116ab Mon Sep 17 00:00:00 2001
+From: Josef Bacik <josef@toxicpanda.com>
+Date: Thu, 24 Aug 2023 16:59:04 -0400
+Subject: [PATCH 05/10] btrfs: check for BTRFS_FS_ERROR in pending ordered
+ assert
+
+If we do fast tree logging we increment a counter on the current
+transaction for every ordered extent we need to wait for.  This means we
+expect the transaction to still be there when we clear pending on the
+ordered extent.  However if we happen to abort the transaction and clean
+it up, there could be no running transaction, and thus we'll trip the
+"ASSERT(trans)" check.  This is obviously incorrect, and the code
+properly deals with the case that the transaction doesn't exist.  Fix
+this ASSERT() to only fire if there's no trans and we don't have
+BTRFS_FS_ERROR() set on the file system.
+
+CC: stable@vger.kernel.org # 4.14+
+Reviewed-by: Filipe Manana <fdmanana@suse.com>
+Signed-off-by: Josef Bacik <josef@toxicpanda.com>
+Reviewed-by: David Sterba <dsterba@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+---
+ fs/btrfs/ordered-data.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/fs/btrfs/ordered-data.c b/fs/btrfs/ordered-data.c
+index b46ab348e8e5b7..345c449d588ccb 100644
+--- a/fs/btrfs/ordered-data.c
++++ b/fs/btrfs/ordered-data.c
+@@ -639,7 +639,7 @@ void btrfs_remove_ordered_extent(struct btrfs_inode *btrfs_inode,
+ 			refcount_inc(&trans->use_count);
+ 		spin_unlock(&fs_info->trans_lock);
+ 
+-		ASSERT(trans);
++		ASSERT(trans || BTRFS_FS_ERROR(fs_info));
+ 		if (trans) {
+ 			if (atomic_dec_and_test(&trans->pending_ordered))
+ 				wake_up(&trans->pending_wait);
+
+From 5e0e879926c1ce7e1f5e0dfaacaf2d105f7d8a05 Mon Sep 17 00:00:00 2001
+From: Qu Wenruo <wqu@suse.com>
+Date: Tue, 22 Aug 2023 13:50:51 +0800
+Subject: [PATCH 06/10] btrfs: fix a compilation error if DEBUG is defined in
+ btree_dirty_folio
+
+[BUG]
+After commit 72a69cd03082 ("btrfs: subpage: pack all subpage bitmaps
+into a larger bitmap"), the DEBUG section of btree_dirty_folio() would
+no longer compile.
+
+[CAUSE]
+If DEBUG is defined, we would do extra checks for btree_dirty_folio(),
+mostly to make sure the range we marked dirty has an extent buffer and
+that extent buffer is dirty.
+
+For subpage, we need to iterate through all the extent buffers covered
+by that page range, and make sure they all matches the criteria.
+
+However commit 72a69cd03082 ("btrfs: subpage: pack all subpage bitmaps
+into a larger bitmap") changes how we store the bitmap, we pack all the
+16 bits bitmaps into a larger bitmap, which would save some space.
+
+This means we no longer have btrfs_subpage::dirty_bitmap, instead the
+dirty bitmap is starting at btrfs_subpage_info::dirty_offset, and has a
+length of btrfs_subpage_info::bitmap_nr_bits.
+
+[FIX]
+Although I'm not sure if it still makes sense to maintain such code, at
+least let it compile.
+
+This patch would let us test the bits one by one through the bitmaps.
+
+CC: stable@vger.kernel.org # 6.1+
+Signed-off-by: Qu Wenruo <wqu@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+---
+ fs/btrfs/disk-io.c | 14 ++++++++------
+ 1 file changed, 8 insertions(+), 6 deletions(-)
+
+diff --git a/fs/btrfs/disk-io.c b/fs/btrfs/disk-io.c
+index 639f1e308e4c62..68f60d50e1fd0c 100644
+--- a/fs/btrfs/disk-io.c
++++ b/fs/btrfs/disk-io.c
+@@ -520,6 +520,7 @@ static bool btree_dirty_folio(struct address_space *mapping,
+ 		struct folio *folio)
+ {
+ 	struct btrfs_fs_info *fs_info = btrfs_sb(mapping->host->i_sb);
++	struct btrfs_subpage_info *spi = fs_info->subpage_info;
+ 	struct btrfs_subpage *subpage;
+ 	struct extent_buffer *eb;
+ 	int cur_bit = 0;
+@@ -533,18 +534,19 @@ static bool btree_dirty_folio(struct address_space *mapping,
+ 		btrfs_assert_tree_write_locked(eb);
+ 		return filemap_dirty_folio(mapping, folio);
+ 	}
++
++	ASSERT(spi);
+ 	subpage = folio_get_private(folio);
+ 
+-	ASSERT(subpage->dirty_bitmap);
+-	while (cur_bit < BTRFS_SUBPAGE_BITMAP_SIZE) {
++	for (cur_bit = spi->dirty_offset;
++	     cur_bit < spi->dirty_offset + spi->bitmap_nr_bits;
++	     cur_bit++) {
+ 		unsigned long flags;
+ 		u64 cur;
+-		u16 tmp = (1 << cur_bit);
+ 
+ 		spin_lock_irqsave(&subpage->lock, flags);
+-		if (!(tmp & subpage->dirty_bitmap)) {
++		if (!test_bit(cur_bit, subpage->bitmaps)) {
+ 			spin_unlock_irqrestore(&subpage->lock, flags);
+-			cur_bit++;
+ 			continue;
+ 		}
+ 		spin_unlock_irqrestore(&subpage->lock, flags);
+@@ -557,7 +559,7 @@ static bool btree_dirty_folio(struct address_space *mapping,
+ 		btrfs_assert_tree_write_locked(eb);
+ 		free_extent_buffer(eb);
+ 
+-		cur_bit += (fs_info->nodesize >> fs_info->sectorsize_bits);
++		cur_bit += (fs_info->nodesize >> fs_info->sectorsize_bits) - 1;
+ 	}
+ 	return filemap_dirty_folio(mapping, folio);
+ }
+
+From 91bfe3104b8db0310f76f2dcb6aacef24c889366 Mon Sep 17 00:00:00 2001
+From: Filipe Manana <fdmanana@suse.com>
+Date: Mon, 28 Aug 2023 09:06:42 +0100
+Subject: [PATCH 07/10] btrfs: improve error message after failure to add
+ delayed dir index item
+
+If we fail to add a delayed dir index item because there's already another
+item with the same index number, we print an error message (and then BUG).
+However that message isn't very helpful to debug anything because we don't
+know what's the index number and what are the values of index counters in
+the inode and its delayed inode (index_cnt fields of struct btrfs_inode
+and struct btrfs_delayed_node).
+
+So update the error message to include the index number and counters.
+
+We actually had a recent case where this issue was hit by a syzbot report
+(see the link below).
+
+Link: https://lore.kernel.org/linux-btrfs/00000000000036e1290603e097e0@google.com/
+Reviewed-by: Qu Wenruo <wqu@suse.com>
+Signed-off-by: Filipe Manana <fdmanana@suse.com>
+Reviewed-by: David Sterba <dsterba@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+---
+ fs/btrfs/delayed-inode.c | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/fs/btrfs/delayed-inode.c b/fs/btrfs/delayed-inode.c
+index 9300e09d339b93..bb9908cbabfed0 100644
+--- a/fs/btrfs/delayed-inode.c
++++ b/fs/btrfs/delayed-inode.c
+@@ -1511,9 +1511,10 @@ int btrfs_insert_delayed_dir_index(struct btrfs_trans_handle *trans,
+ 	ret = __btrfs_add_delayed_item(delayed_node, delayed_item);
+ 	if (unlikely(ret)) {
+ 		btrfs_err(trans->fs_info,
+-			  "err add delayed dir index item(name: %.*s) into the insertion tree of the delayed node(root id: %llu, inode id: %llu, errno: %d)",
+-			  name_len, name, delayed_node->root->root_key.objectid,
+-			  delayed_node->inode_id, ret);
++"error adding delayed dir index item, name: %.*s, index: %llu, root: %llu, dir: %llu, dir->index_cnt: %llu, delayed_node->index_cnt: %llu, error: %d",
++			  name_len, name, index, btrfs_root_id(delayed_node->root),
++			  delayed_node->inode_id, dir->index_cnt,
++			  delayed_node->index_cnt, ret);
+ 		BUG();
+ 	}
+ 	mutex_unlock(&delayed_node->mutex);
+
+From 2c58c3931ede7cd08cbecf1f1a4acaf0a04a41a9 Mon Sep 17 00:00:00 2001
+From: Filipe Manana <fdmanana@suse.com>
+Date: Mon, 28 Aug 2023 09:06:43 +0100
+Subject: [PATCH 08/10] btrfs: remove BUG() after failure to insert delayed dir
+ index item
+
+Instead of calling BUG() when we fail to insert a delayed dir index item
+into the delayed node's tree, we can just release all the resources we
+have allocated/acquired before and return the error to the caller. This is
+fine because all existing call chains undo anything they have done before
+calling btrfs_insert_delayed_dir_index() or BUG_ON (when creating pending
+snapshots in the transaction commit path).
+
+So remove the BUG() call and do proper error handling.
+
+This relates to a syzbot report linked below, but does not fix it because
+it only prevents hitting a BUG(), it does not fix the issue where somehow
+we attempt to use twice the same index number for different index items.
+
+Link: https://lore.kernel.org/linux-btrfs/00000000000036e1290603e097e0@google.com/
+CC: stable@vger.kernel.org # 5.4+
+Reviewed-by: Qu Wenruo <wqu@suse.com>
+Signed-off-by: Filipe Manana <fdmanana@suse.com>
+Reviewed-by: David Sterba <dsterba@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+---
+ fs/btrfs/delayed-inode.c | 74 +++++++++++++++++++++++++---------------
+ 1 file changed, 47 insertions(+), 27 deletions(-)
+
+diff --git a/fs/btrfs/delayed-inode.c b/fs/btrfs/delayed-inode.c
+index bb9908cbabfed0..6e779bc1634008 100644
+--- a/fs/btrfs/delayed-inode.c
++++ b/fs/btrfs/delayed-inode.c
+@@ -1426,7 +1426,29 @@ void btrfs_balance_delayed_items(struct btrfs_fs_info *fs_info)
+ 	btrfs_wq_run_delayed_node(delayed_root, fs_info, BTRFS_DELAYED_BATCH);
+ }
+ 
+-/* Will return 0 or -ENOMEM */
++static void btrfs_release_dir_index_item_space(struct btrfs_trans_handle *trans)
++{
++	struct btrfs_fs_info *fs_info = trans->fs_info;
++	const u64 bytes = btrfs_calc_insert_metadata_size(fs_info, 1);
++
++	if (test_bit(BTRFS_FS_LOG_RECOVERING, &fs_info->flags))
++		return;
++
++	/*
++	 * Adding the new dir index item does not require touching another
++	 * leaf, so we can release 1 unit of metadata that was previously
++	 * reserved when starting the transaction. This applies only to
++	 * the case where we had a transaction start and excludes the
++	 * transaction join case (when replaying log trees).
++	 */
++	trace_btrfs_space_reservation(fs_info, "transaction",
++				      trans->transid, bytes, 0);
++	btrfs_block_rsv_release(fs_info, trans->block_rsv, bytes, NULL);
++	ASSERT(trans->bytes_reserved >= bytes);
++	trans->bytes_reserved -= bytes;
++}
++
++/* Will return 0, -ENOMEM or -EEXIST (index number collision, unexpected). */
+ int btrfs_insert_delayed_dir_index(struct btrfs_trans_handle *trans,
+ 				   const char *name, int name_len,
+ 				   struct btrfs_inode *dir,
+@@ -1468,6 +1490,27 @@ int btrfs_insert_delayed_dir_index(struct btrfs_trans_handle *trans,
+ 
+ 	mutex_lock(&delayed_node->mutex);
+ 
++	/*
++	 * First attempt to insert the delayed item. This is to make the error
++	 * handling path simpler in case we fail (-EEXIST). There's no risk of
++	 * any other task coming in and running the delayed item before we do
++	 * the metadata space reservation below, because we are holding the
++	 * delayed node's mutex and that mutex must also be locked before the
++	 * node's delayed items can be run.
++	 */
++	ret = __btrfs_add_delayed_item(delayed_node, delayed_item);
++	if (unlikely(ret)) {
++		btrfs_err(trans->fs_info,
++"error adding delayed dir index item, name: %.*s, index: %llu, root: %llu, dir: %llu, dir->index_cnt: %llu, delayed_node->index_cnt: %llu, error: %d",
++			  name_len, name, index, btrfs_root_id(delayed_node->root),
++			  delayed_node->inode_id, dir->index_cnt,
++			  delayed_node->index_cnt, ret);
++		btrfs_release_delayed_item(delayed_item);
++		btrfs_release_dir_index_item_space(trans);
++		mutex_unlock(&delayed_node->mutex);
++		goto release_node;
++	}
++
+ 	if (delayed_node->index_item_leaves == 0 ||
+ 	    delayed_node->curr_index_batch_size + data_len > leaf_data_size) {
+ 		delayed_node->curr_index_batch_size = data_len;
+@@ -1485,37 +1528,14 @@ int btrfs_insert_delayed_dir_index(struct btrfs_trans_handle *trans,
+ 		 * impossible.
+ 		 */
+ 		if (WARN_ON(ret)) {
+-			mutex_unlock(&delayed_node->mutex);
+ 			btrfs_release_delayed_item(delayed_item);
++			mutex_unlock(&delayed_node->mutex);
+ 			goto release_node;
+ 		}
+ 
+ 		delayed_node->index_item_leaves++;
+-	} else if (!test_bit(BTRFS_FS_LOG_RECOVERING, &fs_info->flags)) {
+-		const u64 bytes = btrfs_calc_insert_metadata_size(fs_info, 1);
+-
+-		/*
+-		 * Adding the new dir index item does not require touching another
+-		 * leaf, so we can release 1 unit of metadata that was previously
+-		 * reserved when starting the transaction. This applies only to
+-		 * the case where we had a transaction start and excludes the
+-		 * transaction join case (when replaying log trees).
+-		 */
+-		trace_btrfs_space_reservation(fs_info, "transaction",
+-					      trans->transid, bytes, 0);
+-		btrfs_block_rsv_release(fs_info, trans->block_rsv, bytes, NULL);
+-		ASSERT(trans->bytes_reserved >= bytes);
+-		trans->bytes_reserved -= bytes;
+-	}
+-
+-	ret = __btrfs_add_delayed_item(delayed_node, delayed_item);
+-	if (unlikely(ret)) {
+-		btrfs_err(trans->fs_info,
+-"error adding delayed dir index item, name: %.*s, index: %llu, root: %llu, dir: %llu, dir->index_cnt: %llu, delayed_node->index_cnt: %llu, error: %d",
+-			  name_len, name, index, btrfs_root_id(delayed_node->root),
+-			  delayed_node->inode_id, dir->index_cnt,
+-			  delayed_node->index_cnt, ret);
+-		BUG();
++	} else {
++		btrfs_release_dir_index_item_space(trans);
+ 	}
+ 	mutex_unlock(&delayed_node->mutex);
+ 
+
+From a57c2d4e46f519b24558ae0752c17eec416ac72a Mon Sep 17 00:00:00 2001
+From: Filipe Manana <fdmanana@suse.com>
+Date: Mon, 28 Aug 2023 09:06:44 +0100
+Subject: [PATCH 09/10] btrfs: assert delayed node locked when removing delayed
+ item
+
+When removing a delayed item, or releasing which will remove it as well,
+we will modify one of the delayed node's rbtrees and item counter if the
+delayed item is in one of the rbtrees. This require having the delayed
+node's mutex locked, otherwise we will race with other tasks modifying
+the rbtrees and the counter.
+
+This is motivated by a previous version of another patch actually calling
+btrfs_release_delayed_item() after unlocking the delayed node's mutex and
+against a delayed item that is in a rbtree.
+
+So assert at __btrfs_remove_delayed_item() that the delayed node's mutex
+is locked.
+
+Reviewed-by: Qu Wenruo <wqu@suse.com>
+Signed-off-by: Filipe Manana <fdmanana@suse.com>
+Reviewed-by: David Sterba <dsterba@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+---
+ fs/btrfs/delayed-inode.c | 12 ++++++++----
+ 1 file changed, 8 insertions(+), 4 deletions(-)
+
+diff --git a/fs/btrfs/delayed-inode.c b/fs/btrfs/delayed-inode.c
+index 6e779bc1634008..dfe29b29915fc9 100644
+--- a/fs/btrfs/delayed-inode.c
++++ b/fs/btrfs/delayed-inode.c
+@@ -412,6 +412,7 @@ static void finish_one_item(struct btrfs_delayed_root *delayed_root)
+ 
+ static void __btrfs_remove_delayed_item(struct btrfs_delayed_item *delayed_item)
+ {
++	struct btrfs_delayed_node *delayed_node = delayed_item->delayed_node;
+ 	struct rb_root_cached *root;
+ 	struct btrfs_delayed_root *delayed_root;
+ 
+@@ -419,18 +420,21 @@ static void __btrfs_remove_delayed_item(struct btrfs_delayed_item *delayed_item)
+ 	if (RB_EMPTY_NODE(&delayed_item->rb_node))
+ 		return;
+ 
+-	delayed_root = delayed_item->delayed_node->root->fs_info->delayed_root;
++	/* If it's in a rbtree, then we need to have delayed node locked. */
++	lockdep_assert_held(&delayed_node->mutex);
++
++	delayed_root = delayed_node->root->fs_info->delayed_root;
+ 
+ 	BUG_ON(!delayed_root);
+ 
+ 	if (delayed_item->type == BTRFS_DELAYED_INSERTION_ITEM)
+-		root = &delayed_item->delayed_node->ins_root;
++		root = &delayed_node->ins_root;
+ 	else
+-		root = &delayed_item->delayed_node->del_root;
++		root = &delayed_node->del_root;
+ 
+ 	rb_erase_cached(&delayed_item->rb_node, root);
+ 	RB_CLEAR_NODE(&delayed_item->rb_node);
+-	delayed_item->delayed_node->count--;
++	delayed_node->count--;
+ 
+ 	finish_one_item(delayed_root);
+ }
+
+From 5facccc9402301d67d48bef06159b91f7e41efc0 Mon Sep 17 00:00:00 2001
+From: Bhaskar Chowdhury <unixbhaskar@gmail.com>
+Date: Wed, 23 Aug 2023 03:17:47 +0530
+Subject: [PATCH 10/10] MAINTAINERS: remove links to obsolete
+ btrfs.wiki.kernel.org
+
+The wiki has been archived and is not updated anymore. Remove or replace
+the links in files that contain it (MAINTAINERS, Kconfig, docs).
+
+Signed-off-by: Bhaskar Chowdhury <unixbhaskar@gmail.com>
+Reviewed-by: David Sterba <dsterba@suse.com>
+Signed-off-by: David Sterba <dsterba@suse.com>
+---
+ Documentation/filesystems/btrfs.rst | 1 -
+ MAINTAINERS                         | 1 -
+ fs/btrfs/Kconfig                    | 2 +-
+ 3 files changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/Documentation/filesystems/btrfs.rst b/Documentation/filesystems/btrfs.rst
+index 992eddb0e11b87..a81db8f54d6893 100644
+--- a/Documentation/filesystems/btrfs.rst
++++ b/Documentation/filesystems/btrfs.rst
+@@ -37,7 +37,6 @@ For more information please refer to the documentation site or wiki
+ 
+   https://btrfs.readthedocs.io
+ 
+-  https://btrfs.wiki.kernel.org
+ 
+ that maintains information about administration tasks, frequently asked
+ questions, use cases, mount options, comprehensible changelogs, features,
+diff --git a/MAINTAINERS b/MAINTAINERS
+index d590ce31aa7266..dea8c26efbca14 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -4360,7 +4360,6 @@ M:	David Sterba <dsterba@suse.com>
+ L:	linux-btrfs@vger.kernel.org
+ S:	Maintained
+ W:	https://btrfs.readthedocs.io
+-W:	https://btrfs.wiki.kernel.org/
+ Q:	https://patchwork.kernel.org/project/linux-btrfs/list/
+ C:	irc://irc.libera.chat/btrfs
+ T:	git git://git.kernel.org/pub/scm/linux/kernel/git/kdave/linux.git
+diff --git a/fs/btrfs/Kconfig b/fs/btrfs/Kconfig
+index 3282adc84d5215..a25c9910d90b20 100644
+--- a/fs/btrfs/Kconfig
++++ b/fs/btrfs/Kconfig
+@@ -31,7 +31,7 @@ config BTRFS_FS
+ 	  continue to be mountable and usable by newer kernels.
+ 
+ 	  For more information, please see the web pages at
+-	  http://btrfs.wiki.kernel.org.
++	  https://btrfs.readthedocs.io
+ 
+ 	  To compile this file system support as a module, choose M here. The
+ 	  module will be called btrfs.
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=03b097099eef255fbf85ea6a786ae3c91b11f041 ---
+
+From 03b097099eef255fbf85ea6a786ae3c91b11f041 Mon Sep 17 00:00:00 2001
+From: Konstantin Komarov <almaz.alexandrovich@paragon-software.com>
+Date: Wed, 28 Aug 2024 11:55:53 +0300
+Subject: [PATCH] fs/ntfs3: Fix possible deadlock in mi_read
+
+Mutex lock with another subclass used in ni_lock_dir().
+
+Reported-by: syzbot+bc7ca0ae4591cb2550f9@syzkaller.appspotmail.com
+Signed-off-by: Konstantin Komarov <almaz.alexandrovich@paragon-software.com>
+---
+ fs/ntfs3/namei.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/fs/ntfs3/namei.c b/fs/ntfs3/namei.c
+index 4c35262449d724..abf7e81584a9b2 100644
+--- a/fs/ntfs3/namei.c
++++ b/fs/ntfs3/namei.c
+@@ -81,7 +81,7 @@ static struct dentry *ntfs_lookup(struct inode *dir, struct dentry *dentry,
+ 		if (err < 0)
+ 			inode = ERR_PTR(err);
+ 		else {
+-			ni_lock(ni);
++			ni_lock_dir(ni);
+ 			inode = dir_search_u(dir, uni, NULL);
+ 			ni_unlock(ni);
+ 		}
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=ffb4d94b4314655cea60ab7962756e6bab72fc7e ---
+
+From a3aded135e84a581ba567c30ecddff47c8b6cfcf Mon Sep 17 00:00:00 2001
+From: Sonny Jiang <sonny.jiang@amd.com>
+Date: Thu, 29 Sep 2022 12:24:27 -0400
+Subject: [PATCH 01/10] drm/amdgpu: Enable VCN DPG for GC11_0_1
+
+Enable VCN DPG on GC11_0_1
+
+Signed-off-by: Sonny Jiang <sonny.jiang@amd.com>
+Reviewed-by: James Zhu <James.Zhu@amd.com>
+Signed-off-by: Alex Deucher <alexander.deucher@amd.com>
+---
+ drivers/gpu/drm/amd/amdgpu/soc21.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/soc21.c b/drivers/gpu/drm/amd/amdgpu/soc21.c
+index 2e50db3b761e46..6e564b549b9ff1 100644
+--- a/drivers/gpu/drm/amd/amdgpu/soc21.c
++++ b/drivers/gpu/drm/amd/amdgpu/soc21.c
+@@ -625,6 +625,7 @@ static int soc21_common_early_init(void *handle)
+ 			AMD_CG_SUPPORT_JPEG_MGCG;
+ 		adev->pg_flags =
+ 			AMD_PG_SUPPORT_GFX_PG |
++			AMD_PG_SUPPORT_VCN_DPG |
+ 			AMD_PG_SUPPORT_JPEG;
+ 		adev->external_rev_id = adev->rev_id + 0x1;
+ 		break;
+
+From 541540b9045c2665d6736a77c776ac81d4225eec Mon Sep 17 00:00:00 2001
+From: Sonny Jiang <sonny.jiang@amd.com>
+Date: Thu, 29 Sep 2022 12:26:45 -0400
+Subject: [PATCH 02/10] drm/amdgpu: Enable sram on vcn_4_0_2
+
+Enable sram on vcn_4_0_2
+
+Signed-off-by: Sonny Jiang <sonny.jiang@amd.com>
+Reviewed-by: James Zhu <James.Zhu@amd.com>
+Signed-off-by: Alex Deucher <alexander.deucher@amd.com>
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.c
+index f36e4f08db6d4d..0b52af415b282f 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_vcn.c
+@@ -191,7 +191,7 @@ int amdgpu_vcn_sw_init(struct amdgpu_device *adev)
+ 		fw_name = FIRMWARE_VCN4_0_2;
+ 		if ((adev->firmware.load_type == AMDGPU_FW_LOAD_PSP) &&
+ 			(adev->pg_flags & AMD_PG_SUPPORT_VCN_DPG))
+-			adev->vcn.indirect_sram = false;
++			adev->vcn.indirect_sram = true;
+ 		break;
+ 	case IP_VERSION(4, 0, 4):
+ 		fw_name = FIRMWARE_VCN4_0_4;
+
+From af81a9201e0112e9c4ca7258e32cd28baf19f31a Mon Sep 17 00:00:00 2001
+From: Hawking Zhang <Hawking.Zhang@amd.com>
+Date: Tue, 13 Sep 2022 19:18:25 +0800
+Subject: [PATCH 03/10] drm/amdgpu: save rlcv/rlcp ucode version in amdgpu_gfx
+
+cache rlcv/rlcvp ucode version info in amdgpu_gfx
+structure
+
+Signed-off-by: Hawking Zhang <Hawking.Zhang@amd.com>
+Reviewed-by: Likun Gao <Likun.Gao@amd.com>
+Reviewed-by: Feifei Xu <Feifei.Xu@amd.com>
+Signed-off-by: Alex Deucher <alexander.deucher@amd.com>
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.h   | 4 ++++
+ drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.h | 4 ++++
+ drivers/gpu/drm/amd/amdgpu/gfx_v11_0.c    | 5 +++++
+ 3 files changed, 13 insertions(+)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.h
+index 23a696d38390d4..de5b936b016d7c 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_gfx.h
+@@ -304,6 +304,10 @@ struct amdgpu_gfx {
+ 	uint32_t			rlc_srlg_feature_version;
+ 	uint32_t			rlc_srls_fw_version;
+ 	uint32_t			rlc_srls_feature_version;
++	uint32_t			rlcp_ucode_version;
++	uint32_t			rlcp_ucode_feature_version;
++	uint32_t			rlcv_ucode_version;
++	uint32_t			rlcv_ucode_feature_version;
+ 	uint32_t			mec_feature_version;
+ 	uint32_t			mec2_feature_version;
+ 	bool				mec_fw_write_wait;
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.h
+index 96b6cf4c4d54f8..59edf32f775e5e 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_ucode.h
+@@ -260,8 +260,12 @@ struct rlc_firmware_header_v2_2 {
+ /* version_major=2, version_minor=3 */
+ struct rlc_firmware_header_v2_3 {
+     struct rlc_firmware_header_v2_2 v2_2;
++    uint32_t rlcp_ucode_version;
++    uint32_t rlcp_ucode_feature_version;
+     uint32_t rlcp_ucode_size_bytes;
+     uint32_t rlcp_ucode_offset_bytes;
++    uint32_t rlcv_ucode_version;
++    uint32_t rlcv_ucode_feature_version;
+     uint32_t rlcv_ucode_size_bytes;
+     uint32_t rlcv_ucode_offset_bytes;
+ };
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v11_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v11_0.c
+index fbb13c9147f8c1..9174a5220bc022 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v11_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v11_0.c
+@@ -511,8 +511,13 @@ static void gfx_v11_0_init_rlcp_rlcv_microcode(struct amdgpu_device *adev)
+ 	const struct rlc_firmware_header_v2_3 *rlc_hdr;
+ 
+ 	rlc_hdr = (const struct rlc_firmware_header_v2_3 *)adev->gfx.rlc_fw->data;
++	adev->gfx.rlcp_ucode_version = le32_to_cpu(rlc_hdr->rlcp_ucode_version);
++	adev->gfx.rlcp_ucode_feature_version = le32_to_cpu(rlc_hdr->rlcp_ucode_feature_version);
+ 	adev->gfx.rlc.rlcp_ucode_size_bytes = le32_to_cpu(rlc_hdr->rlcp_ucode_size_bytes);
+ 	adev->gfx.rlc.rlcp_ucode = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->rlcp_ucode_offset_bytes);
++
++	adev->gfx.rlcv_ucode_version = le32_to_cpu(rlc_hdr->rlcv_ucode_version);
++	adev->gfx.rlcv_ucode_feature_version = le32_to_cpu(rlc_hdr->rlcv_ucode_feature_version);
+ 	adev->gfx.rlc.rlcv_ucode_size_bytes = le32_to_cpu(rlc_hdr->rlcv_ucode_size_bytes);
+ 	adev->gfx.rlc.rlcv_ucode = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->rlcv_ucode_offset_bytes);
+ }
+
+From 2f3f958602721c7915ddb1f2a0e8dc5031bc0151 Mon Sep 17 00:00:00 2001
+From: Hawking Zhang <Hawking.Zhang@amd.com>
+Date: Wed, 21 Sep 2022 21:48:27 +0800
+Subject: [PATCH 04/10] drm/amdgpu: add helper to init rlc fw in header v2_0
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+To initialize rlc firmware in header v2_0
+
+Signed-off-by: Hawking Zhang <Hawking.Zhang@amd.com>
+Acked-by: Christian König <christian.koenig@amd.com>
+Signed-off-by: Alex Deucher <alexander.deucher@amd.com>
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c | 64 +++++++++++++++++++++++++
+ 1 file changed, 64 insertions(+)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
+index 6373bfb47d55d7..672977ca0f7552 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
+@@ -272,3 +272,67 @@ void amdgpu_gfx_rlc_fini(struct amdgpu_device *adev)
+ 			      &adev->gfx.rlc.cp_table_gpu_addr,
+ 			      (void **)&adev->gfx.rlc.cp_table_ptr);
+ }
++
++static int amdgpu_gfx_rlc_init_microcode_v2_0(struct amdgpu_device *adev)
++{
++	const struct common_firmware_header *common_hdr;
++	const struct rlc_firmware_header_v2_0 *rlc_hdr;
++	struct amdgpu_firmware_info *info;
++	unsigned int *tmp;
++	unsigned int i;
++
++	rlc_hdr = (const struct rlc_firmware_header_v2_0 *)adev->gfx.rlc_fw->data;
++
++	adev->gfx.rlc_fw_version = le32_to_cpu(rlc_hdr->header.ucode_version);
++	adev->gfx.rlc_feature_version = le32_to_cpu(rlc_hdr->ucode_feature_version);
++	adev->gfx.rlc.save_and_restore_offset =
++		le32_to_cpu(rlc_hdr->save_and_restore_offset);
++	adev->gfx.rlc.clear_state_descriptor_offset =
++		le32_to_cpu(rlc_hdr->clear_state_descriptor_offset);
++	adev->gfx.rlc.avail_scratch_ram_locations =
++		le32_to_cpu(rlc_hdr->avail_scratch_ram_locations);
++	adev->gfx.rlc.reg_restore_list_size =
++		le32_to_cpu(rlc_hdr->reg_restore_list_size);
++	adev->gfx.rlc.reg_list_format_start =
++		le32_to_cpu(rlc_hdr->reg_list_format_start);
++	adev->gfx.rlc.reg_list_format_separate_start =
++		le32_to_cpu(rlc_hdr->reg_list_format_separate_start);
++	adev->gfx.rlc.starting_offsets_start =
++		le32_to_cpu(rlc_hdr->starting_offsets_start);
++	adev->gfx.rlc.reg_list_format_size_bytes =
++		le32_to_cpu(rlc_hdr->reg_list_format_size_bytes);
++	adev->gfx.rlc.reg_list_size_bytes =
++		le32_to_cpu(rlc_hdr->reg_list_size_bytes);
++	adev->gfx.rlc.register_list_format =
++		kmalloc(adev->gfx.rlc.reg_list_format_size_bytes +
++			adev->gfx.rlc.reg_list_size_bytes, GFP_KERNEL);
++	if (!adev->gfx.rlc.register_list_format) {
++		dev_err(adev->dev, "failed to allocate memory for rlc register_list_format\n");
++		return -ENOMEM;
++	}
++
++	tmp = (unsigned int *)((uintptr_t)rlc_hdr +
++			le32_to_cpu(rlc_hdr->reg_list_format_array_offset_bytes));
++	for (i = 0 ; i < (rlc_hdr->reg_list_format_size_bytes >> 2); i++)
++		adev->gfx.rlc.register_list_format[i] = le32_to_cpu(tmp[i]);
++
++	adev->gfx.rlc.register_restore = adev->gfx.rlc.register_list_format + i;
++
++	tmp = (unsigned int *)((uintptr_t)rlc_hdr +
++			le32_to_cpu(rlc_hdr->reg_list_array_offset_bytes));
++	for (i = 0 ; i < (rlc_hdr->reg_list_size_bytes >> 2); i++)
++		adev->gfx.rlc.register_restore[i] = le32_to_cpu(tmp[i]);
++
++	if (adev->firmware.load_type == AMDGPU_FW_LOAD_PSP) {
++		info = &adev->firmware.ucode[AMDGPU_UCODE_ID_RLC_G];
++		info->ucode_id = AMDGPU_UCODE_ID_RLC_G;
++		info->fw = adev->gfx.rlc_fw;
++		if (info->fw) {
++			common_hdr = (const struct common_firmware_header *)info->fw->data;
++			adev->firmware.fw_size +=
++				ALIGN(le32_to_cpu(common_hdr->ucode_size_bytes), PAGE_SIZE);
++		}
++	}
++
++	return 0;
++}
+
+From 90df15124526176ff03c246362c196a047c8a39a Mon Sep 17 00:00:00 2001
+From: Hawking Zhang <Hawking.Zhang@amd.com>
+Date: Wed, 21 Sep 2022 21:50:33 +0800
+Subject: [PATCH 05/10] drm/amdgpu: add helper to init rlc fw in header v2_1
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+To initialize rlc firmware in header v2_1
+
+Signed-off-by: Hawking Zhang <Hawking.Zhang@amd.com>
+Acked-by: Christian König <christian.koenig@amd.com>
+Signed-off-by: Alex Deucher <alexander.deucher@amd.com>
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c | 40 +++++++++++++++++++++++++
+ 1 file changed, 40 insertions(+)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
+index 672977ca0f7552..65bb9a6a6beb09 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
+@@ -336,3 +336,43 @@ static int amdgpu_gfx_rlc_init_microcode_v2_0(struct amdgpu_device *adev)
+ 
+ 	return 0;
+ }
++
++static void amdgpu_gfx_rlc_init_microcode_v2_1(struct amdgpu_device *adev)
++{
++	const struct rlc_firmware_header_v2_1 *rlc_hdr;
++	struct amdgpu_firmware_info *info;
++
++	rlc_hdr = (const struct rlc_firmware_header_v2_1 *)adev->gfx.rlc_fw->data;
++	adev->gfx.rlc_srlc_fw_version = le32_to_cpu(rlc_hdr->save_restore_list_cntl_ucode_ver);
++	adev->gfx.rlc_srlc_feature_version = le32_to_cpu(rlc_hdr->save_restore_list_cntl_feature_ver);
++	adev->gfx.rlc.save_restore_list_cntl_size_bytes = le32_to_cpu(rlc_hdr->save_restore_list_cntl_size_bytes);
++	adev->gfx.rlc.save_restore_list_cntl = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->save_restore_list_cntl_offset_bytes);
++	adev->gfx.rlc_srlg_fw_version = le32_to_cpu(rlc_hdr->save_restore_list_gpm_ucode_ver);
++	adev->gfx.rlc_srlg_feature_version = le32_to_cpu(rlc_hdr->save_restore_list_gpm_feature_ver);
++	adev->gfx.rlc.save_restore_list_gpm_size_bytes = le32_to_cpu(rlc_hdr->save_restore_list_gpm_size_bytes);
++	adev->gfx.rlc.save_restore_list_gpm = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->save_restore_list_gpm_offset_bytes);
++	adev->gfx.rlc_srls_fw_version = le32_to_cpu(rlc_hdr->save_restore_list_srm_ucode_ver);
++	adev->gfx.rlc_srls_feature_version = le32_to_cpu(rlc_hdr->save_restore_list_srm_feature_ver);
++	adev->gfx.rlc.save_restore_list_srm_size_bytes = le32_to_cpu(rlc_hdr->save_restore_list_srm_size_bytes);
++	adev->gfx.rlc.save_restore_list_srm = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->save_restore_list_srm_offset_bytes);
++	adev->gfx.rlc.reg_list_format_direct_reg_list_length =
++		le32_to_cpu(rlc_hdr->reg_list_format_direct_reg_list_length);
++
++	if (adev->firmware.load_type == AMDGPU_FW_LOAD_PSP) {
++		if (adev->gfx.rlc.save_restore_list_gpm_size_bytes) {
++			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_RLC_RESTORE_LIST_GPM_MEM];
++			info->ucode_id = AMDGPU_UCODE_ID_RLC_RESTORE_LIST_GPM_MEM;
++			info->fw = adev->gfx.rlc_fw;
++			adev->firmware.fw_size +=
++				ALIGN(adev->gfx.rlc.save_restore_list_gpm_size_bytes, PAGE_SIZE);
++		}
++
++		if (adev->gfx.rlc.save_restore_list_srm_size_bytes) {
++			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_RLC_RESTORE_LIST_SRM_MEM];
++			info->ucode_id = AMDGPU_UCODE_ID_RLC_RESTORE_LIST_SRM_MEM;
++			info->fw = adev->gfx.rlc_fw;
++			adev->firmware.fw_size +=
++				ALIGN(adev->gfx.rlc.save_restore_list_srm_size_bytes, PAGE_SIZE);
++		}
++	}
++}
+
+From bcecb6524881c54ded92f14a6cf2406d5c439637 Mon Sep 17 00:00:00 2001
+From: Hawking Zhang <Hawking.Zhang@amd.com>
+Date: Wed, 21 Sep 2022 21:52:31 +0800
+Subject: [PATCH 06/10] drm/amdgpu: add helper to init rlc fw in header v2_2
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+To initialize rlc firmware in header v2_2
+
+Signed-off-by: Hawking Zhang <Hawking.Zhang@amd.com>
+Acked-by: Christian König <christian.koenig@amd.com>
+Signed-off-by: Alex Deucher <alexander.deucher@amd.com>
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c | 30 +++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
+index 65bb9a6a6beb09..5088577d04030b 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
+@@ -376,3 +376,33 @@ static void amdgpu_gfx_rlc_init_microcode_v2_1(struct amdgpu_device *adev)
+ 		}
+ 	}
+ }
++
++static void amdgpu_gfx_rlc_init_microcode_v2_2(struct amdgpu_device *adev)
++{
++	const struct rlc_firmware_header_v2_2 *rlc_hdr;
++	struct amdgpu_firmware_info *info;
++
++	rlc_hdr = (const struct rlc_firmware_header_v2_2 *)adev->gfx.rlc_fw->data;
++	adev->gfx.rlc.rlc_iram_ucode_size_bytes = le32_to_cpu(rlc_hdr->rlc_iram_ucode_size_bytes);
++	adev->gfx.rlc.rlc_iram_ucode = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->rlc_iram_ucode_offset_bytes);
++	adev->gfx.rlc.rlc_dram_ucode_size_bytes = le32_to_cpu(rlc_hdr->rlc_dram_ucode_size_bytes);
++	adev->gfx.rlc.rlc_dram_ucode = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->rlc_dram_ucode_offset_bytes);
++
++	if (adev->firmware.load_type == AMDGPU_FW_LOAD_PSP) {
++		if (adev->gfx.rlc.rlc_iram_ucode_size_bytes) {
++			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_RLC_IRAM];
++			info->ucode_id = AMDGPU_UCODE_ID_RLC_IRAM;
++			info->fw = adev->gfx.rlc_fw;
++			adev->firmware.fw_size +=
++				ALIGN(adev->gfx.rlc.rlc_iram_ucode_size_bytes, PAGE_SIZE);
++		}
++
++		if (adev->gfx.rlc.rlc_dram_ucode_size_bytes) {
++			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_RLC_DRAM];
++			info->ucode_id = AMDGPU_UCODE_ID_RLC_DRAM;
++			info->fw = adev->gfx.rlc_fw;
++			adev->firmware.fw_size +=
++				ALIGN(adev->gfx.rlc.rlc_dram_ucode_size_bytes, PAGE_SIZE);
++		}
++	}
++}
+
+From c1c3f41ffb1bd262e40d68938af68c6ab53a41f8 Mon Sep 17 00:00:00 2001
+From: Hawking Zhang <Hawking.Zhang@amd.com>
+Date: Wed, 21 Sep 2022 21:53:52 +0800
+Subject: [PATCH 07/10] drm/amdgpu: add helper to init rlc fw in header v2_3
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+To initialize rlc firmware in header v2_3
+
+Signed-off-by: Hawking Zhang <Hawking.Zhang@amd.com>
+Acked-by: Christian König <christian.koenig@amd.com>
+Signed-off-by: Alex Deucher <alexander.deucher@amd.com>
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c | 35 +++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
+index 5088577d04030b..5168f6966951ef 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
+@@ -406,3 +406,38 @@ static void amdgpu_gfx_rlc_init_microcode_v2_2(struct amdgpu_device *adev)
+ 		}
+ 	}
+ }
++
++static void amdgpu_gfx_rlc_init_microcode_v2_3(struct amdgpu_device *adev)
++{
++	const struct rlc_firmware_header_v2_3 *rlc_hdr;
++	struct amdgpu_firmware_info *info;
++
++	rlc_hdr = (const struct rlc_firmware_header_v2_3 *)adev->gfx.rlc_fw->data;
++	adev->gfx.rlcp_ucode_version = le32_to_cpu(rlc_hdr->rlcp_ucode_version);
++	adev->gfx.rlcp_ucode_feature_version = le32_to_cpu(rlc_hdr->rlcp_ucode_feature_version);
++	adev->gfx.rlc.rlcp_ucode_size_bytes = le32_to_cpu(rlc_hdr->rlcp_ucode_size_bytes);
++	adev->gfx.rlc.rlcp_ucode = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->rlcp_ucode_offset_bytes);
++
++	adev->gfx.rlcv_ucode_version = le32_to_cpu(rlc_hdr->rlcv_ucode_version);
++	adev->gfx.rlcv_ucode_feature_version = le32_to_cpu(rlc_hdr->rlcv_ucode_feature_version);
++	adev->gfx.rlc.rlcv_ucode_size_bytes = le32_to_cpu(rlc_hdr->rlcv_ucode_size_bytes);
++	adev->gfx.rlc.rlcv_ucode = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->rlcv_ucode_offset_bytes);
++
++	if (adev->firmware.load_type == AMDGPU_FW_LOAD_PSP) {
++		if (adev->gfx.rlc.rlcp_ucode_size_bytes) {
++			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_RLC_P];
++			info->ucode_id = AMDGPU_UCODE_ID_RLC_P;
++			info->fw = adev->gfx.rlc_fw;
++			adev->firmware.fw_size +=
++				ALIGN(adev->gfx.rlc.rlcp_ucode_size_bytes, PAGE_SIZE);
++		}
++
++		if (adev->gfx.rlc.rlcv_ucode_size_bytes) {
++			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_RLC_V];
++			info->ucode_id = AMDGPU_UCODE_ID_RLC_V;
++			info->fw = adev->gfx.rlc_fw;
++			adev->firmware.fw_size +=
++				ALIGN(adev->gfx.rlc.rlcv_ucode_size_bytes, PAGE_SIZE);
++		}
++	}
++}
+
+From b33139ee15352043123b81b32ca1a6a84340eb5d Mon Sep 17 00:00:00 2001
+From: Hawking Zhang <Hawking.Zhang@amd.com>
+Date: Wed, 21 Sep 2022 21:55:52 +0800
+Subject: [PATCH 08/10] drm/amdgpu: add helper to init rlc fw in header v2_4
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+To initialize rlc firmware in header v2_4
+
+Signed-off-by: Hawking Zhang <Hawking.Zhang@amd.com>
+Acked-by: Christian König <christian.koenig@amd.com>
+Signed-off-by: Alex Deucher <alexander.deucher@amd.com>
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c | 60 +++++++++++++++++++++++++
+ 1 file changed, 60 insertions(+)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
+index 5168f6966951ef..0c262afbc7ca7a 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
+@@ -441,3 +441,63 @@ static void amdgpu_gfx_rlc_init_microcode_v2_3(struct amdgpu_device *adev)
+ 		}
+ 	}
+ }
++
++static void amdgpu_gfx_rlc_init_microcode_v2_4(struct amdgpu_device *adev)
++{
++	const struct rlc_firmware_header_v2_4 *rlc_hdr;
++	struct amdgpu_firmware_info *info;
++
++	rlc_hdr = (const struct rlc_firmware_header_v2_4 *)adev->gfx.rlc_fw->data;
++	adev->gfx.rlc.global_tap_delays_ucode_size_bytes = le32_to_cpu(rlc_hdr->global_tap_delays_ucode_size_bytes);
++	adev->gfx.rlc.global_tap_delays_ucode = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->global_tap_delays_ucode_offset_bytes);
++	adev->gfx.rlc.se0_tap_delays_ucode_size_bytes = le32_to_cpu(rlc_hdr->se0_tap_delays_ucode_size_bytes);
++	adev->gfx.rlc.se0_tap_delays_ucode = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->se0_tap_delays_ucode_offset_bytes);
++	adev->gfx.rlc.se1_tap_delays_ucode_size_bytes = le32_to_cpu(rlc_hdr->se1_tap_delays_ucode_size_bytes);
++	adev->gfx.rlc.se1_tap_delays_ucode = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->se1_tap_delays_ucode_offset_bytes);
++	adev->gfx.rlc.se2_tap_delays_ucode_size_bytes = le32_to_cpu(rlc_hdr->se2_tap_delays_ucode_size_bytes);
++	adev->gfx.rlc.se2_tap_delays_ucode = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->se2_tap_delays_ucode_offset_bytes);
++	adev->gfx.rlc.se3_tap_delays_ucode_size_bytes = le32_to_cpu(rlc_hdr->se3_tap_delays_ucode_size_bytes);
++	adev->gfx.rlc.se3_tap_delays_ucode = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->se3_tap_delays_ucode_offset_bytes);
++
++	if (adev->firmware.load_type == AMDGPU_FW_LOAD_PSP) {
++		if (adev->gfx.rlc.global_tap_delays_ucode_size_bytes) {
++			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_GLOBAL_TAP_DELAYS];
++			info->ucode_id = AMDGPU_UCODE_ID_GLOBAL_TAP_DELAYS;
++			info->fw = adev->gfx.rlc_fw;
++			adev->firmware.fw_size +=
++				ALIGN(adev->gfx.rlc.global_tap_delays_ucode_size_bytes, PAGE_SIZE);
++		}
++
++		if (adev->gfx.rlc.se0_tap_delays_ucode_size_bytes) {
++			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_SE0_TAP_DELAYS];
++			info->ucode_id = AMDGPU_UCODE_ID_SE0_TAP_DELAYS;
++			info->fw = adev->gfx.rlc_fw;
++			adev->firmware.fw_size +=
++				ALIGN(adev->gfx.rlc.se0_tap_delays_ucode_size_bytes, PAGE_SIZE);
++		}
++
++		if (adev->gfx.rlc.se1_tap_delays_ucode_size_bytes) {
++			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_SE1_TAP_DELAYS];
++			info->ucode_id = AMDGPU_UCODE_ID_SE1_TAP_DELAYS;
++			info->fw = adev->gfx.rlc_fw;
++			adev->firmware.fw_size +=
++				ALIGN(adev->gfx.rlc.se1_tap_delays_ucode_size_bytes, PAGE_SIZE);
++		}
++
++		if (adev->gfx.rlc.se2_tap_delays_ucode_size_bytes) {
++			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_SE2_TAP_DELAYS];
++			info->ucode_id = AMDGPU_UCODE_ID_SE2_TAP_DELAYS;
++			info->fw = adev->gfx.rlc_fw;
++			adev->firmware.fw_size +=
++				ALIGN(adev->gfx.rlc.se2_tap_delays_ucode_size_bytes, PAGE_SIZE);
++		}
++
++		if (adev->gfx.rlc.se3_tap_delays_ucode_size_bytes) {
++			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_SE3_TAP_DELAYS];
++			info->ucode_id = AMDGPU_UCODE_ID_SE3_TAP_DELAYS;
++			info->fw = adev->gfx.rlc_fw;
++			adev->firmware.fw_size +=
++				ALIGN(adev->gfx.rlc.se3_tap_delays_ucode_size_bytes, PAGE_SIZE);
++		}
++	}
++}
+
+From 04fa38cce6e02be4362cd889780d58ec275c4d26 Mon Sep 17 00:00:00 2001
+From: Hawking Zhang <Hawking.Zhang@amd.com>
+Date: Fri, 16 Sep 2022 00:21:50 +0800
+Subject: [PATCH 09/10] drm/amdgpu: add helper to init rlc firmware
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+To initialzie rlc firmware according to rlc
+firmware header version
+
+v2: squash in backwards compat fix
+
+Signed-off-by: Hawking Zhang <Hawking.Zhang@amd.com>
+Acked-by: Christian König <christian.koenig@amd.com>
+Signed-off-by: Alex Deucher <alexander.deucher@amd.com>
+---
+ drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c | 35 +++++++++++++++++++++++++
+ drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.h |  4 ++-
+ 2 files changed, 38 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
+index 0c262afbc7ca7a..e23f6192c50e2b 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.c
+@@ -501,3 +501,38 @@ static void amdgpu_gfx_rlc_init_microcode_v2_4(struct amdgpu_device *adev)
+ 		}
+ 	}
+ }
++
++int amdgpu_gfx_rlc_init_microcode(struct amdgpu_device *adev,
++				  uint16_t version_major,
++				  uint16_t version_minor)
++{
++	int err;
++
++	if (version_major < 2) {
++		/* only support rlc_hdr v2.x and onwards */
++		dev_err(adev->dev, "unsupported rlc fw hdr\n");
++		return -EINVAL;
++	}
++
++	/* is_rlc_v2_1 is still used in APU code path */
++	if (version_major == 2 && version_minor == 1)
++		adev->gfx.rlc.is_rlc_v2_1 = true;
++
++	if (version_minor >= 0) {
++		err = amdgpu_gfx_rlc_init_microcode_v2_0(adev);
++		if (err) {
++			dev_err(adev->dev, "fail to init rlc v2_0 microcode\n");
++			return err;
++		}
++	}
++	if (version_minor >= 1)
++		amdgpu_gfx_rlc_init_microcode_v2_1(adev);
++	if (version_minor >= 2)
++		amdgpu_gfx_rlc_init_microcode_v2_2(adev);
++	if (version_minor == 3)
++		amdgpu_gfx_rlc_init_microcode_v2_3(adev);
++	if (version_minor == 4)
++		amdgpu_gfx_rlc_init_microcode_v2_4(adev);
++
++	return 0;
++}
+diff --git a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.h b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.h
+index 03ac36b2c2cfa9..23f060db9255ce 100644
+--- a/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.h
++++ b/drivers/gpu/drm/amd/amdgpu/amdgpu_rlc.h
+@@ -267,5 +267,7 @@ int amdgpu_gfx_rlc_init_csb(struct amdgpu_device *adev);
+ int amdgpu_gfx_rlc_init_cpt(struct amdgpu_device *adev);
+ void amdgpu_gfx_rlc_setup_cp_table(struct amdgpu_device *adev);
+ void amdgpu_gfx_rlc_fini(struct amdgpu_device *adev);
+-
++int amdgpu_gfx_rlc_init_microcode(struct amdgpu_device *adev,
++				  uint16_t version_major,
++				  uint16_t version_minor);
+ #endif
+
+From 0fd85e89b5bf18447e56099a010ee5be5dc9f2b0 Mon Sep 17 00:00:00 2001
+From: Hawking Zhang <Hawking.Zhang@amd.com>
+Date: Fri, 16 Sep 2022 00:48:27 +0800
+Subject: [PATCH 10/10] drm/amdgpu/gfx11: switch to
+ amdgpu_gfx_rlc_init_microcode
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+switch to common helper to initialize rlc firmware
+for gfx11
+
+Signed-off-by: Hawking Zhang <Hawking.Zhang@amd.com>
+Acked-by: Christian König <christian.koenig@amd.com>
+Signed-off-by: Alex Deucher <alexander.deucher@amd.com>
+---
+ drivers/gpu/drm/amd/amdgpu/gfx_v11_0.c | 156 +------------------------
+ 1 file changed, 4 insertions(+), 152 deletions(-)
+
+diff --git a/drivers/gpu/drm/amd/amdgpu/gfx_v11_0.c b/drivers/gpu/drm/amd/amdgpu/gfx_v11_0.c
+index 9174a5220bc022..daf8ba8235cd03 100644
+--- a/drivers/gpu/drm/amd/amdgpu/gfx_v11_0.c
++++ b/drivers/gpu/drm/amd/amdgpu/gfx_v11_0.c
+@@ -474,54 +474,6 @@ static void gfx_v11_0_free_microcode(struct amdgpu_device *adev)
+ 	kfree(adev->gfx.rlc.register_list_format);
+ }
+ 
+-static void gfx_v11_0_init_rlc_ext_microcode(struct amdgpu_device *adev)
+-{
+-	const struct rlc_firmware_header_v2_1 *rlc_hdr;
+-
+-	rlc_hdr = (const struct rlc_firmware_header_v2_1 *)adev->gfx.rlc_fw->data;
+-	adev->gfx.rlc_srlc_fw_version = le32_to_cpu(rlc_hdr->save_restore_list_cntl_ucode_ver);
+-	adev->gfx.rlc_srlc_feature_version = le32_to_cpu(rlc_hdr->save_restore_list_cntl_feature_ver);
+-	adev->gfx.rlc.save_restore_list_cntl_size_bytes = le32_to_cpu(rlc_hdr->save_restore_list_cntl_size_bytes);
+-	adev->gfx.rlc.save_restore_list_cntl = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->save_restore_list_cntl_offset_bytes);
+-	adev->gfx.rlc_srlg_fw_version = le32_to_cpu(rlc_hdr->save_restore_list_gpm_ucode_ver);
+-	adev->gfx.rlc_srlg_feature_version = le32_to_cpu(rlc_hdr->save_restore_list_gpm_feature_ver);
+-	adev->gfx.rlc.save_restore_list_gpm_size_bytes = le32_to_cpu(rlc_hdr->save_restore_list_gpm_size_bytes);
+-	adev->gfx.rlc.save_restore_list_gpm = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->save_restore_list_gpm_offset_bytes);
+-	adev->gfx.rlc_srls_fw_version = le32_to_cpu(rlc_hdr->save_restore_list_srm_ucode_ver);
+-	adev->gfx.rlc_srls_feature_version = le32_to_cpu(rlc_hdr->save_restore_list_srm_feature_ver);
+-	adev->gfx.rlc.save_restore_list_srm_size_bytes = le32_to_cpu(rlc_hdr->save_restore_list_srm_size_bytes);
+-	adev->gfx.rlc.save_restore_list_srm = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->save_restore_list_srm_offset_bytes);
+-	adev->gfx.rlc.reg_list_format_direct_reg_list_length =
+-			le32_to_cpu(rlc_hdr->reg_list_format_direct_reg_list_length);
+-}
+-
+-static void gfx_v11_0_init_rlc_iram_dram_microcode(struct amdgpu_device *adev)
+-{
+-	const struct rlc_firmware_header_v2_2 *rlc_hdr;
+-
+-	rlc_hdr = (const struct rlc_firmware_header_v2_2 *)adev->gfx.rlc_fw->data;
+-	adev->gfx.rlc.rlc_iram_ucode_size_bytes = le32_to_cpu(rlc_hdr->rlc_iram_ucode_size_bytes);
+-	adev->gfx.rlc.rlc_iram_ucode = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->rlc_iram_ucode_offset_bytes);
+-	adev->gfx.rlc.rlc_dram_ucode_size_bytes = le32_to_cpu(rlc_hdr->rlc_dram_ucode_size_bytes);
+-	adev->gfx.rlc.rlc_dram_ucode = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->rlc_dram_ucode_offset_bytes);
+-}
+-
+-static void gfx_v11_0_init_rlcp_rlcv_microcode(struct amdgpu_device *adev)
+-{
+-	const struct rlc_firmware_header_v2_3 *rlc_hdr;
+-
+-	rlc_hdr = (const struct rlc_firmware_header_v2_3 *)adev->gfx.rlc_fw->data;
+-	adev->gfx.rlcp_ucode_version = le32_to_cpu(rlc_hdr->rlcp_ucode_version);
+-	adev->gfx.rlcp_ucode_feature_version = le32_to_cpu(rlc_hdr->rlcp_ucode_feature_version);
+-	adev->gfx.rlc.rlcp_ucode_size_bytes = le32_to_cpu(rlc_hdr->rlcp_ucode_size_bytes);
+-	adev->gfx.rlc.rlcp_ucode = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->rlcp_ucode_offset_bytes);
+-
+-	adev->gfx.rlcv_ucode_version = le32_to_cpu(rlc_hdr->rlcv_ucode_version);
+-	adev->gfx.rlcv_ucode_feature_version = le32_to_cpu(rlc_hdr->rlcv_ucode_feature_version);
+-	adev->gfx.rlc.rlcv_ucode_size_bytes = le32_to_cpu(rlc_hdr->rlcv_ucode_size_bytes);
+-	adev->gfx.rlc.rlcv_ucode = (u8 *)rlc_hdr + le32_to_cpu(rlc_hdr->rlcv_ucode_offset_bytes);
+-}
+-
+ static int gfx_v11_0_init_microcode(struct amdgpu_device *adev)
+ {
+ 	char fw_name[40];
+@@ -532,8 +484,6 @@ static int gfx_v11_0_init_microcode(struct amdgpu_device *adev)
+ 	const struct gfx_firmware_header_v1_0 *cp_hdr;
+ 	const struct gfx_firmware_header_v2_0 *cp_hdr_v2_0;
+ 	const struct rlc_firmware_header_v2_0 *rlc_hdr;
+-	unsigned int *tmp = NULL;
+-	unsigned int i = 0;
+ 	uint16_t version_major;
+ 	uint16_t version_minor;
+ 
+@@ -588,58 +538,14 @@ static int gfx_v11_0_init_microcode(struct amdgpu_device *adev)
+ 		if (err)
+ 			goto out;
+ 		err = amdgpu_ucode_validate(adev->gfx.rlc_fw);
++		if (err)
++			goto out;
+ 		rlc_hdr = (const struct rlc_firmware_header_v2_0 *)adev->gfx.rlc_fw->data;
+ 		version_major = le16_to_cpu(rlc_hdr->header.header_version_major);
+ 		version_minor = le16_to_cpu(rlc_hdr->header.header_version_minor);
+-
+-		adev->gfx.rlc_fw_version = le32_to_cpu(rlc_hdr->header.ucode_version);
+-		adev->gfx.rlc_feature_version = le32_to_cpu(rlc_hdr->ucode_feature_version);
+-		adev->gfx.rlc.save_and_restore_offset =
+-			le32_to_cpu(rlc_hdr->save_and_restore_offset);
+-		adev->gfx.rlc.clear_state_descriptor_offset =
+-			le32_to_cpu(rlc_hdr->clear_state_descriptor_offset);
+-		adev->gfx.rlc.avail_scratch_ram_locations =
+-			le32_to_cpu(rlc_hdr->avail_scratch_ram_locations);
+-		adev->gfx.rlc.reg_restore_list_size =
+-			le32_to_cpu(rlc_hdr->reg_restore_list_size);
+-		adev->gfx.rlc.reg_list_format_start =
+-			le32_to_cpu(rlc_hdr->reg_list_format_start);
+-		adev->gfx.rlc.reg_list_format_separate_start =
+-			le32_to_cpu(rlc_hdr->reg_list_format_separate_start);
+-		adev->gfx.rlc.starting_offsets_start =
+-			le32_to_cpu(rlc_hdr->starting_offsets_start);
+-		adev->gfx.rlc.reg_list_format_size_bytes =
+-			le32_to_cpu(rlc_hdr->reg_list_format_size_bytes);
+-		adev->gfx.rlc.reg_list_size_bytes =
+-			le32_to_cpu(rlc_hdr->reg_list_size_bytes);
+-		adev->gfx.rlc.register_list_format =
+-			kmalloc(adev->gfx.rlc.reg_list_format_size_bytes +
+-					adev->gfx.rlc.reg_list_size_bytes, GFP_KERNEL);
+-		if (!adev->gfx.rlc.register_list_format) {
+-			err = -ENOMEM;
++		err = amdgpu_gfx_rlc_init_microcode(adev, version_major, version_minor);
++		if (err)
+ 			goto out;
+-		}
+-
+-		tmp = (unsigned int *)((uintptr_t)rlc_hdr +
+-							   le32_to_cpu(rlc_hdr->reg_list_format_array_offset_bytes));
+-		for (i = 0 ; i < (rlc_hdr->reg_list_format_size_bytes >> 2); i++)
+-			adev->gfx.rlc.register_list_format[i] =	le32_to_cpu(tmp[i]);
+-
+-		adev->gfx.rlc.register_restore = adev->gfx.rlc.register_list_format + i;
+-
+-		tmp = (unsigned int *)((uintptr_t)rlc_hdr +
+-							   le32_to_cpu(rlc_hdr->reg_list_array_offset_bytes));
+-		for (i = 0 ; i < (rlc_hdr->reg_list_size_bytes >> 2); i++)
+-			adev->gfx.rlc.register_restore[i] = le32_to_cpu(tmp[i]);
+-
+-		if (version_major == 2) {
+-			if (version_minor >= 1)
+-				gfx_v11_0_init_rlc_ext_microcode(adev);
+-			if (version_minor >= 2)
+-				gfx_v11_0_init_rlc_iram_dram_microcode(adev);
+-			if (version_minor == 3)
+-				gfx_v11_0_init_rlcp_rlcv_microcode(adev);
+-		}
+ 	}
+ 
+ 	snprintf(fw_name, sizeof(fw_name), "amdgpu/%s_mec.bin", ucode_prefix);
+@@ -774,60 +680,6 @@ static int gfx_v11_0_init_microcode(struct amdgpu_device *adev)
+ 			adev->firmware.fw_size +=
+ 				ALIGN(le32_to_cpu(cp_hdr->jt_size) * 4, PAGE_SIZE);
+ 		}
+-
+-		info = &adev->firmware.ucode[AMDGPU_UCODE_ID_RLC_G];
+-		info->ucode_id = AMDGPU_UCODE_ID_RLC_G;
+-		info->fw = adev->gfx.rlc_fw;
+-		if (info->fw) {
+-			header = (const struct common_firmware_header *)info->fw->data;
+-			adev->firmware.fw_size +=
+-				ALIGN(le32_to_cpu(header->ucode_size_bytes), PAGE_SIZE);
+-		}
+-		if (adev->gfx.rlc.save_restore_list_gpm_size_bytes &&
+-		    adev->gfx.rlc.save_restore_list_srm_size_bytes) {
+-			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_RLC_RESTORE_LIST_GPM_MEM];
+-			info->ucode_id = AMDGPU_UCODE_ID_RLC_RESTORE_LIST_GPM_MEM;
+-			info->fw = adev->gfx.rlc_fw;
+-			adev->firmware.fw_size +=
+-				ALIGN(adev->gfx.rlc.save_restore_list_gpm_size_bytes, PAGE_SIZE);
+-
+-			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_RLC_RESTORE_LIST_SRM_MEM];
+-			info->ucode_id = AMDGPU_UCODE_ID_RLC_RESTORE_LIST_SRM_MEM;
+-			info->fw = adev->gfx.rlc_fw;
+-			adev->firmware.fw_size +=
+-				ALIGN(adev->gfx.rlc.save_restore_list_srm_size_bytes, PAGE_SIZE);
+-		}
+-
+-		if (adev->gfx.rlc.rlc_iram_ucode_size_bytes &&
+-		    adev->gfx.rlc.rlc_dram_ucode_size_bytes) {
+-			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_RLC_IRAM];
+-			info->ucode_id = AMDGPU_UCODE_ID_RLC_IRAM;
+-			info->fw = adev->gfx.rlc_fw;
+-			adev->firmware.fw_size +=
+-				ALIGN(adev->gfx.rlc.rlc_iram_ucode_size_bytes, PAGE_SIZE);
+-
+-			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_RLC_DRAM];
+-			info->ucode_id = AMDGPU_UCODE_ID_RLC_DRAM;
+-			info->fw = adev->gfx.rlc_fw;
+-			adev->firmware.fw_size +=
+-				ALIGN(adev->gfx.rlc.rlc_dram_ucode_size_bytes, PAGE_SIZE);
+-		}
+-
+-		if (adev->gfx.rlc.rlcp_ucode_size_bytes) {
+-			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_RLC_P];
+-			info->ucode_id = AMDGPU_UCODE_ID_RLC_P;
+-			info->fw = adev->gfx.rlc_fw;
+-			adev->firmware.fw_size +=
+-				ALIGN(adev->gfx.rlc.rlcp_ucode_size_bytes, PAGE_SIZE);
+-		}
+-
+-		if (adev->gfx.rlc.rlcv_ucode_size_bytes) {
+-			info = &adev->firmware.ucode[AMDGPU_UCODE_ID_RLC_V];
+-			info->ucode_id = AMDGPU_UCODE_ID_RLC_V;
+-			info->fw = adev->gfx.rlc_fw;
+-			adev->firmware.fw_size +=
+-				ALIGN(adev->gfx.rlc.rlcv_ucode_size_bytes, PAGE_SIZE);
+-		}
+ 	}
+ 
+ out:
+
+
+# --- Patch from: https://github.com/Paragon-Software-Group/linux-ntfs3/commit/7529036a025ad8bbd664f3aad8bd726e664a6db7 ---
+
+From 7529036a025ad8bbd664f3aad8bd726e664a6db7 Mon Sep 17 00:00:00 2001
+From: Konstantin Komarov <almaz.alexandrovich@paragon-software.com>
+Date: Thu, 18 Jul 2024 17:41:08 +0300
+Subject: [PATCH] fs/ntfs3: Rename ntfs3_setattr into ntfs_setattr
+
+Aligning names to a single naming convention.
+
+Signed-off-by: Konstantin Komarov <almaz.alexandrovich@paragon-software.com>
+---
+ fs/ntfs3/file.c    | 8 ++++----
+ fs/ntfs3/inode.c   | 2 +-
+ fs/ntfs3/namei.c   | 4 ++--
+ fs/ntfs3/ntfs_fs.h | 4 ++--
+ fs/ntfs3/xattr.c   | 2 +-
+ 5 files changed, 10 insertions(+), 10 deletions(-)
+
+diff --git a/fs/ntfs3/file.c b/fs/ntfs3/file.c
+index 77f96665744e7c..4fdcb5177ea17a 100644
+--- a/fs/ntfs3/file.c
++++ b/fs/ntfs3/file.c
+@@ -789,10 +789,10 @@ static long ntfs_fallocate(struct file *file, int mode, loff_t vbo, loff_t len)
+ }
+ 
+ /*
+- * ntfs3_setattr - inode_operations::setattr
++ * ntfs_setattr - inode_operations::setattr
+  */
+-int ntfs3_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+-		  struct iattr *attr)
++int ntfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
++		 struct iattr *attr)
+ {
+ 	struct inode *inode = d_inode(dentry);
+ 	struct ntfs_inode *ni = ntfs_i(inode);
+@@ -1370,7 +1370,7 @@ static ssize_t ntfs_file_splice_write(struct pipe_inode_info *pipe,
+ // clang-format off
+ const struct inode_operations ntfs_file_inode_operations = {
+ 	.getattr	= ntfs_getattr,
+-	.setattr	= ntfs3_setattr,
++	.setattr	= ntfs_setattr,
+ 	.listxattr	= ntfs_listxattr,
+ 	.get_acl	= ntfs_get_acl,
+ 	.set_acl	= ntfs_set_acl,
+diff --git a/fs/ntfs3/inode.c b/fs/ntfs3/inode.c
+index d142f15b24e703..1963a89283607e 100644
+--- a/fs/ntfs3/inode.c
++++ b/fs/ntfs3/inode.c
+@@ -2083,7 +2083,7 @@ static const char *ntfs_get_link(struct dentry *de, struct inode *inode,
+ // clang-format off
+ const struct inode_operations ntfs_link_inode_operations = {
+ 	.get_link	= ntfs_get_link,
+-	.setattr	= ntfs3_setattr,
++	.setattr	= ntfs_setattr,
+ 	.listxattr	= ntfs_listxattr,
+ };
+ 
+diff --git a/fs/ntfs3/namei.c b/fs/ntfs3/namei.c
+index f16d318c4372a4..fc720ad9c57a49 100644
+--- a/fs/ntfs3/namei.c
++++ b/fs/ntfs3/namei.c
+@@ -503,7 +503,7 @@ const struct inode_operations ntfs_dir_inode_operations = {
+ 	.rename		= ntfs_rename,
+ 	.get_acl	= ntfs_get_acl,
+ 	.set_acl	= ntfs_set_acl,
+-	.setattr	= ntfs3_setattr,
++	.setattr	= ntfs_setattr,
+ 	.getattr	= ntfs_getattr,
+ 	.listxattr	= ntfs_listxattr,
+ 	.fiemap		= ntfs_fiemap,
+@@ -512,7 +512,7 @@ const struct inode_operations ntfs_dir_inode_operations = {
+ };
+ 
+ const struct inode_operations ntfs_special_inode_operations = {
+-	.setattr	= ntfs3_setattr,
++	.setattr	= ntfs_setattr,
+ 	.getattr	= ntfs_getattr,
+ 	.listxattr	= ntfs_listxattr,
+ 	.get_acl	= ntfs_get_acl,
+diff --git a/fs/ntfs3/ntfs_fs.h b/fs/ntfs3/ntfs_fs.h
+index d8d71a211194f9..0629f0adf124bd 100644
+--- a/fs/ntfs3/ntfs_fs.h
++++ b/fs/ntfs3/ntfs_fs.h
+@@ -503,8 +503,8 @@ int ntfs_fileattr_set(struct mnt_idmap *idmap, struct dentry *dentry,
+ 		      struct fileattr *fa);
+ int ntfs_getattr(struct mnt_idmap *idmap, const struct path *path,
+ 		 struct kstat *stat, u32 request_mask, u32 flags);
+-int ntfs3_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
+-		  struct iattr *attr);
++int ntfs_setattr(struct mnt_idmap *idmap, struct dentry *dentry,
++		 struct iattr *attr);
+ int ntfs_file_open(struct inode *inode, struct file *file);
+ int ntfs_fiemap(struct inode *inode, struct fiemap_extent_info *fieinfo,
+ 		__u64 start, __u64 len);
+diff --git a/fs/ntfs3/xattr.c b/fs/ntfs3/xattr.c
+index 0703e1ae32b2e0..e0055dcf8fe38e 100644
+--- a/fs/ntfs3/xattr.c
++++ b/fs/ntfs3/xattr.c
+@@ -705,7 +705,7 @@ int ntfs_init_acl(struct mnt_idmap *idmap, struct inode *inode,
+ #endif
+ 
+ /*
+- * ntfs_acl_chmod - Helper for ntfs3_setattr().
++ * ntfs_acl_chmod - Helper for ntfs_setattr().
+  */
+ int ntfs_acl_chmod(struct mnt_idmap *idmap, struct dentry *dentry)
+ {
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=2f87d0916ce0d2925cedbc9e8f5d6291ba2ac7b2 ---
+
+From 2cf9733891a460a16a209fcc20fbd138605b13b8 Mon Sep 17 00:00:00 2001
+From: Steven Rostedt <rostedt@goodmis.org>
+Date: Fri, 11 Oct 2024 16:52:24 -0400
+Subject: [PATCH 1/2] ring-buffer: Fix refcount setting of boot mapped buffers
+
+A ring buffer which has its buffered mapped at boot up to fixed memory
+should not be freed. Other buffers can be. The ref counting setup was
+wrong for both. It made the not mapped buffers ref count have zero, and the
+boot mapped buffer a ref count of 1. But an normally allocated buffer
+should be 1, where it can be removed.
+
+Keep the ref count of a normal boot buffer with its setup ref count (do
+not decrement it), and increment the fixed memory boot mapped buffer's ref
+count.
+
+Cc: Mathieu Desnoyers <mathieu.desnoyers@efficios.com>
+Link: https://lore.kernel.org/20241011165224.33dd2624@gandalf.local.home
+Fixes: e645535a954ad ("tracing: Add option to use memmapped memory for trace boot instance")
+Reviewed-by: Masami Hiramatsu (Google) <mhiramat@kernel.org>
+Signed-off-by: Steven Rostedt (Google) <rostedt@goodmis.org>
+---
+ kernel/trace/trace.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/kernel/trace/trace.c b/kernel/trace/trace.c
+index 1c69ca1f108865..a8f52b6527ca3a 100644
+--- a/kernel/trace/trace.c
++++ b/kernel/trace/trace.c
+@@ -10621,10 +10621,10 @@ __init static void enable_instances(void)
+ 		 * cannot be deleted by user space, so keep the reference
+ 		 * to it.
+ 		 */
+-		if (start)
++		if (start) {
+ 			tr->flags |= TRACE_ARRAY_FL_BOOT;
+-		else
+-			trace_array_put(tr);
++			tr->ref++;
++		}
+ 
+ 		while ((tok = strsep(&curr_str, ","))) {
+ 			early_enable_events(tr, tok, true);
+
+From 09661f75e75cb6c1d2d8326a70c311d46729235f Mon Sep 17 00:00:00 2001
+From: Petr Pavlu <petr.pavlu@suse.com>
+Date: Tue, 15 Oct 2024 13:24:29 +0200
+Subject: [PATCH 2/2] ring-buffer: Fix reader locking when changing the sub
+ buffer order
+
+The function ring_buffer_subbuf_order_set() updates each
+ring_buffer_per_cpu and installs new sub buffers that match the requested
+page order. This operation may be invoked concurrently with readers that
+rely on some of the modified data, such as the head bit (RB_PAGE_HEAD), or
+the ring_buffer_per_cpu.pages and reader_page pointers. However, no
+exclusive access is acquired by ring_buffer_subbuf_order_set(). Modifying
+the mentioned data while a reader also operates on them can then result in
+incorrect memory access and various crashes.
+
+Fix the problem by taking the reader_lock when updating a specific
+ring_buffer_per_cpu in ring_buffer_subbuf_order_set().
+
+Link: https://lore.kernel.org/linux-trace-kernel/20240715145141.5528-1-petr.pavlu@suse.com/
+Link: https://lore.kernel.org/linux-trace-kernel/20241010195849.2f77cc3f@gandalf.local.home/
+Link: https://lore.kernel.org/linux-trace-kernel/20241011112850.17212b25@gandalf.local.home/
+
+Cc: Masami Hiramatsu <mhiramat@kernel.org>
+Cc: Mathieu Desnoyers <mathieu.desnoyers@efficios.com>
+Link: https://lore.kernel.org/20241015112440.26987-1-petr.pavlu@suse.com
+Fixes: 8e7b58c27b3c ("ring-buffer: Just update the subbuffers when changing their allocation order")
+Signed-off-by: Petr Pavlu <petr.pavlu@suse.com>
+Signed-off-by: Steven Rostedt (Google) <rostedt@goodmis.org>
+---
+ kernel/trace/ring_buffer.c | 44 ++++++++++++++++++++++----------------
+ 1 file changed, 26 insertions(+), 18 deletions(-)
+
+diff --git a/kernel/trace/ring_buffer.c b/kernel/trace/ring_buffer.c
+index fb04445f92c353..3ea4f7bb1837ce 100644
+--- a/kernel/trace/ring_buffer.c
++++ b/kernel/trace/ring_buffer.c
+@@ -6728,39 +6728,38 @@ int ring_buffer_subbuf_order_set(struct trace_buffer *buffer, int order)
+ 	}
+ 
+ 	for_each_buffer_cpu(buffer, cpu) {
++		struct buffer_data_page *old_free_data_page;
++		struct list_head old_pages;
++		unsigned long flags;
+ 
+ 		if (!cpumask_test_cpu(cpu, buffer->cpumask))
+ 			continue;
+ 
+ 		cpu_buffer = buffer->buffers[cpu];
+ 
++		raw_spin_lock_irqsave(&cpu_buffer->reader_lock, flags);
++
+ 		/* Clear the head bit to make the link list normal to read */
+ 		rb_head_page_deactivate(cpu_buffer);
+ 
+-		/* Now walk the list and free all the old sub buffers */
+-		list_for_each_entry_safe(bpage, tmp, cpu_buffer->pages, list) {
+-			list_del_init(&bpage->list);
+-			free_buffer_page(bpage);
+-		}
+-		/* The above loop stopped an the last page needing to be freed */
+-		bpage = list_entry(cpu_buffer->pages, struct buffer_page, list);
+-		free_buffer_page(bpage);
+-
+-		/* Free the current reader page */
+-		free_buffer_page(cpu_buffer->reader_page);
++		/*
++		 * Collect buffers from the cpu_buffer pages list and the
++		 * reader_page on old_pages, so they can be freed later when not
++		 * under a spinlock. The pages list is a linked list with no
++		 * head, adding old_pages turns it into a regular list with
++		 * old_pages being the head.
++		 */
++		list_add(&old_pages, cpu_buffer->pages);
++		list_add(&cpu_buffer->reader_page->list, &old_pages);
+ 
+ 		/* One page was allocated for the reader page */
+ 		cpu_buffer->reader_page = list_entry(cpu_buffer->new_pages.next,
+ 						     struct buffer_page, list);
+ 		list_del_init(&cpu_buffer->reader_page->list);
+ 
+-		/* The cpu_buffer pages are a link list with no head */
++		/* Install the new pages, remove the head from the list */
+ 		cpu_buffer->pages = cpu_buffer->new_pages.next;
+-		cpu_buffer->new_pages.next->prev = cpu_buffer->new_pages.prev;
+-		cpu_buffer->new_pages.prev->next = cpu_buffer->new_pages.next;
+-
+-		/* Clear the new_pages list */
+-		INIT_LIST_HEAD(&cpu_buffer->new_pages);
++		list_del_init(&cpu_buffer->new_pages);
+ 
+ 		cpu_buffer->head_page
+ 			= list_entry(cpu_buffer->pages, struct buffer_page, list);
+@@ -6769,11 +6768,20 @@ int ring_buffer_subbuf_order_set(struct trace_buffer *buffer, int order)
+ 		cpu_buffer->nr_pages = cpu_buffer->nr_pages_to_update;
+ 		cpu_buffer->nr_pages_to_update = 0;
+ 
+-		free_pages((unsigned long)cpu_buffer->free_page, old_order);
++		old_free_data_page = cpu_buffer->free_page;
+ 		cpu_buffer->free_page = NULL;
+ 
+ 		rb_head_page_activate(cpu_buffer);
+ 
++		raw_spin_unlock_irqrestore(&cpu_buffer->reader_lock, flags);
++
++		/* Free old sub buffers */
++		list_for_each_entry_safe(bpage, tmp, &old_pages, list) {
++			list_del_init(&bpage->list);
++			free_buffer_page(bpage);
++		}
++		free_pages((unsigned long)old_free_data_page, old_order);
++
+ 		rb_check_pages(cpu_buffer);
+ 	}
+ 
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=0bb80ecc33a8fb5a682236443c1e740d5c917d1d ---
+
+From 0bb80ecc33a8fb5a682236443c1e740d5c917d1d Mon Sep 17 00:00:00 2001
+From: Linus Torvalds <torvalds@linux-foundation.org>
+Date: Sun, 10 Sep 2023 16:28:41 -0700
+Subject: [PATCH] Linux 6.6-rc1
+
+---
+ Makefile | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/Makefile b/Makefile
+index 73f23fa0677a19..ceb23eed4dce2b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -1,8 +1,8 @@
+ # SPDX-License-Identifier: GPL-2.0
+ VERSION = 6
+-PATCHLEVEL = 5
++PATCHLEVEL = 6
+ SUBLEVEL = 0
+-EXTRAVERSION =
++EXTRAVERSION = -rc1
+ NAME = Hurr durr I'ma ninja sloth
+ 
+ # *DOCUMENTATION*

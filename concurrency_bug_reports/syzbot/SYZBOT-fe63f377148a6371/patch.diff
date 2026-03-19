@@ -1,0 +1,712 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=d082ecbc71e9e0bf49883ee4afd435a77a5101b6 ---
+
+From d082ecbc71e9e0bf49883ee4afd435a77a5101b6 Mon Sep 17 00:00:00 2001
+From: Linus Torvalds <torvalds@linux-foundation.org>
+Date: Sun, 23 Feb 2025 12:32:57 -0800
+Subject: [PATCH] Linux 6.14-rc4
+
+---
+ Makefile | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Makefile b/Makefile
+index 96407c1d6be167..30dab4c8b0120b 100644
+--- a/Makefile
++++ b/Makefile
+@@ -2,7 +2,7 @@
+ VERSION = 6
+ PATCHLEVEL = 14
+ SUBLEVEL = 0
+-EXTRAVERSION = -rc3
++EXTRAVERSION = -rc4
+ NAME = Baby Opossum Posse
+ 
+ # *DOCUMENTATION*
+
+
+# --- Patch from: https://github.com/alanskind/bcachefs/commit/5404ebaa2647aa661fc4926218bf867f497bb954 ---
+
+From 5404ebaa2647aa661fc4926218bf867f497bb954 Mon Sep 17 00:00:00 2001
+From: Alan Huang <mmpgouride@gmail.com>
+Date: Tue, 25 Feb 2025 16:04:09 +0800
+Subject: [PATCH] bcachefs: Fix deadlock
+
+This fixes two deadlocks:
+
+1.pcpu_alloc_mutex involved one as pointed by syzbot[1]
+2.recursion deadlock.
+
+The root cause is that we hold the bc lock during alloc_percpu, fix it
+by following the pattern used by __btree_node_mem_alloc().
+
+[1] https://lore.kernel.org/all/66f97d9a.050a0220.6bad9.001d.GAE@google.com/T/
+
+Reported-by: syzbot+fe63f377148a6371a9db@syzkaller.appspotmail.com
+Tested-by: syzbot+fe63f377148a6371a9db@syzkaller.appspotmail.com
+Signed-off-by: Alan Huang <mmpgouride@gmail.com>
+---
+ fs/bcachefs/btree_cache.c | 7 ++++---
+ fs/bcachefs/six.c         | 8 +++++++-
+ fs/bcachefs/six.h         | 1 +
+ 3 files changed, 12 insertions(+), 4 deletions(-)
+
+diff --git a/fs/bcachefs/btree_cache.c b/fs/bcachefs/btree_cache.c
+index ca755e8d1a372..87be42fc889cd 100644
+--- a/fs/bcachefs/btree_cache.c
++++ b/fs/bcachefs/btree_cache.c
+@@ -795,17 +795,18 @@ struct btree *bch2_btree_node_mem_alloc(struct btree_trans *trans, bool pcpu_rea
+ 		}
+ 
+ 	b = __btree_node_mem_alloc(c, GFP_NOWAIT|__GFP_NOWARN);
+-	if (!b) {
++	if (b) {
++		bch2_btree_lock_init(&b->c, pcpu_read_locks ? SIX_LOCK_INIT_PCPU|SIX_LOCK_INIT_NOWAIT : 0);
++	} else {
+ 		mutex_unlock(&bc->lock);
+ 		bch2_trans_unlock(trans);
+ 		b = __btree_node_mem_alloc(c, GFP_KERNEL);
+ 		if (!b)
+ 			goto err;
++		bch2_btree_lock_init(&b->c, pcpu_read_locks ? SIX_LOCK_INIT_PCPU : 0);
+ 		mutex_lock(&bc->lock);
+ 	}
+ 
+-	bch2_btree_lock_init(&b->c, pcpu_read_locks ? SIX_LOCK_INIT_PCPU : 0);
+-
+ 	BUG_ON(!six_trylock_intent(&b->c.lock));
+ 	BUG_ON(!six_trylock_write(&b->c.lock));
+ 
+diff --git a/fs/bcachefs/six.c b/fs/bcachefs/six.c
+index 7e7c66a1e1a6b..81c8320613311 100644
+--- a/fs/bcachefs/six.c
++++ b/fs/bcachefs/six.c
+@@ -865,6 +865,9 @@ void __six_lock_init(struct six_lock *lock, const char *name,
+ 	 * userspace:
+ 	 */
+ #ifdef __KERNEL__
++	EBUG_ON(!(flags & SIX_LOCK_INIT_PCPU) &&
++		(flags & SIX_LOCK_INIT_NOWAIT));
++
+ 	if (flags & SIX_LOCK_INIT_PCPU) {
+ 		/*
+ 		 * We don't return an error here on memory allocation failure
+@@ -873,7 +876,10 @@ void __six_lock_init(struct six_lock *lock, const char *name,
+ 		 * failure if they wish by checking lock->readers, but generally
+ 		 * will not want to treat it as an error.
+ 		 */
+-		lock->readers = alloc_percpu(unsigned);
++		if (flags & SIX_LOCK_INIT_NOWAIT)
++			lock->readers = alloc_percpu_gfp(unsigned, GFP_NOWAIT);
++		else
++			lock->readers = alloc_percpu(unsigned);
+ 	}
+ #endif
+ }
+diff --git a/fs/bcachefs/six.h b/fs/bcachefs/six.h
+index c142e06b7a3a7..d188f699339f5 100644
+--- a/fs/bcachefs/six.h
++++ b/fs/bcachefs/six.h
+@@ -161,6 +161,7 @@ void six_lock_exit(struct six_lock *lock);
+ 
+ enum six_lock_init_flags {
+ 	SIX_LOCK_INIT_PCPU	= 1U << 0,
++	SIX_LOCK_INIT_NOWAIT	= 1U << 1,
+ };
+ 
+ void __six_lock_init(struct six_lock *lock, const char *name,
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=677bdb7346b6fd806ea45b11cbfe36de0b0cd644 ---
+
+From 677bdb7346b6fd806ea45b11cbfe36de0b0cd644 Mon Sep 17 00:00:00 2001
+From: Alan Huang <mmpgouride@gmail.com>
+Date: Wed, 26 Feb 2025 17:33:22 +0800
+Subject: [PATCH] bcachefs: Fix deadlock
+
+This fixes two deadlocks:
+
+1.pcpu_alloc_mutex involved one as pointed by syzbot[1]
+2.recursion deadlock.
+
+The root cause is that we hold the bc lock during alloc_percpu, fix it
+by following the pattern used by __btree_node_mem_alloc().
+
+[1] https://lore.kernel.org/all/66f97d9a.050a0220.6bad9.001d.GAE@google.com/T/
+
+Reported-by: syzbot+fe63f377148a6371a9db@syzkaller.appspotmail.com
+Tested-by: syzbot+fe63f377148a6371a9db@syzkaller.appspotmail.com
+Signed-off-by: Alan Huang <mmpgouride@gmail.com>
+Signed-off-by: Kent Overstreet <kent.overstreet@linux.dev>
+---
+ fs/bcachefs/btree_cache.c     | 9 +++++----
+ fs/bcachefs/btree_key_cache.c | 2 +-
+ fs/bcachefs/btree_locking.c   | 5 +++--
+ fs/bcachefs/btree_locking.h   | 2 +-
+ fs/bcachefs/six.c             | 5 +++--
+ fs/bcachefs/six.h             | 7 ++++---
+ 6 files changed, 17 insertions(+), 13 deletions(-)
+
+diff --git a/fs/bcachefs/btree_cache.c b/fs/bcachefs/btree_cache.c
+index ca755e8d1a372a..1ec1f90e0eb38c 100644
+--- a/fs/bcachefs/btree_cache.c
++++ b/fs/bcachefs/btree_cache.c
+@@ -203,7 +203,7 @@ struct btree *__bch2_btree_node_mem_alloc(struct bch_fs *c)
+ 		return NULL;
+ 	}
+ 
+-	bch2_btree_lock_init(&b->c, 0);
++	bch2_btree_lock_init(&b->c, 0, GFP_KERNEL);
+ 
+ 	__bch2_btree_node_to_freelist(bc, b);
+ 	return b;
+@@ -795,17 +795,18 @@ struct btree *bch2_btree_node_mem_alloc(struct btree_trans *trans, bool pcpu_rea
+ 		}
+ 
+ 	b = __btree_node_mem_alloc(c, GFP_NOWAIT|__GFP_NOWARN);
+-	if (!b) {
++	if (b) {
++		bch2_btree_lock_init(&b->c, pcpu_read_locks ? SIX_LOCK_INIT_PCPU : 0, GFP_NOWAIT);
++	} else {
+ 		mutex_unlock(&bc->lock);
+ 		bch2_trans_unlock(trans);
+ 		b = __btree_node_mem_alloc(c, GFP_KERNEL);
+ 		if (!b)
+ 			goto err;
++		bch2_btree_lock_init(&b->c, pcpu_read_locks ? SIX_LOCK_INIT_PCPU : 0, GFP_KERNEL);
+ 		mutex_lock(&bc->lock);
+ 	}
+ 
+-	bch2_btree_lock_init(&b->c, pcpu_read_locks ? SIX_LOCK_INIT_PCPU : 0);
+-
+ 	BUG_ON(!six_trylock_intent(&b->c.lock));
+ 	BUG_ON(!six_trylock_write(&b->c.lock));
+ 
+diff --git a/fs/bcachefs/btree_key_cache.c b/fs/bcachefs/btree_key_cache.c
+index 1821f40c161a17..edce594333756e 100644
+--- a/fs/bcachefs/btree_key_cache.c
++++ b/fs/bcachefs/btree_key_cache.c
+@@ -156,7 +156,7 @@ bkey_cached_alloc(struct btree_trans *trans, struct btree_path *path, unsigned k
+ 	}
+ 
+ 	if (ck) {
+-		bch2_btree_lock_init(&ck->c, pcpu_readers ? SIX_LOCK_INIT_PCPU : 0);
++		bch2_btree_lock_init(&ck->c, pcpu_readers ? SIX_LOCK_INIT_PCPU : 0, GFP_KERNEL);
+ 		ck->c.cached = true;
+ 		goto lock;
+ 	}
+diff --git a/fs/bcachefs/btree_locking.c b/fs/bcachefs/btree_locking.c
+index 10b805a60f5269..caef65adeae495 100644
+--- a/fs/bcachefs/btree_locking.c
++++ b/fs/bcachefs/btree_locking.c
+@@ -7,9 +7,10 @@
+ static struct lock_class_key bch2_btree_node_lock_key;
+ 
+ void bch2_btree_lock_init(struct btree_bkey_cached_common *b,
+-			  enum six_lock_init_flags flags)
++			  enum six_lock_init_flags flags,
++			  gfp_t gfp)
+ {
+-	__six_lock_init(&b->lock, "b->c.lock", &bch2_btree_node_lock_key, flags);
++	__six_lock_init(&b->lock, "b->c.lock", &bch2_btree_node_lock_key, flags, gfp);
+ 	lockdep_set_notrack_class(&b->lock);
+ }
+ 
+diff --git a/fs/bcachefs/btree_locking.h b/fs/bcachefs/btree_locking.h
+index b54ef48eb8cc27..b33ab7af844021 100644
+--- a/fs/bcachefs/btree_locking.h
++++ b/fs/bcachefs/btree_locking.h
+@@ -13,7 +13,7 @@
+ #include "btree_iter.h"
+ #include "six.h"
+ 
+-void bch2_btree_lock_init(struct btree_bkey_cached_common *, enum six_lock_init_flags);
++void bch2_btree_lock_init(struct btree_bkey_cached_common *, enum six_lock_init_flags, gfp_t gfp);
+ 
+ void bch2_trans_unlock_noassert(struct btree_trans *);
+ void bch2_trans_unlock_write(struct btree_trans *);
+diff --git a/fs/bcachefs/six.c b/fs/bcachefs/six.c
+index 7e7c66a1e1a6ba..7c403427fbdb88 100644
+--- a/fs/bcachefs/six.c
++++ b/fs/bcachefs/six.c
+@@ -850,7 +850,8 @@ void six_lock_exit(struct six_lock *lock)
+ EXPORT_SYMBOL_GPL(six_lock_exit);
+ 
+ void __six_lock_init(struct six_lock *lock, const char *name,
+-		     struct lock_class_key *key, enum six_lock_init_flags flags)
++		     struct lock_class_key *key, enum six_lock_init_flags flags,
++		     gfp_t gfp)
+ {
+ 	atomic_set(&lock->state, 0);
+ 	raw_spin_lock_init(&lock->wait_lock);
+@@ -873,7 +874,7 @@ void __six_lock_init(struct six_lock *lock, const char *name,
+ 		 * failure if they wish by checking lock->readers, but generally
+ 		 * will not want to treat it as an error.
+ 		 */
+-		lock->readers = alloc_percpu(unsigned);
++		lock->readers = alloc_percpu_gfp(unsigned, gfp);
+ 	}
+ #endif
+ }
+diff --git a/fs/bcachefs/six.h b/fs/bcachefs/six.h
+index c142e06b7a3a7c..59b851cf8bacc4 100644
+--- a/fs/bcachefs/six.h
++++ b/fs/bcachefs/six.h
+@@ -164,18 +164,19 @@ enum six_lock_init_flags {
+ };
+ 
+ void __six_lock_init(struct six_lock *lock, const char *name,
+-		     struct lock_class_key *key, enum six_lock_init_flags flags);
++		     struct lock_class_key *key, enum six_lock_init_flags flags,
++		     gfp_t gfp);
+ 
+ /**
+  * six_lock_init - initialize a six lock
+  * @lock:	lock to initialize
+  * @flags:	optional flags, i.e. SIX_LOCK_INIT_PCPU
+  */
+-#define six_lock_init(lock, flags)					\
++#define six_lock_init(lock, flags, gfp)					\
+ do {									\
+ 	static struct lock_class_key __key;				\
+ 									\
+-	__six_lock_init((lock), #lock, &__key, flags);			\
++	__six_lock_init((lock), #lock, &__key, flags, gfp);			\
+ } while (0)
+ 
+ /**
+
+
+# --- Patch from: https://github.com/alanskind/bcachefs/commit/42f41ed6bd37189a0a2dd9957d9aa1950cb8e1ea ---
+
+From 42f41ed6bd37189a0a2dd9957d9aa1950cb8e1ea Mon Sep 17 00:00:00 2001
+From: Alan Huang <mmpgouride@gmail.com>
+Date: Wed, 26 Feb 2025 15:35:06 +0800
+Subject: [PATCH] bcachefs: Fix deadlock
+
+This fixes two deadlocks:
+
+1.pcpu_alloc_mutex involved one as pointed by syzbot[1]
+2.recursion deadlock.
+
+The root cause is that we hold the bc lock during alloc_percpu, fix it
+by following the pattern used by __btree_node_mem_alloc().
+
+[1] https://lore.kernel.org/all/66f97d9a.050a0220.6bad9.001d.GAE@google.com/T/
+
+Reported-by: syzbot+fe63f377148a6371a9db@syzkaller.appspotmail.com
+Tested-by: syzbot+fe63f377148a6371a9db@syzkaller.appspotmail.com
+Signed-off-by: Alan Huang <mmpgouride@gmail.com>
+---
+ fs/bcachefs/btree_cache.c     | 9 +++++----
+ fs/bcachefs/btree_key_cache.c | 2 +-
+ fs/bcachefs/btree_locking.c   | 5 +++--
+ fs/bcachefs/btree_locking.h   | 2 +-
+ fs/bcachefs/six.c             | 5 +++--
+ fs/bcachefs/six.h             | 7 ++++---
+ 6 files changed, 17 insertions(+), 13 deletions(-)
+
+diff --git a/fs/bcachefs/btree_cache.c b/fs/bcachefs/btree_cache.c
+index ca755e8d1a372..1ec1f90e0eb38 100644
+--- a/fs/bcachefs/btree_cache.c
++++ b/fs/bcachefs/btree_cache.c
+@@ -203,7 +203,7 @@ struct btree *__bch2_btree_node_mem_alloc(struct bch_fs *c)
+ 		return NULL;
+ 	}
+ 
+-	bch2_btree_lock_init(&b->c, 0);
++	bch2_btree_lock_init(&b->c, 0, GFP_KERNEL);
+ 
+ 	__bch2_btree_node_to_freelist(bc, b);
+ 	return b;
+@@ -795,17 +795,18 @@ struct btree *bch2_btree_node_mem_alloc(struct btree_trans *trans, bool pcpu_rea
+ 		}
+ 
+ 	b = __btree_node_mem_alloc(c, GFP_NOWAIT|__GFP_NOWARN);
+-	if (!b) {
++	if (b) {
++		bch2_btree_lock_init(&b->c, pcpu_read_locks ? SIX_LOCK_INIT_PCPU : 0, GFP_NOWAIT);
++	} else {
+ 		mutex_unlock(&bc->lock);
+ 		bch2_trans_unlock(trans);
+ 		b = __btree_node_mem_alloc(c, GFP_KERNEL);
+ 		if (!b)
+ 			goto err;
++		bch2_btree_lock_init(&b->c, pcpu_read_locks ? SIX_LOCK_INIT_PCPU : 0, GFP_KERNEL);
+ 		mutex_lock(&bc->lock);
+ 	}
+ 
+-	bch2_btree_lock_init(&b->c, pcpu_read_locks ? SIX_LOCK_INIT_PCPU : 0);
+-
+ 	BUG_ON(!six_trylock_intent(&b->c.lock));
+ 	BUG_ON(!six_trylock_write(&b->c.lock));
+ 
+diff --git a/fs/bcachefs/btree_key_cache.c b/fs/bcachefs/btree_key_cache.c
+index 1821f40c161a1..edce594333756 100644
+--- a/fs/bcachefs/btree_key_cache.c
++++ b/fs/bcachefs/btree_key_cache.c
+@@ -156,7 +156,7 @@ bkey_cached_alloc(struct btree_trans *trans, struct btree_path *path, unsigned k
+ 	}
+ 
+ 	if (ck) {
+-		bch2_btree_lock_init(&ck->c, pcpu_readers ? SIX_LOCK_INIT_PCPU : 0);
++		bch2_btree_lock_init(&ck->c, pcpu_readers ? SIX_LOCK_INIT_PCPU : 0, GFP_KERNEL);
+ 		ck->c.cached = true;
+ 		goto lock;
+ 	}
+diff --git a/fs/bcachefs/btree_locking.c b/fs/bcachefs/btree_locking.c
+index 10b805a60f526..caef65adeae49 100644
+--- a/fs/bcachefs/btree_locking.c
++++ b/fs/bcachefs/btree_locking.c
+@@ -7,9 +7,10 @@
+ static struct lock_class_key bch2_btree_node_lock_key;
+ 
+ void bch2_btree_lock_init(struct btree_bkey_cached_common *b,
+-			  enum six_lock_init_flags flags)
++			  enum six_lock_init_flags flags,
++			  gfp_t gfp)
+ {
+-	__six_lock_init(&b->lock, "b->c.lock", &bch2_btree_node_lock_key, flags);
++	__six_lock_init(&b->lock, "b->c.lock", &bch2_btree_node_lock_key, flags, gfp);
+ 	lockdep_set_notrack_class(&b->lock);
+ }
+ 
+diff --git a/fs/bcachefs/btree_locking.h b/fs/bcachefs/btree_locking.h
+index b54ef48eb8cc2..b33ab7af84402 100644
+--- a/fs/bcachefs/btree_locking.h
++++ b/fs/bcachefs/btree_locking.h
+@@ -13,7 +13,7 @@
+ #include "btree_iter.h"
+ #include "six.h"
+ 
+-void bch2_btree_lock_init(struct btree_bkey_cached_common *, enum six_lock_init_flags);
++void bch2_btree_lock_init(struct btree_bkey_cached_common *, enum six_lock_init_flags, gfp_t gfp);
+ 
+ void bch2_trans_unlock_noassert(struct btree_trans *);
+ void bch2_trans_unlock_write(struct btree_trans *);
+diff --git a/fs/bcachefs/six.c b/fs/bcachefs/six.c
+index 7e7c66a1e1a6b..7c403427fbdb8 100644
+--- a/fs/bcachefs/six.c
++++ b/fs/bcachefs/six.c
+@@ -850,7 +850,8 @@ void six_lock_exit(struct six_lock *lock)
+ EXPORT_SYMBOL_GPL(six_lock_exit);
+ 
+ void __six_lock_init(struct six_lock *lock, const char *name,
+-		     struct lock_class_key *key, enum six_lock_init_flags flags)
++		     struct lock_class_key *key, enum six_lock_init_flags flags,
++		     gfp_t gfp)
+ {
+ 	atomic_set(&lock->state, 0);
+ 	raw_spin_lock_init(&lock->wait_lock);
+@@ -873,7 +874,7 @@ void __six_lock_init(struct six_lock *lock, const char *name,
+ 		 * failure if they wish by checking lock->readers, but generally
+ 		 * will not want to treat it as an error.
+ 		 */
+-		lock->readers = alloc_percpu(unsigned);
++		lock->readers = alloc_percpu_gfp(unsigned, gfp);
+ 	}
+ #endif
+ }
+diff --git a/fs/bcachefs/six.h b/fs/bcachefs/six.h
+index c142e06b7a3a7..59b851cf8bacc 100644
+--- a/fs/bcachefs/six.h
++++ b/fs/bcachefs/six.h
+@@ -164,18 +164,19 @@ enum six_lock_init_flags {
+ };
+ 
+ void __six_lock_init(struct six_lock *lock, const char *name,
+-		     struct lock_class_key *key, enum six_lock_init_flags flags);
++		     struct lock_class_key *key, enum six_lock_init_flags flags,
++		     gfp_t gfp);
+ 
+ /**
+  * six_lock_init - initialize a six lock
+  * @lock:	lock to initialize
+  * @flags:	optional flags, i.e. SIX_LOCK_INIT_PCPU
+  */
+-#define six_lock_init(lock, flags)					\
++#define six_lock_init(lock, flags, gfp)					\
+ do {									\
+ 	static struct lock_class_key __key;				\
+ 									\
+-	__six_lock_init((lock), #lock, &__key, flags);			\
++	__six_lock_init((lock), #lock, &__key, flags, gfp);			\
+ } while (0)
+ 
+ /**
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=09fbf3d502050282bf47ab3babe1d4ed54dd1fd8 ---
+
+From 41f198d58b6f2b36f9f8a4481d517369b324e773 Mon Sep 17 00:00:00 2001
+From: Tanya Agarwal <tanyaagarwal25699@gmail.com>
+Date: Fri, 24 Jan 2025 01:18:00 +0530
+Subject: [PATCH 1/3] tomoyo: fix spelling error
+
+Fix spelling error in security/tomoyo module comments that were
+identified using the codespell tool.
+No functional changes - documentation only.
+
+Signed-off-by: Tanya Agarwal <tanyaagarwal25699@gmail.com>
+Reviewed-by: Mimi Zohar <zohar@linux.ibm.com>
+Signed-off-by: Tetsuo Handa <penguin-kernel@I-love.SAKURA.ne.jp>
+---
+ security/tomoyo/domain.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/security/tomoyo/domain.c b/security/tomoyo/domain.c
+index 3a7b0874cf44d5..5f9ccab26e9abb 100644
+--- a/security/tomoyo/domain.c
++++ b/security/tomoyo/domain.c
+@@ -920,7 +920,7 @@ bool tomoyo_dump_page(struct linux_binprm *bprm, unsigned long pos,
+ #ifdef CONFIG_MMU
+ 	/*
+ 	 * This is called at execve() time in order to dig around
+-	 * in the argv/environment of the new proceess
++	 * in the argv/environment of the new process
+ 	 * (represented by bprm).
+ 	 */
+ 	mmap_read_lock(bprm->mm);
+
+From 691a1f3f180133965d01e0ab0f332248d0345554 Mon Sep 17 00:00:00 2001
+From: Tetsuo Handa <penguin-kernel@I-love.SAKURA.ne.jp>
+Date: Sun, 26 Jan 2025 19:13:58 +0900
+Subject: [PATCH 2/3] tomoyo: fix spelling errors
+
+No functional changes.
+
+Signed-off-by: Tetsuo Handa <penguin-kernel@I-love.SAKURA.ne.jp>
+---
+ security/tomoyo/securityfs_if.c | 6 +++---
+ security/tomoyo/tomoyo.c        | 5 +----
+ 2 files changed, 4 insertions(+), 7 deletions(-)
+
+diff --git a/security/tomoyo/securityfs_if.c b/security/tomoyo/securityfs_if.c
+index a2705798476f9a..7e69747b2f7714 100644
+--- a/security/tomoyo/securityfs_if.c
++++ b/security/tomoyo/securityfs_if.c
+@@ -229,11 +229,11 @@ static void __init tomoyo_create_entry(const char *name, const umode_t mode,
+ }
+ 
+ /**
+- * tomoyo_initerface_init - Initialize /sys/kernel/security/tomoyo/ interface.
++ * tomoyo_interface_init - Initialize /sys/kernel/security/tomoyo/ interface.
+  *
+  * Returns 0.
+  */
+-static int __init tomoyo_initerface_init(void)
++static int __init tomoyo_interface_init(void)
+ {
+ 	struct tomoyo_domain_info *domain;
+ 	struct dentry *tomoyo_dir;
+@@ -270,4 +270,4 @@ static int __init tomoyo_initerface_init(void)
+ 	return 0;
+ }
+ 
+-fs_initcall(tomoyo_initerface_init);
++fs_initcall(tomoyo_interface_init);
+diff --git a/security/tomoyo/tomoyo.c b/security/tomoyo/tomoyo.c
+index 04a92c3d65d44d..d6ebcd9db80a37 100644
+--- a/security/tomoyo/tomoyo.c
++++ b/security/tomoyo/tomoyo.c
+@@ -549,10 +549,7 @@ static const struct lsm_id tomoyo_lsmid = {
+ 	.id = LSM_ID_TOMOYO,
+ };
+ 
+-/*
+- * tomoyo_security_ops is a "struct security_operations" which is used for
+- * registering TOMOYO.
+- */
++/* tomoyo_hooks is used for registering TOMOYO. */
+ static struct security_hook_list tomoyo_hooks[] __ro_after_init = {
+ 	LSM_HOOK_INIT(cred_prepare, tomoyo_cred_prepare),
+ 	LSM_HOOK_INIT(bprm_committed_creds, tomoyo_bprm_committed_creds),
+
+From bdc35f164b0f60480b2f5e098bb8f3c0cea05cd2 Mon Sep 17 00:00:00 2001
+From: Tetsuo Handa <penguin-kernel@I-love.SAKURA.ne.jp>
+Date: Fri, 31 Jan 2025 00:27:44 +0900
+Subject: [PATCH 3/3] tomoyo: use better patterns for procfs in learning mode
+
+Commit 08ae2487b202 ("tomoyo: automatically use patterns for several
+situations in learning mode") replaced only $PID part of procfs pathname
+with \$ pattern. But it turned out that we need to also replace $TID part
+and $FD part to make this functionality useful for e.g. /bin/lsof .
+
+Signed-off-by: Tetsuo Handa <penguin-kernel@I-love.SAKURA.ne.jp>
+---
+ security/tomoyo/common.c | 145 ++++++++++++++++++++++++++++++---------
+ 1 file changed, 112 insertions(+), 33 deletions(-)
+
+diff --git a/security/tomoyo/common.c b/security/tomoyo/common.c
+index d9fa6963214755..0f78898bce09be 100644
+--- a/security/tomoyo/common.c
++++ b/security/tomoyo/common.c
+@@ -1980,6 +1980,114 @@ static int tomoyo_truncate(char *str)
+ 	return strlen(start) + 1;
+ }
+ 
++/**
++ * tomoyo_numscan - sscanf() which stores the length of a decimal integer value.
++ *
++ * @str:   String to scan.
++ * @head:  Leading string that must start with.
++ * @width: Pointer to "int" for storing length of a decimal integer value after @head.
++ * @tail:  Optional character that must match after a decimal integer value.
++ *
++ * Returns whether @str starts with @head and a decimal value follows @head.
++ */
++static bool tomoyo_numscan(const char *str, const char *head, int *width, const char tail)
++{
++	const char *cp;
++	const int n = strlen(head);
++
++	if (!strncmp(str, head, n)) {
++		cp = str + n;
++		while (*cp && *cp >= '0' && *cp <= '9')
++			cp++;
++		if (*cp == tail || !tail) {
++			*width = cp - (str + n);
++			return *width != 0;
++		}
++	}
++	*width = 0;
++	return 0;
++}
++
++/**
++ * tomoyo_patternize_path - Make patterns for file path. Used by learning mode.
++ *
++ * @buffer: Destination buffer.
++ * @len:    Size of @buffer.
++ * @entry:  Original line.
++ *
++ * Returns nothing.
++ */
++static void tomoyo_patternize_path(char *buffer, const int len, char *entry)
++{
++	int width;
++	char *cp = entry;
++
++	/* Nothing to do if this line is not for "file" related entry. */
++	if (strncmp(entry, "file ", 5))
++		goto flush;
++	/*
++	 * Nothing to do if there is no colon in this line, for this rewriting
++	 * applies to only filesystems where numeric values in the path are volatile.
++	 */
++	cp = strchr(entry + 5, ':');
++	if (!cp) {
++		cp = entry;
++		goto flush;
++	}
++	/* Flush e.g. "file ioctl" part. */
++	while (*cp != ' ')
++		cp--;
++	*cp++ = '\0';
++	tomoyo_addprintf(buffer, len, "%s ", entry);
++	/* e.g. file ioctl pipe:[$INO] $CMD */
++	if (tomoyo_numscan(cp, "pipe:[", &width, ']')) {
++		cp += width + 7;
++		tomoyo_addprintf(buffer, len, "pipe:[\\$]");
++		goto flush;
++	}
++	/* e.g. file ioctl socket:[$INO] $CMD */
++	if (tomoyo_numscan(cp, "socket:[", &width, ']')) {
++		cp += width + 9;
++		tomoyo_addprintf(buffer, len, "socket:[\\$]");
++		goto flush;
++	}
++	if (!strncmp(cp, "proc:/self", 10)) {
++		/* e.g. file read proc:/self/task/$TID/fdinfo/$FD */
++		cp += 10;
++		tomoyo_addprintf(buffer, len, "proc:/self");
++	} else if (tomoyo_numscan(cp, "proc:/", &width, 0)) {
++		/* e.g. file read proc:/$PID/task/$TID/fdinfo/$FD */
++		/*
++		 * Don't patternize $PID part if $PID == 1, for several
++		 * programs access only files in /proc/1/ directory.
++		 */
++		cp += width + 6;
++		if (width == 1 && *(cp - 1) == '1')
++			tomoyo_addprintf(buffer, len, "proc:/1");
++		else
++			tomoyo_addprintf(buffer, len, "proc:/\\$");
++	} else {
++		goto flush;
++	}
++	/* Patternize $TID part if "/task/" follows. */
++	if (tomoyo_numscan(cp, "/task/", &width, 0)) {
++		cp += width + 6;
++		tomoyo_addprintf(buffer, len, "/task/\\$");
++	}
++	/* Patternize $FD part if "/fd/" or "/fdinfo/" follows. */
++	if (tomoyo_numscan(cp, "/fd/", &width, 0)) {
++		cp += width + 4;
++		tomoyo_addprintf(buffer, len, "/fd/\\$");
++	} else if (tomoyo_numscan(cp, "/fdinfo/", &width, 0)) {
++		cp += width + 8;
++		tomoyo_addprintf(buffer, len, "/fdinfo/\\$");
++	}
++flush:
++	/* Flush remaining part if any. */
++	if (*cp)
++		tomoyo_addprintf(buffer, len, "%s", cp);
++}
++
+ /**
+  * tomoyo_add_entry - Add an ACL to current thread's domain. Used by learning mode.
+  *
+@@ -2003,7 +2111,8 @@ static void tomoyo_add_entry(struct tomoyo_domain_info *domain, char *header)
+ 	if (!cp)
+ 		return;
+ 	*cp++ = '\0';
+-	len = strlen(cp) + 1;
++	/* Reserve some space for potentially using patterns. */
++	len = strlen(cp) + 16;
+ 	/* strstr() will return NULL if ordering is wrong. */
+ 	if (*cp == 'f') {
+ 		argv0 = strstr(header, " argv[]={ \"");
+@@ -2020,40 +2129,10 @@ static void tomoyo_add_entry(struct tomoyo_domain_info *domain, char *header)
+ 		if (symlink)
+ 			len += tomoyo_truncate(symlink + 1) + 1;
+ 	}
+-	buffer = kmalloc(len, GFP_NOFS);
++	buffer = kmalloc(len, GFP_NOFS | __GFP_ZERO);
+ 	if (!buffer)
+ 		return;
+-	snprintf(buffer, len - 1, "%s", cp);
+-	if (*cp == 'f' && strchr(buffer, ':')) {
+-		/* Automatically replace 2 or more digits with \$ pattern. */
+-		char *cp2;
+-
+-		/* e.g. file read proc:/$PID/stat */
+-		cp = strstr(buffer, " proc:/");
+-		if (cp && simple_strtoul(cp + 7, &cp2, 10) >= 10 && *cp2 == '/') {
+-			*(cp + 7) = '\\';
+-			*(cp + 8) = '$';
+-			memmove(cp + 9, cp2, strlen(cp2) + 1);
+-			goto ok;
+-		}
+-		/* e.g. file ioctl pipe:[$INO] $CMD */
+-		cp = strstr(buffer, " pipe:[");
+-		if (cp && simple_strtoul(cp + 7, &cp2, 10) >= 10 && *cp2 == ']') {
+-			*(cp + 7) = '\\';
+-			*(cp + 8) = '$';
+-			memmove(cp + 9, cp2, strlen(cp2) + 1);
+-			goto ok;
+-		}
+-		/* e.g. file ioctl socket:[$INO] $CMD */
+-		cp = strstr(buffer, " socket:[");
+-		if (cp && simple_strtoul(cp + 9, &cp2, 10) >= 10 && *cp2 == ']') {
+-			*(cp + 9) = '\\';
+-			*(cp + 10) = '$';
+-			memmove(cp + 11, cp2, strlen(cp2) + 1);
+-			goto ok;
+-		}
+-	}
+-ok:
++	tomoyo_patternize_path(buffer, len, cp);
+ 	if (realpath)
+ 		tomoyo_addprintf(buffer, len, " exec.%s", realpath);
+ 	if (argv0)

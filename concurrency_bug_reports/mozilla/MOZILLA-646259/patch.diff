@@ -1,0 +1,324 @@
+# --- Patch attachment: 646259-printf-fixups.patch (id=522869) ---
+# HG changeset patch
+# User Chris Jones <jones.chris.g@gmail.com>
+# Date 1301442661 18000
+# Node ID 070211df7f89efe02e185664a64098932355ba50
+# Parent  aa2483b445d18e92144faf661f1e12f7ce380cfc
+Bug 646259: Some trivial formatting fixes to deadlock detector output. r=bsmedberg
+
+diff --git a/netwerk/cache/nsCacheService.cpp b/netwerk/cache/nsCacheService.cpp
+--- a/netwerk/cache/nsCacheService.cpp
++++ b/netwerk/cache/nsCacheService.cpp
+@@ -983,17 +983,17 @@ private:
+ #endif
+ 
+ nsCacheService *   nsCacheService::gService = nsnull;
+ 
+ NS_IMPL_THREADSAFE_ISUPPORTS1(nsCacheService, nsICacheService)
+ 
+ nsCacheService::nsCacheService()
+     : mLock("nsCacheService.mLock"),
+-      mMonitor("nsCacheService.mMoniton"),
++      mMonitor("nsCacheService.mMonitor"),
+       mInitialized(PR_FALSE),
+       mEnableMemoryDevice(PR_TRUE),
+       mEnableDiskDevice(PR_TRUE),
+       mMemoryDevice(nsnull),
+       mDiskDevice(nsnull),
+       mOfflineDevice(nsnull),
+       mTotalEntries(0),
+       mCacheHits(0),
+diff --git a/xpcom/glue/BlockingResourceBase.cpp b/xpcom/glue/BlockingResourceBase.cpp
+--- a/xpcom/glue/BlockingResourceBase.cpp
++++ b/xpcom/glue/BlockingResourceBase.cpp
+@@ -79,17 +79,17 @@ BlockingResourceBase::DeadlockDetectorEn
+ 
+     fprintf(stderr, "--- %s : %s",
+             kResourceTypeName[mType], mName);
+     out += BlockingResourceBase::kResourceTypeName[mType];
+     out += " : ";
+     out += mName;
+ 
+     if (maybeCurrentlyAcquired) {
+-        fputs(" (currently acquired)", stderr);
++        fputs(" (currently acquired)\n", stderr);
+         out += " (currently acquired)\n";
+     }
+ 
+     fputs(" calling context\n", stderr);
+     printAcquisition.Print(stderr);
+ 
+     return maybeCurrentlyAcquired;
+ }
+@@ -232,17 +232,17 @@ BlockingResourceBase::PrintCycle(const D
+     const DDT::ResourceAcquisition res = aCycle->ElementAt(0);
+     maybeImminent &= res.mResource->Print(res, out);
+ 
+     DDT::ResourceAcquisitionArray::index_type i;
+     DDT::ResourceAcquisitionArray::size_type len = aCycle->Length();
+     const DDT::ResourceAcquisition* it = 1 + aCycle->Elements();
+     for (i = 1; i < len - 1; ++i, ++it) {
+         fputs("\n--- Next dependency:\n", stderr);
+-        out += "Next dependency:\n";
++        out += "\nNext dependency:\n";
+ 
+         maybeImminent &= it->mResource->Print(*it, out);
+     }
+ 
+     fputs("\n=== Cycle completed at\n", stderr);
+     out += "Cycle completed at\n";
+     it->mResource->Print(*it, out, true);
+ 
+
+
+# --- Patch attachment: 646259-cacheservice-deadlock.patch (id=522871) ---
+# HG changeset patch
+# User Kyle Huey <khuey@kylehuey.com>
+# Date 1297018257 18000
+# Node ID b33e500d562720d1f71713b2adbed27b238b2045
+# Parent  070211df7f89efe02e185664a64098932355ba50
+Bug 646259: Fix nsCacheService to use a CondVar for notifying. r=cjones
+
+diff --git a/netwerk/cache/nsCacheService.cpp b/netwerk/cache/nsCacheService.cpp
+--- a/netwerk/cache/nsCacheService.cpp
++++ b/netwerk/cache/nsCacheService.cpp
+@@ -272,22 +272,21 @@ private:
+ 
+ class nsBlockOnCacheThreadEvent : public nsRunnable {
+ public:
+     nsBlockOnCacheThreadEvent()
+     {
+     }
+     NS_IMETHOD Run()
+     {
+-        mozilla::MonitorAutoEnter
+-            autoMonitor(nsCacheService::gService->mMonitor);
++        nsCacheServiceAutoLock autoLock;
+ #ifdef PR_LOGGING
+         CACHE_LOG_DEBUG(("nsBlockOnCacheThreadEvent [%p]\n", this));
+ #endif
+-        autoMonitor.Notify();
++        nsCacheService::gService->mCondVar.Notify();
+         return NS_OK;
+     }
+ };
+ 
+ 
+ nsresult
+ nsCacheProfilePrefObserver::Install()
+ {
+@@ -806,36 +805,31 @@ nsCacheService::DispatchToCacheIOThread(
+ {
+     if (!gService->mCacheIOThread) return NS_ERROR_NOT_AVAILABLE;
+     return gService->mCacheIOThread->Dispatch(event, NS_DISPATCH_NORMAL);
+ }
+ 
+ nsresult
+ nsCacheService::SyncWithCacheIOThread()
+ {
+-    NS_ASSERTION(gService->mLockedThread == PR_GetCurrentThread(),
+-                 "not holding cache-lock");
++    gService->mLock.AssertCurrentThreadOwns();
+     if (!gService->mCacheIOThread) return NS_ERROR_NOT_AVAILABLE;
+ 
+-    mozilla::MonitorAutoEnter autoMonitor(gService->mMonitor);
+-
+     nsCOMPtr<nsIRunnable> event = new nsBlockOnCacheThreadEvent();
+ 
+     // dispatch event - it will notify the monitor when it's done
+     nsresult rv =
+         gService->mCacheIOThread->Dispatch(event, NS_DISPATCH_NORMAL);
+     if (NS_FAILED(rv)) {
+         NS_WARNING("Failed dispatching block-event");
+         return NS_ERROR_UNEXPECTED;
+     }
+ 
+-    Unlock();
+     // wait until notified, then return
+-    rv = autoMonitor.Wait();
+-    Lock();
++    rv = gService->mCondVar.Wait();
+ 
+     return rv;
+ }
+ 
+ 
+ PRBool
+ nsCacheProfilePrefObserver::DiskCacheEnabled()
+ {
+@@ -983,17 +977,17 @@ private:
+ #endif
+ 
+ nsCacheService *   nsCacheService::gService = nsnull;
+ 
+ NS_IMPL_THREADSAFE_ISUPPORTS1(nsCacheService, nsICacheService)
+ 
+ nsCacheService::nsCacheService()
+     : mLock("nsCacheService.mLock"),
+-      mMonitor("nsCacheService.mMonitor"),
++      mCondVar(mLock, "nsCacheService.mCondVar"),
+       mInitialized(PR_FALSE),
+       mEnableMemoryDevice(PR_TRUE),
+       mEnableDiskDevice(PR_TRUE),
+       mMemoryDevice(nsnull),
+       mDiskDevice(nsnull),
+       mOfflineDevice(nsnull),
+       mTotalEntries(0),
+       mCacheHits(0),
+@@ -1004,20 +998,16 @@ nsCacheService::nsCacheService()
+       mDeactivateFailures(0),
+       mDeactivatedUnboundEntries(0)
+ {
+     NS_ASSERTION(gService==nsnull, "multiple nsCacheService instances!");
+     gService = this;
+ 
+     // create list of cache devices
+     PR_INIT_CLIST(&mDoomedEntries);
+-
+-#if defined(DEBUG)
+-    mLockedThread = nsnull;
+-#endif
+ }
+ 
+ nsCacheService::~nsCacheService()
+ {
+     if (mInitialized) // Shutdown hasn't been called yet.
+         (void) Shutdown();
+ 
+     gService = nsnull;
+@@ -2202,44 +2192,37 @@ nsCacheService::OnDataSizeChange(nsCache
+ 
+     return device->OnDataSizeChange(entry, deltaSize);
+ }
+ 
+ void
+ nsCacheService::Lock()
+ {
+     gService->mLock.Lock();
+-
+-#if defined(DEBUG)
+-    gService->mLockedThread = PR_GetCurrentThread();
+-#endif
+ }
+ 
+ void
+ nsCacheService::Unlock()
+ {
+-    NS_ASSERTION(gService->mLockedThread == PR_GetCurrentThread(), "oops");
++    gService->mLock.AssertCurrentThreadOwns();
+ 
+     nsTArray<nsISupports*> doomed;
+     doomed.SwapElements(gService->mDoomedObjects);
+ 
+-#if defined(DEBUG)
+-    gService->mLockedThread = nsnull;
+-#endif
+     gService->mLock.Unlock();
+ 
+     for (PRUint32 i = 0; i < doomed.Length(); ++i)
+         doomed[i]->Release();
+ }
+ 
+ void
+ nsCacheService::ReleaseObject_Locked(nsISupports * obj,
+                                      nsIEventTarget * target)
+ {
+-    NS_ASSERTION(gService->mLockedThread == PR_GetCurrentThread(), "oops");
++    gService->mLock.AssertCurrentThreadOwns();
+ 
+     PRBool isCur;
+     if (!target || (NS_SUCCEEDED(target->IsOnCurrentThread(&isCur)) && isCur)) {
+         gService->mDoomedObjects.AppendElement(obj);
+     } else {
+         NS_ProxyRelease(target, obj);
+     }
+ }
+diff --git a/netwerk/cache/nsCacheService.h b/netwerk/cache/nsCacheService.h
+--- a/netwerk/cache/nsCacheService.h
++++ b/netwerk/cache/nsCacheService.h
+@@ -50,17 +50,17 @@
+ #include "nsCacheDevice.h"
+ #include "nsCacheEntry.h"
+ 
+ #include "prthread.h"
+ #include "nsIObserver.h"
+ #include "nsString.h"
+ #include "nsProxiedService.h"
+ #include "nsTArray.h"
+-#include "mozilla/Monitor.h"
++#include "mozilla/CondVar.h"
+ #include "mozilla/Mutex.h"
+ 
+ class nsCacheRequest;
+ class nsCacheProfilePrefObserver;
+ class nsDiskCacheDevice;
+ class nsMemoryCacheDevice;
+ class nsOfflineCacheDevice;
+ class nsCacheServiceAutoLock;
+@@ -167,16 +167,20 @@ public:
+     static void      SetOfflineCacheCapacity(PRInt32  capacity);
+ 
+     static void      SetMemoryCache();
+ 
+     static void      OnEnterExitPrivateBrowsing();
+ 
+     nsresult         Init();
+     void             Shutdown();
++
++    static void      AssertOwnsLock()
++    { gService->mLock.AssertCurrentThreadOwns(); }
++
+ private:
+     friend class nsCacheServiceAutoLock;
+     friend class nsOfflineCacheDevice;
+     friend class nsProcessRequestEvent;
+     friend class nsSetSmartSizeEvent;
+     friend class nsBlockOnCacheThreadEvent;
+ 
+     /**
+@@ -250,22 +254,17 @@ private:
+      *  Data Members
+      */
+ 
+     static nsCacheService *         gService;  // there can be only one...
+     
+     nsCacheProfilePrefObserver *    mObserver;
+     
+     mozilla::Mutex                  mLock;
+-
+-    mozilla::Monitor                mMonitor;
+-
+-#if defined(DEBUG)
+-    PRThread *                      mLockedThread;  // The thread holding mLock
+-#endif
++    mozilla::CondVar                mCondVar;
+ 
+     nsCOMPtr<nsIThread>             mCacheIOThread;
+ 
+     nsTArray<nsISupports*>          mDoomedObjects;
+     
+     PRBool                          mInitialized;
+     
+     PRBool                          mEnableMemoryDevice;
+diff --git a/netwerk/cache/nsDiskCacheDevice.cpp b/netwerk/cache/nsDiskCacheDevice.cpp
+--- a/netwerk/cache/nsDiskCacheDevice.cpp
++++ b/netwerk/cache/nsDiskCacheDevice.cpp
+@@ -392,16 +392,18 @@ nsDiskCacheDevice::Init()
+ 
+ 
+ /**
+  *  NOTE: called while holding the cache service lock
+  */
+ nsresult
+ nsDiskCacheDevice::Shutdown()
+ {
++    nsCacheService::AssertOwnsLock();
++
+     nsresult rv = Shutdown_Private(PR_TRUE);
+     if (NS_FAILED(rv))
+         return rv;
+ 
+     if (mCacheDirectory) {
+         // delete any trash files left-over before shutting down.
+         nsCOMPtr<nsIFile> trashDir;
+         GetTrashDir(mCacheDirectory, &trashDir);

@@ -1,0 +1,736 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=45d9c8dde4cd8589f9180309ec60f0da2ce486e4 ---
+
+From 45d9c8dde4cd8589f9180309ec60f0da2ce486e4 Mon Sep 17 00:00:00 2001
+From: Daniel Vetter <daniel.vetter@ffwll.ch>
+Date: Thu, 12 Aug 2021 15:14:12 +0200
+Subject: [PATCH] drm/vgem: use shmem helpers
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Aside from deleting lots of code the real motivation here is to switch
+the mmap over to VM_PFNMAP, to be more consistent with what real gpu
+drivers do. They're all VM_PFNMAP, which means get_user_pages doesn't
+work, and even if you try and there's a struct page behind that,
+touching it and mucking around with its refcount can upset drivers
+real bad.
+
+v2: Review from Thomas:
+- sort #include
+- drop more dead code that I didn't spot somehow
+
+v3: select DRM_GEM_SHMEM_HELPER to make it build (intel-gfx-ci)
+
+v4: I got tricked by 0cf2ef46c6c0 ("drm/shmem-helper: Use cached
+mappings by default"), and we need WC in vgem because vgem doesn't
+have explicit begin/end cpu access ioctls.
+
+Also add a comment why exactly vgem has to use wc.
+
+v5: Don't set obj->base.funcs, it will default to drm_gem_shmem_funcs
+(Thomas)
+
+v6: vgem also needs an MMU for remapping
+
+v7: I absolutely butchered the rebases over the vgem mmap change and
+revert and broke the patch. Actually go back to v6 from before the
+vgem mmap changes.
+
+Cc: Thomas Zimmermann <tzimmermann@suse.de>
+Acked-by: Thomas Zimmermann <tzimmermann@suse.de>
+Cc: John Stultz <john.stultz@linaro.org>
+Cc: Sumit Semwal <sumit.semwal@linaro.org>
+Cc: "Christian König" <christian.koenig@amd.com>
+Signed-off-by: Daniel Vetter <daniel.vetter@intel.com>
+Cc: Melissa Wen <melissa.srw@gmail.com>
+Cc: Chris Wilson <chris@chris-wilson.co.uk>
+Link: https://patchwork.freedesktop.org/patch/msgid/20210812131412.2487363-4-daniel.vetter@ffwll.ch
+---
+ drivers/gpu/drm/Kconfig         |   5 +-
+ drivers/gpu/drm/vgem/vgem_drv.c | 342 ++------------------------------
+ 2 files changed, 16 insertions(+), 331 deletions(-)
+
+diff --git a/drivers/gpu/drm/Kconfig b/drivers/gpu/drm/Kconfig
+index 314eefa3989221..28f7d2006e8b42 100644
+--- a/drivers/gpu/drm/Kconfig
++++ b/drivers/gpu/drm/Kconfig
+@@ -272,7 +272,8 @@ source "drivers/gpu/drm/kmb/Kconfig"
+ 
+ config DRM_VGEM
+ 	tristate "Virtual GEM provider"
+-	depends on DRM
++	depends on DRM && MMU
++	select DRM_GEM_SHMEM_HELPER
+ 	help
+ 	  Choose this option to get a virtual graphics memory manager,
+ 	  as used by Mesa's software renderer for enhanced performance.
+@@ -280,7 +281,7 @@ config DRM_VGEM
+ 
+ config DRM_VKMS
+ 	tristate "Virtual KMS (EXPERIMENTAL)"
+-	depends on DRM
++	depends on DRM && MMU
+ 	select DRM_KMS_HELPER
+ 	select DRM_GEM_SHMEM_HELPER
+ 	select CRC32
+diff --git a/drivers/gpu/drm/vgem/vgem_drv.c b/drivers/gpu/drm/vgem/vgem_drv.c
+index bf38a7e319d14d..a87eafa89e9f48 100644
+--- a/drivers/gpu/drm/vgem/vgem_drv.c
++++ b/drivers/gpu/drm/vgem/vgem_drv.c
+@@ -38,6 +38,7 @@
+ 
+ #include <drm/drm_drv.h>
+ #include <drm/drm_file.h>
++#include <drm/drm_gem_shmem_helper.h>
+ #include <drm/drm_ioctl.h>
+ #include <drm/drm_managed.h>
+ #include <drm/drm_prime.h>
+@@ -50,87 +51,11 @@
+ #define DRIVER_MAJOR	1
+ #define DRIVER_MINOR	0
+ 
+-static const struct drm_gem_object_funcs vgem_gem_object_funcs;
+-
+ static struct vgem_device {
+ 	struct drm_device drm;
+ 	struct platform_device *platform;
+ } *vgem_device;
+ 
+-static void vgem_gem_free_object(struct drm_gem_object *obj)
+-{
+-	struct drm_vgem_gem_object *vgem_obj = to_vgem_bo(obj);
+-
+-	kvfree(vgem_obj->pages);
+-	mutex_destroy(&vgem_obj->pages_lock);
+-
+-	if (obj->import_attach)
+-		drm_prime_gem_destroy(obj, vgem_obj->table);
+-
+-	drm_gem_object_release(obj);
+-	kfree(vgem_obj);
+-}
+-
+-static vm_fault_t vgem_gem_fault(struct vm_fault *vmf)
+-{
+-	struct vm_area_struct *vma = vmf->vma;
+-	struct drm_vgem_gem_object *obj = vma->vm_private_data;
+-	/* We don't use vmf->pgoff since that has the fake offset */
+-	unsigned long vaddr = vmf->address;
+-	vm_fault_t ret = VM_FAULT_SIGBUS;
+-	loff_t num_pages;
+-	pgoff_t page_offset;
+-	page_offset = (vaddr - vma->vm_start) >> PAGE_SHIFT;
+-
+-	num_pages = DIV_ROUND_UP(obj->base.size, PAGE_SIZE);
+-
+-	if (page_offset >= num_pages)
+-		return VM_FAULT_SIGBUS;
+-
+-	mutex_lock(&obj->pages_lock);
+-	if (obj->pages) {
+-		get_page(obj->pages[page_offset]);
+-		vmf->page = obj->pages[page_offset];
+-		ret = 0;
+-	}
+-	mutex_unlock(&obj->pages_lock);
+-	if (ret) {
+-		struct page *page;
+-
+-		page = shmem_read_mapping_page(
+-					file_inode(obj->base.filp)->i_mapping,
+-					page_offset);
+-		if (!IS_ERR(page)) {
+-			vmf->page = page;
+-			ret = 0;
+-		} else switch (PTR_ERR(page)) {
+-			case -ENOSPC:
+-			case -ENOMEM:
+-				ret = VM_FAULT_OOM;
+-				break;
+-			case -EBUSY:
+-				ret = VM_FAULT_RETRY;
+-				break;
+-			case -EFAULT:
+-			case -EINVAL:
+-				ret = VM_FAULT_SIGBUS;
+-				break;
+-			default:
+-				WARN_ON(PTR_ERR(page));
+-				ret = VM_FAULT_SIGBUS;
+-				break;
+-		}
+-
+-	}
+-	return ret;
+-}
+-
+-static const struct vm_operations_struct vgem_gem_vm_ops = {
+-	.fault = vgem_gem_fault,
+-	.open = drm_gem_vm_open,
+-	.close = drm_gem_vm_close,
+-};
+-
+ static int vgem_open(struct drm_device *dev, struct drm_file *file)
+ {
+ 	struct vgem_file *vfile;
+@@ -159,266 +84,30 @@ static void vgem_postclose(struct drm_device *dev, struct drm_file *file)
+ 	kfree(vfile);
+ }
+ 
+-static struct drm_vgem_gem_object *__vgem_gem_create(struct drm_device *dev,
+-						unsigned long size)
+-{
+-	struct drm_vgem_gem_object *obj;
+-	int ret;
+-
+-	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
+-	if (!obj)
+-		return ERR_PTR(-ENOMEM);
+-
+-	obj->base.funcs = &vgem_gem_object_funcs;
+-
+-	ret = drm_gem_object_init(dev, &obj->base, roundup(size, PAGE_SIZE));
+-	if (ret) {
+-		kfree(obj);
+-		return ERR_PTR(ret);
+-	}
+-
+-	mutex_init(&obj->pages_lock);
+-
+-	return obj;
+-}
+-
+-static void __vgem_gem_destroy(struct drm_vgem_gem_object *obj)
+-{
+-	drm_gem_object_release(&obj->base);
+-	kfree(obj);
+-}
+-
+-static struct drm_gem_object *vgem_gem_create(struct drm_device *dev,
+-					      struct drm_file *file,
+-					      unsigned int *handle,
+-					      unsigned long size)
+-{
+-	struct drm_vgem_gem_object *obj;
+-	int ret;
+-
+-	obj = __vgem_gem_create(dev, size);
+-	if (IS_ERR(obj))
+-		return ERR_CAST(obj);
+-
+-	ret = drm_gem_handle_create(file, &obj->base, handle);
+-	if (ret) {
+-		drm_gem_object_put(&obj->base);
+-		return ERR_PTR(ret);
+-	}
+-
+-	return &obj->base;
+-}
+-
+-static int vgem_gem_dumb_create(struct drm_file *file, struct drm_device *dev,
+-				struct drm_mode_create_dumb *args)
+-{
+-	struct drm_gem_object *gem_object;
+-	u64 pitch, size;
+-
+-	pitch = args->width * DIV_ROUND_UP(args->bpp, 8);
+-	size = args->height * pitch;
+-	if (size == 0)
+-		return -EINVAL;
+-
+-	gem_object = vgem_gem_create(dev, file, &args->handle, size);
+-	if (IS_ERR(gem_object))
+-		return PTR_ERR(gem_object);
+-
+-	args->size = gem_object->size;
+-	args->pitch = pitch;
+-
+-	drm_gem_object_put(gem_object);
+-
+-	DRM_DEBUG("Created object of size %llu\n", args->size);
+-
+-	return 0;
+-}
+-
+ static struct drm_ioctl_desc vgem_ioctls[] = {
+ 	DRM_IOCTL_DEF_DRV(VGEM_FENCE_ATTACH, vgem_fence_attach_ioctl, DRM_RENDER_ALLOW),
+ 	DRM_IOCTL_DEF_DRV(VGEM_FENCE_SIGNAL, vgem_fence_signal_ioctl, DRM_RENDER_ALLOW),
+ };
+ 
+-static int vgem_mmap(struct file *filp, struct vm_area_struct *vma)
+-{
+-	unsigned long flags = vma->vm_flags;
+-	int ret;
+-
+-	ret = drm_gem_mmap(filp, vma);
+-	if (ret)
+-		return ret;
+-
+-	/* Keep the WC mmaping set by drm_gem_mmap() but our pages
+-	 * are ordinary and not special.
+-	 */
+-	vma->vm_flags = flags | VM_DONTEXPAND | VM_DONTDUMP;
+-	return 0;
+-}
++DEFINE_DRM_GEM_FOPS(vgem_driver_fops);
+ 
+-static const struct file_operations vgem_driver_fops = {
+-	.owner		= THIS_MODULE,
+-	.open		= drm_open,
+-	.mmap		= vgem_mmap,
+-	.poll		= drm_poll,
+-	.read		= drm_read,
+-	.unlocked_ioctl = drm_ioctl,
+-	.compat_ioctl	= drm_compat_ioctl,
+-	.release	= drm_release,
+-};
+-
+-static struct page **vgem_pin_pages(struct drm_vgem_gem_object *bo)
+-{
+-	mutex_lock(&bo->pages_lock);
+-	if (bo->pages_pin_count++ == 0) {
+-		struct page **pages;
+-
+-		pages = drm_gem_get_pages(&bo->base);
+-		if (IS_ERR(pages)) {
+-			bo->pages_pin_count--;
+-			mutex_unlock(&bo->pages_lock);
+-			return pages;
+-		}
+-
+-		bo->pages = pages;
+-	}
+-	mutex_unlock(&bo->pages_lock);
+-
+-	return bo->pages;
+-}
+-
+-static void vgem_unpin_pages(struct drm_vgem_gem_object *bo)
+-{
+-	mutex_lock(&bo->pages_lock);
+-	if (--bo->pages_pin_count == 0) {
+-		drm_gem_put_pages(&bo->base, bo->pages, true, true);
+-		bo->pages = NULL;
+-	}
+-	mutex_unlock(&bo->pages_lock);
+-}
+-
+-static int vgem_prime_pin(struct drm_gem_object *obj)
++static struct drm_gem_object *vgem_gem_create_object(struct drm_device *dev, size_t size)
+ {
+-	struct drm_vgem_gem_object *bo = to_vgem_bo(obj);
+-	long n_pages = obj->size >> PAGE_SHIFT;
+-	struct page **pages;
++	struct drm_gem_shmem_object *obj;
+ 
+-	pages = vgem_pin_pages(bo);
+-	if (IS_ERR(pages))
+-		return PTR_ERR(pages);
++	obj = kzalloc(sizeof(*obj), GFP_KERNEL);
++	if (!obj)
++		return NULL;
+ 
+-	/* Flush the object from the CPU cache so that importers can rely
+-	 * on coherent indirect access via the exported dma-address.
++	/*
++	 * vgem doesn't have any begin/end cpu access ioctls, therefore must use
++	 * coherent memory or dma-buf sharing just wont work.
+ 	 */
+-	drm_clflush_pages(pages, n_pages);
+-
+-	return 0;
+-}
+-
+-static void vgem_prime_unpin(struct drm_gem_object *obj)
+-{
+-	struct drm_vgem_gem_object *bo = to_vgem_bo(obj);
+-
+-	vgem_unpin_pages(bo);
+-}
+-
+-static struct sg_table *vgem_prime_get_sg_table(struct drm_gem_object *obj)
+-{
+-	struct drm_vgem_gem_object *bo = to_vgem_bo(obj);
+-
+-	return drm_prime_pages_to_sg(obj->dev, bo->pages, bo->base.size >> PAGE_SHIFT);
+-}
+-
+-static struct drm_gem_object* vgem_prime_import(struct drm_device *dev,
+-						struct dma_buf *dma_buf)
+-{
+-	struct vgem_device *vgem = container_of(dev, typeof(*vgem), drm);
+-
+-	return drm_gem_prime_import_dev(dev, dma_buf, &vgem->platform->dev);
+-}
+-
+-static struct drm_gem_object *vgem_prime_import_sg_table(struct drm_device *dev,
+-			struct dma_buf_attachment *attach, struct sg_table *sg)
+-{
+-	struct drm_vgem_gem_object *obj;
+-	int npages;
+-
+-	obj = __vgem_gem_create(dev, attach->dmabuf->size);
+-	if (IS_ERR(obj))
+-		return ERR_CAST(obj);
++	obj->map_wc = true;
+ 
+-	npages = PAGE_ALIGN(attach->dmabuf->size) / PAGE_SIZE;
+-
+-	obj->table = sg;
+-	obj->pages = kvmalloc_array(npages, sizeof(struct page *), GFP_KERNEL);
+-	if (!obj->pages) {
+-		__vgem_gem_destroy(obj);
+-		return ERR_PTR(-ENOMEM);
+-	}
+-
+-	obj->pages_pin_count++; /* perma-pinned */
+-	drm_prime_sg_to_page_array(obj->table, obj->pages, npages);
+ 	return &obj->base;
+ }
+ 
+-static int vgem_prime_vmap(struct drm_gem_object *obj, struct dma_buf_map *map)
+-{
+-	struct drm_vgem_gem_object *bo = to_vgem_bo(obj);
+-	long n_pages = obj->size >> PAGE_SHIFT;
+-	struct page **pages;
+-	void *vaddr;
+-
+-	pages = vgem_pin_pages(bo);
+-	if (IS_ERR(pages))
+-		return PTR_ERR(pages);
+-
+-	vaddr = vmap(pages, n_pages, 0, pgprot_writecombine(PAGE_KERNEL));
+-	if (!vaddr)
+-		return -ENOMEM;
+-	dma_buf_map_set_vaddr(map, vaddr);
+-
+-	return 0;
+-}
+-
+-static void vgem_prime_vunmap(struct drm_gem_object *obj, struct dma_buf_map *map)
+-{
+-	struct drm_vgem_gem_object *bo = to_vgem_bo(obj);
+-
+-	vunmap(map->vaddr);
+-	vgem_unpin_pages(bo);
+-}
+-
+-static int vgem_prime_mmap(struct drm_gem_object *obj,
+-			   struct vm_area_struct *vma)
+-{
+-	int ret;
+-
+-	if (obj->size < vma->vm_end - vma->vm_start)
+-		return -EINVAL;
+-
+-	if (!obj->filp)
+-		return -ENODEV;
+-
+-	ret = call_mmap(obj->filp, vma);
+-	if (ret)
+-		return ret;
+-
+-	vma_set_file(vma, obj->filp);
+-	vma->vm_flags |= VM_DONTEXPAND | VM_DONTDUMP;
+-	vma->vm_page_prot = pgprot_writecombine(vm_get_page_prot(vma->vm_flags));
+-
+-	return 0;
+-}
+-
+-static const struct drm_gem_object_funcs vgem_gem_object_funcs = {
+-	.free = vgem_gem_free_object,
+-	.pin = vgem_prime_pin,
+-	.unpin = vgem_prime_unpin,
+-	.get_sg_table = vgem_prime_get_sg_table,
+-	.vmap = vgem_prime_vmap,
+-	.vunmap = vgem_prime_vunmap,
+-	.vm_ops = &vgem_gem_vm_ops,
+-};
+-
+ static const struct drm_driver vgem_driver = {
+ 	.driver_features		= DRIVER_GEM | DRIVER_RENDER,
+ 	.open				= vgem_open,
+@@ -427,13 +116,8 @@ static const struct drm_driver vgem_driver = {
+ 	.num_ioctls 			= ARRAY_SIZE(vgem_ioctls),
+ 	.fops				= &vgem_driver_fops,
+ 
+-	.dumb_create			= vgem_gem_dumb_create,
+-
+-	.prime_handle_to_fd = drm_gem_prime_handle_to_fd,
+-	.prime_fd_to_handle = drm_gem_prime_fd_to_handle,
+-	.gem_prime_import = vgem_prime_import,
+-	.gem_prime_import_sg_table = vgem_prime_import_sg_table,
+-	.gem_prime_mmap = vgem_prime_mmap,
++	DRM_GEM_SHMEM_DRIVER_OPS,
++	.gem_create_object		= vgem_gem_create_object,
+ 
+ 	.name	= DRIVER_NAME,
+ 	.desc	= DRIVER_DESC,
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e5d523f1ae8f2cef01f8e071aeee432654166708 ---
+
+From e5d523f1ae8f2cef01f8e071aeee432654166708 Mon Sep 17 00:00:00 2001
+From: Nick Desaulniers <ndesaulniers@google.com>
+Date: Thu, 14 Jul 2022 13:56:43 -0700
+Subject: [PATCH] ubsan: disable UBSAN_DIV_ZERO for clang
+
+Building with UBSAN_DIV_ZERO with clang produces numerous fallthrough
+warnings from objtool.
+
+In the case of uncheck division, UBSAN_DIV_ZERO may introduce new
+control flow to check for division by zero.
+
+Because the result of the division is undefined, LLVM may optimize the
+control flow such that after the call to __ubsan_handle_divrem_overflow
+doesn't matter.  If panic_on_warn was set,
+__ubsan_handle_divrem_overflow would panic.
+
+The problem is is that panic_on_warn is run time configurable.  If it's
+disabled, then we cannot guarantee that we will be able to recover
+safely.  Disable this config for clang until we can come up with a
+solution in LLVM.
+
+Link: https://github.com/ClangBuiltLinux/linux/issues/1657
+Link: https://github.com/llvm/llvm-project/issues/56289
+Link: https://lore.kernel.org/lkml/CAHk-=wj1qhf7y3VNACEexyp5EbkNpdcu_542k-xZpzmYLOjiCg@mail.gmail.com/
+Reported-by: Sudip Mukherjee <sudipm.mukherjee@gmail.com>
+Suggested-by: Linus Torvalds <torvalds@linux-foundation.org>
+Signed-off-by: Nick Desaulniers <ndesaulniers@google.com>
+Acked-by: Nathan Chancellor <nathan@kernel.org>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ lib/Kconfig.ubsan | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/lib/Kconfig.ubsan b/lib/Kconfig.ubsan
+index a9f7eb04776851..fd15230a703b76 100644
+--- a/lib/Kconfig.ubsan
++++ b/lib/Kconfig.ubsan
+@@ -84,6 +84,9 @@ config UBSAN_SHIFT
+ config UBSAN_DIV_ZERO
+ 	bool "Perform checking for integer divide-by-zero"
+ 	depends on $(cc-option,-fsanitize=integer-divide-by-zero)
++	# https://github.com/ClangBuiltLinux/linux/issues/1657
++	# https://github.com/llvm/llvm-project/issues/56289
++	depends on !CC_IS_CLANG
+ 	help
+ 	  This option enables -fsanitize=integer-divide-by-zero which checks
+ 	  for integer division by zero. This is effectively redundant with the
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=80e19f34c2887a8881084b7bb7480e9544d56b91 ---
+
+From 85ff37e302efdf173cff6d1a310c2f7f38f1d069 Mon Sep 17 00:00:00 2001
+From: Andy Shevchenko <andriy.shevchenko@linux.intel.com>
+Date: Fri, 20 May 2022 19:47:26 +0300
+Subject: [PATCH] gpiolib: cdev: Fix kernel doc for struct line
+
+Kernel doc validator is not happy:
+  gpiolib-cdev.c:487: warning: Function parameter or member 'hdesc' not described in 'line'
+  gpiolib-cdev.c:487: warning: Function parameter or member 'raw_level' not described in 'line'
+  gpiolib-cdev.c:487: warning: Function parameter or member 'total_discard_seq' not described in 'line'
+  gpiolib-cdev.c:487: warning: Function parameter or member 'last_seqno' not described in 'line'
+
+Describe above mentioned parameters.
+
+Fixes: 2068339a6c35 ("gpiolib: cdev: Add hardware timestamp clock type")
+Signed-off-by: Andy Shevchenko <andriy.shevchenko@linux.intel.com>
+Acked-by: Dipen Patel <dipenp@nvidia.com>
+Acked-by: Bartosz Golaszewski <brgl@bgdev.pl>
+Signed-off-by: Thierry Reding <treding@nvidia.com>
+---
+ drivers/gpio/gpiolib-cdev.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/gpio/gpiolib-cdev.c b/drivers/gpio/gpiolib-cdev.c
+index d8dba8c9d2cfeb..7a952a0307cd4a 100644
+--- a/drivers/gpio/gpiolib-cdev.c
++++ b/drivers/gpio/gpiolib-cdev.c
+@@ -421,6 +421,10 @@ static int linehandle_create(struct gpio_device *gdev, void __user *ip)
+  * @work: the worker that implements software debouncing
+  * @sw_debounced: flag indicating if the software debouncer is active
+  * @level: the current debounced physical level of the line
++ * @hdesc: the Hardware Timestamp Engine (HTE) descriptor
++ * @raw_level: the line level at the time of event
++ * @total_discard_seq: the running counter of the discarded events
++ * @last_seqno: the last sequence number before debounce period expires
+  */
+ struct line {
+ 	struct gpio_desc *desc;
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e0dccc3b76fb35bb257b4118367a883073d7390e ---
+
+From e0dccc3b76fb35bb257b4118367a883073d7390e Mon Sep 17 00:00:00 2001
+From: Linus Torvalds <torvalds@linux-foundation.org>
+Date: Sun, 24 Jul 2022 13:26:27 -0700
+Subject: [PATCH] Linux 5.19-rc8
+
+---
+ Makefile | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/Makefile b/Makefile
+index 00fd80c5dd6e65..b79c1c18149d38 100644
+--- a/Makefile
++++ b/Makefile
+@@ -2,7 +2,7 @@
+ VERSION = 5
+ PATCHLEVEL = 19
+ SUBLEVEL = 0
+-EXTRAVERSION = -rc7
++EXTRAVERSION = -rc8
+ NAME = Superb Owl
+ 
+ # *DOCUMENTATION*
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=9b59ec8d50a1f28747ceff9a4f39af5deba9540e ---
+
+From efa310ba00716d7a872bdc5fa1f5545edc9efd69 Mon Sep 17 00:00:00 2001
+From: Conor Dooley <conor.dooley@microchip.com>
+Date: Wed, 29 Jun 2022 21:07:33 +0100
+Subject: [PATCH 1/2] riscv: dts: microchip: hook up the mpfs' l2cache
+
+The initial PolarFire SoC devicetree must have been forked off from
+the fu540 one prior to the addition of l2cache controller support being
+added there. When the controller node was added to mpfs.dtsi, it was
+not hooked up to the CPUs & thus sysfs reports an incorrect cache
+configuration. Hook it up.
+
+Fixes: 0fa6107eca41 ("RISC-V: Initial DTS for Microchip ICICLE board")
+Reviewed-by: Sudeep Holla <sudeep.holla@arm.com>
+Reviewed-by: Daire McNamara <daire.mcnamara@microchip.com>
+Signed-off-by: Conor Dooley <conor.dooley@microchip.com>
+---
+ arch/riscv/boot/dts/microchip/mpfs.dtsi | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/arch/riscv/boot/dts/microchip/mpfs.dtsi b/arch/riscv/boot/dts/microchip/mpfs.dtsi
+index 3095d08453a115..496d3b7642bd13 100644
+--- a/arch/riscv/boot/dts/microchip/mpfs.dtsi
++++ b/arch/riscv/boot/dts/microchip/mpfs.dtsi
+@@ -50,6 +50,7 @@
+ 			riscv,isa = "rv64imafdc";
+ 			clocks = <&clkcfg CLK_CPU>;
+ 			tlb-split;
++			next-level-cache = <&cctrllr>;
+ 			status = "okay";
+ 
+ 			cpu1_intc: interrupt-controller {
+@@ -77,6 +78,7 @@
+ 			riscv,isa = "rv64imafdc";
+ 			clocks = <&clkcfg CLK_CPU>;
+ 			tlb-split;
++			next-level-cache = <&cctrllr>;
+ 			status = "okay";
+ 
+ 			cpu2_intc: interrupt-controller {
+@@ -104,6 +106,7 @@
+ 			riscv,isa = "rv64imafdc";
+ 			clocks = <&clkcfg CLK_CPU>;
+ 			tlb-split;
++			next-level-cache = <&cctrllr>;
+ 			status = "okay";
+ 
+ 			cpu3_intc: interrupt-controller {
+@@ -131,6 +134,7 @@
+ 			riscv,isa = "rv64imafdc";
+ 			clocks = <&clkcfg CLK_CPU>;
+ 			tlb-split;
++			next-level-cache = <&cctrllr>;
+ 			status = "okay";
+ 			cpu4_intc: interrupt-controller {
+ 				#interrupt-cells = <1>;
+
+From dc5cb7a833e83a0d51373ba7d96e2ed8e1890944 Mon Sep 17 00:00:00 2001
+From: Heiko Stuebner <heiko@sntech.de>
+Date: Wed, 8 Jun 2022 14:08:49 +0200
+Subject: [PATCH 2/2] riscv: don't warn for sifive erratas in modules
+
+The SiFive errata code contains code checking applicable erratas
+vs. actually applied erratas to suggest missing erratas to the
+user when their Kconfig options are not enabled.
+
+In the main kernel image one can be quite sure that all available
+erratas appear at least once, so that check will succeed.
+On the other hand modules can very well not use any errata-relevant
+code, so the newly added module-alternative support may also patch
+the module code, but not touch SiFive-specific erratas at all.
+
+So to restore the original behaviour don't warn when patching
+modules. This will keep the warning if necessary for the main kernel
+image but prevent spurious warnings for modules.
+
+Of course having such a vendor-specific warning may not be needed at
+all, as CONFIG_ERRATA_SIFIVE is selected by CONFIG_SOC_SIFIVE and the
+individual erratas are default-y so disabling them requires
+deliberate action anyway. But for now just restore the old behaviour.
+
+Fixes: a8e910168bba ("riscv: implement module alternatives")
+Reported-by: Ron Economos <re@w6rz.net>
+Signed-off-by: Heiko Stuebner <heiko@sntech.de>
+Tested-by: Ron Economos <re@w6rz.net>
+Link: https://lore.kernel.org/r/20220608120849.1695191-1-heiko@sntech.de
+Cc: stable@vger.kernel.org
+Signed-off-by: Palmer Dabbelt <palmer@rivosinc.com>
+---
+ arch/riscv/errata/sifive/errata.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/arch/riscv/errata/sifive/errata.c b/arch/riscv/errata/sifive/errata.c
+index 672f02b21ce02d..1031038423e748 100644
+--- a/arch/riscv/errata/sifive/errata.c
++++ b/arch/riscv/errata/sifive/errata.c
+@@ -111,6 +111,7 @@ void __init_or_module sifive_errata_patch_func(struct alt_entry *begin,
+ 			cpu_apply_errata |= tmp;
+ 		}
+ 	}
+-	if (cpu_apply_errata != cpu_req_errata)
++	if (stage != RISCV_ALTERNATIVES_MODULE &&
++	    cpu_apply_errata != cpu_req_errata)
+ 		warn_miss_errata(cpu_req_errata - cpu_apply_errata);
+ }
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=24013314be6ee4ee456114a671e9fa3461323de8 ---
+
+From 24013314be6ee4ee456114a671e9fa3461323de8 Mon Sep 17 00:00:00 2001
+From: Rob Clark <robdclark@chromium.org>
+Date: Wed, 30 Nov 2022 10:57:47 -0800
+Subject: [PATCH] drm/shmem-helper: Remove errant put in error path
+
+drm_gem_shmem_mmap() doesn't own this reference, resulting in the GEM
+object getting prematurely freed leading to a later use-after-free.
+
+Link: https://syzkaller.appspot.com/bug?extid=c8ae65286134dd1b800d
+Reported-by: syzbot+c8ae65286134dd1b800d@syzkaller.appspotmail.com
+Fixes: 2194a63a818d ("drm: Add library for shmem backed GEM objects")
+Cc: stable@vger.kernel.org
+Signed-off-by: Rob Clark <robdclark@chromium.org>
+Reviewed-by: Daniel Vetter <daniel.vetter@ffwll.ch>
+Signed-off-by: Javier Martinez Canillas <javierm@redhat.com>
+Link: https://patchwork.freedesktop.org/patch/msgid/20221130185748.357410-2-robdclark@gmail.com
+---
+ drivers/gpu/drm/drm_gem_shmem_helper.c | 4 +---
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/drivers/gpu/drm/drm_gem_shmem_helper.c b/drivers/gpu/drm/drm_gem_shmem_helper.c
+index 35138f8a375c3c..3b7b71391a4c1e 100644
+--- a/drivers/gpu/drm/drm_gem_shmem_helper.c
++++ b/drivers/gpu/drm/drm_gem_shmem_helper.c
+@@ -622,10 +622,8 @@ int drm_gem_shmem_mmap(struct drm_gem_shmem_object *shmem, struct vm_area_struct
+ 	}
+ 
+ 	ret = drm_gem_shmem_get_pages(shmem);
+-	if (ret) {
+-		drm_gem_vm_close(vma);
++	if (ret)
+ 		return ret;
+-	}
+ 
+ 	vma->vm_flags |= VM_PFNMAP | VM_DONTEXPAND | VM_DONTDUMP;
+ 	vma->vm_page_prot = vm_get_page_prot(vma->vm_flags);

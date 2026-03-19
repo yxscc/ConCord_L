@@ -1,10 +1,10 @@
 """
-结果输出模块
+ConCord 输出模块
 
-提供格式化的结果输出，参考ConCodeQL的LLM_dump
+历史上包含基于 CCPG 的 ResultDumper，但当前 v2.0 token pipeline 不依赖 CCPG。
+为了避免未实现/已迁移模块导致 import 失败，这里仅保留稳定导出。
 """
 
-from .result_dumper import ResultDumper
-
-__all__ = ['ResultDumper']
+# v2 pipeline uses ReportDumper from bug_report.py; keep package import safe.
+__all__ = []
 

@@ -1,0 +1,1395 @@
+# --- Patch attachment: bug842126 (id=714929) ---
+# HG changeset patch
+# User Randell Jesup <rjesup@jesup.org>
+# Date 1361122278 18000
+# Node ID 857981eb2af23e14f098b00494b70a44b21e8cab
+# Parent  8104e8c3f061db2b375c169967e5b5a907ea786a
+Bug 842126: Avoid deadlock if we can't send an Open message
+
+diff --git a/content/base/src/nsDOMDataChannel.cpp b/content/base/src/nsDOMDataChannel.cpp
+--- a/content/base/src/nsDOMDataChannel.cpp
++++ b/content/base/src/nsDOMDataChannel.cpp
+@@ -56,16 +56,17 @@ public:
+   {}
+ 
+   ~nsDOMDataChannel()
+   {
+     // Don't call us anymore!  Likely isn't an issue (or maybe just less of
+     // one) once we block GC until all the (appropriate) onXxxx handlers
+     // are dropped. (See WebRTC spec)
+     mDataChannel->SetListener(nullptr, nullptr);
++    mDataChannel->Close();
+   }
+ 
+   nsresult Init(nsPIDOMWindow* aDOMWindow);
+ 
+   NS_DECL_ISUPPORTS_INHERITED
+   NS_DECL_NSIDOMDATACHANNEL
+ 
+   NS_FORWARD_NSIDOMEVENTTARGET(nsDOMEventTargetHelper::)
+diff --git a/netwerk/sctp/datachannel/DataChannel.cpp b/netwerk/sctp/datachannel/DataChannel.cpp
+--- a/netwerk/sctp/datachannel/DataChannel.cpp
++++ b/netwerk/sctp/datachannel/DataChannel.cpp
+@@ -1862,24 +1862,23 @@ DataChannelConnection::OpenFinish(alread
+   nsRefPtr<DataChannel> channel(aChannel);
+ 
+   mLock.AssertCurrentThreadOwns();
+ 
+   LOG(("Finishing open: channel %p, streamOut = %u", channel.get(), streamOut));
+ 
+   if (streamOut == INVALID_STREAM) {
+     if (!RequestMoreStreamsOut()) {
++      channel->mState = CLOSED;
+       if (channel->mFlags & DATA_CHANNEL_FLAGS_FINISH_OPEN) {
+-        // We already returned the channel to the app.  Mark it closed
+-        channel->mState = CLOSED;
++        // We already returned the channel to the app.
+         NS_ERROR("Failed to request more streams");
+         return channel.forget();
+       }
+-      // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-      // so there's no outbound channel to reset
++      // we'll be destroying the channel
+       return nullptr;
+     }
+     LOG(("Queuing channel %p to finish open", channel.get()));
+     // Also serves to mark we told the app
+     channel->mFlags |= DATA_CHANNEL_FLAGS_FINISH_OPEN;
+     channel->AddRef(); // we need a ref for the nsDeQue and one to return
+     mPending.Push(channel);
+     return channel.forget();
+@@ -1894,18 +1893,18 @@ DataChannelConnection::OpenFinish(alread
+     if (errno == EAGAIN || errno == EWOULDBLOCK) {
+       channel->mFlags |= DATA_CHANNEL_FLAGS_SEND_REQ;
+       StartDefer();
+     } else {
+       // XXX FIX! can't do this if we previously returned it!  Need to internally mark it dead
+       // and file onerror
+       mStreamsOut[streamOut] = nullptr;
+       channel->mStreamOut = INVALID_STREAM;
+-      // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-      // so there's no outbound channel to reset (we didn't sent anything)
++      // we'll be destroying the channel
++      channel->mState = CLOSED;
+       return nullptr;
+     }
+   }
+   return channel.forget();
+ }
+ 
+ int32_t
+ DataChannelConnection::SendMsgInternal(DataChannel *channel, const char *data,
+@@ -2090,16 +2089,17 @@ void
+ DataChannelConnection::Close(DataChannel *aChannel)
+ {
+   MOZ_ASSERT(aChannel);
+   nsRefPtr<DataChannel> channel(aChannel); // make sure it doesn't go away on us
+ 
+   MutexAutoLock lock(mLock);
+   LOG(("Connection %p/Channel %p: Closing stream %d",
+        channel->mConnection.get(), channel.get(), channel->mStreamOut));
++  // re-test since it may have closed before the lock was grabbed
+   if (channel->mState == CLOSED || channel->mState == CLOSING) {
+     LOG(("Channel already closing/closed (%d)", channel->mState));
+     return;
+   }
+   channel->mBufferedData.Clear();
+   if (channel->mStreamOut != INVALID_STREAM) {
+     ResetOutgoingStream(channel->mStreamOut);
+     SendOutgoingStreamReset();
+@@ -2129,17 +2129,19 @@ void DataChannelConnection::CloseAll()
+   while (nullptr != (channel = dont_AddRef(static_cast<DataChannel *>(mPending.PopFront())))) {
+     LOG(("closing pending channel %p, stream %d", channel.get(), channel->mStreamOut));
+     channel->Close(); // also releases the ref on each iteration
+   }
+ }
+ 
+ DataChannel::~DataChannel()
+ {
+-  Close();
++  MOZ_ASSERT(mState == CLOSED || mState == CLOSING);
++  // We can't just call Close() here because that needs to grab a ref to
++  // ourselves (and can cause a deadlock - bug 842126)
+ }
+ 
+ void
+ DataChannel::Close()
+ {
+   ENSURE_DATACONNECTION;
+   mConnection->Close(this);
+ }
+diff --git a/netwerk/sctp/datachannel/DataChannel.h b/netwerk/sctp/datachannel/DataChannel.h
+--- a/netwerk/sctp/datachannel/DataChannel.h
++++ b/netwerk/sctp/datachannel/DataChannel.h
+@@ -310,17 +310,18 @@ public:
+       NS_ASSERTION(mConnection,"NULL connection");
+     }
+ 
+   ~DataChannel();
+   void Destroy(); // when we disconnect from the connection after stream RESET
+ 
+   NS_INLINE_DECL_THREADSAFE_REFCOUNTING(DataChannel)
+ 
+-  // Close this DataChannel.  Can be called multiple times.
++  // Close this DataChannel.  Can be called multiple times.  MUST be called
++  // before destroying the DataChannel (state must be CLOSED or CLOSING).
+   void Close();
+ 
+   // Set the listener (especially for channels created from the other side)
+   void SetListener(DataChannelListener *aListener, nsISupports *aContext);
+ 
+   // Send a string
+   bool SendMsg(const nsACString &aMsg)
+     {
+
+
+# --- Patch attachment: bug842126_test (id=714931) ---
+# HG changeset patch
+# User Randell Jesup <rjesup@jesup.org>
+# Date 1361123139 18000
+# Node ID 0188e8a566b6cc033f6995c0b6e0403c6bfe1ec2
+# Parent  857981eb2af23e14f098b00494b70a44b21e8cab
+Bug 842126: non-working crashtest - perhaps better would be an API mochitest
+
+diff --git a/dom/media/tests/crashtests/842126.html b/dom/media/tests/crashtests/842126.html
+new file mode 100644
+--- /dev/null
++++ b/dom/media/tests/crashtests/842126.html
+@@ -0,0 +1,30 @@
++<!DOCTYPE html>
++<html class="reftest-wait">
++<!--
++https://bugzilla.mozilla.org/show_bug.cgi?id=842126
++-->
++<head>
++  <meta charset="utf-8">
++  <title>Bug 837421</title>
++  <script type="application/javascript">
++    function finish() {
++      document.documentElement.removeAttribute("class");
++    }
++
++    function start() {
++        var o0 = mozRTCPeerConnection();
++        o0.connectDataConnection(5000,5001);
++        o0.connectDataConnection(5000,5001);
++        o0.connectDataConnection(5000,5001);
++        o0.connectDataConnection(5000,5001);
++        o0.connectDataConnection(5000,5001);
++        setTimeout(function() {
++            try {var chan = o0.createDataChannel("foo",{});} catch(e) {};
++            setTimeout(finish, 2000);
++          }, 500);
++    }
++  </script>
++</head>
++
++<body onload="setTimeout(start, 100)">
++</html>
+diff --git a/dom/media/tests/crashtests/crashtests.list b/dom/media/tests/crashtests/crashtests.list
+--- a/dom/media/tests/crashtests/crashtests.list
++++ b/dom/media/tests/crashtests/crashtests.list
+@@ -5,8 +5,9 @@ asserts(0-2) load 791270.html # bug 8396
+ load 791278.html
+ load 791330.html
+ load 799419.html
+ load 802982.html
+ load 812785.html
+ load 834100.html
+ load 837324.html
+ load 837421.html
++load 842126.html
+
+
+# --- Patch attachment: bug842126 (id=715307) ---
+# HG changeset patch
+# User Randell Jesup <rjesup@jesup.org>
+# Date 1361243246 18000
+# Node ID 23265f81dcefc2cabc09390b5c2268ba8ce5900e
+# Parent  8104e8c3f061db2b375c169967e5b5a907ea786a
+Bug 842126: Avoid deadlock if we can't send an Open message
+
+diff --git a/content/base/src/nsDOMDataChannel.cpp b/content/base/src/nsDOMDataChannel.cpp
+--- a/content/base/src/nsDOMDataChannel.cpp
++++ b/content/base/src/nsDOMDataChannel.cpp
+@@ -56,16 +56,17 @@ public:
+   {}
+ 
+   ~nsDOMDataChannel()
+   {
+     // Don't call us anymore!  Likely isn't an issue (or maybe just less of
+     // one) once we block GC until all the (appropriate) onXxxx handlers
+     // are dropped. (See WebRTC spec)
+     mDataChannel->SetListener(nullptr, nullptr);
++    mDataChannel->Close();
+   }
+ 
+   nsresult Init(nsPIDOMWindow* aDOMWindow);
+ 
+   NS_DECL_ISUPPORTS_INHERITED
+   NS_DECL_NSIDOMDATACHANNEL
+ 
+   NS_FORWARD_NSIDOMEVENTTARGET(nsDOMEventTargetHelper::)
+diff --git a/netwerk/sctp/datachannel/DataChannel.cpp b/netwerk/sctp/datachannel/DataChannel.cpp
+--- a/netwerk/sctp/datachannel/DataChannel.cpp
++++ b/netwerk/sctp/datachannel/DataChannel.cpp
+@@ -1095,18 +1095,18 @@ DataChannelConnection::OpenResponseFinis
+   mLock.AssertCurrentThreadOwns();
+ 
+   LOG(("Finished response: channel %p, streamOut = %u", channel.get(), streamOut));
+ 
+   if (streamOut == INVALID_STREAM) {
+     if (!RequestMoreStreamsOut()) {
+       /* XXX: Signal error to the other end. */
+       mStreamsIn[channel->mStreamIn] = nullptr;
+-      // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-      // so there's no outbound channel to reset
++      // we'll be destroying the channel
++      channel->mState = CLOSED;
+       return;
+     }
+     LOG(("Queuing channel %d to finish response", channel->mStreamIn));
+     channel->mFlags |= DATA_CHANNEL_FLAGS_FINISH_RSP;
+     DataChannel *temp = channel.get(); // Can't cast away already_AddRefed<> from channel.forget()
+     channel.forget();
+     mPending.Push(temp);
+     // can't notify the user until we can send an OpenResponse
+@@ -1125,19 +1125,19 @@ DataChannelConnection::OpenResponseFinis
+       if (errno == EAGAIN || errno == EWOULDBLOCK) {
+         channel->mFlags |= DATA_CHANNEL_FLAGS_SEND_RSP;
+         StartDefer();
+       } else {
+         /* XXX: Signal error to the other end. */
+         mStreamsIn[channel->mStreamIn] = nullptr;
+         mStreamsOut[streamOut] = nullptr;
+         channel->mStreamOut = INVALID_STREAM;
+-        // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-        // so there's no outbound channel to reset (we failed to send on it)
+-        return; // paranoia against future changes since we unlocked
++        // we'll be destroying the channel
++        channel->mState = CLOSED;
++        return;
+       }
+     }
+   }
+ }
+ 
+ 
+ void
+ DataChannelConnection::HandleOpenResponseMessage(const struct rtcweb_datachannel_open_response *rsp,
+@@ -1862,24 +1862,23 @@ DataChannelConnection::OpenFinish(alread
+   nsRefPtr<DataChannel> channel(aChannel);
+ 
+   mLock.AssertCurrentThreadOwns();
+ 
+   LOG(("Finishing open: channel %p, streamOut = %u", channel.get(), streamOut));
+ 
+   if (streamOut == INVALID_STREAM) {
+     if (!RequestMoreStreamsOut()) {
++      channel->mState = CLOSED;
+       if (channel->mFlags & DATA_CHANNEL_FLAGS_FINISH_OPEN) {
+-        // We already returned the channel to the app.  Mark it closed
+-        channel->mState = CLOSED;
++        // We already returned the channel to the app.
+         NS_ERROR("Failed to request more streams");
+         return channel.forget();
+       }
+-      // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-      // so there's no outbound channel to reset
++      // we'll be destroying the channel
+       return nullptr;
+     }
+     LOG(("Queuing channel %p to finish open", channel.get()));
+     // Also serves to mark we told the app
+     channel->mFlags |= DATA_CHANNEL_FLAGS_FINISH_OPEN;
+     channel->AddRef(); // we need a ref for the nsDeQue and one to return
+     mPending.Push(channel);
+     return channel.forget();
+@@ -1894,18 +1893,18 @@ DataChannelConnection::OpenFinish(alread
+     if (errno == EAGAIN || errno == EWOULDBLOCK) {
+       channel->mFlags |= DATA_CHANNEL_FLAGS_SEND_REQ;
+       StartDefer();
+     } else {
+       // XXX FIX! can't do this if we previously returned it!  Need to internally mark it dead
+       // and file onerror
+       mStreamsOut[streamOut] = nullptr;
+       channel->mStreamOut = INVALID_STREAM;
+-      // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-      // so there's no outbound channel to reset (we didn't sent anything)
++      // we'll be destroying the channel
++      channel->mState = CLOSED;
+       return nullptr;
+     }
+   }
+   return channel.forget();
+ }
+ 
+ int32_t
+ DataChannelConnection::SendMsgInternal(DataChannel *channel, const char *data,
+@@ -2090,16 +2089,17 @@ void
+ DataChannelConnection::Close(DataChannel *aChannel)
+ {
+   MOZ_ASSERT(aChannel);
+   nsRefPtr<DataChannel> channel(aChannel); // make sure it doesn't go away on us
+ 
+   MutexAutoLock lock(mLock);
+   LOG(("Connection %p/Channel %p: Closing stream %d",
+        channel->mConnection.get(), channel.get(), channel->mStreamOut));
++  // re-test since it may have closed before the lock was grabbed
+   if (channel->mState == CLOSED || channel->mState == CLOSING) {
+     LOG(("Channel already closing/closed (%d)", channel->mState));
+     return;
+   }
+   channel->mBufferedData.Clear();
+   if (channel->mStreamOut != INVALID_STREAM) {
+     ResetOutgoingStream(channel->mStreamOut);
+     SendOutgoingStreamReset();
+@@ -2129,17 +2129,19 @@ void DataChannelConnection::CloseAll()
+   while (nullptr != (channel = dont_AddRef(static_cast<DataChannel *>(mPending.PopFront())))) {
+     LOG(("closing pending channel %p, stream %d", channel.get(), channel->mStreamOut));
+     channel->Close(); // also releases the ref on each iteration
+   }
+ }
+ 
+ DataChannel::~DataChannel()
+ {
+-  Close();
++  MOZ_ASSERT(mState == CLOSED || mState == CLOSING);
++  // We can't just call Close() here because that needs to grab a ref to
++  // ourselves (and can cause a deadlock - bug 842126)
+ }
+ 
+ void
+ DataChannel::Close()
+ {
+   ENSURE_DATACONNECTION;
+   mConnection->Close(this);
+ }
+diff --git a/netwerk/sctp/datachannel/DataChannel.h b/netwerk/sctp/datachannel/DataChannel.h
+--- a/netwerk/sctp/datachannel/DataChannel.h
++++ b/netwerk/sctp/datachannel/DataChannel.h
+@@ -310,17 +310,18 @@ public:
+       NS_ASSERTION(mConnection,"NULL connection");
+     }
+ 
+   ~DataChannel();
+   void Destroy(); // when we disconnect from the connection after stream RESET
+ 
+   NS_INLINE_DECL_THREADSAFE_REFCOUNTING(DataChannel)
+ 
+-  // Close this DataChannel.  Can be called multiple times.
++  // Close this DataChannel.  Can be called multiple times.  MUST be called
++  // before destroying the DataChannel (state must be CLOSED or CLOSING).
+   void Close();
+ 
+   // Set the listener (especially for channels created from the other side)
+   void SetListener(DataChannelListener *aListener, nsISupports *aContext);
+ 
+   // Send a string
+   bool SendMsg(const nsACString &aMsg)
+     {
+
+
+# --- Patch attachment: bug842126 (id=716359) ---
+# HG changeset patch
+# User Randell Jesup <rjesup@jesup.org>
+# Date 1361425691 18000
+# Node ID d068bf954b160d4148a66c82f16e464478ed0580
+# Parent  fa3150c558e0eebbc87d53caa7418330574a78db
+Bug 842126: Avoid deadlock if we can't send an Open message
+
+diff --git a/content/base/src/nsDOMDataChannel.cpp b/content/base/src/nsDOMDataChannel.cpp
+--- a/content/base/src/nsDOMDataChannel.cpp
++++ b/content/base/src/nsDOMDataChannel.cpp
+@@ -56,16 +56,17 @@ public:
+   {}
+ 
+   ~nsDOMDataChannel()
+   {
+     // Don't call us anymore!  Likely isn't an issue (or maybe just less of
+     // one) once we block GC until all the (appropriate) onXxxx handlers
+     // are dropped. (See WebRTC spec)
+     mDataChannel->SetListener(nullptr, nullptr);
++    mDataChannel->Close();
+   }
+ 
+   nsresult Init(nsPIDOMWindow* aDOMWindow);
+ 
+   NS_DECL_ISUPPORTS_INHERITED
+   NS_DECL_NSIDOMDATACHANNEL
+ 
+   NS_FORWARD_NSIDOMEVENTTARGET(nsDOMEventTargetHelper::)
+diff --git a/netwerk/sctp/datachannel/DataChannel.cpp b/netwerk/sctp/datachannel/DataChannel.cpp
+--- a/netwerk/sctp/datachannel/DataChannel.cpp
++++ b/netwerk/sctp/datachannel/DataChannel.cpp
+@@ -955,32 +955,34 @@ DataChannelConnection::SendDeferredMessa
+           // Close the channel
+           // Don't need to reset; we didn't open it
+           // The other side may be left with a hanging Open.  Our inability to
+           // send the open response means we can't easily tell them about it
+           // We haven't informed the user/DOM of the creation yet, so just
+           // delete the channel.
+           mStreamsIn[channel->mStreamIn]   = nullptr;
+           mStreamsOut[channel->mStreamOut] = nullptr;
++          channel->mState = CLOSED;
+         }
+       }
+     }
+     if (still_blocked)
+       break;
+ 
+     if (channel->mFlags & DATA_CHANNEL_FLAGS_SEND_ACK) {
+       if (SendOpenAckMessage(channel->mStreamOut)) {
+         channel->mFlags &= ~DATA_CHANNEL_FLAGS_SEND_ACK;
+         sent = true;
+       } else {
+         if (errno == EAGAIN || errno == EWOULDBLOCK) {
+           still_blocked = true;
+         } else {
+           // Close the channel, inform the user
+-          Close(channel);
++          CloseInt(channel);
++          // XXX send error via DataChannelOnMessageAvailable
+         }
+       }
+     }
+     if (still_blocked)
+       break;
+ 
+     if (channel->mFlags & DATA_CHANNEL_FLAGS_SEND_DATA) {
+       bool failed_send = false;
+@@ -1095,18 +1097,18 @@ DataChannelConnection::OpenResponseFinis
+   mLock.AssertCurrentThreadOwns();
+ 
+   LOG(("Finished response: channel %p, streamOut = %u", channel.get(), streamOut));
+ 
+   if (streamOut == INVALID_STREAM) {
+     if (!RequestMoreStreamsOut()) {
+       /* XXX: Signal error to the other end. */
+       mStreamsIn[channel->mStreamIn] = nullptr;
+-      // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-      // so there's no outbound channel to reset
++      // we'll be destroying the channel
++      channel->mState = CLOSED;
+       return;
+     }
+     LOG(("Queuing channel %d to finish response", channel->mStreamIn));
+     channel->mFlags |= DATA_CHANNEL_FLAGS_FINISH_RSP;
+     DataChannel *temp = channel.get(); // Can't cast away already_AddRefed<> from channel.forget()
+     channel.forget();
+     mPending.Push(temp);
+     // can't notify the user until we can send an OpenResponse
+@@ -1125,19 +1127,19 @@ DataChannelConnection::OpenResponseFinis
+       if (errno == EAGAIN || errno == EWOULDBLOCK) {
+         channel->mFlags |= DATA_CHANNEL_FLAGS_SEND_RSP;
+         StartDefer();
+       } else {
+         /* XXX: Signal error to the other end. */
+         mStreamsIn[channel->mStreamIn] = nullptr;
+         mStreamsOut[streamOut] = nullptr;
+         channel->mStreamOut = INVALID_STREAM;
+-        // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-        // so there's no outbound channel to reset (we failed to send on it)
+-        return; // paranoia against future changes since we unlocked
++        // we'll be destroying the channel
++        channel->mState = CLOSED;
++        return;
+       }
+     }
+   }
+ }
+ 
+ 
+ void
+ DataChannelConnection::HandleOpenResponseMessage(const struct rtcweb_datachannel_open_response *rsp,
+@@ -1862,24 +1864,23 @@ DataChannelConnection::OpenFinish(alread
+   nsRefPtr<DataChannel> channel(aChannel);
+ 
+   mLock.AssertCurrentThreadOwns();
+ 
+   LOG(("Finishing open: channel %p, streamOut = %u", channel.get(), streamOut));
+ 
+   if (streamOut == INVALID_STREAM) {
+     if (!RequestMoreStreamsOut()) {
++      channel->mState = CLOSED;
+       if (channel->mFlags & DATA_CHANNEL_FLAGS_FINISH_OPEN) {
+-        // We already returned the channel to the app.  Mark it closed
+-        channel->mState = CLOSED;
++        // We already returned the channel to the app.
+         NS_ERROR("Failed to request more streams");
+         return channel.forget();
+       }
+-      // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-      // so there's no outbound channel to reset
++      // we'll be destroying the channel
+       return nullptr;
+     }
+     LOG(("Queuing channel %p to finish open", channel.get()));
+     // Also serves to mark we told the app
+     channel->mFlags |= DATA_CHANNEL_FLAGS_FINISH_OPEN;
+     channel->AddRef(); // we need a ref for the nsDeQue and one to return
+     mPending.Push(channel);
+     return channel.forget();
+@@ -1894,18 +1895,18 @@ DataChannelConnection::OpenFinish(alread
+     if (errno == EAGAIN || errno == EWOULDBLOCK) {
+       channel->mFlags |= DATA_CHANNEL_FLAGS_SEND_REQ;
+       StartDefer();
+     } else {
+       // XXX FIX! can't do this if we previously returned it!  Need to internally mark it dead
+       // and file onerror
+       mStreamsOut[streamOut] = nullptr;
+       channel->mStreamOut = INVALID_STREAM;
+-      // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-      // so there's no outbound channel to reset (we didn't sent anything)
++      // we'll be destroying the channel
++      channel->mState = CLOSED;
+       return nullptr;
+     }
+   }
+   return channel.forget();
+ }
+ 
+ int32_t
+ DataChannelConnection::SendMsgInternal(DataChannel *channel, const char *data,
+@@ -2068,38 +2069,44 @@ DataChannelConnection::SendMsgCommon(uin
+   // We really could allow this from other threads, so long as we deal with
+   // asynchronosity issues with channels closing, in particular access to
+   // mStreamsOut, and issues with the association closing (access to mSocket).
+ 
+   const char *data = aMsg.BeginReading();
+   uint32_t len     = aMsg.Length();
+   DataChannel *channel;
+ 
+-  if (isBinary)
+-    LOG(("Sending to stream %u: %u bytes", stream, len));
+-  else
+-    LOG(("Sending to stream %u: %s", stream, data));
++  LOG(("Sending %sto stream %u: %u bytes", isBinary ? "binary " : "", stream, len));
+   // XXX if we want more efficiency, translate flags once at open time
+   channel = mStreamsOut[stream];
+   NS_ENSURE_TRUE(channel, 0);
+ 
+   if (isBinary)
+     return SendBinary(channel, data, len);
+   return SendMsgInternal(channel, data, len, DATA_CHANNEL_PPID_DOMSTRING);
+ }
+ 
+ void
+ DataChannelConnection::Close(DataChannel *aChannel)
+ {
++  MutexAutoLock lock(mLock);
++  CloseInt(aChannel);
++}
++
++// So we can call Close() with the lock already held
++void
++DataChannelConnection::CloseInt(DataChannel *aChannel)
++{
+   MOZ_ASSERT(aChannel);
+   nsRefPtr<DataChannel> channel(aChannel); // make sure it doesn't go away on us
+ 
+-  MutexAutoLock lock(mLock);
++  mLock.AssertCurrentThreadOwns();
+   LOG(("Connection %p/Channel %p: Closing stream %d",
+        channel->mConnection.get(), channel.get(), channel->mStreamOut));
++  // re-test since it may have closed before the lock was grabbed
+   if (channel->mState == CLOSED || channel->mState == CLOSING) {
+     LOG(("Channel already closing/closed (%d)", channel->mState));
+     return;
+   }
+   channel->mBufferedData.Clear();
+   if (channel->mStreamOut != INVALID_STREAM) {
+     ResetOutgoingStream(channel->mStreamOut);
+     SendOutgoingStreamReset();
+@@ -2129,17 +2136,19 @@ void DataChannelConnection::CloseAll()
+   while (nullptr != (channel = dont_AddRef(static_cast<DataChannel *>(mPending.PopFront())))) {
+     LOG(("closing pending channel %p, stream %d", channel.get(), channel->mStreamOut));
+     channel->Close(); // also releases the ref on each iteration
+   }
+ }
+ 
+ DataChannel::~DataChannel()
+ {
+-  Close();
++  MOZ_ASSERT(mState == CLOSED || mState == CLOSING);
++  // We can't just call Close() here because that needs to grab a ref to
++  // ourselves (and can cause a deadlock - bug 842126)
+ }
+ 
+ void
+ DataChannel::Close()
+ {
+   ENSURE_DATACONNECTION;
+   mConnection->Close(this);
+ }
+diff --git a/netwerk/sctp/datachannel/DataChannel.h b/netwerk/sctp/datachannel/DataChannel.h
+--- a/netwerk/sctp/datachannel/DataChannel.h
++++ b/netwerk/sctp/datachannel/DataChannel.h
+@@ -136,16 +136,18 @@ public:
+ 
+   already_AddRefed<DataChannel> Open(const nsACString& label,
+                                      Type type, bool inOrder,
+                                      uint32_t prValue,
+                                      DataChannelListener *aListener,
+                                      nsISupports *aContext);
+ 
+   void Close(DataChannel *aChannel);
++  // CloseInt() must be called with mLock held
++  void CloseInt(DataChannel *aChannel);
+   void CloseAll();
+ 
+   int32_t SendMsg(uint16_t stream, const nsACString &aMsg)
+     {
+       return SendMsgCommon(stream, aMsg, false);
+     }
+   int32_t SendBinaryMsg(uint16_t stream, const nsACString &aMsg)
+     {
+@@ -310,17 +312,18 @@ public:
+       NS_ASSERTION(mConnection,"NULL connection");
+     }
+ 
+   ~DataChannel();
+   void Destroy(); // when we disconnect from the connection after stream RESET
+ 
+   NS_INLINE_DECL_THREADSAFE_REFCOUNTING(DataChannel)
+ 
+-  // Close this DataChannel.  Can be called multiple times.
++  // Close this DataChannel.  Can be called multiple times.  MUST be called
++  // before destroying the DataChannel (state must be CLOSED or CLOSING).
+   void Close();
+ 
+   // Set the listener (especially for channels created from the other side)
+   void SetListener(DataChannelListener *aListener, nsISupports *aContext);
+ 
+   // Send a string
+   bool SendMsg(const nsACString &aMsg)
+     {
+
+
+# --- Patch attachment: bug842126 (id=716575) ---
+# HG changeset patch
+# User Randell Jesup <rjesup@jesup.org>
+# Date 1361464015 18000
+# Node ID 9cfff599626408fcb3fb9c656a3113bd0b36e185
+# Parent  fa3150c558e0eebbc87d53caa7418330574a78db
+Bug 842126: Avoid deadlock if we can't send an Open message
+
+diff --git a/content/base/src/nsDOMDataChannel.cpp b/content/base/src/nsDOMDataChannel.cpp
+--- a/content/base/src/nsDOMDataChannel.cpp
++++ b/content/base/src/nsDOMDataChannel.cpp
+@@ -56,16 +56,17 @@ public:
+   {}
+ 
+   ~nsDOMDataChannel()
+   {
+     // Don't call us anymore!  Likely isn't an issue (or maybe just less of
+     // one) once we block GC until all the (appropriate) onXxxx handlers
+     // are dropped. (See WebRTC spec)
+     mDataChannel->SetListener(nullptr, nullptr);
++    mDataChannel->Close();
+   }
+ 
+   nsresult Init(nsPIDOMWindow* aDOMWindow);
+ 
+   NS_DECL_ISUPPORTS_INHERITED
+   NS_DECL_NSIDOMDATACHANNEL
+ 
+   NS_FORWARD_NSIDOMEVENTTARGET(nsDOMEventTargetHelper::)
+diff --git a/netwerk/sctp/datachannel/DataChannel.cpp b/netwerk/sctp/datachannel/DataChannel.cpp
+--- a/netwerk/sctp/datachannel/DataChannel.cpp
++++ b/netwerk/sctp/datachannel/DataChannel.cpp
+@@ -955,32 +955,34 @@ DataChannelConnection::SendDeferredMessa
+           // Close the channel
+           // Don't need to reset; we didn't open it
+           // The other side may be left with a hanging Open.  Our inability to
+           // send the open response means we can't easily tell them about it
+           // We haven't informed the user/DOM of the creation yet, so just
+           // delete the channel.
+           mStreamsIn[channel->mStreamIn]   = nullptr;
+           mStreamsOut[channel->mStreamOut] = nullptr;
++          channel->mState = CLOSED;
+         }
+       }
+     }
+     if (still_blocked)
+       break;
+ 
+     if (channel->mFlags & DATA_CHANNEL_FLAGS_SEND_ACK) {
+       if (SendOpenAckMessage(channel->mStreamOut)) {
+         channel->mFlags &= ~DATA_CHANNEL_FLAGS_SEND_ACK;
+         sent = true;
+       } else {
+         if (errno == EAGAIN || errno == EWOULDBLOCK) {
+           still_blocked = true;
+         } else {
+           // Close the channel, inform the user
+-          Close(channel);
++          CloseInt(channel);
++          // XXX send error via DataChannelOnMessageAvailable (bug 843625)
+         }
+       }
+     }
+     if (still_blocked)
+       break;
+ 
+     if (channel->mFlags & DATA_CHANNEL_FLAGS_SEND_DATA) {
+       bool failed_send = false;
+@@ -1093,20 +1095,30 @@ DataChannelConnection::OpenResponseFinis
+   uint16_t streamOut = FindFreeStreamOut(); // may be INVALID_STREAM!
+ 
+   mLock.AssertCurrentThreadOwns();
+ 
+   LOG(("Finished response: channel %p, streamOut = %u", channel.get(), streamOut));
+ 
+   if (streamOut == INVALID_STREAM) {
+     if (!RequestMoreStreamsOut()) {
+-      /* XXX: Signal error to the other end. */
++      channel->mState = CLOSED;
++      if (channel->mFlags & DATA_CHANNEL_FLAGS_FINISH_RSP) {
++        // We already returned the channel to the app.
++        NS_ERROR("Failed to request more streams");
++        NS_DispatchToMainThread(new DataChannelOnMessageAvailable(
++                                  DataChannelOnMessageAvailable::ON_CHANNEL_CLOSED, this,
++                                  channel));
++      }
++      // If we weren't deferred, we'll be destroying the channel, but it
++      // never really got set up
++      // Alternative would be to RUN_ON_THREAD(channel.forget(),::Destroy,...) and
++      // Dispatch it to ourselves
+       mStreamsIn[channel->mStreamIn] = nullptr;
+-      // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-      // so there's no outbound channel to reset
++      /* XXX: Signal error to the other end (and maybe fire onError: bug 843625) */
+       return;
+     }
+     LOG(("Queuing channel %d to finish response", channel->mStreamIn));
+     channel->mFlags |= DATA_CHANNEL_FLAGS_FINISH_RSP;
+     DataChannel *temp = channel.get(); // Can't cast away already_AddRefed<> from channel.forget()
+     channel.forget();
+     mPending.Push(temp);
+     // can't notify the user until we can send an OpenResponse
+@@ -1121,23 +1133,31 @@ DataChannelConnection::OpenResponseFinis
+       NS_DispatchToMainThread(new DataChannelOnMessageAvailable(
+                                 DataChannelOnMessageAvailable::ON_CHANNEL_CREATED,
+                                 this, channel));
+     } else {
+       if (errno == EAGAIN || errno == EWOULDBLOCK) {
+         channel->mFlags |= DATA_CHANNEL_FLAGS_SEND_RSP;
+         StartDefer();
+       } else {
++        if (channel->mFlags & DATA_CHANNEL_FLAGS_FINISH_RSP) {
++          // We already returned the channel to the app.
++          NS_ERROR("Failed to send open response");
++          NS_DispatchToMainThread(new DataChannelOnMessageAvailable(
++                                    DataChannelOnMessageAvailable::ON_CHANNEL_CLOSED, this,
++                                    channel));
++        }
++
+         /* XXX: Signal error to the other end. */
+         mStreamsIn[channel->mStreamIn] = nullptr;
+         mStreamsOut[streamOut] = nullptr;
+         channel->mStreamOut = INVALID_STREAM;
+-        // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-        // so there's no outbound channel to reset (we failed to send on it)
+-        return; // paranoia against future changes since we unlocked
++        // we'll be destroying the channel if it wasn't already returned
++        channel->mState = CLOSED;
++        return;
+       }
+     }
+   }
+ }
+ 
+ 
+ void
+ DataChannelConnection::HandleOpenResponseMessage(const struct rtcweb_datachannel_open_response *rsp,
+@@ -1715,18 +1735,20 @@ DataChannelConnection::HandleStreamChang
+         (channel->mStreamOut == INVALID_STREAM)) {
+       if ((strchg->strchange_flags & SCTP_STREAM_CHANGE_DENIED) ||
+           (strchg->strchange_flags & SCTP_STREAM_CHANGE_FAILED)) {
+         /* XXX: Signal to the other end. */
+         if (channel->mStreamIn != INVALID_STREAM) {
+           mStreamsIn[channel->mStreamIn] = nullptr;
+         }
+         channel->mState = CLOSED;
+-        // inform user!
+-        // XXX delete channel;
++        NS_DispatchToMainThread(new DataChannelOnMessageAvailable(
++                                  DataChannelOnMessageAvailable::ON_CHANNEL_CLOSED, this,
++                                  channel));
++        // maybe fire onError (bug 843625)
+       } else {
+         streamOut = FindFreeStreamOut();
+         if (streamOut != INVALID_STREAM) {
+           channel->mStreamOut = streamOut;
+           mStreamsOut[streamOut] = channel;
+           if (channel->mStreamIn == INVALID_STREAM) {
+             channel->mFlags |= DATA_CHANNEL_FLAGS_SEND_REQ;
+           } else {
+@@ -1862,24 +1884,28 @@ DataChannelConnection::OpenFinish(alread
+   nsRefPtr<DataChannel> channel(aChannel);
+ 
+   mLock.AssertCurrentThreadOwns();
+ 
+   LOG(("Finishing open: channel %p, streamOut = %u", channel.get(), streamOut));
+ 
+   if (streamOut == INVALID_STREAM) {
+     if (!RequestMoreStreamsOut()) {
++      channel->mState = CLOSED;
+       if (channel->mFlags & DATA_CHANNEL_FLAGS_FINISH_OPEN) {
+-        // We already returned the channel to the app.  Mark it closed
+-        channel->mState = CLOSED;
++        // We already returned the channel to the app.
+         NS_ERROR("Failed to request more streams");
++        NS_DispatchToMainThread(new DataChannelOnMessageAvailable(
++                                  DataChannelOnMessageAvailable::ON_CHANNEL_CLOSED, this,
++                                  channel));
+         return channel.forget();
+       }
+-      // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-      // so there's no outbound channel to reset
++      // we'll be destroying the channel, but it never really got set up
++      // Alternative would be to RUN_ON_THREAD(channel.forget(),::Destroy,...) and
++      // Dispatch it to ourselves
+       return nullptr;
+     }
+     LOG(("Queuing channel %p to finish open", channel.get()));
+     // Also serves to mark we told the app
+     channel->mFlags |= DATA_CHANNEL_FLAGS_FINISH_OPEN;
+     channel->AddRef(); // we need a ref for the nsDeQue and one to return
+     mPending.Push(channel);
+     return channel.forget();
+@@ -1890,22 +1916,29 @@ DataChannelConnection::OpenFinish(alread
+   if (!SendOpenRequestMessage(channel->mLabel, streamOut,
+                               !!(channel->mFlags & DATA_CHANNEL_FLAG_OUT_OF_ORDER_ALLOWED),
+                               channel->mPrPolicy, channel->mPrValue)) {
+     LOG(("SendOpenRequest failed, errno = %d", errno));
+     if (errno == EAGAIN || errno == EWOULDBLOCK) {
+       channel->mFlags |= DATA_CHANNEL_FLAGS_SEND_REQ;
+       StartDefer();
+     } else {
+-      // XXX FIX! can't do this if we previously returned it!  Need to internally mark it dead
+-      // and file onerror
++      if (channel->mFlags & DATA_CHANNEL_FLAGS_FINISH_OPEN) {
++        // We already returned the channel to the app.
++        NS_ERROR("Failed to send open request");
++        NS_DispatchToMainThread(new DataChannelOnMessageAvailable(
++                                  DataChannelOnMessageAvailable::ON_CHANNEL_CLOSED, this,
++                                  channel));
++      }
++      // If we haven't returned the channel yet, it will get destroyed when we exit
++      // this function.
+       mStreamsOut[streamOut] = nullptr;
+       channel->mStreamOut = INVALID_STREAM;
+-      // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-      // so there's no outbound channel to reset (we didn't sent anything)
++      // we'll be destroying the channel
++      channel->mState = CLOSED;
+       return nullptr;
+     }
+   }
+   return channel.forget();
+ }
+ 
+ int32_t
+ DataChannelConnection::SendMsgInternal(DataChannel *channel, const char *data,
+@@ -2068,48 +2101,56 @@ DataChannelConnection::SendMsgCommon(uin
+   // We really could allow this from other threads, so long as we deal with
+   // asynchronosity issues with channels closing, in particular access to
+   // mStreamsOut, and issues with the association closing (access to mSocket).
+ 
+   const char *data = aMsg.BeginReading();
+   uint32_t len     = aMsg.Length();
+   DataChannel *channel;
+ 
+-  if (isBinary)
+-    LOG(("Sending to stream %u: %u bytes", stream, len));
+-  else
+-    LOG(("Sending to stream %u: %s", stream, data));
++  LOG(("Sending %sto stream %u: %u bytes", isBinary ? "binary " : "", stream, len));
+   // XXX if we want more efficiency, translate flags once at open time
+   channel = mStreamsOut[stream];
+   NS_ENSURE_TRUE(channel, 0);
+ 
+   if (isBinary)
+     return SendBinary(channel, data, len);
+   return SendMsgInternal(channel, data, len, DATA_CHANNEL_PPID_DOMSTRING);
+ }
+ 
+ void
+ DataChannelConnection::Close(DataChannel *aChannel)
+ {
++  MutexAutoLock lock(mLock);
++  CloseInt(aChannel);
++}
++
++// So we can call Close() with the lock already held
++// Called from someone who holds a ref via ::Close(), or from ~DataChannel
++void
++DataChannelConnection::CloseInt(DataChannel *aChannel)
++{
+   MOZ_ASSERT(aChannel);
+-  nsRefPtr<DataChannel> channel(aChannel); // make sure it doesn't go away on us
++  // no need to add a ref to the channel here; nothing there drops refs
++  // at least while we hold the lock
+ 
+-  MutexAutoLock lock(mLock);
++  mLock.AssertCurrentThreadOwns();
+   LOG(("Connection %p/Channel %p: Closing stream %d",
+-       channel->mConnection.get(), channel.get(), channel->mStreamOut));
+-  if (channel->mState == CLOSED || channel->mState == CLOSING) {
+-    LOG(("Channel already closing/closed (%d)", channel->mState));
++       aChannel->mConnection.get(), aChannel, aChannel->mStreamOut));
++  // re-test since it may have closed before the lock was grabbed
++  if (aChannel->mState == CLOSED || aChannel->mState == CLOSING) {
++    LOG(("Channel already closing/closed (%d)", aChannel->mState));
+     return;
+   }
+-  channel->mBufferedData.Clear();
+-  if (channel->mStreamOut != INVALID_STREAM) {
+-    ResetOutgoingStream(channel->mStreamOut);
++  aChannel->mBufferedData.Clear();
++  if (aChannel->mStreamOut != INVALID_STREAM) {
++    ResetOutgoingStream(aChannel->mStreamOut);
+     SendOutgoingStreamReset();
+   }
+-  channel->mState = CLOSING;
++  aChannel->mState = CLOSING;
+ }
+ 
+ void DataChannelConnection::CloseAll()
+ {
+   LOG(("Closing all channels"));
+   // Don't need to lock here
+ 
+   // Make sure no more channels will be opened
+@@ -2129,17 +2170,23 @@ void DataChannelConnection::CloseAll()
+   while (nullptr != (channel = dont_AddRef(static_cast<DataChannel *>(mPending.PopFront())))) {
+     LOG(("closing pending channel %p, stream %d", channel.get(), channel->mStreamOut));
+     channel->Close(); // also releases the ref on each iteration
+   }
+ }
+ 
+ DataChannel::~DataChannel()
+ {
+-  Close();
++  // NS_ASSERTION since this is more "I think I caught all the cases that
++  // can cause this" than a true kill-the-program assertion.  If this is
++  // wrong, nothing bad happens.  At worst it's a leak, but in all cases the
++  // DOM object is supposed to call ::Destroy() first.  The only way we should
++  // get here without a Destroy is if we failed to return the channel to the
++  // application.
++  NS_ASSERTION(mState == CLOSED || mState == CLOSING, "unexpected state in ~DataChannel");
+ }
+ 
+ void
+ DataChannel::Close()
+ {
+   ENSURE_DATACONNECTION;
+   mConnection->Close(this);
+ }
+diff --git a/netwerk/sctp/datachannel/DataChannel.h b/netwerk/sctp/datachannel/DataChannel.h
+--- a/netwerk/sctp/datachannel/DataChannel.h
++++ b/netwerk/sctp/datachannel/DataChannel.h
+@@ -136,16 +136,18 @@ public:
+ 
+   already_AddRefed<DataChannel> Open(const nsACString& label,
+                                      Type type, bool inOrder,
+                                      uint32_t prValue,
+                                      DataChannelListener *aListener,
+                                      nsISupports *aContext);
+ 
+   void Close(DataChannel *aChannel);
++  // CloseInt() must be called with mLock held
++  void CloseInt(DataChannel *aChannel);
+   void CloseAll();
+ 
+   int32_t SendMsg(uint16_t stream, const nsACString &aMsg)
+     {
+       return SendMsgCommon(stream, aMsg, false);
+     }
+   int32_t SendBinaryMsg(uint16_t stream, const nsACString &aMsg)
+     {
+@@ -310,17 +312,18 @@ public:
+       NS_ASSERTION(mConnection,"NULL connection");
+     }
+ 
+   ~DataChannel();
+   void Destroy(); // when we disconnect from the connection after stream RESET
+ 
+   NS_INLINE_DECL_THREADSAFE_REFCOUNTING(DataChannel)
+ 
+-  // Close this DataChannel.  Can be called multiple times.
++  // Close this DataChannel.  Can be called multiple times.  MUST be called
++  // before destroying the DataChannel (state must be CLOSED or CLOSING).
+   void Close();
+ 
+   // Set the listener (especially for channels created from the other side)
+   void SetListener(DataChannelListener *aListener, nsISupports *aContext);
+ 
+   // Send a string
+   bool SendMsg(const nsACString &aMsg)
+     {
+
+
+# --- Patch attachment: bug842126 (id=716576) ---
+# HG changeset patch
+# User Randell Jesup <rjesup@jesup.org>
+# Date 1361464189 18000
+# Node ID aa10f5b09ee197badb0091b74c385b7a1e8b4cf9
+# Parent  fa3150c558e0eebbc87d53caa7418330574a78db
+Bug 842126: Avoid deadlock if we can't send an Open message
+
+diff --git a/content/base/src/nsDOMDataChannel.cpp b/content/base/src/nsDOMDataChannel.cpp
+--- a/content/base/src/nsDOMDataChannel.cpp
++++ b/content/base/src/nsDOMDataChannel.cpp
+@@ -56,16 +56,17 @@ public:
+   {}
+ 
+   ~nsDOMDataChannel()
+   {
+     // Don't call us anymore!  Likely isn't an issue (or maybe just less of
+     // one) once we block GC until all the (appropriate) onXxxx handlers
+     // are dropped. (See WebRTC spec)
+     mDataChannel->SetListener(nullptr, nullptr);
++    mDataChannel->Close();
+   }
+ 
+   nsresult Init(nsPIDOMWindow* aDOMWindow);
+ 
+   NS_DECL_ISUPPORTS_INHERITED
+   NS_DECL_NSIDOMDATACHANNEL
+ 
+   NS_FORWARD_NSIDOMEVENTTARGET(nsDOMEventTargetHelper::)
+diff --git a/netwerk/sctp/datachannel/DataChannel.cpp b/netwerk/sctp/datachannel/DataChannel.cpp
+--- a/netwerk/sctp/datachannel/DataChannel.cpp
++++ b/netwerk/sctp/datachannel/DataChannel.cpp
+@@ -955,32 +955,34 @@ DataChannelConnection::SendDeferredMessa
+           // Close the channel
+           // Don't need to reset; we didn't open it
+           // The other side may be left with a hanging Open.  Our inability to
+           // send the open response means we can't easily tell them about it
+           // We haven't informed the user/DOM of the creation yet, so just
+           // delete the channel.
+           mStreamsIn[channel->mStreamIn]   = nullptr;
+           mStreamsOut[channel->mStreamOut] = nullptr;
++          channel->mState = CLOSED;
+         }
+       }
+     }
+     if (still_blocked)
+       break;
+ 
+     if (channel->mFlags & DATA_CHANNEL_FLAGS_SEND_ACK) {
+       if (SendOpenAckMessage(channel->mStreamOut)) {
+         channel->mFlags &= ~DATA_CHANNEL_FLAGS_SEND_ACK;
+         sent = true;
+       } else {
+         if (errno == EAGAIN || errno == EWOULDBLOCK) {
+           still_blocked = true;
+         } else {
+           // Close the channel, inform the user
+-          Close(channel);
++          CloseInt(channel);
++          // XXX send error via DataChannelOnMessageAvailable (bug 843625)
+         }
+       }
+     }
+     if (still_blocked)
+       break;
+ 
+     if (channel->mFlags & DATA_CHANNEL_FLAGS_SEND_DATA) {
+       bool failed_send = false;
+@@ -1093,20 +1095,30 @@ DataChannelConnection::OpenResponseFinis
+   uint16_t streamOut = FindFreeStreamOut(); // may be INVALID_STREAM!
+ 
+   mLock.AssertCurrentThreadOwns();
+ 
+   LOG(("Finished response: channel %p, streamOut = %u", channel.get(), streamOut));
+ 
+   if (streamOut == INVALID_STREAM) {
+     if (!RequestMoreStreamsOut()) {
+-      /* XXX: Signal error to the other end. */
++      channel->mState = CLOSED;
++      if (channel->mFlags & DATA_CHANNEL_FLAGS_FINISH_RSP) {
++        // We already returned the channel to the app.
++        NS_ERROR("Failed to request more streams");
++        NS_DispatchToMainThread(new DataChannelOnMessageAvailable(
++                                  DataChannelOnMessageAvailable::ON_CHANNEL_CLOSED, this,
++                                  channel));
++      }
++      // If we weren't deferred, we'll be destroying the channel, but it
++      // never really got set up
++      // Alternative would be to RUN_ON_THREAD(channel.forget(),::Destroy,...) and
++      // Dispatch it to ourselves
+       mStreamsIn[channel->mStreamIn] = nullptr;
+-      // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-      // so there's no outbound channel to reset
++      /* XXX: Signal error to the other end (and maybe fire onError: bug 843625) */
+       return;
+     }
+     LOG(("Queuing channel %d to finish response", channel->mStreamIn));
+     channel->mFlags |= DATA_CHANNEL_FLAGS_FINISH_RSP;
+     DataChannel *temp = channel.get(); // Can't cast away already_AddRefed<> from channel.forget()
+     channel.forget();
+     mPending.Push(temp);
+     // can't notify the user until we can send an OpenResponse
+@@ -1121,23 +1133,31 @@ DataChannelConnection::OpenResponseFinis
+       NS_DispatchToMainThread(new DataChannelOnMessageAvailable(
+                                 DataChannelOnMessageAvailable::ON_CHANNEL_CREATED,
+                                 this, channel));
+     } else {
+       if (errno == EAGAIN || errno == EWOULDBLOCK) {
+         channel->mFlags |= DATA_CHANNEL_FLAGS_SEND_RSP;
+         StartDefer();
+       } else {
++        if (channel->mFlags & DATA_CHANNEL_FLAGS_FINISH_RSP) {
++          // We already returned the channel to the app.
++          NS_ERROR("Failed to send open response");
++          NS_DispatchToMainThread(new DataChannelOnMessageAvailable(
++                                    DataChannelOnMessageAvailable::ON_CHANNEL_CLOSED, this,
++                                    channel));
++        }
++
+         /* XXX: Signal error to the other end. */
+         mStreamsIn[channel->mStreamIn] = nullptr;
+         mStreamsOut[streamOut] = nullptr;
+         channel->mStreamOut = INVALID_STREAM;
+-        // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-        // so there's no outbound channel to reset (we failed to send on it)
+-        return; // paranoia against future changes since we unlocked
++        // we'll be destroying the channel if it wasn't already returned
++        channel->mState = CLOSED;
++        return;
+       }
+     }
+   }
+ }
+ 
+ 
+ void
+ DataChannelConnection::HandleOpenResponseMessage(const struct rtcweb_datachannel_open_response *rsp,
+@@ -1715,18 +1735,20 @@ DataChannelConnection::HandleStreamChang
+         (channel->mStreamOut == INVALID_STREAM)) {
+       if ((strchg->strchange_flags & SCTP_STREAM_CHANGE_DENIED) ||
+           (strchg->strchange_flags & SCTP_STREAM_CHANGE_FAILED)) {
+         /* XXX: Signal to the other end. */
+         if (channel->mStreamIn != INVALID_STREAM) {
+           mStreamsIn[channel->mStreamIn] = nullptr;
+         }
+         channel->mState = CLOSED;
+-        // inform user!
+-        // XXX delete channel;
++        NS_DispatchToMainThread(new DataChannelOnMessageAvailable(
++                                  DataChannelOnMessageAvailable::ON_CHANNEL_CLOSED, this,
++                                  channel));
++        // maybe fire onError (bug 843625)
+       } else {
+         streamOut = FindFreeStreamOut();
+         if (streamOut != INVALID_STREAM) {
+           channel->mStreamOut = streamOut;
+           mStreamsOut[streamOut] = channel;
+           if (channel->mStreamIn == INVALID_STREAM) {
+             channel->mFlags |= DATA_CHANNEL_FLAGS_SEND_REQ;
+           } else {
+@@ -1862,24 +1884,28 @@ DataChannelConnection::OpenFinish(alread
+   nsRefPtr<DataChannel> channel(aChannel);
+ 
+   mLock.AssertCurrentThreadOwns();
+ 
+   LOG(("Finishing open: channel %p, streamOut = %u", channel.get(), streamOut));
+ 
+   if (streamOut == INVALID_STREAM) {
+     if (!RequestMoreStreamsOut()) {
++      channel->mState = CLOSED;
+       if (channel->mFlags & DATA_CHANNEL_FLAGS_FINISH_OPEN) {
+-        // We already returned the channel to the app.  Mark it closed
+-        channel->mState = CLOSED;
++        // We already returned the channel to the app.
+         NS_ERROR("Failed to request more streams");
++        NS_DispatchToMainThread(new DataChannelOnMessageAvailable(
++                                  DataChannelOnMessageAvailable::ON_CHANNEL_CLOSED, this,
++                                  channel));
+         return channel.forget();
+       }
+-      // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-      // so there's no outbound channel to reset
++      // we'll be destroying the channel, but it never really got set up
++      // Alternative would be to RUN_ON_THREAD(channel.forget(),::Destroy,...) and
++      // Dispatch it to ourselves
+       return nullptr;
+     }
+     LOG(("Queuing channel %p to finish open", channel.get()));
+     // Also serves to mark we told the app
+     channel->mFlags |= DATA_CHANNEL_FLAGS_FINISH_OPEN;
+     channel->AddRef(); // we need a ref for the nsDeQue and one to return
+     mPending.Push(channel);
+     return channel.forget();
+@@ -1890,22 +1916,29 @@ DataChannelConnection::OpenFinish(alread
+   if (!SendOpenRequestMessage(channel->mLabel, streamOut,
+                               !!(channel->mFlags & DATA_CHANNEL_FLAG_OUT_OF_ORDER_ALLOWED),
+                               channel->mPrPolicy, channel->mPrValue)) {
+     LOG(("SendOpenRequest failed, errno = %d", errno));
+     if (errno == EAGAIN || errno == EWOULDBLOCK) {
+       channel->mFlags |= DATA_CHANNEL_FLAGS_SEND_REQ;
+       StartDefer();
+     } else {
+-      // XXX FIX! can't do this if we previously returned it!  Need to internally mark it dead
+-      // and file onerror
++      if (channel->mFlags & DATA_CHANNEL_FLAGS_FINISH_OPEN) {
++        // We already returned the channel to the app.
++        NS_ERROR("Failed to send open request");
++        NS_DispatchToMainThread(new DataChannelOnMessageAvailable(
++                                  DataChannelOnMessageAvailable::ON_CHANNEL_CLOSED, this,
++                                  channel));
++      }
++      // If we haven't returned the channel yet, it will get destroyed when we exit
++      // this function.
+       mStreamsOut[streamOut] = nullptr;
+       channel->mStreamOut = INVALID_STREAM;
+-      // we can do this with the lock held because mStreamOut is INVALID_STREAM,
+-      // so there's no outbound channel to reset (we didn't sent anything)
++      // we'll be destroying the channel
++      channel->mState = CLOSED;
+       return nullptr;
+     }
+   }
+   return channel.forget();
+ }
+ 
+ int32_t
+ DataChannelConnection::SendMsgInternal(DataChannel *channel, const char *data,
+@@ -2068,48 +2101,56 @@ DataChannelConnection::SendMsgCommon(uin
+   // We really could allow this from other threads, so long as we deal with
+   // asynchronosity issues with channels closing, in particular access to
+   // mStreamsOut, and issues with the association closing (access to mSocket).
+ 
+   const char *data = aMsg.BeginReading();
+   uint32_t len     = aMsg.Length();
+   DataChannel *channel;
+ 
+-  if (isBinary)
+-    LOG(("Sending to stream %u: %u bytes", stream, len));
+-  else
+-    LOG(("Sending to stream %u: %s", stream, data));
++  LOG(("Sending %sto stream %u: %u bytes", isBinary ? "binary " : "", stream, len));
+   // XXX if we want more efficiency, translate flags once at open time
+   channel = mStreamsOut[stream];
+   NS_ENSURE_TRUE(channel, 0);
+ 
+   if (isBinary)
+     return SendBinary(channel, data, len);
+   return SendMsgInternal(channel, data, len, DATA_CHANNEL_PPID_DOMSTRING);
+ }
+ 
+ void
+ DataChannelConnection::Close(DataChannel *aChannel)
+ {
++  MutexAutoLock lock(mLock);
++  CloseInt(aChannel);
++}
++
++// So we can call Close() with the lock already held
++// Called from someone who holds a ref via ::Close(), or from ~DataChannel
++void
++DataChannelConnection::CloseInt(DataChannel *aChannel)
++{
+   MOZ_ASSERT(aChannel);
+-  nsRefPtr<DataChannel> channel(aChannel); // make sure it doesn't go away on us
++  // no need to add a ref to the channel here; nothing there drops refs
++  // at least while we hold the lock
+ 
+-  MutexAutoLock lock(mLock);
++  mLock.AssertCurrentThreadOwns();
+   LOG(("Connection %p/Channel %p: Closing stream %d",
+-       channel->mConnection.get(), channel.get(), channel->mStreamOut));
+-  if (channel->mState == CLOSED || channel->mState == CLOSING) {
+-    LOG(("Channel already closing/closed (%d)", channel->mState));
++       aChannel->mConnection.get(), aChannel, aChannel->mStreamOut));
++  // re-test since it may have closed before the lock was grabbed
++  if (aChannel->mState == CLOSED || aChannel->mState == CLOSING) {
++    LOG(("Channel already closing/closed (%d)", aChannel->mState));
+     return;
+   }
+-  channel->mBufferedData.Clear();
+-  if (channel->mStreamOut != INVALID_STREAM) {
+-    ResetOutgoingStream(channel->mStreamOut);
++  aChannel->mBufferedData.Clear();
++  if (aChannel->mStreamOut != INVALID_STREAM) {
++    ResetOutgoingStream(aChannel->mStreamOut);
+     SendOutgoingStreamReset();
+   }
+-  channel->mState = CLOSING;
++  aChannel->mState = CLOSING;
+ }
+ 
+ void DataChannelConnection::CloseAll()
+ {
+   LOG(("Closing all channels"));
+   // Don't need to lock here
+ 
+   // Make sure no more channels will be opened
+@@ -2129,17 +2170,20 @@ void DataChannelConnection::CloseAll()
+   while (nullptr != (channel = dont_AddRef(static_cast<DataChannel *>(mPending.PopFront())))) {
+     LOG(("closing pending channel %p, stream %d", channel.get(), channel->mStreamOut));
+     channel->Close(); // also releases the ref on each iteration
+   }
+ }
+ 
+ DataChannel::~DataChannel()
+ {
+-  Close();
++  // NS_ASSERTION since this is more "I think I caught all the cases that
++  // can cause this" than a true kill-the-program assertion.  If this is
++  // wrong, nothing bad happens.  A worst it's a leak.
++  NS_ASSERTION(mState == CLOSED || mState == CLOSING, "unexpected state in ~DataChannel");
+ }
+ 
+ void
+ DataChannel::Close()
+ {
+   ENSURE_DATACONNECTION;
+   mConnection->Close(this);
+ }
+diff --git a/netwerk/sctp/datachannel/DataChannel.h b/netwerk/sctp/datachannel/DataChannel.h
+--- a/netwerk/sctp/datachannel/DataChannel.h
++++ b/netwerk/sctp/datachannel/DataChannel.h
+@@ -136,16 +136,18 @@ public:
+ 
+   already_AddRefed<DataChannel> Open(const nsACString& label,
+                                      Type type, bool inOrder,
+                                      uint32_t prValue,
+                                      DataChannelListener *aListener,
+                                      nsISupports *aContext);
+ 
+   void Close(DataChannel *aChannel);
++  // CloseInt() must be called with mLock held
++  void CloseInt(DataChannel *aChannel);
+   void CloseAll();
+ 
+   int32_t SendMsg(uint16_t stream, const nsACString &aMsg)
+     {
+       return SendMsgCommon(stream, aMsg, false);
+     }
+   int32_t SendBinaryMsg(uint16_t stream, const nsACString &aMsg)
+     {
+@@ -310,17 +312,18 @@ public:
+       NS_ASSERTION(mConnection,"NULL connection");
+     }
+ 
+   ~DataChannel();
+   void Destroy(); // when we disconnect from the connection after stream RESET
+ 
+   NS_INLINE_DECL_THREADSAFE_REFCOUNTING(DataChannel)
+ 
+-  // Close this DataChannel.  Can be called multiple times.
++  // Close this DataChannel.  Can be called multiple times.  MUST be called
++  // before destroying the DataChannel (state must be CLOSED or CLOSING).
+   void Close();
+ 
+   // Set the listener (especially for channels created from the other side)
+   void SetListener(DataChannelListener *aListener, nsISupports *aContext);
+ 
+   // Send a string
+   bool SendMsg(const nsACString &aMsg)
+     {

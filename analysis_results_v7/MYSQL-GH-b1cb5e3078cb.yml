@@ -1,0 +1,50 @@
+bug_id: MYSQL-GH-b1cb5e3078cb
+concurrent_entities:
+- 'GCP_SAVECONF handler: processes per-node save confirmations and updates GCI metadata'
+- 'CopyGCIReq handler (LCP-triggered): reads and propagates GCI metadata to all nodes'
+fix_detail: Deferred all per-node lastCompletedGCI updates into a bitmap (m_saveConfNodes),
+  then applied them atomically together with newestRestorableGCI only when the full
+  GCP_SAVE round completes. Added a validateCopyGci check before CopyGCIReq propagation
+  to assert consistency, and an upgradeAlignCopyGci function to fix inherited stale
+  state from older masters.
+fix_strategy: Refactor
+fix_year: Unknown
+interleaving_scenario: '# Thread A (GCP_SAVECONF handler): receives SAVECONF from
+  node 1, sets lastCompletedGCI[1] = new_gci
+
+  # Thread A (GCP_SAVECONF handler): receives SAVECONF from node 2, sets lastCompletedGCI[2]
+  = new_gci
+
+  #   --- Thread B interrupts before all nodes confirm and before newestRestorableGCI
+  is updated ---
+
+  # Thread B (CopyGCIReq / LCP): reads lastCompletedGCI[] (some updated, some stale)
+  and newestRestorableGCI (still old value)
+
+  # Thread B (CopyGCIReq / LCP): propagates inconsistent GCI state to all nodes (per-node
+  values > newestRestorableGCI)
+
+  # Thread A (GCP_SAVECONF handler): eventually receives remaining CONFs and updates
+  newestRestorableGCI — too late
+
+  # Result: Nodes have inconsistent GCI metadata; a subsequent system restart may
+  attempt to restore an incomplete GCI, causing recovery failure.'
+label_confidence: high
+primitive_category: Ad_Hoc
+publish_year: Unknown
+severity:
+  cvss_base_score: Unknown
+  cvss_severity: Unknown
+shared_resource: SYSFILE->lastCompletedGCI[] array and SYSFILE->newestRestorableGCI
+source: mysql_github
+sync_error: Atomicity_Gap
+sync_error_detail: GCP_SAVECONF handler updated per-node lastCompletedGCI values incrementally
+  as confirmations arrived, allowing a concurrent CopyGCIReq (triggered by LCP) to
+  read and propagate partially-updated GCI state before newestRestorableGCI was set,
+  creating a non-atomic compound update.
+sync_primitives_involved:
+- NdbNodeBitmask
+- ndbrequire
+system: MySQL
+violation_form: AtomicityViolation
+vulnerability_type: Incorrect-Synchronization

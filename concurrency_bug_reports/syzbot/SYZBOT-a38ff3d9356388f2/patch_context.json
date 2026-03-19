@@ -1,0 +1,267 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "include/linux/bpf.h",
+          "changed_lines": [
+            "+\tint (*map_lookup_and_delete_batch)(struct bpf_map *map,",
+            "+\t\t\t\t\t   const union bpf_attr *attr,",
+            "+\t\t\t\t\t   union bpf_attr __user *uattr);"
+          ],
+          "hunks": [
+            {
+              "old_start": 46,
+              "new_start": 46
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "include/uapi/linux/bpf.h",
+          "changed_lines": [
+            "+\tBPF_MAP_LOOKUP_AND_DELETE_BATCH,"
+          ],
+          "hunks": [
+            {
+              "old_start": 108,
+              "new_start": 108
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "kernel/bpf/hashtab.c",
+          "changed_lines": [
+            "+#define BATCH_OPS(_name)\t\t\t\\",
+            "+\t.map_lookup_batch =\t\t\t\\",
+            "+\t_name##_map_lookup_batch,\t\t\\",
+            "+\t.map_lookup_and_delete_batch =\t\t\\",
+            "+\t_name##_map_lookup_and_delete_batch,\t\\",
+            "+\t.map_update_batch =\t\t\t\\",
+            "+\tgeneric_map_update_batch,\t\t\\",
+            "+\t.map_delete_batch =\t\t\t\\",
+            "+\tgeneric_map_delete_batch",
+            "+",
+            "+static int",
+            "+__htab_map_lookup_and_delete_batch(struct bpf_map *map,",
+            "+\t\t\t\t   const union bpf_attr *attr,",
+            "+\t\t\t\t   union bpf_attr __user *uattr,",
+            "+\t\t\t\t   bool do_delete, bool is_lru_map,",
+            "+\t\t\t\t   bool is_percpu)",
+            "+{",
+            "+\tstruct bpf_htab *htab = container_of(map, struct bpf_htab, map);",
+            "+\tu32 bucket_cnt, total, key_size, value_size, roundup_key_size;",
+            "+\tvoid *keys = NULL, *values = NULL, *value, *dst_key, *dst_val;",
+            "+\tvoid __user *uvalues = u64_to_user_ptr(attr->batch.values);",
+            "+\tvoid __user *ukeys = u64_to_user_ptr(attr->batch.keys);",
+            "+\tvoid *ubatch = u64_to_user_ptr(attr->batch.in_batch);",
+            "+\tu32 batch, max_count, size, bucket_size;",
+            "+\tu64 elem_map_flags, map_flags;",
+            "+\tstruct hlist_nulls_head *head;",
+            "+\tstruct hlist_nulls_node *n;",
+            "+\tunsigned long flags;",
+            "+\tstruct htab_elem *l;",
+            "+\tstruct bucket *b;",
+            "+\tint ret = 0;",
+            "+",
+            "+\telem_map_flags = attr->batch.elem_flags;",
+            "+\tif ((elem_map_flags & ~BPF_F_LOCK) ||",
+            "+\t    ((elem_map_flags & BPF_F_LOCK) && !map_value_has_spin_lock(map)))",
+            "+\t\treturn -EINVAL;",
+            "+",
+            "+\tmap_flags = attr->batch.flags;",
+            "+\tif (map_flags)",
+            "+\t\treturn -EINVAL;",
+            "+",
+            "+\tmax_count = attr->batch.count;",
+            "+\tif (!max_count)",
+            "+\t\treturn 0;",
+            "+",
+            "+\tif (put_user(0, &uattr->batch.count))",
+            "+\t\treturn -EFAULT;",
+            "+",
+            "+\tbatch = 0;",
+            "+\tif (ubatch && copy_from_user(&batch, ubatch, sizeof(batch)))",
+            "+\t\treturn -EFAULT;",
+            "+",
+            "+\tif (batch >= htab->n_buckets)",
+            "+\t\treturn -ENOENT;",
+            "+",
+            "+\tkey_size = htab->map.key_size;",
+            "+\troundup_key_size = round_up(htab->map.key_size, 8);",
+            "+\tvalue_size = htab->map.value_size;",
+            "+\tsize = round_up(value_size, 8);",
+            "+\tif (is_percpu)",
+            "+\t\tvalue_size = size * num_possible_cpus();",
+            "+\ttotal = 0;",
+            "+\t/* while experimenting with hash tables with sizes ranging from 10 to",
+            "+\t * 1000, it was observed that a bucket can have upto 5 entries.",
+            "+\t */",
+            "+\tbucket_size = 5;",
+            "+",
+            "+alloc:",
+            "+\t/* We cannot do copy_from_user or copy_to_user inside",
+            "+\t * the rcu_read_lock. Allocate enough space here.",
+            "+\t */",
+            "+\tkeys = kvmalloc(key_size * bucket_size, GFP_USER | __GFP_NOWARN);",
+            "+\tvalues = kvmalloc(value_size * bucket_size, GFP_USER | __GFP_NOWARN);",
+            "+\tif (!keys || !values) {",
+            "+\t\tret = -ENOMEM;",
+            "+\t\tgoto after_loop;",
+            "+\t}",
+            "+",
+            "+again:",
+            "+\tpreempt_disable();",
+            "+\tthis_cpu_inc(bpf_prog_active);",
+            "+\trcu_read_lock();",
+            "+again_nocopy:",
+            "+\tdst_key = keys;",
+            "+\tdst_val = values;",
+            "+\tb = &htab->buckets[batch];",
+            "+\thead = &b->head;",
+            "+\traw_spin_lock_irqsave(&b->lock, flags);",
+            "+",
+            "+\tbucket_cnt = 0;",
+            "+\thlist_nulls_for_each_entry_rcu(l, n, head, hash_node)",
+            "+\t\tbucket_cnt++;",
+            "+",
+            "+\tif (bucket_cnt > (max_count - total)) {",
+            "+\t\tif (total == 0)",
+            "+\t\t\tret = -ENOSPC;",
+            "+\t\traw_spin_unlock_irqrestore(&b->lock, flags);",
+            "+\t\trcu_read_unlock();",
+            "+\t\tthis_cpu_dec(bpf_prog_active);",
+            "+\t\tpreempt_enable();"
+          ],
+          "hunks": [
+            {
+              "old_start": 17,
+              "new_start": 17
+            },
+            {
+              "old_start": 1232,
+              "new_start": 1242
+            },
+            {
+              "old_start": 1242,
+              "new_start": 1502
+            },
+            {
+              "old_start": 1255,
+              "new_start": 1516
+            },
+            {
+              "old_start": 1368,
+              "new_start": 1630
+            },
+            {
+              "old_start": 1379,
+              "new_start": 1642
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "kernel/bpf/syscall.c",
+          "changed_lines": [
+            "-\tif (cmd == BPF_MAP_LOOKUP_BATCH &&",
+            "+\tif ((cmd == BPF_MAP_LOOKUP_BATCH ||",
+            "+\t     cmd == BPF_MAP_LOOKUP_AND_DELETE_BATCH) &&",
+            "+\telse if (cmd == BPF_MAP_LOOKUP_AND_DELETE_BATCH)",
+            "+\t\tBPF_DO_BATCH(map->ops->map_lookup_and_delete_batch);",
+            "+\tcase BPF_MAP_LOOKUP_AND_DELETE_BATCH:",
+            "+\t\terr = bpf_map_do_batch(&attr, uattr,",
+            "+\t\t\t\t       BPF_MAP_LOOKUP_AND_DELETE_BATCH);",
+            "+\t\tbreak;"
+          ],
+          "hunks": [
+            {
+              "old_start": 3310,
+              "new_start": 3310
+            },
+            {
+              "old_start": 3324,
+              "new_start": 3325
+            },
+            {
+              "old_start": 3434,
+              "new_start": 3437
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] bpf: Add batch ops to all htab bpf map\n\nhtab can't use generic batch support due some problematic behaviours\ninherent to the data structre, i.e. while iterating the bpf map  a\nconcurrent program might delete the next entry that batch was about to\nuse, in that case there's no easy solution to retrieve the next entry,\nthe issue has been discussed multiple times (see [1] and [2]).\n\nThe only way hmap can be traversed without the problem previously\nexposed is by making sure that the map is traversing entire buckets.\nThis commit implements those strict requirements for hmap, the\nimplementation follows the same interaction that generic support with\nsome exceptions:\n\n - If keys/values buffer are not big enough to traverse a bucket,\n   ENOSPC will be returned.\n - out_batch contains the value of the next bucket in the iteration, not\n   the next key, but this is transparent for the user since the user\n   should never use out_batch for other than bpf batch syscalls.\n\nThis commits implements BPF_MAP_LOOKUP_BATCH and adds support for new\ncommand BPF_MAP_LOOKUP_AND_DELETE_BATCH. Note that for update/delete\nbatch ops it is possible to use the generic implementations.\n\n[1] https://lore.kernel.org/bpf/20190724165803.87470-1-brianvv@google.com/\n[2] https://lore.kernel.org/bpf/20190906225434.3635421-1-yhs@fb.com/\n\nSigned-off-by: Yonghong Song <yhs@fb.com>\nSigned-off-by: Brian Vazquez <brianvv@google.com>\nSigned-off-by: Alexei Starovoitov <ast@kernel.org>\nLink: https://lore.kernel.org/bpf/20200115184308.162644-6-brianvv@google.com\n---\n include/linux/bpf.h      |   3 +\n include/uapi/linux/bpf.h |   1 +\n kernel/bpf/hashtab.c     | 264 +++++++++++++++++++++++++++++++++++++++\n kernel/bpf/syscall.c     |   9 +-\n 4 files changed, 276 insertions(+), 1 deletion(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/davem/net.git/commit/?id=057996380a42bb64ccc04383cfa9c0ace4ea11f0"
+    },
+    {
+      "files": [
+        {
+          "path": "kernel/bpf/hashtab.c",
+          "changed_lines": [
+            "+\t\t\t\tstruct htab_elem *batch_flink;",
+            "+/* The LRU list has a lock (lru_lock). Each htab bucket has a lock",
+            "+ * (bucket_lock). If both locks need to be acquired together, the lock",
+            "+ * order is always lru_lock -> bucket_lock and this only happens in",
+            "+ * bpf_lru_list.c logic. For example, certain code path of",
+            "+ * bpf_lru_pop_free(), which is called by function prealloc_lru_pop(),",
+            "+ * will acquire lru_lock first followed by acquiring bucket_lock.",
+            "+ *",
+            "+ * In hashtab.c, to avoid deadlock, lock acquisition of",
+            "+ * bucket_lock followed by lru_lock is not allowed. In such cases,",
+            "+ * bucket_lock needs to be released first before acquiring lru_lock.",
+            "+ */",
+            "+\tstruct htab_elem *node_to_free = NULL;",
+            "-\t\t\tif (is_lru_map)",
+            "-\t\t\t\tbpf_lru_push_free(&htab->lru, &l->lru_node);",
+            "-\t\t\telse",
+            "+",
+            "+\t\t\t/* bpf_lru_push_free() will acquire lru_lock, which",
+            "+\t\t\t * may cause deadlock. See comments in function",
+            "+\t\t\t * prealloc_lru_pop(). Let us do bpf_lru_push_free()",
+            "+\t\t\t * after releasing the bucket lock.",
+            "+\t\t\t */",
+            "+\t\t\tif (is_lru_map) {",
+            "+\t\t\t\tl->batch_flink = node_to_free;",
+            "+\t\t\t\tnode_to_free = l;",
+            "+\t\t\t} else {",
+            "+\t\t\t}",
+            "+",
+            "+\twhile (node_to_free) {",
+            "+\t\tl = node_to_free;",
+            "+\t\tnode_to_free = node_to_free->batch_flink;",
+            "+\t\tbpf_lru_push_free(&htab->lru, &l->lru_node);",
+            "+\t}",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 56,
+              "new_start": 56
+            },
+            {
+              "old_start": 126,
+              "new_start": 127
+            },
+            {
+              "old_start": 1256,
+              "new_start": 1268
+            },
+            {
+              "old_start": 1388,
+              "new_start": 1401
+            },
+            {
+              "old_start": 1399,
+              "new_start": 1420
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] bpf: Fix a potential deadlock with bpf_map_do_batch\n\nCommit 057996380a42 (\"bpf: Add batch ops to all htab bpf map\")\nadded lookup_and_delete batch operation for hash table.\nThe current implementation has bpf_lru_push_free() inside\nthe bucket lock, which may cause a deadlock.\n\nsyzbot reports:\n   -> #2 (&htab->buckets[i].lock#2){....}:\n       __raw_spin_lock_irqsave include/linux/spinlock_api_smp.h:110 [inline]\n       _raw_spin_lock_irqsave+0x95/0xcd kernel/locking/spinlock.c:159\n       htab_lru_map_delete_node+0xce/0x2f0 kernel/bpf/hashtab.c:593\n       __bpf_lru_list_shrink_inactive kernel/bpf/bpf_lru_list.c:220 [inline]\n       __bpf_lru_list_shrink+0xf9/0x470 kernel/bpf/bpf_lru_list.c:266\n       bpf_lru_list_pop_free_to_local kernel/bpf/bpf_lru_list.c:340 [inline]\n       bpf_common_lru_pop_free kernel/bpf/bpf_lru_list.c:447 [inline]\n       bpf_lru_pop_free+0x87c/0x1670 kernel/bpf/bpf_lru_list.c:499\n       prealloc_lru_pop+0x2c/0xa0 kernel/bpf/hashtab.c:132\n       __htab_lru_percpu_map_update_elem+0x67e/0xa90 kernel/bpf/hashtab.c:1069\n       bpf_percpu_hash_update+0x16e/0x210 kernel/bpf/hashtab.c:1585\n       bpf_map_update_value.isra.0+0x2d7/0x8e0 kernel/bpf/syscall.c:181\n       generic_map_update_batch+0x41f/0x610 kernel/bpf/syscall.c:1319\n       bpf_map_do_batch+0x3f5/0x510 kernel/bpf/syscall.c:3348\n       __do_sys_bpf+0x9b7/0x41e0 kernel/bpf/syscall.c:3460\n       __se_sys_bpf kernel/bpf/syscall.c:3355 [inline]\n       __x64_sys_bpf+0x73/0xb0 kernel/bpf/syscall.c:3355\n       do_syscall_64+0xfa/0x790 arch/x86/entry/common.c:294\n       entry_SYSCALL_64_after_hwframe+0x49/0xbe\n\n   -> #0 (&loc_l->lock){....}:\n       check_prev_add kernel/locking/lockdep.c:2475 [inline]\n       check_prevs_add kernel/locking/lockdep.c:2580 [inline]\n       validate_chain kernel/locking/lockdep.c:2970 [inline]\n       __lock_acquire+0x2596/0x4a00 kernel/locking/lockdep.c:3954\n       lock_acquire+0x190/0x410 kernel/locking/lockdep.c:4484\n       __raw_spin_lock_irqsave include/linux/spi",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=b9aff38de2cb166476988020428985c5f7412ffc"
+    }
+  ]
+}

@@ -1,0 +1,853 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/60b649d5694774af346811356dba9bbd8d8e479e ---
+
+From 60b649d5694774af346811356dba9bbd8d8e479e Mon Sep 17 00:00:00 2001
+From: Gangupomu Hemanthi <gangupomu.hemanthi@oracle.com>
+Date: Mon, 17 Nov 2025 13:36:20 +0100
+Subject: [PATCH] Bug#13395168  IMPROVE DICT_SYS_GET_NEW_ROW_ID
+
+Description:
+  Currently dict_sys_get_new_row_id() holds dict_sys->mutex throughout
+its operation of generating a new row id and flushing the row id to the
+DICT_HDR_ROW_ID when the row id reaches DICT_HDR_ROW_ID_WRITE_MARGIN.
+
+Issue:
+  This leads to contention on the dict_sys->mutex. This contention is
+significant when many different connections are inserting rows into
+independent tables when each table has no primary key.
+
+Fix:
+  Replace the global counter dict_sys->row_id with a std::atomic. Reduce
+contention on dict_sys->mutex by acquiring it only when attempting to
+flush the row id to DICT_HDR_ROW_ID. Generate new row ids using atomic
+compare_exchange_weak in a loop.
+
+Note:
+  The function dict_sys_set_min_next_row_id is introduced to ensure new
+row_id generated is at least equal to specified value. This requirement
+comes from Loader::set_sys_max_rowid and row_import_set_sys_max_row_id.
+
+Change-Id: I31829ca4759a4b5342e27412162505c614d19e65
+---
+ .../suite/innodb/r/generate_new_row_id.result |  66 +++++++++
+ .../suite/innodb/t/generate_new_row_id.test   | 100 +++++++++++++
+ storage/innobase/ddl/ddl0bulk.cc              |   9 +-
+ storage/innobase/dict/dict0boot.cc            |  12 +-
+ storage/innobase/dict/dict0dict.cc            |  80 ++++++++--
+ storage/innobase/include/dict0boot.h          |  10 +-
+ storage/innobase/include/dict0boot.ic         |  42 ++++--
+ storage/innobase/include/dict0dict.h          |  73 +++++----
+ storage/innobase/row/row0import.cc            |  10 +-
+ unittest/gunit/innodb/CMakeLists.txt          |   1 +
+ unittest/gunit/innodb/dict0boot-t.cc          | 138 ++++++++++++++++++
+ 11 files changed, 451 insertions(+), 90 deletions(-)
+ create mode 100644 mysql-test/suite/innodb/r/generate_new_row_id.result
+ create mode 100644 mysql-test/suite/innodb/t/generate_new_row_id.test
+ create mode 100644 unittest/gunit/innodb/dict0boot-t.cc
+
+diff --git a/mysql-test/suite/innodb/r/generate_new_row_id.result b/mysql-test/suite/innodb/r/generate_new_row_id.result
+new file mode 100644
+index 000000000000..3a0887e64258
+--- /dev/null
++++ b/mysql-test/suite/innodb/r/generate_new_row_id.result
+@@ -0,0 +1,66 @@
++CREATE PROCEDURE populate_table(IN table_name VARCHAR(2), IN num_records INT)
++BEGIN
++DECLARE row_value INT DEFAULT 0;
++DECLARE value_list VARCHAR(10000) DEFAULT "";
++WHILE row_value < num_records - 1 DO
++SET value_list = CONCAT(value_list, "(", row_value, "),");
++SET row_value = row_value + 1;
++END WHILE;
++SET value_list = CONCAT(value_list, "(", row_value, ")");
++SET @sql = CONCAT("INSERT INTO ", table_name, " VALUES ", value_list);
++PREPARE stmt FROM @sql;
++EXECUTE stmt;
++DEALLOCATE PREPARE stmt;
++END//
++# Case 1: Sequential generation of row id
++CREATE TABLE t1 (c1 INT);
++CALL populate_table("t1", 100);
++SELECT COUNT(*) FROM t1;
++COUNT(*)
++100
++CHECK TABLE t1;
++Table	Op	Msg_type	Msg_text
++test.t1	check	status	OK
++DROP TABLE t1;
++# Case 2: Parallel generation of row id
++# Case 2.1: 1 table
++CREATE TABLE t1 (c1 INT);
++CALL populate_table("t1", 100);
++CALL populate_table("t1", 100);
++CALL populate_table("t1", 100);
++SELECT COUNT(*) FROM t1;
++COUNT(*)
++300
++CHECK TABLE t1;
++Table	Op	Msg_type	Msg_text
++test.t1	check	status	OK
++DROP TABLE t1;
++# Case 2.2: 3 tables
++CREATE TABLE t1 (c1 INT);
++CREATE TABLE t2 (c1 INT);
++CREATE TABLE t3 (c1 INT);
++CALL populate_table("t1", 100);
++CALL populate_table("t2", 100);
++CALL populate_table("t3", 100);
++SELECT COUNT(*) FROM t1;
++COUNT(*)
++100
++CHECK TABLE t1;
++Table	Op	Msg_type	Msg_text
++test.t1	check	status	OK
++SELECT COUNT(*) FROM t2;
++COUNT(*)
++100
++CHECK TABLE t2;
++Table	Op	Msg_type	Msg_text
++test.t2	check	status	OK
++SELECT COUNT(*) FROM t3;
++COUNT(*)
++100
++CHECK TABLE t3;
++Table	Op	Msg_type	Msg_text
++test.t3	check	status	OK
++DROP TABLE t1;
++DROP TABLE t2;
++DROP TABLE t3;
++DROP PROCEDURE populate_table;
+diff --git a/mysql-test/suite/innodb/t/generate_new_row_id.test b/mysql-test/suite/innodb/t/generate_new_row_id.test
+new file mode 100644
+index 000000000000..56df6dfcaf2a
+--- /dev/null
++++ b/mysql-test/suite/innodb/t/generate_new_row_id.test
+@@ -0,0 +1,100 @@
++# This is a simple test to check row id generation
++
++--source include/have_debug.inc
++--source include/have_debug_sync.inc
++
++# Helper procedure to insert `num_records` into `table_name` as a single insert
++DELIMITER //;
++CREATE PROCEDURE populate_table(IN table_name VARCHAR(2), IN num_records INT)
++BEGIN
++  DECLARE row_value INT DEFAULT 0;
++  DECLARE value_list VARCHAR(10000) DEFAULT "";
++
++  WHILE row_value < num_records - 1 DO
++    SET value_list = CONCAT(value_list, "(", row_value, "),");
++    SET row_value = row_value + 1;
++  END WHILE;
++
++  SET value_list = CONCAT(value_list, "(", row_value, ")");
++  SET @sql = CONCAT("INSERT INTO ", table_name, " VALUES ", value_list);
++  PREPARE stmt FROM @sql;
++  EXECUTE stmt;
++  DEALLOCATE PREPARE stmt;
++
++END//
++DELIMITER ;//
++
++--echo # Case 1: Sequential generation of row id
++CREATE TABLE t1 (c1 INT);
++CALL populate_table("t1", 100);
++SELECT COUNT(*) FROM t1;
++CHECK TABLE t1;
++
++DROP TABLE t1;
++
++--echo # Case 2: Parallel generation of row id
++--echo # Case 2.1: 1 table
++CREATE TABLE t1 (c1 INT);
++
++connect (conn1, localhost, root,,);
++connect (conn2, localhost, root,,);
++connect (conn3, localhost, root,,);
++
++--connection conn1
++--send CALL populate_table("t1", 100)
++--connection conn2
++--send CALL populate_table("t1", 100)
++--connection conn3
++--send CALL populate_table("t1", 100)
++
++--connection conn1
++--reap
++--connection conn2
++--reap
++--connection conn3
++--reap
++
++--connection default
++SELECT COUNT(*) FROM t1;
++CHECK TABLE t1;
++
++DROP TABLE t1;
++
++--echo # Case 2.2: 3 tables
++CREATE TABLE t1 (c1 INT);
++CREATE TABLE t2 (c1 INT);
++CREATE TABLE t3 (c1 INT);
++
++--connection conn1
++--send CALL populate_table("t1", 100)
++--connection conn2
++--send CALL populate_table("t2", 100)
++--connection conn3
++--send CALL populate_table("t3", 100)
++
++--connection conn1
++--reap
++--connection conn2
++--reap
++--connection conn3
++--reap
++
++--connection default
++SELECT COUNT(*) FROM t1;
++CHECK TABLE t1;
++
++SELECT COUNT(*) FROM t2;
++CHECK TABLE t2;
++
++SELECT COUNT(*) FROM t3;
++CHECK TABLE t3;
++
++DROP TABLE t1;
++DROP TABLE t2;
++DROP TABLE t3;
++
++disconnect conn1;
++disconnect conn2;
++disconnect conn3;
++
++DROP PROCEDURE populate_table;
+diff --git a/storage/innobase/ddl/ddl0bulk.cc b/storage/innobase/ddl/ddl0bulk.cc
+index 80f356c267ac..e0ca7f4e9693 100644
+--- a/storage/innobase/ddl/ddl0bulk.cc
++++ b/storage/innobase/ddl/ddl0bulk.cc
+@@ -748,14 +748,7 @@ dberr_t Loader::end(bool is_error) {
+ }
+ 
+ void Loader::set_sys_max_rowid(uint64_t max_rowid) {
+-  dict_sys_mutex_enter();
+-
+-  if (max_rowid >= dict_sys->row_id) {
+-    dict_sys->row_id = max_rowid + 1;
+-    dict_hdr_flush_row_id();
+-  }
+-
+-  dict_sys_mutex_exit();
++  dict_sys_set_min_next_row_id(max_rowid + 1);
+ }
+ 
+ void fill_system_columns(dtuple_t *entry, const row_prebuilt_t *prebuilt,
+diff --git a/storage/innobase/dict/dict0boot.cc b/storage/innobase/dict/dict0boot.cc
+index 09b19dcf985d..13a51e6a5439 100644
+--- a/storage/innobase/dict/dict0boot.cc
++++ b/storage/innobase/dict/dict0boot.cc
+@@ -152,14 +152,14 @@ void dict_hdr_get_new_id(table_id_t *table_id, space_index_t *index_id,
+ 
+ /** Writes the current value of the row id counter to the dictionary header file
+  page. */
+-void dict_hdr_flush_row_id(void) {
++void dict_sys_t::dict_hdr_flush_row_id() {
+   dict_hdr_t *dict_hdr;
+   row_id_t id;
+   mtr_t mtr;
+ 
+   ut_ad(dict_sys_mutex_own());
+ 
+-  id = dict_sys->row_id;
++  id = dict_sys->row_id.load();
+ 
+   mtr_start(&mtr);
+ 
+@@ -206,7 +206,7 @@ static bool dict_hdr_create(mtr_t *mtr) /*!< in: mtr */
+ /** Initializes the data dictionary memory structures when the database is
+  started. This function is also called when the data dictionary is created.
+  @return DB_SUCCESS or error code. */
+-dberr_t dict_boot(void) {
++dberr_t dict_boot() {
+   dict_hdr_t *dict_hdr;
+   mtr_t mtr;
+   dberr_t err = DB_SUCCESS;
+@@ -229,10 +229,10 @@ dberr_t dict_boot(void) {
+   ..._MARGIN, it will immediately be updated to the disk-based
+   header. */
+ 
+-  dict_sys->row_id =
++  dict_sys->row_id.store(
+       DICT_HDR_ROW_ID_WRITE_MARGIN +
+       ut_uint64_align_up(mach_read_from_8(dict_hdr + DICT_HDR_ROW_ID),
+-                         DICT_HDR_ROW_ID_WRITE_MARGIN);
++                         DICT_HDR_ROW_ID_WRITE_MARGIN));
+ 
+   mtr_commit(&mtr);
+ 
+@@ -255,7 +255,7 @@ dberr_t dict_boot(void) {
+ 
+ /** Creates and initializes the data dictionary at the server bootstrap.
+  @return DB_SUCCESS or error code. */
+-dberr_t dict_create(void) {
++dberr_t dict_create() {
+   mtr_t mtr;
+ 
+   mtr_start(&mtr);
+diff --git a/storage/innobase/dict/dict0dict.cc b/storage/innobase/dict/dict0dict.cc
+index 31df891da41c..d479a67dacef 100644
+--- a/storage/innobase/dict/dict0dict.cc
++++ b/storage/innobase/dict/dict0dict.cc
+@@ -230,7 +230,7 @@ have some changed dynamic metadata in memory and have not been written
+ back to mysql.innodb_dynamic_metadata. Update LSN limit, which is used
+ to stop user threads when redo log is running out of space and they
+ do not hold latches (log.free_check_limit_lsn). */
+-static void dict_persist_update_log_margin(void);
++static void dict_persist_update_log_margin();
+ 
+ /** Removes a table object from the dictionary cache. */
+ static void dict_table_remove_from_cache_low(
+@@ -300,10 +300,10 @@ ulint dict_get_db_name_len(const char *name) /*!< in: table name in the form
+ 
+ #ifndef UNIV_HOTBACKUP
+ /** Reserves the dictionary system mutex for MySQL. */
+-void dict_mutex_enter_for_mysql(void) { dict_sys_mutex_enter(); }
++void dict_mutex_enter_for_mysql() { dict_sys_mutex_enter(); }
+ 
+ /** Releases the dictionary system mutex for MySQL. */
+-void dict_mutex_exit_for_mysql(void) { dict_sys_mutex_exit(); }
++void dict_mutex_exit_for_mysql() { dict_sys_mutex_exit(); }
+ 
+ /** Allocate and init a dict_table_t's stats latch.
+ This function must not be called concurrently on the same table object.
+@@ -1064,15 +1064,11 @@ bool dict_table_col_in_clustered_key(
+ #endif /* !UNIV_HOTBACKUP */
+ 
+ /** Inits the data dictionary module. */
+-void dict_init(void) {
++void dict_init() {
+   dict_operation_lock = static_cast<rw_lock_t *>(ut::zalloc_withkey(
+       UT_NEW_THIS_FILE_PSI_KEY, sizeof(*dict_operation_lock)));
+ 
+-  dict_sys = static_cast<dict_sys_t *>(
+-      ut::zalloc_withkey(UT_NEW_THIS_FILE_PSI_KEY, sizeof(*dict_sys)));
+-
+-  UT_LIST_INIT(dict_sys->table_LRU);
+-  UT_LIST_INIT(dict_sys->table_non_LRU);
++  dict_sys = ut::new_withkey<dict_sys_t>(UT_NEW_THIS_FILE_PSI_KEY);
+ 
+   mutex_create(LATCH_ID_DICT_SYS, &dict_sys->mutex);
+ 
+@@ -3892,7 +3888,7 @@ void dict_print_info_on_foreign_key_in_create_format(FILE *file, trx_t *trx,
+ #endif /* !UNIV_HOTBACKUP */
+ 
+ /** Inits the structure for persisting dynamic metadata */
+-void dict_persist_init(void) {
++void dict_persist_init() {
+   dict_persist = static_cast<dict_persist_t *>(
+       ut::zalloc_withkey(UT_NEW_THIS_FILE_PSI_KEY, sizeof(*dict_persist)));
+ 
+@@ -3917,7 +3913,7 @@ void dict_persist_init(void) {
+ }
+ 
+ /** Clear the structure */
+-void dict_persist_close(void) {
++void dict_persist_close() {
+   ut::delete_(dict_persist->persisters);
+ 
+ #ifndef UNIV_HOTBACKUP
+@@ -4364,7 +4360,7 @@ void dict_set_merge_threshold_all_debug(uint merge_threshold_all) {
+ #endif /* UNIV_DEBUG */
+ 
+ /** Inits dict_ind_redundant. */
+-void dict_ind_init(void) {
++void dict_ind_init() {
+   dict_table_t *table;
+ 
+   /* create dummy table and index for REDUNDANT infimum and supremum */
+@@ -4381,7 +4377,7 @@ void dict_ind_init(void) {
+ }
+ 
+ /** Frees dict_ind_redundant. */
+-void dict_ind_free(void) {
++void dict_ind_free() {
+   dict_table_t *table;
+ 
+   table = dict_ind_redundant->table;
+@@ -4629,7 +4625,7 @@ void dict_set_corrupted(dict_index_t *index [[maybe_unused]]) {}
+ #endif /* !UNIV_HOTBACKUP */
+ 
+ /** Closes the data dictionary module. */
+-void dict_close(void) {
++void dict_close() {
+   if (dict_sys == nullptr) {
+     /* This should only happen if a failure occurred
+     during redo log processing. */
+@@ -4700,7 +4696,7 @@ void dict_close(void) {
+ 
+   ut_ad(dict_sys->size == 0);
+ 
+-  ut::free(dict_sys);
++  ut::delete_(dict_sys);
+   dict_sys = nullptr;
+ }
+ 
+@@ -5986,4 +5982,58 @@ void dict_validate_no_purge_rollback_threads() {
+   ut_ad(!srv_thread_is_active(srv_threads.m_trx_recovery_rollback));
+ }
+ #endif /* UNIV_DEBUG */
++
++static void dict_sys_set_min_id_on_disc(row_id_t needed_id) {
++  ut_a_eq(needed_id % DICT_HDR_ROW_ID_WRITE_MARGIN, 0);
++
++  /* Margin less than global row_id is already on disc */
++  if (needed_id < dict_sys->row_id.load()) {
++    return;
++  }
++
++  dict_sys_mutex_enter();
++
++  auto seen_in_ram = dict_sys->row_id.load();
++
++  /* Margin less than seen_in_ram is already on disc */
++  while (seen_in_ram <= needed_id) {
++    /* Bump the in-memory value to the rounded one we need to store. This should
++    also pause threads in dict_sys_get_new_row_id, as we hold the mutex. This is
++    important that they are paused, because we don't want anyone to use such
++    high ids until we write to disc. (Note in case seen_in_ram == needed_id this
++    will succeed, too) */
++    if (dict_sys->row_id.compare_exchange_weak(seen_in_ram, needed_id)) {
++      /* so, at the moment dict_sys->row_id == needed_id, and we hold the mutex,
++      so this can't change. The situation here is analogous to that in
++      dict_sys_get_new_row_id when we hold the mutex and see the row_id % MARGIN
++      == 0. So we do the same thing: store it, then bump it in ram */
++      dict_sys->dict_hdr_flush_row_id();
++      dict_sys->row_id.store(needed_id + 1, std::memory_order_release);
++      break;
++    }
++  }
++
++  dict_sys_mutex_exit();
++}
++
++static void dict_sys_set_min_id_in_ram(row_id_t needed_id) {
++  auto seen_in_ram = dict_sys->row_id.load();
++  while (seen_in_ram < needed_id) {
++    /* Both seen_in_ram and needed_id will fall within same margin */
++    ut_a_eq(seen_in_ram / DICT_HDR_ROW_ID_WRITE_MARGIN,
++            needed_id / DICT_HDR_ROW_ID_WRITE_MARGIN);
++
++    if (dict_sys->row_id.compare_exchange_weak(seen_in_ram, needed_id)) {
++      return;
++    }
++  }
++}
++
++void dict_sys_set_min_next_row_id(row_id_t next_id) {
++  const auto previous_margin =
++      next_id - (next_id % DICT_HDR_ROW_ID_WRITE_MARGIN);
++
++  dict_sys_set_min_id_on_disc(previous_margin);
++  dict_sys_set_min_id_in_ram(next_id);
++}
+ #endif /* !UNIV_HOTBACKUP */
+diff --git a/storage/innobase/include/dict0boot.h b/storage/innobase/include/dict0boot.h
+index a94ca5041d25..8b3e99878b4e 100644
+--- a/storage/innobase/include/dict0boot.h
++++ b/storage/innobase/include/dict0boot.h
+@@ -58,14 +58,10 @@ dict_hdr_t *dict_hdr_get(mtr_t *mtr); /*!< in: mtr */
+ void dict_hdr_get_new_id(table_id_t *table_id, space_index_t *index_id,
+                          space_id_t *space_id, const dict_table_t *table,
+                          bool disable_redo);
+-
+-/** Writes the current value of the row id counter to the dictionary header file
+- page. */
+-void dict_hdr_flush_row_id(void);
+ #ifndef UNIV_HOTBACKUP
+ /** Returns a new row id.
+  @return the new id */
+-static inline row_id_t dict_sys_get_new_row_id(void);
++static inline row_id_t dict_sys_get_new_row_id();
+ /** Reads a row id from a record or other 6-byte stored form.
+  @return row id */
+ static inline row_id_t dict_sys_read_row_id(
+@@ -81,11 +77,11 @@ static inline void dict_sys_write_row_id(byte *field, row_id_t row_id);
+ /** Initializes the data dictionary memory structures when the database is
+  started. This function is also called when the data dictionary is created.
+  @return DB_SUCCESS or error code. */
+-[[nodiscard]] dberr_t dict_boot(void);
++[[nodiscard]] dberr_t dict_boot();
+ 
+ /** Creates and initializes the data dictionary at the server bootstrap.
+  @return DB_SUCCESS or error code. */
+-[[nodiscard]] dberr_t dict_create(void);
++[[nodiscard]] dberr_t dict_create();
+ 
+ /** the ids for tables etc. start from this number, except for basic system
+  tables and their above defined indexes; ibuf tables and indexes are assigned
+diff --git a/storage/innobase/include/dict0boot.ic b/storage/innobase/include/dict0boot.ic
+index ad18cd4a1b24..e71613bc33e3 100644
+--- a/storage/innobase/include/dict0boot.ic
++++ b/storage/innobase/include/dict0boot.ic
+@@ -33,22 +33,34 @@ this program; if not, write to the Free Software Foundation, Inc.,
+ 
+ /** Returns a new row id.
+  @return the new id */
+-static inline row_id_t dict_sys_get_new_row_id(void) {
+-  row_id_t id;
+-
+-  dict_sys_mutex_enter();
+-
+-  id = dict_sys->row_id;
+-
+-  if (0 == (id % DICT_HDR_ROW_ID_WRITE_MARGIN)) {
+-    dict_hdr_flush_row_id();
++static inline row_id_t dict_sys_get_new_row_id() {
++  row_id_t id = dict_sys->row_id.load();
++  while (true) {
++    if ((id % DICT_HDR_ROW_ID_WRITE_MARGIN) == 0) {
++      dict_sys_mutex_enter();
++      id = dict_sys->row_id.load();
++
++      if ((id % DICT_HDR_ROW_ID_WRITE_MARGIN) == 0) {
++        dict_sys->dict_hdr_flush_row_id();
++        dict_sys->row_id.store(id + 1, std::memory_order_release);
++
++        dict_sys_mutex_exit();
++        return id;
++      } else if (dict_sys->row_id.compare_exchange_weak(id, id + 1)) {
++        /* We could release the mutex and continue. Instead we prefer to improve
++        the chances of successful CAS by holding the mutex. Other threads like
++        us have waited for the mutex to be released by the thread doing the slow
++        dict_hdr_flush_row_id() and now all of us compete to get a row id. So we
++        use the mutex to avoid competition. */
++        dict_sys_mutex_exit();
++        return id;
++      }
++
++      dict_sys_mutex_exit();
++    } else if (dict_sys->row_id.compare_exchange_weak(id, id + 1)) {
++      return id;
++    }
+   }
+-
+-  dict_sys->row_id++;
+-
+-  dict_sys_mutex_exit();
+-
+-  return (id);
+ }
+ 
+ /** Reads a row id from a record or other 6-byte stored form.
+diff --git a/storage/innobase/include/dict0dict.h b/storage/innobase/include/dict0dict.h
+index cb539d9fcfe9..476c11e5d3c6 100644
+--- a/storage/innobase/include/dict0dict.h
++++ b/storage/innobase/include/dict0dict.h
+@@ -126,16 +126,16 @@ void dict_table_close_and_drop(
+     trx_t *trx,           /*!< in: data dictionary transaction */
+     dict_table_t *table); /*!< in/out: table */
+ /** Inits the data dictionary module. */
+-void dict_init(void);
++void dict_init();
+ 
+ /** Closes the data dictionary module. */
+-void dict_close(void);
++void dict_close();
+ 
+ /** Inits the structure for persisting dynamic metadata */
+-void dict_persist_init(void);
++void dict_persist_init();
+ 
+ /** Clear the structure */
+-void dict_persist_close(void);
++void dict_persist_close();
+ 
+ #ifndef UNIV_HOTBACKUP
+ /** Write back the dirty persistent dynamic metadata of the table
+@@ -841,7 +841,7 @@ static inline void dict_index_set_space(dict_index_t *index, space_id_t space);
+  relevant only in the case of many consecutive inserts, as updates
+  which make the records bigger might fragment the index.
+  @return number of free bytes on page, reserved for updates */
+-static inline ulint dict_index_get_space_reserve(void);
++static inline ulint dict_index_get_space_reserve();
+ 
+ /* Online index creation @{ */
+ /** Gets the status of online index creation.
+@@ -869,9 +869,9 @@ static inline void dict_index_set_online_status(
+ [[nodiscard]] ulint dict_index_calc_min_rec_len(
+     const dict_index_t *index); /*!< in: index */
+ /** Reserves the dictionary system mutex for MySQL. */
+-void dict_mutex_enter_for_mysql(void);
++void dict_mutex_enter_for_mysql();
+ /** Releases the dictionary system mutex for MySQL. */
+-void dict_mutex_exit_for_mysql(void);
++void dict_mutex_exit_for_mysql();
+ 
+ #ifndef UNIV_HOTBACKUP
+ /** Create a dict_table_t's stats latch or delay for lazy creation.
+@@ -1018,27 +1018,34 @@ extern dict_persist_t *dict_persist;
+ /* Dictionary system struct */
+ struct dict_sys_t {
+ #ifndef UNIV_HOTBACKUP
+-  DictSysMutex mutex;          /*!< mutex protecting the data
+-                               dictionary; protects also the
+-                               disk-based dictionary system tables;
+-                               this mutex serializes CREATE TABLE
+-                               and DROP TABLE, as well as reading
+-                               the dictionary data for a table from
+-                               system tables */
+-#endif                         /* !UNIV_HOTBACKUP */
+-  row_id_t row_id;             /*!< the next row id to assign;
+-                               NOTE that at a checkpoint this
+-                               must be written to the dict system
+-                               header and flushed to a file; in
+-                               recovery this must be derived from
+-                               the log records */
+-  hash_table_t *table_hash;    /*!< hash table of the tables, based
+-                               on name */
+-  hash_table_t *table_id_hash; /*!< hash table of the tables, based
+-                               on id */
+-  size_t size;                 /*!< varying space in bytes occupied
+-                               by the data dictionary table and
+-                               index objects */
++  /** mutex protecting the data dictionary; protects also the disk-based
++  dictionary system tables; this mutex serializes CREATE TABLE and DROP TABLE,
++  as well as reading the dictionary data for a table from system tables */
++  DictSysMutex mutex;
++
++  /** Writes the current value of the row id counter to the dictionary header
++  file page. */
++  virtual void dict_hdr_flush_row_id();
++
++  virtual ~dict_sys_t() = default;
++#endif /* !UNIV_HOTBACKUP */
++
++  /** the next row id to assign; NOTE: we only update the DICT_HDR_ROW_ID header
++  once for every DICT_HDR_ROW_ID_WRITE_MARGIN increments, which means that after
++  crash recovery the value found in this header might be smaller than the value
++  in some of the rows. This is why we add DICT_HDR_ROW_ID_WRITE_MARGIN to it
++  after recovery to prevent duplicates. */
++  std::atomic<row_id_t> row_id;
++
++  /** hash table of the tables, based on name */
++  hash_table_t *table_hash;
++
++  /** hash table of the tables, based on id*/
++  hash_table_t *table_id_hash;
++
++  /** varying space in bytes occupied by the data dictionary table and index
++  objects  */
++  size_t size;
+ 
+   /** Permanent handle to mysql.innodb_table_stats */
+   dict_table_t *table_stats;
+@@ -1242,7 +1249,7 @@ struct dict_persist_t {
+ extern dict_index_t *dict_ind_redundant;
+ 
+ /** Inits dict_ind_redundant. */
+-void dict_ind_init(void);
++void dict_ind_init();
+ 
+ /** Converts a database and table name from filesystem encoding (e.g.
+ "@code d@i1b/a@q1b@1Kc @endcode", same format as used in  dict_table_t::name)
+@@ -1291,7 +1298,7 @@ class DDTableBuffer {
+ 
+   /** Truncate the table. We can call it after all the dynamic
+   metadata has been written back to DD table */
+-  void truncate(void);
++  void truncate();
+ 
+   /** Get the buffered metadata for a specific table, the caller
+   has to delete the returned std::string object by ut::delete_
+@@ -1693,6 +1700,12 @@ bool dict_index_validate_max_rec_size(const dict_table_t *table,
+                                       const size_t page_ptr_max,
+                                       size_t &rec_max_size);
+ 
++#ifndef UNIV_HOTBACKUP
++/** Ensure that new row id generated by dict_sys is at least the specified one
++@param[in]  next_id  Minimum row id to use from now on to avoid conflict */
++void dict_sys_set_min_next_row_id(row_id_t next_id);
++#endif /* !UNIV_HOTBACKUP */
++
+ #include "dict0dict.ic"
+ 
+ #endif
+diff --git a/storage/innobase/row/row0import.cc b/storage/innobase/row/row0import.cc
+index c96635678898..480e75a05fdf 100644
+--- a/storage/innobase/row/row0import.cc
++++ b/storage/innobase/row/row0import.cc
+@@ -3068,15 +3068,7 @@ static void row_import_discard_changes(
+   } else if (row_id > 0) {
+     /* Update the system row id if the imported index row id is
+     greater than the max system row id. */
+-
+-    dict_sys_mutex_enter();
+-
+-    if (row_id >= dict_sys->row_id) {
+-      dict_sys->row_id = row_id + 1;
+-      dict_hdr_flush_row_id();
+-    }
+-
+-    dict_sys_mutex_exit();
++    dict_sys_set_min_next_row_id(row_id + 1);
+   }
+ 
+   return (DB_SUCCESS);
+diff --git a/unittest/gunit/innodb/CMakeLists.txt b/unittest/gunit/innodb/CMakeLists.txt
+index 644faab47a2e..12d69f133324 100644
+--- a/unittest/gunit/innodb/CMakeLists.txt
++++ b/unittest/gunit/innodb/CMakeLists.txt
+@@ -43,6 +43,7 @@ ENDIF()
+ 
+ SET(TESTS
+   #example
++  dict0boot
+   fil_path
+   fts0vlc
+   ha_innodb
+diff --git a/unittest/gunit/innodb/dict0boot-t.cc b/unittest/gunit/innodb/dict0boot-t.cc
+new file mode 100644
+index 000000000000..e0fb82f813ed
+--- /dev/null
++++ b/unittest/gunit/innodb/dict0boot-t.cc
+@@ -0,0 +1,138 @@
++/* Copyright (c) 2025 Oracle and/or its affiliates.
++
++   This program is free software; you can redistribute it and/or modify
++   it under the terms of the GNU General Public License, version 2.0,
++   as published by the Free Software Foundation.
++
++   This program is designed to work with certain software (including
++   but not limited to OpenSSL) that is licensed under separate terms,
++   as designated in a particular file or component or in included license
++   documentation.  The authors of MySQL hereby grant you an additional
++   permission to link the program and your derivative works with the
++   separately licensed software that they have either included with
++   the program or referenced in the documentation.
++
++   This program is distributed in the hope that it will be useful,
++   but WITHOUT ANY WARRANTY; without even the implied warranty of
++   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++   GNU General Public License, version 2.0, for more details.
++
++   You should have received a copy of the GNU General Public License
++   along with this program; if not, write to the Free Software
++   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301  USA */
++
++/* See http://code.google.com/p/googletest/wiki/Primer */
++
++#include <gtest/gtest.h>
++
++#include <chrono>
++#include <random>
++#include <thread>
++
++#include "storage/innobase/include/dict0boot.h"
++#include "storage/innobase/include/dict0dict.h"
++#include "storage/innobase/include/sync0types.h"
++#include "storage/innobase/include/ut0mutex.h"
++
++constexpr int num_workers = 64;
++constexpr int num_ids_per_worker = 1000;
++
++/** Number of times the row_id is bumped */
++constexpr int num_bumps = 64;
++/** Bump the row_id by bump_size * {0, 1, 2, .. num_bumps} */
++constexpr int bump_size = 100;
++
++typedef std::vector<row_id_t> worker_result;
++
++namespace innodb_dict0boot_unittest {
++struct dict_sys_unittest_t : public dict_sys_t {
++  void dict_hdr_flush_row_id() override {
++    static std::random_device rd;
++    static std::mt19937 gen(rd());
++    static std::uniform_int_distribution<> dist(0, 1);
++    if (dist(gen)) {
++      std::this_thread::yield();
++    }
++  }
++};
++
++void generate_row_ids(worker_result &row_ids) {
++  worker_result generated_row_ids;
++  for (int i = 0; i < num_ids_per_worker; i++) {
++    row_id_t new_row_id = dict_sys_get_new_row_id();
++    generated_row_ids.push_back(new_row_id);
++  }
++  row_ids = std::move(generated_row_ids);
++}
++
++/* Generate (num_workers * num_ids_per_worker) row_ids in parallel */
++std::vector<worker_result> do_work() {
++  std::vector<std::thread> workers;
++  std::vector<worker_result> row_ids(num_workers);
++
++  for (int i = 0; i < num_workers; i++) {
++    workers.emplace_back(generate_row_ids, std::ref(row_ids[i]));
++  }
++
++  for (auto &worker : workers) {
++    worker.join();
++  }
++  return row_ids;
++}
++
++/* Validate that generated row_ids are unique */
++void assert_unique(const std::vector<worker_result> &row_ids) {
++  std::set<row_id_t> all_row_ids;
++  for (const auto &worker_row_ids : row_ids) {
++    for (const auto &row_id : worker_row_ids) {
++      EXPECT_TRUE(all_row_ids.insert(row_id).second);
++    }
++  }
++}
++
++void bump_row_id() {
++  for (int i = 0; i < num_bumps; i++) {
++    dict_sys_set_min_next_row_id(i * bump_size);
++  }
++}
++
++TEST(dict0boot, get_row_id) {
++  dict_sys = new dict_sys_unittest_t;
++
++  os_event_global_init();
++  sync_check_init(num_workers);
++  mutex_create(latch_id_t::LATCH_ID_DICT_SYS, &dict_sys->mutex);
++
++  std::vector<worker_result> row_ids = do_work();
++
++  assert_unique(row_ids);
++
++  mutex_destroy(&dict_sys->mutex);
++  sync_check_close();
++  os_event_global_destroy();
++
++  delete dict_sys;
++}
++
++TEST(dict0boot, bump_row_id) {
++  dict_sys = new dict_sys_unittest_t;
++
++  os_event_global_init();
++  sync_check_init(num_workers + 1);
++  mutex_create(latch_id_t::LATCH_ID_DICT_SYS, &dict_sys->mutex);
++
++  std::vector<worker_result> row_ids;
++
++  std::thread bumper{bump_row_id};
++  row_ids = do_work();
++  bumper.join();
++
++  assert_unique(row_ids);
++
++  mutex_destroy(&dict_sys->mutex);
++  sync_check_close();
++  os_event_global_destroy();
++
++  delete dict_sys;
++}
++}  // namespace innodb_dict0boot_unittest

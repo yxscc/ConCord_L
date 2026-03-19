@@ -1,0 +1,56 @@
+bug_id: SYZBOT-cc6fc752b3819e08
+concurrent_entities:
+- 'Thread A: ucma_destroy_id() on original fd (fda)'
+- 'Thread B: ucma_migrate_id() moving ctx from fda to fdb, followed by ucma_close(fdb)'
+fix_detail: Reworked ucma_migrate_id() to re-validate the ctx under xa_lock before
+  allowing migration (ensuring no concurrent destroy has begun), removed the double-file
+  locking scheme, and used rdma_lock_handler to set the destroying flag atomically
+  with respect to event delivery, preventing the race between migrate and destroy.
+fix_strategy: Refactor
+fix_year: Unknown
+interleaving_scenario: '# Thread A (ucma_destroy_id on fda):
+
+  #   1. xa_lock(); _ucma_find_context(); xa_erase(ctx); xa_unlock()
+
+  #      -- ctx removed from xarray, but destroy not yet complete
+
+  # Thread B (ucma_migrate_id fda -> fdb):
+
+  #   2. ucma_get_ctx() succeeds (refcount still > 0)
+
+  #   3. xa_lock(); ctx->file = new_file; list_move(ctx to fdb''s ctx_list); xa_unlock()
+
+  #   4. ucma_put_ctx()
+
+  # Thread B (ucma_close on fdb):
+
+  #   5. Iterates fdb''s ctx_list, finds ctx, calls _destroy_id(), kfree(ctx)
+
+  # Thread A (continues ucma_destroy_id):
+
+  #   6. Accesses ctx (e.g., wait_for_completion) -> USE-AFTER-FREE'
+label_confidence: high
+primitive_category: Explicit_Lock
+publish_year: Unknown
+severity:
+  cvss_base_score: Unknown
+  cvss_severity: Unknown
+shared_resource: struct ucma_context *ctx (and its membership in file->ctx_list and
+  ctx_table xarray)
+source: syzbot
+sync_error: Atomicity_Gap
+sync_error_detail: ucma_migrate_id() could move a ctx to a new file's ctx_list after
+  ucma_destroy_id() had already erased it from the xarray but before destroy completed,
+  because there was no re-validation under xa_lock that the ctx was still valid and
+  owned by the current file before migration.
+sync_primitives_involved:
+- xa_lock
+- xa_unlock
+- mutex_lock
+- mutex_unlock
+- rdma_lock_handler
+- rdma_unlock_handler
+- refcount_inc_not_zero
+system: Linux
+violation_form: AtomicityViolation
+vulnerability_type: Use-After-Free

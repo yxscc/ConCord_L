@@ -1,0 +1,379 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/cb8c55d7d243bd26f8b1000b6a75cbf5d83a6b50 ---
+
+From cb8c55d7d243bd26f8b1000b6a75cbf5d83a6b50 Mon Sep 17 00:00:00 2001
+From: Dyre Tjeldvoll <Dyre.Tjeldvoll@oracle.com>
+Date: Fri, 29 Sep 2017 14:12:44 +0200
+Subject: [PATCH] Bug#24510948: ALTER TABLE+INSERT+DROP DB HANG
+
+Problem: Running insert, alter and drop schema concurrently could
+trigger a deadlock.
+
+Root cause was that it was possible to block waiting for a TABLE_SHARE
+being opened by another thread while already holding MDL on the
+schema. The other thread would, as part of opening the share, attempt
+to also acquire MDL on the schema. This could result in a pseudo
+deadlock, as the operation would proceed only after the thread
+requesting the MDL had timed out.
+
+Solution: When the share is not found in the tdc and there is no prior
+MDL on schema, get_table_share() must temporarily release LOCK_open,
+acquire MDL on schema, and retry the tdc lookup. This way there is no
+need to acquire schema MDL while share->open_in_progress is true. Note
+that the MDL now has transaction duration rather than a (shorter) explicit
+duration. This should not harm concurrency, as exclusive access to the
+schema was always prevented by MDL on a table in it, and concurrent
+access is still possible.
+
+(cherry picked from commit 6a87de7a33ba3b9504d9aa6f283701595aa2c1c7)
+---
+ mysql-test/r/schema.result                    | 27 +++++++++
+ mysql-test/suite/perfschema/r/mdl_func.result | 14 +++++
+ mysql-test/t/drop.test                        |  2 +-
+ mysql-test/t/schema.test                      | 60 ++++++++++++++++++-
+ sql/dd/dd_schema.cc                           | 60 ++++++++++++-------
+ sql/dd/dd_schema.h                            | 15 +++++
+ sql/sql_base.cc                               | 26 ++++++--
+ 7 files changed, 174 insertions(+), 30 deletions(-)
+
+diff --git a/mysql-test/r/schema.result b/mysql-test/r/schema.result
+index 66de7aa768c7..14b2d886903c 100644
+--- a/mysql-test/r/schema.result
++++ b/mysql-test/r/schema.result
+@@ -241,3 +241,30 @@ Warning	3607	Problem while dropping database. Can't remove database directory (E
+ # ... and error log too. Let's check that.
+ Pattern "Problem while dropping database. Can't remove database directory .* Please remove it manually." found
+ # Clean-up.
++#
++# Bug#24510948: ALTER TABLE+INSERT+DROP DB HANG
++#
++CREATE DATABASE db1;
++CREATE TABLE db1.t1(id INT, title VARCHAR(100),
++FULLTEXT fidx(title), PRIMARY KEY(id));
++# Con1 will attempt insert and block holding open_in_progress on share
++SET DEBUG_SYNC= 'get_share_before_open SIGNAL wait_share WAIT_FOR continue_insert';
++SET SESSION lock_wait_timeout= 5;
++INSERT INTO db1.t1 VALUES(1, 'mysql database');
++# Con2 will attempt alter and block before waiting on COND_open
++SET DEBUG_SYNC= 'now WAIT_FOR wait_share';
++SET DEBUG_SYNC= 'get_share_before_COND_open_wait SIGNAL wait_cond WAIT_FOR continue_alter';
++ALTER TABLE db1.t1 DROP INDEX fidx;
++# Con3 will wait until the other connections are waiting for signals,
++# then attempt to drop schema, which requires X-MDL
++SET DEBUG_SYNC= 'now WAIT_FOR wait_cond';
++DROP DATABASE db1;
++# Con3 is now waiting for MDL on schema. Waking the other connections
++# should let them continue (before fix con1 and con2 would deadlock
++# on schema MDL and LOCK_open (protecting share->open_in_progress)
++# until con1 aborts with lock timeout
++SET DEBUG_SYNC= 'now SIGNAL continue_insert';
++SET DEBUG_SYNC= 'now SIGNAL continue_alter';
++# Reaping connection con1
++# Reaping connection con2
++# Reaping connection con3
+diff --git a/mysql-test/suite/perfschema/r/mdl_func.result b/mysql-test/suite/perfschema/r/mdl_func.result
+index 536d403097d7..2b01c970c053 100644
+--- a/mysql-test/suite/perfschema/r/mdl_func.result
++++ b/mysql-test/suite/perfschema/r/mdl_func.result
+@@ -336,6 +336,13 @@ LOCK_TYPE	SHARED
+ LOCK_DURATION	TRANSACTION
+ LOCK_STATUS	GRANTED
+ OWNER_THREAD_ID	OTHER
++OBJECT_TYPE	SCHEMA
++OBJECT_SCHEMA	test
++OBJECT_NAME	NULL
++LOCK_TYPE	INTENTION_EXCLUSIVE
++LOCK_DURATION	TRANSACTION
++LOCK_STATUS	GRANTED
++OWNER_THREAD_ID	USER1
+ OBJECT_TYPE	TABLE
+ OBJECT_SCHEMA	performance_schema
+ OBJECT_NAME	metadata_locks
+@@ -389,6 +396,13 @@ OBJECT_NAME	NULL
+ LOCK_TYPE	INTENTION_EXCLUSIVE
+ LOCK_DURATION	TRANSACTION
+ LOCK_STATUS	GRANTED
++OWNER_THREAD_ID	USER1
++OBJECT_TYPE	SCHEMA
++OBJECT_SCHEMA	test
++OBJECT_NAME	NULL
++LOCK_TYPE	INTENTION_EXCLUSIVE
++LOCK_DURATION	TRANSACTION
++LOCK_STATUS	GRANTED
+ OWNER_THREAD_ID	USER2
+ OBJECT_TYPE	TABLE
+ OBJECT_SCHEMA	performance_schema
+diff --git a/mysql-test/t/drop.test b/mysql-test/t/drop.test
+index 45239421c3a7..4ba57e070754 100644
+--- a/mysql-test/t/drop.test
++++ b/mysql-test/t/drop.test
+@@ -275,7 +275,7 @@ FLUSH TABLES t1 FOR EXPORT;
+ --echo # Wait until DROP DATABASE becomes blocked on table metadata lock
+ let $wait_condition=
+   SELECT COUNT(*) = 1 FROM information_schema.processlist
+-  WHERE state = "Waiting for table metadata lock" AND
++  WHERE state = "Waiting for schema metadata lock" AND
+         info = "DROP DATABASE bug19573998";
+ --source include/wait_condition.inc
+ UNLOCK TABLES;
+diff --git a/mysql-test/t/schema.test b/mysql-test/t/schema.test
+index deb90145a2bb..cfe1756b0eca 100644
+--- a/mysql-test/t/schema.test
++++ b/mysql-test/t/schema.test
+@@ -45,9 +45,10 @@ connection con2;
+ --echo # Connection default
+ connection default;
+ let $wait_condition= SELECT COUNT(*)= 1 FROM information_schema.processlist
+-                     WHERE state= 'Waiting for table metadata lock' 
++                     WHERE state= 'Waiting for schema metadata lock'
+                      AND info='DROP SCHEMA schema1';
+ --source include/wait_condition.inc
++
+ --error ER_NO_SUCH_DB
+ ALTER SCHEMA schema1 DEFAULT CHARACTER SET utf8;
+ SET autocommit= TRUE;
+@@ -172,8 +173,9 @@ connection con2;
+ --echo # Connection 3
+ connection con3;
+ let $wait_condition=SELECT COUNT(*)=1 FROM information_schema.processlist 
+-  WHERE state='Waiting for table metadata lock' and info='DROP DATABASE db1';
++  WHERE state='Waiting for schema metadata lock' and info='DROP DATABASE db1';
+ --source include/wait_condition.inc
++
+ --echo # But it should still be possible to CREATE/ALTER/DROP other databases.
+ CREATE DATABASE db2;
+ ALTER DATABASE db2 DEFAULT CHARACTER SET utf8;
+@@ -576,3 +578,57 @@ let SEARCH_FILE= $MYSQLTEST_VARDIR/log/mysqld.1.err;
+ --echo # Clean-up.
+ --remove_file $MYSQLD_DATADIR/db1
+ --disable_connect_log
++
++
++--echo #
++--echo # Bug#24510948: ALTER TABLE+INSERT+DROP DB HANG
++--echo #
++
++CREATE DATABASE db1;
++CREATE TABLE db1.t1(id INT, title VARCHAR(100),
++                    FULLTEXT fidx(title), PRIMARY KEY(id));
++
++--echo # Con1 will attempt insert and block holding open_in_progress on share
++--connect(con1, localhost, root)
++SET DEBUG_SYNC= 'get_share_before_open SIGNAL wait_share WAIT_FOR continue_insert';
++SET SESSION lock_wait_timeout= 5;
++--send INSERT INTO db1.t1 VALUES(1, 'mysql database')
++
++--echo # Con2 will attempt alter and block before waiting on COND_open
++--connect(con2, localhost, root)
++SET DEBUG_SYNC= 'now WAIT_FOR wait_share';
++SET DEBUG_SYNC= 'get_share_before_COND_open_wait SIGNAL wait_cond WAIT_FOR continue_alter';
++--send ALTER TABLE db1.t1 DROP INDEX fidx
++
++--echo # Con3 will wait until the other connections are waiting for signals,
++--echo # then attempt to drop schema, which requires X-MDL
++--connect(con3, localhost, root)
++SET DEBUG_SYNC= 'now WAIT_FOR wait_cond';
++
++--send DROP DATABASE db1
++
++--connection default
++let $wait_condition=
++  SELECT COUNT(*) = 1 FROM information_schema.processlist
++  WHERE state = "Waiting for schema metadata lock" AND
++        info = "DROP DATABASE db1";
++--source include/wait_condition.inc
++
++--echo # Con3 is now waiting for MDL on schema. Waking the other connections
++--echo # should let them continue (before fix con1 and con2 would deadlock
++--echo # on schema MDL and LOCK_open (protecting share->open_in_progress)
++--echo # until con1 aborts with lock timeout
++SET DEBUG_SYNC= 'now SIGNAL continue_insert';
++SET DEBUG_SYNC= 'now SIGNAL continue_alter';
++
++--echo # Reaping connection con1
++--connection con1
++--reap
++
++--echo # Reaping connection con2
++--connection con2
++--reap
++
++--echo # Reaping connection con3
++--connection con3
++--reap
+diff --git a/sql/dd/dd_schema.cc b/sql/dd/dd_schema.cc
+index 7bf66ce37423..8060ac9c161d 100644
+--- a/sql/dd/dd_schema.cc
++++ b/sql/dd/dd_schema.cc
+@@ -66,10 +66,13 @@ bool create_schema(THD *thd, const char *schema_name,
+ }
+ 
+ 
+-bool Schema_MDL_locker::ensure_locked(const char* schema_name)
++bool mdl_lock_schema(THD *thd, const char *schema_name,
++                     enum_mdl_duration duration, MDL_ticket **ticket)
+ {
+-  // Make sure we have at least an IX lock on the schema name.
+-  // Acquire a lock unless we already have it.
++  /*
++    Make sure we have at least an IX lock on the schema name.
++    Acquire a lock unless we already have it.
++  */
+   char name_buf[NAME_LEN + 1];
+   const char *converted_name= schema_name;
+   if (lower_case_table_names == 2)
+@@ -83,31 +86,42 @@ bool Schema_MDL_locker::ensure_locked(const char* schema_name)
+   }
+ 
+   // If we do not already have one, acquire a new lock.
+-  if (!m_thd->mdl_context.owns_equal_or_stronger_lock(MDL_key::SCHEMA,
+-                                                      converted_name, "",
+-                                                      MDL_INTENTION_EXCLUSIVE))
++  if (thd->mdl_context.owns_equal_or_stronger_lock(MDL_key::SCHEMA,
++                                                   converted_name, "",
++                                                   MDL_INTENTION_EXCLUSIVE))
++  {
++    return false;
++  }
++
++  // Create a request for an IX_lock on the converted schema name.
++  MDL_request mdl_request;
++  MDL_REQUEST_INIT(&mdl_request, MDL_key::SCHEMA,
++                   converted_name, "",
++                   MDL_INTENTION_EXCLUSIVE,
++                   duration);
++
++  /*
++    Acquire the lock request created above, and check if
++    acquisition fails (e.g. timeout or deadlock).
++  */
++  if (thd->mdl_context.acquire_lock(&mdl_request,
++                                    thd->variables.lock_wait_timeout))
++  {
++    DBUG_ASSERT(thd->is_system_thread() || thd->killed || thd->is_error());
++    return true;
++  }
++  if (ticket != nullptr)
+   {
+-    // Create a request for an IX_lock with explicit duration
+-    // on the converted schema name.
+-    MDL_request mdl_request;
+-    MDL_REQUEST_INIT(&mdl_request, MDL_key::SCHEMA,
+-                     converted_name, "",
+-                     MDL_INTENTION_EXCLUSIVE,
+-                     MDL_EXPLICIT);
+-
+-    // Acquire the lock request created above, and check if
+-    // acquisition fails (e.g. timeout or deadlock).
+-    if (m_thd->mdl_context.acquire_lock(&mdl_request,
+-                                        m_thd->variables.lock_wait_timeout))
+-    {
+-      DBUG_ASSERT(m_thd->is_system_thread() || m_thd->killed || m_thd->is_error());
+-      return true;
+-    }
+-    m_ticket= mdl_request.ticket;
++    *ticket= mdl_request.ticket;
+   }
+   return false;
+ }
+ 
++bool Schema_MDL_locker::ensure_locked(const char* schema_name)
++{
++  return mdl_lock_schema(m_thd, schema_name, MDL_EXPLICIT, &m_ticket);
++}
++
+ 
+ Schema_MDL_locker::~Schema_MDL_locker()
+ {
+diff --git a/sql/dd/dd_schema.h b/sql/dd/dd_schema.h
+index 29c38e4db3c9..88005d01fc20 100644
+--- a/sql/dd/dd_schema.h
++++ b/sql/dd/dd_schema.h
+@@ -18,11 +18,14 @@
+ 
+ #include <stddef.h>
+ 
++#include "sql/mdl.h"    // enum_mdl_duration
++
+ class MDL_ticket;
+ class THD;
+ 
+ typedef struct charset_info_st CHARSET_INFO;
+ 
++
+ namespace dd {
+ 
+ /**
+@@ -39,6 +42,18 @@ bool schema_exists(THD *thd, const char *schema_name, bool *exists);
+ bool create_schema(THD *thd, const char *schema_name,
+                    const CHARSET_INFO *charset_info);
+ 
++/**
++  Acquire MDL on schema name.
++  @param         thd         Thread context.
++  @param         schema_name Schema to check for.
++  @param         duration    duration type for MDL
++  @param[OUT]    ticket where to store ticket pointer
++  (default: nullptr, no ticket pointer will be stored)
++  @return        false if success, true if error.
++*/
++bool mdl_lock_schema(THD *thd, const char *schema_name,
++                     enum_mdl_duration duration, MDL_ticket **ticket= nullptr);
++
+ /**
+   RAII based class to acquire and release schema meta data locks.
+ 
+diff --git a/sql/sql_base.cc b/sql/sql_base.cc
+index 386f712b1c00..a2a79086a701 100644
+--- a/sql/sql_base.cc
++++ b/sql/sql_base.cc
+@@ -682,12 +682,32 @@ TABLE_SHARE *get_table_share(THD *thd, const char *db,
+   for ( ;; )
+   {
+     auto it= table_def_cache->find(string(key, key_length));
+-    if (it == table_def_cache->end()) break;
++    if (it == table_def_cache->end())
++    {
++      if (thd->mdl_context.owns_equal_or_stronger_lock(MDL_key::SCHEMA,
++                                                       db, "",
++                                                       MDL_INTENTION_EXCLUSIVE))
++      {
++         break;
++      }
++      mysql_mutex_unlock(&LOCK_open);
++
++      if (dd::mdl_lock_schema(thd, db, MDL_TRANSACTION))
++      {
++        // Lock LOCK_open again to preserve function contract
++        mysql_mutex_lock(&LOCK_open);
++        DBUG_RETURN(nullptr);
++      }
+ 
++      mysql_mutex_lock(&LOCK_open);
++      // Need to re-try the find after getting the mutex again
++      continue;
++    }
+     share= it->second.get();
+     if (!share->m_open_in_progress)
+       DBUG_RETURN(process_found_table_share(thd, share, open_view));
+ 
++    DEBUG_SYNC(thd, "get_share_before_COND_open_wait");
+     mysql_cond_wait(&COND_open, &LOCK_open);
+   }
+ 
+@@ -742,13 +762,11 @@ TABLE_SHARE *get_table_share(THD *thd, const char *db,
+ 
+   {
+     // We must make sure the schema is released and unlocked in the right order.
+-    dd::Schema_MDL_locker mdl_handler(thd);
+     dd::cache::Dictionary_client::Auto_releaser releaser(thd->dd_client());
+     const dd::Schema *sch= nullptr;
+     const dd::Abstract_table *abstract_table= nullptr;
+     open_table_err= true; // Assume error to simplify code below.
+-    if (mdl_handler.ensure_locked(share->db.str) ||
+-        thd->dd_client()->acquire(share->db.str, &sch) ||
++    if (thd->dd_client()->acquire(share->db.str, &sch) ||
+         thd->dd_client()->acquire(share->db.str, share->table_name.str, &
+                                   abstract_table))
+     { }

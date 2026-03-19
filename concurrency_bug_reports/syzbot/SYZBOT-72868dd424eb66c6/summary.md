@@ -1,0 +1,67 @@
+# SYZBOT-72868dd424eb66c6 - Syzbot Bug Report
+
+## Title
+KASAN: use-after-free Read in dput (2)
+
+- **Crash Type**: KASAN
+- **Subsystem**: 
+- **Reproducer**: 19
+- **Bisect**: syz
+- **Crash Count**: done
+
+## References
+- Syzbot: https://syzkaller.appspot.com/bug?extid=72868dd424eb66c6b95f
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=4fa3b1c417377c352208ee9f487e17cfcee32348 (proc: Handle umounts cleanly)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/commit/?id=69879c01a0c3f70e0887cfb4d9ff439814361e46 (proc: Remove the now unnecessary internal mount of proc)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/dcache.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n727 (fs/dcache.c:727)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/dcache.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n846 (fs/dcache.c:846)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/lib/dump_stack.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n77 (lib/dump_stack.c:77)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/lib/dump_stack.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n118 (lib/dump_stack.c:118)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/kasan/report.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n382 (mm/kasan/report.c:382)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/kasan/report.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n511 (mm/kasan/report.c:511)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/kasan/common.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n625 (mm/kasan/common.c:625)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/dcache.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n727 (fs/dcache.c:727)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/dcache.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n846 (fs/dcache.c:846)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/proc/root.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n195 (fs/proc/root.c:195)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/super.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n335 (fs/super.c:335)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/super.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n1212 (fs/super.c:1212)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/super.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n1547 (fs/super.c:1547)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/namespace.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n2813 (fs/namespace.c:2813)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/namespace.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n3138 (fs/namespace.c:3138)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/namespace.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n3347 (fs/namespace.c:3347)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/namespace.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n3324 (fs/namespace.c:3324)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/namespace.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n3324 (fs/namespace.c:3324)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/arch/x86/entry/common.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n295 (arch/x86/entry/common.c:295)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/kasan/common.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n49 (mm/kasan/common.c:49)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/kasan/common.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n57 (mm/kasan/common.c:57)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/kasan/common.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n495 (mm/kasan/common.c:495)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/kasan/common.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n468 (mm/kasan/common.c:468)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/slab.h?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n586 (mm/slab.h:586)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/slab.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n3320 (mm/slab.c:3320)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/slab.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n3484 (mm/slab.c:3484)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/dcache.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n1690 (fs/dcache.c:1690)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/dcache.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n1769 (fs/dcache.c:1769)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/dcache.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n1831 (fs/dcache.c:1831)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/proc/self.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n44 (fs/proc/self.c:44)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/proc/root.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n133 (fs/proc/root.c:133)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/super.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n1191 (fs/super.c:1191)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/super.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n1547 (fs/super.c:1547)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/namespace.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n2813 (fs/namespace.c:2813)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/namespace.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n3138 (fs/namespace.c:3138)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/namespace.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n3347 (fs/namespace.c:3347)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/namespace.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n3324 (fs/namespace.c:3324)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/fs/namespace.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n3324 (fs/namespace.c:3324)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/arch/x86/entry/common.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n295 (arch/x86/entry/common.c:295)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/kasan/common.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n49 (mm/kasan/common.c:49)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/kasan/common.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n57 (mm/kasan/common.c:57)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/kasan/common.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n317 (mm/kasan/common.c:317)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/kasan/common.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n456 (mm/kasan/common.c:456)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/slab.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n3426 (mm/slab.c:3426)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/mm/slab.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n3694 (mm/slab.c:3694)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/rcu/tree.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n2206 (kernel/rcu/tree.c:2206)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/rcu/tree.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n2433 (kernel/rcu/tree.c:2433)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/tree/kernel/softirq.c?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c#n292 (kernel/softirq.c:292)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c (d2a22790db70)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=8632e9b5645bbc2331d21d892b0d6961c1a08429 (8632e9b5645b)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=d2a22790db7075dbd0738d24d1c5ee4611421c4c (d2a22790db70)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=11ecafc691e130cff72cc793ee085f5e4a6e127e (11ecafc691e1)

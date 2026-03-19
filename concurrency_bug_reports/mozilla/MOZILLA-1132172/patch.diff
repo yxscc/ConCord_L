@@ -1,0 +1,77 @@
+# --- Patch attachment: 1132172-TSan-CacheEntry.mFrecency-2.patch (id=8583371) ---
+# HG changeset patch
+# Parent 2513f4c9c189a19f6f2a8ab33d8f5d3b851d0850
+# User Honza Bambas <honzab.moz@firemni.cz>
+Bug 1132172 - Don't access CacheEntry::mFrecency on non-cache threads, r=michal
+
+diff --git a/netwerk/cache2/CacheEntry.cpp b/netwerk/cache2/CacheEntry.cpp
+--- a/netwerk/cache2/CacheEntry.cpp
++++ b/netwerk/cache2/CacheEntry.cpp
+@@ -1589,17 +1589,17 @@ void CacheEntry::BackgroundOp(uint32_t a
+         // more precise.
+         mFrecency = log(exp(mFrecency - now_decay) + 1) + now_decay;
+       }
+       LOG(("CacheEntry FRECENCYUPDATE [this=%p, frecency=%1.10f]", this, mFrecency));
+ 
+       // Because CacheFile::Set*() are not thread-safe to use (uses WeakReference that
+       // is not thread-safe) we must post to the main thread...
+       nsRefPtr<nsRunnableMethod<CacheEntry> > event =
+-        NS_NewRunnableMethod(this, &CacheEntry::StoreFrecency);
++        NS_NewRunnableMethodWithArg<double>(this, &CacheEntry::StoreFrecency, mFrecency);
+       NS_DispatchToMainThread(event);
+     }
+ 
+     if (aOperations & Ops::REGISTER) {
+       LOG(("CacheEntry REGISTER [this=%p]", this));
+ 
+       CacheStorageService::Self()->RegisterEntry(this);
+     }
+@@ -1613,24 +1613,22 @@ void CacheEntry::BackgroundOp(uint32_t a
+ 
+   if (aOperations & Ops::CALLBACKS) {
+     LOG(("CacheEntry CALLBACKS (invoke) [this=%p]", this));
+ 
+     InvokeCallbacks();
+   }
+ }
+ 
+-void CacheEntry::StoreFrecency()
++void CacheEntry::StoreFrecency(double aFrecency)
+ {
+-  // No need for thread safety over mFrecency, it will be rewriten
+-  // correctly on following invocation if broken by concurrency.
+   MOZ_ASSERT(NS_IsMainThread());
+ 
+   if (NS_SUCCEEDED(mFileStatus)) {
+-    mFile->SetFrecency(FRECENCY2INT(mFrecency));
++    mFile->SetFrecency(FRECENCY2INT(aFrecency));
+   }
+ }
+ 
+ // CacheOutputCloseListener
+ 
+ CacheOutputCloseListener::CacheOutputCloseListener(CacheEntry* aEntry)
+ : mEntry(aEntry)
+ {
+diff --git a/netwerk/cache2/CacheEntry.h b/netwerk/cache2/CacheEntry.h
+--- a/netwerk/cache2/CacheEntry.h
++++ b/netwerk/cache2/CacheEntry.h
+@@ -243,17 +243,17 @@ private:
+   friend class CacheOutputCloseListener;
+   void OnOutputClosed();
+ 
+ private:
+   // Schedules a background operation on the management thread.
+   // When executed on the management thread directly, the operation(s)
+   // is (are) executed immediately.
+   void BackgroundOp(uint32_t aOperation, bool aForceAsync = false);
+-  void StoreFrecency();
++  void StoreFrecency(double aFrecency);
+ 
+   // Called only from DoomAlreadyRemoved()
+   void DoomFile();
+ 
+   already_AddRefed<CacheEntryHandle> ReopenTruncated(bool aMemoryOnly,
+                                                      nsICacheEntryOpenCallback* aCallback);
+   void TransferCallbacks(CacheEntry & aFromEntry);
+ 

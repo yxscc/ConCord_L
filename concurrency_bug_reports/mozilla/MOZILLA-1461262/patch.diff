@@ -1,0 +1,212 @@
+# --- Patch attachment: patch_v1.diff (id=8996340) ---
+# HG changeset patch
+# User Thi Huynh <so61pi.re@gmail.com>
+# Date 1533041218 -25200
+#      Tue Jul 31 19:46:58 2018 +0700
+# Node ID 962c7fdf0afe85d09e5ebce2b2d2a7ede64ad755
+# Parent  dead9fcddd4a25fd36d54ab7eb782d7d9b8bb7a1
+Bug 1461262 - Re-factor KeyedHistogram::GetJSKeys and internal_JSKeyedHistogram_Clear to avoid both races and deadlocks
+
+diff -r dead9fcddd4a -r 962c7fdf0afe toolkit/components/telemetry/TelemetryHistogram.cpp
+--- a/toolkit/components/telemetry/TelemetryHistogram.cpp	Mon Jul 30 12:52:00 2018 +0300
++++ b/toolkit/components/telemetry/TelemetryHistogram.cpp	Tue Jul 31 19:46:58 2018 +0700
+@@ -184,7 +184,7 @@
+   nsresult GetHistogram(const nsCString& name, Histogram** histogram);
+   Histogram* GetHistogram(const nsCString& name);
+   uint32_t GetHistogramType() const { return mHistogramInfo.histogramType; }
+-  nsresult GetJSKeys(JSContext* cx, JS::CallArgs& args);
++  nsresult GetKeys(const StaticMutexAutoLock& aLock, nsTArray<nsCString>& aKeys);
+   // Note: unlike other methods, GetJSSnapshot is thread safe.
+   nsresult GetJSSnapshot(JSContext* cx, JS::Handle<JSObject*> obj,
+                          bool clearSubsession);
+@@ -1050,27 +1050,18 @@
+ }
+ 
+ nsresult
+-KeyedHistogram::GetJSKeys(JSContext* cx, JS::CallArgs& args)
++KeyedHistogram::GetKeys(const StaticMutexAutoLock& aLock, nsTArray<nsCString>& aKeys)
+ {
+-  JS::AutoValueVector keys(cx);
+-  if (!keys.reserve(mHistogramMap.Count())) {
++  if (!aKeys.SetCapacity(mHistogramMap.Count(), mozilla::fallible)) {
+     return NS_ERROR_OUT_OF_MEMORY;
+   }
+ 
+   for (auto iter = mHistogramMap.Iter(); !iter.Done(); iter.Next()) {
+-    JS::RootedValue jsKey(cx);
+-    jsKey.setString(ToJSString(cx, iter.Get()->GetKey()));
+-    if (!keys.append(jsKey)) {
++    if (!aKeys.AppendElement(iter.Get()->GetKey(), mozilla::fallible)) {
+       return NS_ERROR_OUT_OF_MEMORY;
+     }
+   }
+ 
+-  JS::RootedObject jsKeys(cx, JS_NewArrayObject(cx, keys));
+-  if (!jsKeys) {
+-    return NS_ERROR_FAILURE;
+-  }
+-
+-  args.rval().setObject(*jsKeys);
+   return NS_OK;
+ }
+ 
+@@ -1839,7 +1830,7 @@
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+ 
+-  KeyedHistogram* keyed = nullptr;
++  nsTArray<nsCString> keys;
+   {
+     StaticMutexAutoLock locker(gTelemetryHistogramMutex);
+     MOZ_ASSERT(internal_IsHistogramEnumId(id));
+@@ -1847,15 +1838,39 @@
+     // This is not good standard behavior given that we have histogram instances
+     // covering multiple processes.
+     // However, changing this requires some broader changes to callers.
+-    keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++    KeyedHistogram* keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++
++    MOZ_ASSERT(keyed);
++    if (!keyed) {
++      return false;
++    }
++
++    if (NS_FAILED(keyed->GetKeys(locker, keys))) {
++      return false;
++    }
+   }
+ 
+-  MOZ_ASSERT(keyed);
+-  if (!keyed) {
++  // Convert keys from nsTArray<nsCString> to JS array.
++  JS::AutoValueVector autoKeys(cx);
++  if (!autoKeys.reserve(keys.Length())) {
+     return false;
+   }
+ 
+-  return NS_SUCCEEDED(keyed->GetJSKeys(cx, args));
++  for (auto const& key : keys) {
++    JS::RootedValue jsKey(cx);
++    jsKey.setString(ToJSString(cx, key));
++    if (!autoKeys.append(jsKey)) {
++      return false;
++    }
++  }
++
++  JS::RootedObject jsKeys(cx, JS_NewArrayObject(cx, autoKeys));
++  if (!jsKeys) {
++    return false;
++  }
++
++  args.rval().setObject(*jsKeys);
++  return true;
+ }
+ 
+ bool
+
+
+# --- Patch attachment: patch_v2.diff (id=8998174) ---
+# HG changeset patch
+# User Thi Huynh <so61pi.re@gmail.com>
+# Date 1533041218 -25200
+#      Tue Jul 31 19:46:58 2018 +0700
+# Node ID 1aa6ec97313310a89bd706ef95bd2086b96fac39
+# Parent  dead9fcddd4a25fd36d54ab7eb782d7d9b8bb7a1
+Bug 1461262 - Re-factor KeyedHistogram::GetJSKeys and internal_JSKeyedHistogram_Clear to avoid both races and deadlocks
+
+diff --git a/toolkit/components/telemetry/TelemetryHistogram.cpp b/toolkit/components/telemetry/TelemetryHistogram.cpp
+--- a/toolkit/components/telemetry/TelemetryHistogram.cpp
++++ b/toolkit/components/telemetry/TelemetryHistogram.cpp
+@@ -184,7 +184,7 @@ public:
+   nsresult GetHistogram(const nsCString& name, Histogram** histogram);
+   Histogram* GetHistogram(const nsCString& name);
+   uint32_t GetHistogramType() const { return mHistogramInfo.histogramType; }
+-  nsresult GetJSKeys(JSContext* cx, JS::CallArgs& args);
++  nsresult GetKeys(const StaticMutexAutoLock& aLock, nsTArray<nsCString>& aKeys);
+   // Note: unlike other methods, GetJSSnapshot is thread safe.
+   nsresult GetJSSnapshot(JSContext* cx, JS::Handle<JSObject*> obj,
+                          bool clearSubsession);
+@@ -1050,27 +1050,18 @@ KeyedHistogram::SizeOfIncludingThis(mozi
+ }
+ 
+ nsresult
+-KeyedHistogram::GetJSKeys(JSContext* cx, JS::CallArgs& args)
++KeyedHistogram::GetKeys(const StaticMutexAutoLock& aLock, nsTArray<nsCString>& aKeys)
+ {
+-  JS::AutoValueVector keys(cx);
+-  if (!keys.reserve(mHistogramMap.Count())) {
++  if (!aKeys.SetCapacity(mHistogramMap.Count(), mozilla::fallible)) {
+     return NS_ERROR_OUT_OF_MEMORY;
+   }
+ 
+   for (auto iter = mHistogramMap.Iter(); !iter.Done(); iter.Next()) {
+-    JS::RootedValue jsKey(cx);
+-    jsKey.setString(ToJSString(cx, iter.Get()->GetKey()));
+-    if (!keys.append(jsKey)) {
++    if (!aKeys.AppendElement(iter.Get()->GetKey(), mozilla::fallible)) {
+       return NS_ERROR_OUT_OF_MEMORY;
+     }
+   }
+ 
+-  JS::RootedObject jsKeys(cx, JS_NewArrayObject(cx, keys));
+-  if (!jsKeys) {
+-    return NS_ERROR_FAILURE;
+-  }
+-
+-  args.rval().setObject(*jsKeys);
+   return NS_OK;
+ }
+ 
+@@ -1839,7 +1830,7 @@ internal_JSKeyedHistogram_Keys(JSContext
+   MOZ_ASSERT(data);
+   HistogramID id = data->histogramId;
+ 
+-  KeyedHistogram* keyed = nullptr;
++  nsTArray<nsCString> keys;
+   {
+     StaticMutexAutoLock locker(gTelemetryHistogramMutex);
+     MOZ_ASSERT(internal_IsHistogramEnumId(id));
+@@ -1847,15 +1838,39 @@ internal_JSKeyedHistogram_Keys(JSContext
+     // This is not good standard behavior given that we have histogram instances
+     // covering multiple processes.
+     // However, changing this requires some broader changes to callers.
+-    keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++    KeyedHistogram* keyed = internal_GetKeyedHistogramById(id, ProcessID::Parent);
++
++    MOZ_ASSERT(keyed);
++    if (!keyed) {
++      return false;
++    }
++
++    if (NS_FAILED(keyed->GetKeys(locker, keys))) {
++      return false;
++    }
+   }
+ 
+-  MOZ_ASSERT(keyed);
+-  if (!keyed) {
++  // Convert keys from nsTArray<nsCString> to JS array.
++  JS::AutoValueVector autoKeys(cx);
++  if (!autoKeys.reserve(keys.Length())) {
+     return false;
+   }
+ 
+-  return NS_SUCCEEDED(keyed->GetJSKeys(cx, args));
++  for (const auto& key : keys) {
++    JS::RootedValue jsKey(cx);
++    jsKey.setString(ToJSString(cx, key));
++    if (!autoKeys.append(jsKey)) {
++      return false;
++    }
++  }
++
++  JS::RootedObject jsKeys(cx, JS_NewArrayObject(cx, autoKeys));
++  if (!jsKeys) {
++    return false;
++  }
++
++  args.rval().setObject(*jsKeys);
++  return true;
+ }
+ 
+ bool

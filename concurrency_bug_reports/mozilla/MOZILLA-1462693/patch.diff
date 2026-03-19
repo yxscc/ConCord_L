@@ -1,0 +1,85 @@
+# --- Patch attachment: bug1462693-script-updates (id=8982510) ---
+# HG changeset patch
+# User Jon Coppeard <jcoppeard@mozilla.com>
+# Parent  d35dcbe77fedc3b70498c247320c35db4fdb9232
+Bug 1462693 - Update JSScript and LazyScript in separate phases
+
+diff --git a/js/src/gc/GC.cpp b/js/src/gc/GC.cpp
+--- a/js/src/gc/GC.cpp
++++ b/js/src/gc/GC.cpp
+@@ -2854,32 +2854,40 @@ GCRuntime::updateCellPointers(Zone* zone
+ //   - Updating a typed object makes use of its type descriptor object
+ //
+ // This means we require at least three phases for update:
+ //
+ //  1) shapes
+ //  2) typed object type descriptor objects
+ //  3) all other objects
+ //
+-// Since we want to minimize the number of phases, we put everything else into
+-// the first phase and label it the 'misc' phase.
+-
+-static const AllocKinds UpdatePhaseMisc {
++// Also, JSScripts and LazyScripts can have pointers to each other. Each can be
++// updated safely without requiring the referent to be up-to-date, but TSAN can
++// warn about data races when calling IsForwarded() on the new location of a
++// cell that is being updated in parallel. To avoid this, we update these in
++// separate phases.
++//
++// Since we want to minimize the number of phases, arrange kinds into three
++// arbitrary phases.
++
++static const AllocKinds UpdatePhaseOne {
+     AllocKind::SCRIPT,
+-    AllocKind::LAZY_SCRIPT,
+     AllocKind::BASE_SHAPE,
+     AllocKind::SHAPE,
+     AllocKind::ACCESSOR_SHAPE,
+     AllocKind::OBJECT_GROUP,
+     AllocKind::STRING,
+     AllocKind::JITCODE,
+     AllocKind::SCOPE
+ };
+ 
+-static const AllocKinds UpdatePhaseObjects {
++// UpdatePhaseTwo is typed object descriptor objects.
++
++static const AllocKinds UpdatePhaseThree {
++    AllocKind::LAZY_SCRIPT,
+     AllocKind::FUNCTION,
+     AllocKind::FUNCTION_EXTENDED,
+     AllocKind::OBJECT0,
+     AllocKind::OBJECT0_BACKGROUND,
+     AllocKind::OBJECT2,
+     AllocKind::OBJECT2_BACKGROUND,
+     AllocKind::OBJECT4,
+     AllocKind::OBJECT4_BACKGROUND,
+@@ -2891,23 +2899,23 @@ static const AllocKinds UpdatePhaseObjec
+     AllocKind::OBJECT16_BACKGROUND
+ };
+ 
+ void
+ GCRuntime::updateAllCellPointers(MovingTracer* trc, Zone* zone)
+ {
+     size_t bgTaskCount = CellUpdateBackgroundTaskCount();
+ 
+-    updateCellPointers(zone, UpdatePhaseMisc, bgTaskCount);
+-
+-    // Update TypeDescrs before all other objects as typed objects access these
+-    // objects when we trace them.
++    updateCellPointers(zone, UpdatePhaseOne, bgTaskCount);
++
++    // UpdatePhaseTwo: Update TypeDescrs before all other objects as typed
++    // objects access these objects when we trace them.
+     updateTypeDescrObjects(trc, zone);
+ 
+-    updateCellPointers(zone, UpdatePhaseObjects, bgTaskCount);
++    updateCellPointers(zone, UpdatePhaseThree, bgTaskCount);
+ }
+ 
+ /*
+  * Update pointers to relocated cells in a single zone by doing a traversal of
+  * that zone's arenas and calling per-zone sweep hooks.
+  *
+  * The latter is necessary to update weak references which are not marked as
+  * part of the traversal.

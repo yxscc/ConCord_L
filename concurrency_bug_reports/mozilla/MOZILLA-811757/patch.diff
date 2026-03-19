@@ -1,0 +1,2452 @@
+# --- Patch attachment: shared_devices (id=695199) ---
+# HG changeset patch
+# User Randell Jesup <rjesup@jesup.org>
+# Date 1356190201 18000
+# Node ID e3d11af7aed88f51cbb8cc4e0668f5837c912872
+# Parent  7b76a1d0adf5ec9df21816568b3f637c8be75803
+Bug 811757: Allow the user to explicitly share devices between tabs (WIP)
+
+diff --git a/content/media/webrtc/MediaEngine.h b/content/media/webrtc/MediaEngine.h
+--- a/content/media/webrtc/MediaEngine.h
++++ b/content/media/webrtc/MediaEngine.h
+@@ -70,19 +70,24 @@ public:
+   /* Take a snapshot from this source. In the case of video this is a single
+    * image, and for audio, it is a snippet lasting aDuration milliseconds. The
+    * duration argument is ignored for a MediaEngineVideoSource.
+    */
+   virtual nsresult Snapshot(uint32_t aDuration, nsIDOMFile** aFile) = 0;
+ 
+   /* Called when the stream wants more data */
+   virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime) = 0;
++  virtual void NotifyPull(MediaStreamGraph* aGraph,
++                          SourceMediaStream *aSource,
++                          TrackID aId,
++                          StreamTime aDesiredTime,
++                          TrackTicks &aLastEndTime) = 0;
+ 
+   /* Stop the device and release the corresponding MediaStream */
+-  virtual nsresult Stop() = 0;
++  virtual nsresult Stop(SourceMediaStream *aSource, TrackID aID) = 0;
+ 
+   /* Return false if device is currently allocated or started */
+   bool IsAvailable() {
+     if (mState == kAllocated || mState == kStarted) {
+       return false;
+     } else {
+       return true;
+     }
+diff --git a/content/media/webrtc/MediaEngineDefault.cpp b/content/media/webrtc/MediaEngineDefault.cpp
+--- a/content/media/webrtc/MediaEngineDefault.cpp
++++ b/content/media/webrtc/MediaEngineDefault.cpp
+@@ -163,30 +163,30 @@ MediaEngineDefaultVideoSource::Start(Sou
+   // Start timer for subsequent frames
+   mTimer->InitWithCallback(this, 1000 / DEFAULT_FPS, nsITimer::TYPE_REPEATING_SLACK);
+   mState = kStarted;
+ 
+   return NS_OK;
+ }
+ 
+ nsresult
+-MediaEngineDefaultVideoSource::Stop()
++MediaEngineDefaultVideoSource::Stop(SourceMediaStream *aSource, TrackID aID)
+ {
+   if (mState != kStarted) {
+     return NS_ERROR_FAILURE;
+   }
+   if (!mTimer) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   mTimer->Cancel();
+   mTimer = NULL;
+ 
+-  mSource->EndTrack(mTrackID);
+-  mSource->Finish();
++  aSource->EndTrack(aID);
++  aSource->Finish();
+ 
+   mState = kStopped;
+   return NS_OK;
+ }
+ 
+ nsresult
+ MediaEngineDefaultVideoSource::Snapshot(uint32_t aDuration, nsIDOMFile** aFile)
+ {
+@@ -348,30 +348,30 @@ MediaEngineDefaultAudioSource::Start(Sou
+   // 1 Audio frame per Video frame
+   mTimer->InitWithCallback(this, 1000 / MediaEngineDefaultVideoSource::DEFAULT_FPS, nsITimer::TYPE_REPEATING_SLACK);
+   mState = kStarted;
+ 
+   return NS_OK;
+ }
+ 
+ nsresult
+-MediaEngineDefaultAudioSource::Stop()
++MediaEngineDefaultAudioSource::Stop(SourceMediaStream *aSource, TrackID aID)
+ {
+   if (mState != kStarted) {
+     return NS_ERROR_FAILURE;
+   }
+   if (!mTimer) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   mTimer->Cancel();
+   mTimer = NULL;
+ 
+-  mSource->EndTrack(mTrackID);
+-  mSource->Finish();
++  aSource->EndTrack(aID);
++  aSource->Finish();
+ 
+   mState = kStopped;
+   return NS_OK;
+ }
+ 
+ nsresult
+ MediaEngineDefaultAudioSource::Snapshot(uint32_t aDuration, nsIDOMFile** aFile)
+ {
+diff --git a/content/media/webrtc/MediaEngineDefault.h b/content/media/webrtc/MediaEngineDefault.h
+--- a/content/media/webrtc/MediaEngineDefault.h
++++ b/content/media/webrtc/MediaEngineDefault.h
+@@ -37,19 +37,24 @@ public:
+ 
+   virtual void GetName(nsAString&);
+   virtual void GetUUID(nsAString&);
+ 
+   virtual const MediaEngineVideoOptions *GetOptions();
+   virtual nsresult Allocate();
+   virtual nsresult Deallocate();
+   virtual nsresult Start(SourceMediaStream*, TrackID);
+-  virtual nsresult Stop();
++  virtual nsresult Stop(SourceMediaStream*, TrackID);
+   virtual nsresult Snapshot(uint32_t aDuration, nsIDOMFile** aFile);
+   virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime);
++  virtual void NotifyPull(MediaStreamGraph* aGraph,
++                          SourceMediaStream *aSource,
++                          TrackID aId,
++                          StreamTime aDesiredTime,
++                          TrackTicks &aLastEndTime) {}
+ 
+   NS_DECL_ISUPPORTS
+   NS_DECL_NSITIMERCALLBACK
+ 
+   // Need something better...
+   static const int DEFAULT_WIDTH=640;
+   static const int DEFAULT_HEIGHT=480;
+   static const int DEFAULT_FPS=30;
+@@ -74,19 +79,24 @@ public:
+   ~MediaEngineDefaultAudioSource();
+ 
+   virtual void GetName(nsAString&);
+   virtual void GetUUID(nsAString&);
+ 
+   virtual nsresult Allocate();
+   virtual nsresult Deallocate();
+   virtual nsresult Start(SourceMediaStream*, TrackID);
+-  virtual nsresult Stop();
++  virtual nsresult Stop(SourceMediaStream*, TrackID);
+   virtual nsresult Snapshot(uint32_t aDuration, nsIDOMFile** aFile);
+   virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime);
++  virtual void NotifyPull(MediaStreamGraph* aGraph,
++                          SourceMediaStream *aSource,
++                          TrackID aId,
++                          StreamTime aDesiredTime,
++                          TrackTicks &aLastEndTime) {}
+ 
+   NS_DECL_ISUPPORTS
+   NS_DECL_NSITIMERCALLBACK
+ 
+ protected:
+   TrackID mTrackID;
+   nsCOMPtr<nsITimer> mTimer;
+ 
+diff --git a/content/media/webrtc/MediaEngineWebRTC.h b/content/media/webrtc/MediaEngineWebRTC.h
+--- a/content/media/webrtc/MediaEngineWebRTC.h
++++ b/content/media/webrtc/MediaEngineWebRTC.h
+@@ -83,19 +83,24 @@ public:
+   ~MediaEngineWebRTCVideoSource() { Shutdown(); }
+ 
+   virtual void GetName(nsAString&);
+   virtual void GetUUID(nsAString&);
+   virtual const MediaEngineVideoOptions *GetOptions();
+   virtual nsresult Allocate();
+   virtual nsresult Deallocate();
+   virtual nsresult Start(SourceMediaStream*, TrackID);
+-  virtual nsresult Stop();
++  virtual nsresult Stop(SourceMediaStream*, TrackID);
+   virtual nsresult Snapshot(uint32_t aDuration, nsIDOMFile** aFile);
+-  virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime);
++  virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime) {}
++  virtual void NotifyPull(MediaStreamGraph* aGraph,
++                          SourceMediaStream *aSource,
++                          TrackID aId,
++                          StreamTime aDesiredTime,
++                          TrackTicks &aLastEndTime);
+ 
+   NS_DECL_ISUPPORTS
+ 
+   // This runnable is for creating a temporary file on the main thread.
+   NS_IMETHODIMP
+   Run()
+   {
+     nsCOMPtr<nsIFile> tmp;
+@@ -131,17 +136,19 @@ private:
+ 
+   int mCaptureIndex;
+   bool mCapabilityChosen;
+   int mWidth, mHeight;
+   TrackID mTrackID;
+   TrackTicks mLastEndTime;
+ 
+   mozilla::ReentrantMonitor mMonitor; // Monitor for processing WebRTC frames.
+-  SourceMediaStream* mSource;
++  //nsTArray<SourceMediaStream> mSources; // When this goes empty, we shut down HW
++  uint32_t mAllocs;
++  uint32_t mStarts;
+ 
+   int mFps; // Track rate (30 fps by default)
+   int mMinFps; // Min rate we want to accept
+   bool mInitDone;
+   bool mInSnapshotMode;
+   nsString* mSnapshotPath;
+ 
+   nsRefPtr<layers::Image> mImage;
+@@ -179,19 +186,24 @@ public:
+   ~MediaEngineWebRTCAudioSource() { Shutdown(); }
+ 
+   virtual void GetName(nsAString&);
+   virtual void GetUUID(nsAString&);
+ 
+   virtual nsresult Allocate();
+   virtual nsresult Deallocate();
+   virtual nsresult Start(SourceMediaStream*, TrackID);
+-  virtual nsresult Stop();
++  virtual nsresult Stop(SourceMediaStream*, TrackID);
+   virtual nsresult Snapshot(uint32_t aDuration, nsIDOMFile** aFile);
+   virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime);
++  virtual void NotifyPull(MediaStreamGraph* aGraph,
++                          SourceMediaStream *aSource,
++                          TrackID aId,
++                          StreamTime aDesiredTime,
++                          TrackTicks &aLastEndTime) {};
+ 
+   // VoEMediaProcess.
+   void Process(const int channel, const webrtc::ProcessingTypes type,
+                WebRtc_Word16 audio10ms[], const int length,
+                const int samplingFreq, const bool isStereo);
+ 
+   NS_DECL_ISUPPORTS
+ 
+diff --git a/content/media/webrtc/MediaEngineWebRTCAudio.cpp b/content/media/webrtc/MediaEngineWebRTCAudio.cpp
+--- a/content/media/webrtc/MediaEngineWebRTCAudio.cpp
++++ b/content/media/webrtc/MediaEngineWebRTCAudio.cpp
+@@ -105,17 +105,17 @@ MediaEngineWebRTCAudioSource::Start(Sour
+   // Attach external media processor, so this::Process will be called.
+   mVoERender->RegisterExternalMediaProcessing(mChannel, webrtc::kRecordingPerChannel, *this);
+ 
+   mState = kStarted;
+   return NS_OK;
+ }
+ 
+ nsresult
+-MediaEngineWebRTCAudioSource::Stop()
++MediaEngineWebRTCAudioSource::Stop(SourceMediaStream *aSource, TrackID aID)
+ {
+   if (mState != kStarted) {
+     return NS_ERROR_FAILURE;
+   }
+   if (!mVoEBase) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+@@ -126,17 +126,17 @@ MediaEngineWebRTCAudioSource::Stop()
+   }
+   if (mVoEBase->StopReceive(mChannel)) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   {
+     ReentrantMonitorAutoEnter enter(mMonitor);
+     mState = kStopped;
+-    mSource->EndTrack(mTrackID);
++    aSource->EndTrack(aID);
+   }
+ 
+   return NS_OK;
+ }
+ 
+ void
+ MediaEngineWebRTCAudioSource::NotifyPull(MediaStreamGraph* aGraph,
+                                          StreamTime aDesiredTime)
+@@ -230,17 +230,17 @@ MediaEngineWebRTCAudioSource::Shutdown()
+     if (mNullTransport) {
+       delete mNullTransport;
+     }
+ 
+     return;
+   }
+ 
+   if (mState == kStarted) {
+-    Stop();
++    Stop(mSource, 2); // FIX!!!
+   }
+ 
+   if (mState == kAllocated) {
+     Deallocate();
+   }
+ 
+   mVoEBase->Terminate();
+   if (mChannel != -1) {
+diff --git a/content/media/webrtc/MediaEngineWebRTCVideo.cpp b/content/media/webrtc/MediaEngineWebRTCVideo.cpp
+--- a/content/media/webrtc/MediaEngineWebRTCVideo.cpp
++++ b/content/media/webrtc/MediaEngineWebRTCVideo.cpp
+@@ -92,35 +92,38 @@ MediaEngineWebRTCVideoSource::DeliverFra
+   return 0;
+ }
+ 
+ // Called if the graph thinks it's running out of buffered video; repeat
+ // the last frame for whatever minimum period it think it needs.  Note that
+ // this means that no *real* frame can be inserted during this period.
+ void
+ MediaEngineWebRTCVideoSource::NotifyPull(MediaStreamGraph* aGraph,
+-                                         StreamTime aDesiredTime)
++                                         SourceMediaStream *aSource,
++                                         TrackID aID,
++                                         StreamTime aDesiredTime,
++                                         TrackTicks &aLastEndTime)
+ {
+   VideoSegment segment;
+ 
+   ReentrantMonitorAutoEnter enter(mMonitor);
+   if (mState != kStarted)
+     return;
+ 
+   // Note: we're not giving up mImage here
+   nsRefPtr<layers::Image> image = mImage;
+   TrackTicks target = TimeToTicksRoundUp(USECS_PER_S, aDesiredTime);
+-  TrackTicks delta = target - mLastEndTime;
++  TrackTicks delta = target - aLastEndTime;
+ #ifdef LOG_ALL_FRAMES
+   LOG(("NotifyPull, target = %lu, delta = %lu", (uint64_t) target, (uint64_t) delta));
+ #endif
+   // NULL images are allowed
+   segment.AppendFrame(image ? image.forget() : nullptr, delta, gfxIntSize(mWidth, mHeight));
+-  mSource->AppendToTrack(mTrackID, &(segment));
+-  mLastEndTime = target;
++  aSource->AppendToTrack(aID, &(segment));
++  aLastEndTime = target;
+ }
+ 
+ void
+ MediaEngineWebRTCVideoSource::ChooseCapability(uint32_t aWidth, uint32_t aHeight, uint32_t aMinFPS)
+ {
+   int num = mViECapture->NumberOfCapabilities(mUniqueId, KMaxUniqueIdLength);
+ 
+   NS_WARN_IF_FALSE(!mCapabilityChosen,"Shouldn't select capability of a device twice");
+@@ -184,80 +187,84 @@ MediaEngineWebRTCVideoSource::GetUUID(ns
+ {
+   // mUniqueId is UTF8
+   CopyUTF8toUTF16(mUniqueId, aUUID);
+ }
+ 
+ nsresult
+ MediaEngineWebRTCVideoSource::Allocate()
+ {
+-  if (mState != kReleased) {
+-    return NS_ERROR_FAILURE;
+-  }
+-
+   if (!mCapabilityChosen) {
+     // XXX these should come from constraints
+     ChooseCapability(mWidth, mHeight, mMinFps);
+   }
+ 
+-  if (mViECapture->AllocateCaptureDevice(mUniqueId, KMaxUniqueIdLength, mCaptureIndex)) {
+-    return NS_ERROR_FAILURE;
++  if (mAllocs == 0) {
++    if (mViECapture->AllocateCaptureDevice(mUniqueId, KMaxUniqueIdLength, mCaptureIndex)) {
++      return NS_ERROR_FAILURE;
++    }
++    mState = kAllocated;
+   }
+ 
+-  mState = kAllocated;
++  mAllocs++;
+   return NS_OK;
+ }
+ 
+ nsresult
+ MediaEngineWebRTCVideoSource::Deallocate()
+ {
+-  if (mState != kStopped && mState != kAllocated) {
+-    return NS_ERROR_FAILURE;
++  MOZ_ASSERT(mAllocs > 0);
++  mAllocs--;
++  
++  if (mAllocs == 0) {
++    if (mState != kStopped && mState != kAllocated) {
++      return NS_ERROR_FAILURE;
++    }
++
++    mViECapture->ReleaseCaptureDevice(mCaptureIndex);
++    mState = kReleased;
+   }
+-
+-  mViECapture->ReleaseCaptureDevice(mCaptureIndex);
+-  mState = kReleased;
+   return NS_OK;
+ }
+ 
+ const MediaEngineVideoOptions*
+ MediaEngineWebRTCVideoSource::GetOptions()
+ {
+   if (!mCapabilityChosen) {
+     ChooseCapability(mWidth, mHeight, mMinFps);
+   }
+   return &mOpts;
+ }
+ 
+ nsresult
+ MediaEngineWebRTCVideoSource::Start(SourceMediaStream* aStream, TrackID aID)
+ {
+   int error = 0;
+-  if (!mInitDone || mState != kAllocated) {
++  if (!mInitDone) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   if (!aStream) {
+     return NS_ERROR_FAILURE;
+   }
+ 
++  mStarts++;
++
++  //  mSources.AppendElement(aStream);
++
++  aStream->AddTrack(aID, USECS_PER_S, 0, new VideoSegment());
++  aStream->AdvanceKnownTracksTime(STREAM_TIME_MAX);
++
+   if (mState == kStarted) {
+     return NS_OK;
+   }
+-
+-  mSource = aStream;
+-  mTrackID = aID;
++  mState = kStarted;
+ 
+   mImageContainer = layers::LayerManager::CreateImageContainer();
+ 
+-  mSource->AddTrack(aID, USECS_PER_S, 0, new VideoSegment());
+-  mSource->AdvanceKnownTracksTime(STREAM_TIME_MAX);
+-  mLastEndTime = 0;
+-  mState = kStarted;
+-
+   error = mViERender->AddRenderer(mCaptureIndex, webrtc::kVideoI420, (webrtc::ExternalRenderer*)this);
+   if (error == -1) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   error = mViERender->StartRender(mCaptureIndex);
+   if (error == -1) {
+     return NS_ERROR_FAILURE;
+@@ -266,26 +273,32 @@ MediaEngineWebRTCVideoSource::Start(Sour
+   if (mViECapture->StartCapture(mCaptureIndex, mCapability) < 0) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   return NS_OK;
+ }
+ 
+ nsresult
+-MediaEngineWebRTCVideoSource::Stop()
++MediaEngineWebRTCVideoSource::Stop(SourceMediaStream *aSource, TrackID aID)
+ {
++  MOZ_ASSERT(mStarts > 0);
++  mStarts--;
++  if (mStarts > 0) {
++    return NS_OK;
++  }
++
+   if (mState != kStarted) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   {
+     ReentrantMonitorAutoEnter enter(mMonitor);
+     mState = kStopped;
+-    mSource->EndTrack(mTrackID);
++    aSource->EndTrack(aID);
+   }
+ 
+   mViERender->StopRender(mCaptureIndex);
+   mViERender->RemoveRenderer(mCaptureIndex);
+   mViECapture->StopCapture(mCaptureIndex);
+ 
+   return NS_OK;
+ }
+diff --git a/dom/media/MediaManager.cpp b/dom/media/MediaManager.cpp
+--- a/dom/media/MediaManager.cpp
++++ b/dom/media/MediaManager.cpp
+@@ -657,32 +657,28 @@ public:
+     nsTArray<nsRefPtr<MediaEngineAudioSource> > audioSources;
+     manager->GetBackend()->EnumerateAudioDevices(&audioSources);
+     audioCount = audioSources.Length();
+ 
+     nsTArray<nsCOMPtr<nsIMediaDevice> > *devices =
+       new nsTArray<nsCOMPtr<nsIMediaDevice> >;
+ 
+     /**
+-     * We only display available devices in the UI for now. We can easily
+-     * change this later, when we implement a more sophisticated UI that
+-     * lets the user revoke a device currently held by another tab (or
+-     * we decide to provide a stream from a device already allocated).
++     * We're allowing multiple tabs to access the same camera for parity
++     * with Chrome.  See bug 811757 for some of the issues surrounding 
++     * this decision.  To disallow, we'd filter by IsAvailable() as we used
++       to.
+      */
+     for (i = 0; i < videoCount; i++) {
+       nsRefPtr<MediaEngineVideoSource> vSource = videoSources[i];
+-      if (vSource->IsAvailable()) {
+-        devices->AppendElement(new MediaDevice(vSource));
+-      }
++      devices->AppendElement(new MediaDevice(vSource));
+     }
+     for (i = 0; i < audioCount; i++) {
+       nsRefPtr<MediaEngineAudioSource> aSource = audioSources[i];
+-      if (aSource->IsAvailable()) {
+-        devices->AppendElement(new MediaDevice(aSource));
+-      }
++      devices->AppendElement(new MediaDevice(aSource));
+     }
+ 
+     NS_DispatchToMainThread(new DeviceSuccessCallbackRunnable(
+       mSuccess, mError, *devices
+     ));
+     return NS_OK;
+   }
+ 
+diff --git a/dom/media/MediaManager.h b/dom/media/MediaManager.h
+--- a/dom/media/MediaManager.h
++++ b/dom/media/MediaManager.h
+@@ -149,21 +149,21 @@ public:
+           NS_DispatchToMainThread(event, NS_DISPATCH_NORMAL);
+         }
+         break;
+ 
+       case MEDIA_STOP:
+         {
+           NS_ASSERTION(!NS_IsMainThread(), "Never call on main thread");
+           if (mAudioSource) {
+-            mAudioSource->Stop();
++            mAudioSource->Stop(mSourceStream, kAudioTrack);
+             mAudioSource->Deallocate();
+           }
+           if (mVideoSource) {
+-            mVideoSource->Stop();
++            mVideoSource->Stop(mSourceStream, kVideoTrack);
+             mVideoSource->Deallocate();
+           }
+           // Do this after stopping all tracks with EndTrack()
+           mSourceStream->Finish();
+ 
+           nsRefPtr<GetUserMediaNotificationEvent> event =
+             new GetUserMediaNotificationEvent(GetUserMediaNotificationEvent::STOPPING);
+ 
+@@ -192,60 +192,63 @@ class GetUserMediaCallbackMediaStreamLis
+ public:
+   GetUserMediaCallbackMediaStreamListener(nsIThread *aThread,
+     nsDOMMediaStream* aStream,
+     MediaEngineSource* aAudioSource,
+     MediaEngineSource* aVideoSource)
+     : mMediaThread(aThread)
+     , mAudioSource(aAudioSource)
+     , mVideoSource(aVideoSource)
+-    , mStream(aStream) {}
++    , mStream(aStream)
++    , mSourceStream(aStream->GetStream()->AsSourceStream())
++    , mLastEndTime(0) {}
+ 
+   void
+   Invalidate()
+   {
+     nsRefPtr<MediaOperationRunnable> runnable;
+ 
+     // We can't take a chance on blocking here, so proxy this to another
+     // thread.
+     // XXX FIX! I'm cheating and passing a raw pointer to the sourcestream
+     // which is valid as long as the mStream pointer here is.  Need a better solution.
+     runnable = new MediaOperationRunnable(MEDIA_STOP, 
+-                                          mStream->GetStream()->AsSourceStream(),
+-                                          mAudioSource, mVideoSource);
++                                          mSourceStream, mAudioSource, mVideoSource);
+     mMediaThread->Dispatch(runnable, NS_DISPATCH_NORMAL);
+ 
+     return;
+   }
+ 
+   // Proxy NotifyPull() to sources
+   void
+   NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime)
+   {
+     // Currently audio sources ignore NotifyPull, but they could
+     // watch it especially for fake audio.
+     if (mAudioSource) {
+-      mAudioSource->NotifyPull(aGraph, aDesiredTime);
++      mAudioSource->NotifyPull(aGraph, /*mSourceStream,*/ aDesiredTime /*, mLastEndTime*/);
+     }
+     if (mVideoSource) {
+-      mVideoSource->NotifyPull(aGraph, aDesiredTime);
++      mVideoSource->NotifyPull(aGraph, mSourceStream, kVideoTrack, aDesiredTime, mLastEndTime);
+     }
+   }
+ 
+   void
+   NotifyFinished(MediaStreamGraph* aGraph)
+   {
+     Invalidate();
+   }
+ 
+ private:
+   nsCOMPtr<nsIThread> mMediaThread;
+   nsRefPtr<MediaEngineSource> mAudioSource;
+   nsRefPtr<MediaEngineSource> mVideoSource;
+   nsRefPtr<nsDOMMediaStream> mStream;
++  SourceMediaStream *mSourceStream; // mStream controls ownership
++  TrackTicks mLastEndTime; // do we need separate audio and video?
+ };
+ 
+ typedef nsTArray<nsRefPtr<GetUserMediaCallbackMediaStreamListener> > StreamListeners;
+ typedef nsClassHashtable<nsUint64HashKey, StreamListeners> WindowTable;
+ 
+ class MediaDevice : public nsIMediaDevice
+ {
+ public:
+
+
+# --- Patch attachment: shared_devices (id=696597) ---
+# HG changeset patch
+# User Randell Jesup <rjesup@jesup.org>
+# Date 1356855291 18000
+# Node ID 59ec797030b3088f88c396ba621f2aabde1e5c48
+# Parent  d128b15214cb806f604b9caab653485c28e07a8a
+Bug 811757: Allow the user to explicitly share devices between tabs
+
+diff --git a/content/media/webrtc/MediaEngine.h b/content/media/webrtc/MediaEngine.h
+--- a/content/media/webrtc/MediaEngine.h
++++ b/content/media/webrtc/MediaEngine.h
+@@ -23,16 +23,22 @@ class MediaEngineAudioSource;
+ 
+ enum MediaEngineState {
+   kAllocated,
+   kStarted,
+   kStopped,
+   kReleased
+ };
+ 
++// We only support 1 audio and 1 video track for now.
++enum {
++  kVideoTrack = 1,
++  kAudioTrack = 2
++};
++
+ class MediaEngine
+ {
+ public:
+   virtual ~MediaEngine() {}
+ 
+   /* Populate an array of video sources in the nsTArray. Also include devices
+    * that are currently unavailable. */
+   virtual void EnumerateVideoDevices(nsTArray<nsRefPtr<MediaEngineVideoSource> >*) = 0;
+@@ -70,19 +76,24 @@ public:
+   /* Take a snapshot from this source. In the case of video this is a single
+    * image, and for audio, it is a snippet lasting aDuration milliseconds. The
+    * duration argument is ignored for a MediaEngineVideoSource.
+    */
+   virtual nsresult Snapshot(uint32_t aDuration, nsIDOMFile** aFile) = 0;
+ 
+   /* Called when the stream wants more data */
+   virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime) = 0;
++  virtual void NotifyPull(MediaStreamGraph* aGraph,
++                          SourceMediaStream *aSource,
++                          TrackID aId,
++                          StreamTime aDesiredTime,
++                          TrackTicks &aLastEndTime) = 0;
+ 
+   /* Stop the device and release the corresponding MediaStream */
+-  virtual nsresult Stop() = 0;
++  virtual nsresult Stop(SourceMediaStream *aSource, TrackID aID) = 0;
+ 
+   /* Return false if device is currently allocated or started */
+   bool IsAvailable() {
+     if (mState == kAllocated || mState == kStarted) {
+       return false;
+     } else {
+       return true;
+     }
+diff --git a/content/media/webrtc/MediaEngineDefault.cpp b/content/media/webrtc/MediaEngineDefault.cpp
+--- a/content/media/webrtc/MediaEngineDefault.cpp
++++ b/content/media/webrtc/MediaEngineDefault.cpp
+@@ -163,30 +163,30 @@ MediaEngineDefaultVideoSource::Start(Sou
+   // Start timer for subsequent frames
+   mTimer->InitWithCallback(this, 1000 / DEFAULT_FPS, nsITimer::TYPE_REPEATING_SLACK);
+   mState = kStarted;
+ 
+   return NS_OK;
+ }
+ 
+ nsresult
+-MediaEngineDefaultVideoSource::Stop()
++MediaEngineDefaultVideoSource::Stop(SourceMediaStream *aSource, TrackID aID)
+ {
+   if (mState != kStarted) {
+     return NS_ERROR_FAILURE;
+   }
+   if (!mTimer) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   mTimer->Cancel();
+   mTimer = NULL;
+ 
+-  mSource->EndTrack(mTrackID);
+-  mSource->Finish();
++  aSource->EndTrack(aID);
++  aSource->Finish();
+ 
+   mState = kStopped;
+   return NS_OK;
+ }
+ 
+ nsresult
+ MediaEngineDefaultVideoSource::Snapshot(uint32_t aDuration, nsIDOMFile** aFile)
+ {
+@@ -348,30 +348,30 @@ MediaEngineDefaultAudioSource::Start(Sou
+   // 1 Audio frame per Video frame
+   mTimer->InitWithCallback(this, 1000 / MediaEngineDefaultVideoSource::DEFAULT_FPS, nsITimer::TYPE_REPEATING_SLACK);
+   mState = kStarted;
+ 
+   return NS_OK;
+ }
+ 
+ nsresult
+-MediaEngineDefaultAudioSource::Stop()
++MediaEngineDefaultAudioSource::Stop(SourceMediaStream *aSource, TrackID aID)
+ {
+   if (mState != kStarted) {
+     return NS_ERROR_FAILURE;
+   }
+   if (!mTimer) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   mTimer->Cancel();
+   mTimer = NULL;
+ 
+-  mSource->EndTrack(mTrackID);
+-  mSource->Finish();
++  aSource->EndTrack(aID);
++  aSource->Finish();
+ 
+   mState = kStopped;
+   return NS_OK;
+ }
+ 
+ nsresult
+ MediaEngineDefaultAudioSource::Snapshot(uint32_t aDuration, nsIDOMFile** aFile)
+ {
+diff --git a/content/media/webrtc/MediaEngineDefault.h b/content/media/webrtc/MediaEngineDefault.h
+--- a/content/media/webrtc/MediaEngineDefault.h
++++ b/content/media/webrtc/MediaEngineDefault.h
+@@ -37,19 +37,24 @@ public:
+ 
+   virtual void GetName(nsAString&);
+   virtual void GetUUID(nsAString&);
+ 
+   virtual const MediaEngineVideoOptions *GetOptions();
+   virtual nsresult Allocate();
+   virtual nsresult Deallocate();
+   virtual nsresult Start(SourceMediaStream*, TrackID);
+-  virtual nsresult Stop();
++  virtual nsresult Stop(SourceMediaStream*, TrackID);
+   virtual nsresult Snapshot(uint32_t aDuration, nsIDOMFile** aFile);
+   virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime);
++  virtual void NotifyPull(MediaStreamGraph* aGraph,
++                          SourceMediaStream *aSource,
++                          TrackID aId,
++                          StreamTime aDesiredTime,
++                          TrackTicks &aLastEndTime) {}
+ 
+   NS_DECL_ISUPPORTS
+   NS_DECL_NSITIMERCALLBACK
+ 
+   // Need something better...
+   static const int DEFAULT_WIDTH=640;
+   static const int DEFAULT_HEIGHT=480;
+   static const int DEFAULT_FPS=30;
+@@ -74,19 +79,24 @@ public:
+   ~MediaEngineDefaultAudioSource();
+ 
+   virtual void GetName(nsAString&);
+   virtual void GetUUID(nsAString&);
+ 
+   virtual nsresult Allocate();
+   virtual nsresult Deallocate();
+   virtual nsresult Start(SourceMediaStream*, TrackID);
+-  virtual nsresult Stop();
++  virtual nsresult Stop(SourceMediaStream*, TrackID);
+   virtual nsresult Snapshot(uint32_t aDuration, nsIDOMFile** aFile);
+   virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime);
++  virtual void NotifyPull(MediaStreamGraph* aGraph,
++                          SourceMediaStream *aSource,
++                          TrackID aId,
++                          StreamTime aDesiredTime,
++                          TrackTicks &aLastEndTime) {}
+ 
+   NS_DECL_ISUPPORTS
+   NS_DECL_NSITIMERCALLBACK
+ 
+ protected:
+   TrackID mTrackID;
+   nsCOMPtr<nsITimer> mTimer;
+ 
+diff --git a/content/media/webrtc/MediaEngineWebRTC.h b/content/media/webrtc/MediaEngineWebRTC.h
+--- a/content/media/webrtc/MediaEngineWebRTC.h
++++ b/content/media/webrtc/MediaEngineWebRTC.h
+@@ -83,19 +83,24 @@ public:
+   ~MediaEngineWebRTCVideoSource() { Shutdown(); }
+ 
+   virtual void GetName(nsAString&);
+   virtual void GetUUID(nsAString&);
+   virtual const MediaEngineVideoOptions *GetOptions();
+   virtual nsresult Allocate();
+   virtual nsresult Deallocate();
+   virtual nsresult Start(SourceMediaStream*, TrackID);
+-  virtual nsresult Stop();
++  virtual nsresult Stop(SourceMediaStream*, TrackID);
+   virtual nsresult Snapshot(uint32_t aDuration, nsIDOMFile** aFile);
+-  virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime);
++  virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime) {}
++  virtual void NotifyPull(MediaStreamGraph* aGraph,
++                          SourceMediaStream *aSource,
++                          TrackID aId,
++                          StreamTime aDesiredTime,
++                          TrackTicks &aLastEndTime);
+ 
+   NS_DECL_ISUPPORTS
+ 
+   // This runnable is for creating a temporary file on the main thread.
+   NS_IMETHODIMP
+   Run()
+   {
+     nsCOMPtr<nsIFile> tmp;
+@@ -131,17 +136,17 @@ private:
+ 
+   int mCaptureIndex;
+   bool mCapabilityChosen;
+   int mWidth, mHeight;
+   TrackID mTrackID;
+   TrackTicks mLastEndTime;
+ 
+   mozilla::ReentrantMonitor mMonitor; // Monitor for processing WebRTC frames.
+-  SourceMediaStream* mSource;
++  nsTArray<SourceMediaStream *> mSources; // When this goes empty, we shut down HW
+ 
+   int mFps; // Track rate (30 fps by default)
+   int mMinFps; // Min rate we want to accept
+   bool mInitDone;
+   bool mInSnapshotMode;
+   nsString* mSnapshotPath;
+ 
+   nsRefPtr<layers::Image> mImage;
+@@ -179,19 +184,24 @@ public:
+   ~MediaEngineWebRTCAudioSource() { Shutdown(); }
+ 
+   virtual void GetName(nsAString&);
+   virtual void GetUUID(nsAString&);
+ 
+   virtual nsresult Allocate();
+   virtual nsresult Deallocate();
+   virtual nsresult Start(SourceMediaStream*, TrackID);
+-  virtual nsresult Stop();
++  virtual nsresult Stop(SourceMediaStream*, TrackID);
+   virtual nsresult Snapshot(uint32_t aDuration, nsIDOMFile** aFile);
+-  virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime);
++  virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime) {}
++  virtual void NotifyPull(MediaStreamGraph* aGraph,
++                          SourceMediaStream *aSource,
++                          TrackID aId,
++                          StreamTime aDesiredTime,
++                          TrackTicks &aLastEndTime);
+ 
+   // VoEMediaProcess.
+   void Process(const int channel, const webrtc::ProcessingTypes type,
+                WebRtc_Word16 audio10ms[], const int length,
+                const int samplingFreq, const bool isStereo);
+ 
+   NS_DECL_ISUPPORTS
+ 
+@@ -203,26 +213,26 @@ private:
+   void Shutdown();
+ 
+   webrtc::VoiceEngine* mVoiceEngine;
+   webrtc::VoEBase* mVoEBase;
+   webrtc::VoEExternalMedia* mVoERender;
+   webrtc::VoENetwork*  mVoENetwork;
+ 
+   mozilla::ReentrantMonitor mMonitor;
++  nsTArray<SourceMediaStream *> mSources; // When this goes empty, we shut down HW
+ 
+   int mCapIndex;
+   int mChannel;
+   TrackID mTrackID;
+   bool mInitDone;
+ 
+   nsString mDeviceName;
+   nsString mDeviceUUID;
+ 
+-  SourceMediaStream* mSource;
+   NullTransport *mNullTransport;
+ };
+ 
+ class MediaEngineWebRTC : public MediaEngine
+ {
+ public:
+   MediaEngineWebRTC()
+   : mMutex("mozilla::MediaEngineWebRTC")
+diff --git a/content/media/webrtc/MediaEngineWebRTCAudio.cpp b/content/media/webrtc/MediaEngineWebRTCAudio.cpp
+--- a/content/media/webrtc/MediaEngineWebRTCAudio.cpp
++++ b/content/media/webrtc/MediaEngineWebRTCAudio.cpp
+@@ -44,115 +44,124 @@ MediaEngineWebRTCAudioSource::GetUUID(ns
+   }
+ 
+   return;
+ }
+ 
+ nsresult
+ MediaEngineWebRTCAudioSource::Allocate()
+ {
+-  if (mState != kReleased) {
+-    return NS_ERROR_FAILURE;
+-  }
+-
+-  webrtc::VoEHardware* ptrVoEHw = webrtc::VoEHardware::GetInterface(mVoiceEngine);
+-  int res = ptrVoEHw->SetRecordingDevice(mCapIndex);
+-  ptrVoEHw->Release();
+-  if (res) {
+-    return NS_ERROR_FAILURE;
++  if (mState == kReleased && mInitDone) {
++    webrtc::VoEHardware* ptrVoEHw = webrtc::VoEHardware::GetInterface(mVoiceEngine);
++    int res = ptrVoEHw->SetRecordingDevice(mCapIndex);
++    ptrVoEHw->Release();
++    if (res) {
++      return NS_ERROR_FAILURE;
++    }
++    mState = kAllocated;
+   }
+ 
+   LOG(("Audio device %d allocated", mCapIndex));
+-  mState = kAllocated;
+   return NS_OK;
+ }
+ 
+ nsresult
+ MediaEngineWebRTCAudioSource::Deallocate()
+ {
+-  if (mState != kStopped && mState != kAllocated) {
+-    return NS_ERROR_FAILURE;
++  if (mSources.IsEmpty()) {
++    if (mState != kStopped && mState != kAllocated) {
++      return NS_ERROR_FAILURE;
++    }
++
++    mState = kReleased;
+   }
+-
+-  mState = kReleased;
+   return NS_OK;
+ }
+ 
+ nsresult
+ MediaEngineWebRTCAudioSource::Start(SourceMediaStream* aStream, TrackID aID)
+ {
+-  if (!mInitDone || mState != kAllocated) {
+-    return NS_ERROR_FAILURE;
+-  }
+-  if (!aStream) {
++  if (!mInitDone || !aStream) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+-  mSource = aStream;
++  mSources.AppendElement(aStream);
+ 
+   AudioSegment* segment = new AudioSegment();
+   segment->Init(CHANNELS);
+-  mSource->AddTrack(aID, SAMPLE_FREQUENCY, 0, segment);
+-  mSource->AdvanceKnownTracksTime(STREAM_TIME_MAX);
++  aStream->AddTrack(aID, SAMPLE_FREQUENCY, 0, segment);
++  aStream->AdvanceKnownTracksTime(STREAM_TIME_MAX);
+   LOG(("Initial audio"));
+   mTrackID = aID;
+ 
++  if (mState == kStarted) {
++    return NS_OK;
++  }
++  mState = kStarted;
++
+   if (mVoEBase->StartReceive(mChannel)) {
+     return NS_ERROR_FAILURE;
+   }
+   if (mVoEBase->StartSend(mChannel)) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   // Attach external media processor, so this::Process will be called.
+   mVoERender->RegisterExternalMediaProcessing(mChannel, webrtc::kRecordingPerChannel, *this);
+ 
+-  mState = kStarted;
+   return NS_OK;
+ }
+ 
+ nsresult
+-MediaEngineWebRTCAudioSource::Stop()
++MediaEngineWebRTCAudioSource::Stop(SourceMediaStream *aSource, TrackID aID)
+ {
++  if (!mSources.RemoveElement(aSource)) {
++    // Already stopped - this is allowed
++    return NS_OK;
++  }
++  if (!mSources.IsEmpty()) {
++    return NS_OK;
++  }
+   if (mState != kStarted) {
+     return NS_ERROR_FAILURE;
+   }
+   if (!mVoEBase) {
+     return NS_ERROR_FAILURE;
+   }
+ 
++  {
++    ReentrantMonitorAutoEnter enter(mMonitor);
++    mState = kStopped;
++    aSource->EndTrack(aID);
++  }
++
+   mVoERender->DeRegisterExternalMediaProcessing(mChannel, webrtc::kRecordingPerChannel);
+ 
+   if (mVoEBase->StopSend(mChannel)) {
+     return NS_ERROR_FAILURE;
+   }
+   if (mVoEBase->StopReceive(mChannel)) {
+     return NS_ERROR_FAILURE;
+   }
+-
+-  {
+-    ReentrantMonitorAutoEnter enter(mMonitor);
+-    mState = kStopped;
+-    mSource->EndTrack(mTrackID);
+-  }
+-
+   return NS_OK;
+ }
+ 
+ void
+ MediaEngineWebRTCAudioSource::NotifyPull(MediaStreamGraph* aGraph,
+-                                         StreamTime aDesiredTime)
++                                         SourceMediaStream *aSource,
++                                         TrackID aID,
++                                         StreamTime aDesiredTime,
++                                         TrackTicks &aLastEndTime)
+ {
+   // Ignore - we push audio data
+ #ifdef DEBUG
+-  static TrackTicks mLastEndTime = 0;
+   TrackTicks target = TimeToTicksRoundUp(SAMPLE_FREQUENCY, aDesiredTime);
+-  TrackTicks delta = target - mLastEndTime;
+-  LOG(("Audio:NotifyPull: target %lu, delta %lu",(uint32_t) target, (uint32_t) delta));
+-  mLastEndTime = target;
++  TrackTicks delta = target - aLastEndTime;
++  LOG(("Audio:NotifyPull: target %lu, delta %lu",(uint64_t) target, (uint64_t) delta));
++  aLastEndTime = target;
+ #endif
+ }
+ 
+ nsresult
+ MediaEngineWebRTCAudioSource::Snapshot(uint32_t aDuration, nsIDOMFile** aFile)
+ {
+    return NS_ERROR_NOT_IMPLEMENTED;
+ }
+@@ -230,20 +239,22 @@ MediaEngineWebRTCAudioSource::Shutdown()
+     if (mNullTransport) {
+       delete mNullTransport;
+     }
+ 
+     return;
+   }
+ 
+   if (mState == kStarted) {
+-    Stop();
++    while (!mSources.IsEmpty())
++      Stop(mSources[0], kAudioTrack); // XXX change to support multiple tracks
++    MOZ_ASSERT(mState == kStopped);
+   }
+ 
+-  if (mState == kAllocated) {
++  if (mState == kAllocated || mState == kStopped) {
+     Deallocate();
+   }
+ 
+   mVoEBase->Terminate();
+   if (mChannel != -1) {
+     mVoENetwork->DeRegisterExternalTransport(mChannel);
+   }
+ 
+@@ -264,24 +275,29 @@ void
+ MediaEngineWebRTCAudioSource::Process(const int channel,
+   const webrtc::ProcessingTypes type, sample* audio10ms,
+   const int length, const int samplingFreq, const bool isStereo)
+ {
+   ReentrantMonitorAutoEnter enter(mMonitor);
+   if (mState != kStarted)
+     return;
+ 
+-  nsRefPtr<SharedBuffer> buffer = SharedBuffer::Create(length * sizeof(sample));
++  uint32_t len = mSources.Length();
++  for (uint32_t i = 0; i < len; i++) {
++    nsRefPtr<SharedBuffer> buffer = SharedBuffer::Create(length * sizeof(sample));
+ 
+-  sample* dest = static_cast<sample*>(buffer->Data());
+-  memcpy(dest, audio10ms, length * sizeof(sample));
++    sample* dest = static_cast<sample*>(buffer->Data());
++    memcpy(dest, audio10ms, length * sizeof(sample));
+ 
+-  AudioSegment segment;
+-  segment.Init(CHANNELS);
+-  segment.AppendFrames(
+-    buffer.forget(), length, 0, length, AUDIO_FORMAT_S16
+-  );
+-  mSource->AppendToTrack(mTrackID, &segment);
++    AudioSegment segment;
++    segment.Init(CHANNELS);
++    segment.AppendFrames(
++      buffer.forget(), length, 0, length, AUDIO_FORMAT_S16
++                         );
++    SourceMediaStream *source = mSources[i];
++    if (source)
++      source->AppendToTrack(mTrackID, &segment);
++  }
+ 
+   return;
+ }
+ 
+ }
+diff --git a/content/media/webrtc/MediaEngineWebRTCVideo.cpp b/content/media/webrtc/MediaEngineWebRTCVideo.cpp
+--- a/content/media/webrtc/MediaEngineWebRTCVideo.cpp
++++ b/content/media/webrtc/MediaEngineWebRTCVideo.cpp
+@@ -92,35 +92,38 @@ MediaEngineWebRTCVideoSource::DeliverFra
+   return 0;
+ }
+ 
+ // Called if the graph thinks it's running out of buffered video; repeat
+ // the last frame for whatever minimum period it think it needs.  Note that
+ // this means that no *real* frame can be inserted during this period.
+ void
+ MediaEngineWebRTCVideoSource::NotifyPull(MediaStreamGraph* aGraph,
+-                                         StreamTime aDesiredTime)
++                                         SourceMediaStream *aSource,
++                                         TrackID aID,
++                                         StreamTime aDesiredTime,
++                                         TrackTicks &aLastEndTime)
+ {
+   VideoSegment segment;
+ 
+   ReentrantMonitorAutoEnter enter(mMonitor);
+   if (mState != kStarted)
+     return;
+ 
+   // Note: we're not giving up mImage here
+   nsRefPtr<layers::Image> image = mImage;
+   TrackTicks target = TimeToTicksRoundUp(USECS_PER_S, aDesiredTime);
+-  TrackTicks delta = target - mLastEndTime;
++  TrackTicks delta = target - aLastEndTime;
+ #ifdef LOG_ALL_FRAMES
+   LOG(("NotifyPull, target = %lu, delta = %lu", (uint64_t) target, (uint64_t) delta));
+ #endif
+   // NULL images are allowed
+   segment.AppendFrame(image ? image.forget() : nullptr, delta, gfxIntSize(mWidth, mHeight));
+-  mSource->AppendToTrack(mTrackID, &(segment));
+-  mLastEndTime = target;
++  aSource->AppendToTrack(aID, &(segment));
++  aLastEndTime = target;
+ }
+ 
+ void
+ MediaEngineWebRTCVideoSource::ChooseCapability(uint32_t aWidth, uint32_t aHeight, uint32_t aMinFPS)
+ {
+   int num = mViECapture->NumberOfCapabilities(mUniqueId, KMaxUniqueIdLength);
+ 
+   NS_WARN_IF_FALSE(!mCapabilityChosen,"Shouldn't select capability of a device twice");
+@@ -184,80 +187,74 @@ MediaEngineWebRTCVideoSource::GetUUID(ns
+ {
+   // mUniqueId is UTF8
+   CopyUTF8toUTF16(mUniqueId, aUUID);
+ }
+ 
+ nsresult
+ MediaEngineWebRTCVideoSource::Allocate()
+ {
+-  if (mState != kReleased) {
+-    return NS_ERROR_FAILURE;
+-  }
+-
+   if (!mCapabilityChosen) {
+     // XXX these should come from constraints
+     ChooseCapability(mWidth, mHeight, mMinFps);
+   }
+ 
+-  if (mViECapture->AllocateCaptureDevice(mUniqueId, KMaxUniqueIdLength, mCaptureIndex)) {
+-    return NS_ERROR_FAILURE;
++  if (mState == kReleased && mInitDone) {
++    if (mViECapture->AllocateCaptureDevice(mUniqueId, KMaxUniqueIdLength, mCaptureIndex)) {
++      return NS_ERROR_FAILURE;
++    }
++    mState = kAllocated;
+   }
+ 
+-  mState = kAllocated;
+   return NS_OK;
+ }
+ 
+ nsresult
+ MediaEngineWebRTCVideoSource::Deallocate()
+ {
+-  if (mState != kStopped && mState != kAllocated) {
+-    return NS_ERROR_FAILURE;
++  if (mSources.IsEmpty()) {
++    if (mState != kStopped && mState != kAllocated) {
++      return NS_ERROR_FAILURE;
++    }
++
++    mViECapture->ReleaseCaptureDevice(mCaptureIndex);
++    mState = kReleased;
+   }
+-
+-  mViECapture->ReleaseCaptureDevice(mCaptureIndex);
+-  mState = kReleased;
+   return NS_OK;
+ }
+ 
+ const MediaEngineVideoOptions*
+ MediaEngineWebRTCVideoSource::GetOptions()
+ {
+   if (!mCapabilityChosen) {
+     ChooseCapability(mWidth, mHeight, mMinFps);
+   }
+   return &mOpts;
+ }
+ 
+ nsresult
+ MediaEngineWebRTCVideoSource::Start(SourceMediaStream* aStream, TrackID aID)
+ {
+   int error = 0;
+-  if (!mInitDone || mState != kAllocated) {
++  if (!mInitDone || !aStream) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+-  if (!aStream) {
+-    return NS_ERROR_FAILURE;
+-  }
++  mSources.AppendElement(aStream);
++
++  aStream->AddTrack(aID, USECS_PER_S, 0, new VideoSegment());
++  aStream->AdvanceKnownTracksTime(STREAM_TIME_MAX);
+ 
+   if (mState == kStarted) {
+     return NS_OK;
+   }
+-
+-  mSource = aStream;
+-  mTrackID = aID;
++  mState = kStarted;
+ 
+   mImageContainer = layers::LayerManager::CreateImageContainer();
+ 
+-  mSource->AddTrack(aID, USECS_PER_S, 0, new VideoSegment());
+-  mSource->AdvanceKnownTracksTime(STREAM_TIME_MAX);
+-  mLastEndTime = 0;
+-  mState = kStarted;
+-
+   error = mViERender->AddRenderer(mCaptureIndex, webrtc::kVideoI420, (webrtc::ExternalRenderer*)this);
+   if (error == -1) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   error = mViERender->StartRender(mCaptureIndex);
+   if (error == -1) {
+     return NS_ERROR_FAILURE;
+@@ -266,26 +263,34 @@ MediaEngineWebRTCVideoSource::Start(Sour
+   if (mViECapture->StartCapture(mCaptureIndex, mCapability) < 0) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   return NS_OK;
+ }
+ 
+ nsresult
+-MediaEngineWebRTCVideoSource::Stop()
++MediaEngineWebRTCVideoSource::Stop(SourceMediaStream *aSource, TrackID aID)
+ {
++  if (!mSources.RemoveElement(aSource)) {
++    // Already stopped - this is allowed
++    return NS_OK;
++  }
++  if (!mSources.IsEmpty()) {
++    return NS_OK;
++  }
++
+   if (mState != kStarted) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   {
+     ReentrantMonitorAutoEnter enter(mMonitor);
+     mState = kStopped;
+-    mSource->EndTrack(mTrackID);
++    aSource->EndTrack(aID);
+   }
+ 
+   mViERender->StopRender(mCaptureIndex);
+   mViERender->RemoveRenderer(mCaptureIndex);
+   mViECapture->StopCapture(mCaptureIndex);
+ 
+   return NS_OK;
+ }
+@@ -418,32 +423,28 @@ MediaEngineWebRTCVideoSource::Init()
+   }
+ 
+   mInitDone = true;
+ }
+ 
+ void
+ MediaEngineWebRTCVideoSource::Shutdown()
+ {
+-  bool continueShutdown = false;
+-
+   if (!mInitDone) {
+     return;
+   }
+ 
+   if (mState == kStarted) {
+-    mViERender->StopRender(mCaptureIndex);
+-    mViERender->RemoveRenderer(mCaptureIndex);
+-    continueShutdown = true;
++    while (!mSources.IsEmpty())
++      Stop(mSources[0], kVideoTrack); // XXX change to support multiple tracks
++    MOZ_ASSERT(mState == kStopped);
+   }
+ 
+-  if (mState == kAllocated || continueShutdown) {
+-    mViECapture->StopCapture(mCaptureIndex);
+-    mViECapture->ReleaseCaptureDevice(mCaptureIndex);
+-    continueShutdown = false;
++  if (mState == kAllocated || mState == kStopped) {
++    Deallocate();
+   }
+ 
+   mViECapture->Release();
+   mViERender->Release();
+   mViEBase->Release();
+   mState = kReleased;
+   mInitDone = false;
+ }
+diff --git a/dom/media/MediaManager.cpp b/dom/media/MediaManager.cpp
+--- a/dom/media/MediaManager.cpp
++++ b/dom/media/MediaManager.cpp
+@@ -665,32 +665,28 @@ public:
+     nsTArray<nsRefPtr<MediaEngineAudioSource> > audioSources;
+     mManager->GetBackend()->EnumerateAudioDevices(&audioSources);
+     audioCount = audioSources.Length();
+ 
+     nsTArray<nsCOMPtr<nsIMediaDevice> > *devices =
+       new nsTArray<nsCOMPtr<nsIMediaDevice> >;
+ 
+     /**
+-     * We only display available devices in the UI for now. We can easily
+-     * change this later, when we implement a more sophisticated UI that
+-     * lets the user revoke a device currently held by another tab (or
+-     * we decide to provide a stream from a device already allocated).
++     * We're allowing multiple tabs to access the same camera for parity
++     * with Chrome.  See bug 811757 for some of the issues surrounding
++     * this decision.  To disallow, we'd filter by IsAvailable() as we used
++     * to.
+      */
+     for (i = 0; i < videoCount; i++) {
+       MediaEngineVideoSource *vSource = videoSources[i];
+-      if (vSource->IsAvailable()) {
+-        devices->AppendElement(new MediaDevice(vSource));
+-      }
++      devices->AppendElement(new MediaDevice(vSource));
+     }
+     for (i = 0; i < audioCount; i++) {
+       MediaEngineAudioSource *aSource = audioSources[i];
+-      if (aSource->IsAvailable()) {
+-        devices->AppendElement(new MediaDevice(aSource));
+-      }
++      devices->AppendElement(new MediaDevice(aSource));
+     }
+ 
+     NS_DispatchToMainThread(new DeviceSuccessCallbackRunnable(
+       mSuccess, mError, *devices
+     ));
+     return NS_OK;
+   }
+ 
+diff --git a/dom/media/MediaManager.h b/dom/media/MediaManager.h
+--- a/dom/media/MediaManager.h
++++ b/dom/media/MediaManager.h
+@@ -22,22 +22,16 @@ namespace mozilla {
+ 
+ #ifdef PR_LOGGING
+ extern PRLogModuleInfo* GetMediaManagerLog();
+ #define MM_LOG(msg) PR_LOG(GetMediaManagerLog(), PR_LOG_DEBUG, msg)
+ #else
+ #define MM_LOG(msg)
+ #endif
+ 
+-// We only support 1 audio and 1 video track for now.
+-enum {
+-  kVideoTrack = 1,
+-  kAudioTrack = 2
+-};
+-
+ class GetUserMediaNotificationEvent: public nsRunnable
+ {
+   public:
+     enum GetUserMediaStatus {
+       STARTING,
+       STOPPING
+     };
+     GetUserMediaNotificationEvent(GetUserMediaStatus aStatus)
+@@ -150,21 +144,21 @@ public:
+           NS_DispatchToMainThread(event, NS_DISPATCH_NORMAL);
+         }
+         break;
+ 
+       case MEDIA_STOP:
+         {
+           NS_ASSERTION(!NS_IsMainThread(), "Never call on main thread");
+           if (mAudioSource) {
+-            mAudioSource->Stop();
++            mAudioSource->Stop(mSourceStream, kAudioTrack);
+             mAudioSource->Deallocate();
+           }
+           if (mVideoSource) {
+-            mVideoSource->Stop();
++            mVideoSource->Stop(mSourceStream, kVideoTrack);
+             mVideoSource->Deallocate();
+           }
+           // Do this after stopping all tracks with EndTrack()
+           mSourceStream->Finish();
+ 
+           nsRefPtr<GetUserMediaNotificationEvent> event =
+             new GetUserMediaNotificationEvent(GetUserMediaNotificationEvent::STOPPING);
+ 
+@@ -197,17 +191,20 @@ class GetUserMediaCallbackMediaStreamLis
+ public:
+   GetUserMediaCallbackMediaStreamListener(nsIThread *aThread,
+     nsDOMMediaStream* aStream,
+     MediaEngineSource* aAudioSource,
+     MediaEngineSource* aVideoSource)
+     : mMediaThread(aThread)
+     , mAudioSource(aAudioSource)
+     , mVideoSource(aVideoSource)
+-    , mStream(aStream) {}
++    , mStream(aStream)
++    , mSourceStream(aStream->GetStream()->AsSourceStream())
++    , mLastEndTimeAudio(0)
++    , mLastEndTimeVideo(0) {}
+ 
+   ~GetUserMediaCallbackMediaStreamListener()
+   {
+     // In theory this could be released from the MediaStreamGraph thread (RemoveListener)
+     if (mStream) {
+       nsCOMPtr<nsIThread> mainThread = do_GetMainThread();
+       nsDOMMediaStream *stream;
+       mStream.forget(&stream);
+@@ -226,18 +223,17 @@ public:
+     // XXX FIX! I'm cheating and passing a raw pointer to the sourcestream
+     // which is valid as long as the mStream pointer here is.
+     // Solutions (see bug 825235):
+     // a) if on MainThread, pass mStream and let it addref
+     //    (MediaOperation will need to ProxyRelease however)
+     // b) if on MediaStreamGraph thread, dispatch a runnable to MainThread
+     //    to call Invalidate() (with a strong ref to this listener)
+     runnable = new MediaOperationRunnable(MEDIA_STOP,
+-                                          mStream->GetStream()->AsSourceStream(),
+-                                          mAudioSource, mVideoSource);
++                                          mSourceStream, mAudioSource, mVideoSource);
+     mMediaThread->Dispatch(runnable, NS_DISPATCH_NORMAL);
+ 
+     return;
+   }
+ 
+   void
+   Remove()
+   {
+@@ -248,35 +244,38 @@ public:
+ 
+   // Proxy NotifyPull() to sources
+   void
+   NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime)
+   {
+     // Currently audio sources ignore NotifyPull, but they could
+     // watch it especially for fake audio.
+     if (mAudioSource) {
+-      mAudioSource->NotifyPull(aGraph, aDesiredTime);
++      mAudioSource->NotifyPull(aGraph, mSourceStream, kAudioTrack, aDesiredTime, mLastEndTimeAudio);
+     }
+     if (mVideoSource) {
+-      mVideoSource->NotifyPull(aGraph, aDesiredTime);
++      mVideoSource->NotifyPull(aGraph, mSourceStream, kVideoTrack, aDesiredTime, mLastEndTimeVideo);
+     }
+   }
+ 
+   void
+   NotifyFinished(MediaStreamGraph* aGraph)
+   {
+     Invalidate();
+     // XXX right now this calls Finish, which isn't ideal but doesn't hurt
+   }
+ 
+ private:
+   nsCOMPtr<nsIThread> mMediaThread;
+   nsRefPtr<MediaEngineSource> mAudioSource;
+   nsRefPtr<MediaEngineSource> mVideoSource;
+   nsRefPtr<nsDOMMediaStream> mStream;
++  SourceMediaStream *mSourceStream; // mStream controls ownership
++  TrackTicks mLastEndTimeAudio;
++  TrackTicks mLastEndTimeVideo;
+ };
+ 
+ typedef nsTArray<nsRefPtr<GetUserMediaCallbackMediaStreamListener> > StreamListeners;
+ typedef nsClassHashtable<nsUint64HashKey, StreamListeners> WindowTable;
+ 
+ class MediaDevice : public nsIMediaDevice
+ {
+ public:
+
+
+# --- Patch attachment: shared_devices (id=696599) ---
+# HG changeset patch
+# User Randell Jesup <rjesup@jesup.org>
+# Date 1356855830 18000
+# Node ID d17d5438a2f6709a324f129f07385595b4a120a1
+# Parent  d128b15214cb806f604b9caab653485c28e07a8a
+Bug 811757: Allow the user to explicitly share devices between tabs
+
+diff --git a/content/media/webrtc/MediaEngine.h b/content/media/webrtc/MediaEngine.h
+--- a/content/media/webrtc/MediaEngine.h
++++ b/content/media/webrtc/MediaEngine.h
+@@ -23,16 +23,22 @@ class MediaEngineAudioSource;
+ 
+ enum MediaEngineState {
+   kAllocated,
+   kStarted,
+   kStopped,
+   kReleased
+ };
+ 
++// We only support 1 audio and 1 video track for now.
++enum {
++  kVideoTrack = 1,
++  kAudioTrack = 2
++};
++
+ class MediaEngine
+ {
+ public:
+   virtual ~MediaEngine() {}
+ 
+   /* Populate an array of video sources in the nsTArray. Also include devices
+    * that are currently unavailable. */
+   virtual void EnumerateVideoDevices(nsTArray<nsRefPtr<MediaEngineVideoSource> >*) = 0;
+@@ -69,20 +75,24 @@ public:
+ 
+   /* Take a snapshot from this source. In the case of video this is a single
+    * image, and for audio, it is a snippet lasting aDuration milliseconds. The
+    * duration argument is ignored for a MediaEngineVideoSource.
+    */
+   virtual nsresult Snapshot(uint32_t aDuration, nsIDOMFile** aFile) = 0;
+ 
+   /* Called when the stream wants more data */
+-  virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime) = 0;
++  virtual void NotifyPull(MediaStreamGraph* aGraph,
++                          SourceMediaStream *aSource,
++                          TrackID aId,
++                          StreamTime aDesiredTime,
++                          TrackTicks &aLastEndTime) = 0;
+ 
+   /* Stop the device and release the corresponding MediaStream */
+-  virtual nsresult Stop() = 0;
++  virtual nsresult Stop(SourceMediaStream *aSource, TrackID aID) = 0;
+ 
+   /* Return false if device is currently allocated or started */
+   bool IsAvailable() {
+     if (mState == kAllocated || mState == kStarted) {
+       return false;
+     } else {
+       return true;
+     }
+diff --git a/content/media/webrtc/MediaEngineDefault.cpp b/content/media/webrtc/MediaEngineDefault.cpp
+--- a/content/media/webrtc/MediaEngineDefault.cpp
++++ b/content/media/webrtc/MediaEngineDefault.cpp
+@@ -163,30 +163,30 @@ MediaEngineDefaultVideoSource::Start(Sou
+   // Start timer for subsequent frames
+   mTimer->InitWithCallback(this, 1000 / DEFAULT_FPS, nsITimer::TYPE_REPEATING_SLACK);
+   mState = kStarted;
+ 
+   return NS_OK;
+ }
+ 
+ nsresult
+-MediaEngineDefaultVideoSource::Stop()
++MediaEngineDefaultVideoSource::Stop(SourceMediaStream *aSource, TrackID aID)
+ {
+   if (mState != kStarted) {
+     return NS_ERROR_FAILURE;
+   }
+   if (!mTimer) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   mTimer->Cancel();
+   mTimer = NULL;
+ 
+-  mSource->EndTrack(mTrackID);
+-  mSource->Finish();
++  aSource->EndTrack(aID);
++  aSource->Finish();
+ 
+   mState = kStopped;
+   return NS_OK;
+ }
+ 
+ nsresult
+ MediaEngineDefaultVideoSource::Snapshot(uint32_t aDuration, nsIDOMFile** aFile)
+ {
+@@ -348,30 +348,30 @@ MediaEngineDefaultAudioSource::Start(Sou
+   // 1 Audio frame per Video frame
+   mTimer->InitWithCallback(this, 1000 / MediaEngineDefaultVideoSource::DEFAULT_FPS, nsITimer::TYPE_REPEATING_SLACK);
+   mState = kStarted;
+ 
+   return NS_OK;
+ }
+ 
+ nsresult
+-MediaEngineDefaultAudioSource::Stop()
++MediaEngineDefaultAudioSource::Stop(SourceMediaStream *aSource, TrackID aID)
+ {
+   if (mState != kStarted) {
+     return NS_ERROR_FAILURE;
+   }
+   if (!mTimer) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   mTimer->Cancel();
+   mTimer = NULL;
+ 
+-  mSource->EndTrack(mTrackID);
+-  mSource->Finish();
++  aSource->EndTrack(aID);
++  aSource->Finish();
+ 
+   mState = kStopped;
+   return NS_OK;
+ }
+ 
+ nsresult
+ MediaEngineDefaultAudioSource::Snapshot(uint32_t aDuration, nsIDOMFile** aFile)
+ {
+diff --git a/content/media/webrtc/MediaEngineDefault.h b/content/media/webrtc/MediaEngineDefault.h
+--- a/content/media/webrtc/MediaEngineDefault.h
++++ b/content/media/webrtc/MediaEngineDefault.h
+@@ -37,19 +37,24 @@ public:
+ 
+   virtual void GetName(nsAString&);
+   virtual void GetUUID(nsAString&);
+ 
+   virtual const MediaEngineVideoOptions *GetOptions();
+   virtual nsresult Allocate();
+   virtual nsresult Deallocate();
+   virtual nsresult Start(SourceMediaStream*, TrackID);
+-  virtual nsresult Stop();
++  virtual nsresult Stop(SourceMediaStream*, TrackID);
+   virtual nsresult Snapshot(uint32_t aDuration, nsIDOMFile** aFile);
+   virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime);
++  virtual void NotifyPull(MediaStreamGraph* aGraph,
++                          SourceMediaStream *aSource,
++                          TrackID aId,
++                          StreamTime aDesiredTime,
++                          TrackTicks &aLastEndTime) {}
+ 
+   NS_DECL_ISUPPORTS
+   NS_DECL_NSITIMERCALLBACK
+ 
+   // Need something better...
+   static const int DEFAULT_WIDTH=640;
+   static const int DEFAULT_HEIGHT=480;
+   static const int DEFAULT_FPS=30;
+@@ -74,19 +79,24 @@ public:
+   ~MediaEngineDefaultAudioSource();
+ 
+   virtual void GetName(nsAString&);
+   virtual void GetUUID(nsAString&);
+ 
+   virtual nsresult Allocate();
+   virtual nsresult Deallocate();
+   virtual nsresult Start(SourceMediaStream*, TrackID);
+-  virtual nsresult Stop();
++  virtual nsresult Stop(SourceMediaStream*, TrackID);
+   virtual nsresult Snapshot(uint32_t aDuration, nsIDOMFile** aFile);
+   virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime);
++  virtual void NotifyPull(MediaStreamGraph* aGraph,
++                          SourceMediaStream *aSource,
++                          TrackID aId,
++                          StreamTime aDesiredTime,
++                          TrackTicks &aLastEndTime) {}
+ 
+   NS_DECL_ISUPPORTS
+   NS_DECL_NSITIMERCALLBACK
+ 
+ protected:
+   TrackID mTrackID;
+   nsCOMPtr<nsITimer> mTimer;
+ 
+diff --git a/content/media/webrtc/MediaEngineWebRTC.h b/content/media/webrtc/MediaEngineWebRTC.h
+--- a/content/media/webrtc/MediaEngineWebRTC.h
++++ b/content/media/webrtc/MediaEngineWebRTC.h
+@@ -83,19 +83,23 @@ public:
+   ~MediaEngineWebRTCVideoSource() { Shutdown(); }
+ 
+   virtual void GetName(nsAString&);
+   virtual void GetUUID(nsAString&);
+   virtual const MediaEngineVideoOptions *GetOptions();
+   virtual nsresult Allocate();
+   virtual nsresult Deallocate();
+   virtual nsresult Start(SourceMediaStream*, TrackID);
+-  virtual nsresult Stop();
++  virtual nsresult Stop(SourceMediaStream*, TrackID);
+   virtual nsresult Snapshot(uint32_t aDuration, nsIDOMFile** aFile);
+-  virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime);
++  virtual void NotifyPull(MediaStreamGraph* aGraph,
++                          SourceMediaStream *aSource,
++                          TrackID aId,
++                          StreamTime aDesiredTime,
++                          TrackTicks &aLastEndTime);
+ 
+   NS_DECL_ISUPPORTS
+ 
+   // This runnable is for creating a temporary file on the main thread.
+   NS_IMETHODIMP
+   Run()
+   {
+     nsCOMPtr<nsIFile> tmp;
+@@ -131,17 +135,17 @@ private:
+ 
+   int mCaptureIndex;
+   bool mCapabilityChosen;
+   int mWidth, mHeight;
+   TrackID mTrackID;
+   TrackTicks mLastEndTime;
+ 
+   mozilla::ReentrantMonitor mMonitor; // Monitor for processing WebRTC frames.
+-  SourceMediaStream* mSource;
++  nsTArray<SourceMediaStream *> mSources; // When this goes empty, we shut down HW
+ 
+   int mFps; // Track rate (30 fps by default)
+   int mMinFps; // Min rate we want to accept
+   bool mInitDone;
+   bool mInSnapshotMode;
+   nsString* mSnapshotPath;
+ 
+   nsRefPtr<layers::Image> mImage;
+@@ -179,19 +183,23 @@ public:
+   ~MediaEngineWebRTCAudioSource() { Shutdown(); }
+ 
+   virtual void GetName(nsAString&);
+   virtual void GetUUID(nsAString&);
+ 
+   virtual nsresult Allocate();
+   virtual nsresult Deallocate();
+   virtual nsresult Start(SourceMediaStream*, TrackID);
+-  virtual nsresult Stop();
++  virtual nsresult Stop(SourceMediaStream*, TrackID);
+   virtual nsresult Snapshot(uint32_t aDuration, nsIDOMFile** aFile);
+-  virtual void NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime);
++  virtual void NotifyPull(MediaStreamGraph* aGraph,
++                          SourceMediaStream *aSource,
++                          TrackID aId,
++                          StreamTime aDesiredTime,
++                          TrackTicks &aLastEndTime);
+ 
+   // VoEMediaProcess.
+   void Process(const int channel, const webrtc::ProcessingTypes type,
+                WebRtc_Word16 audio10ms[], const int length,
+                const int samplingFreq, const bool isStereo);
+ 
+   NS_DECL_ISUPPORTS
+ 
+@@ -203,26 +211,26 @@ private:
+   void Shutdown();
+ 
+   webrtc::VoiceEngine* mVoiceEngine;
+   webrtc::VoEBase* mVoEBase;
+   webrtc::VoEExternalMedia* mVoERender;
+   webrtc::VoENetwork*  mVoENetwork;
+ 
+   mozilla::ReentrantMonitor mMonitor;
++  nsTArray<SourceMediaStream *> mSources; // When this goes empty, we shut down HW
+ 
+   int mCapIndex;
+   int mChannel;
+   TrackID mTrackID;
+   bool mInitDone;
+ 
+   nsString mDeviceName;
+   nsString mDeviceUUID;
+ 
+-  SourceMediaStream* mSource;
+   NullTransport *mNullTransport;
+ };
+ 
+ class MediaEngineWebRTC : public MediaEngine
+ {
+ public:
+   MediaEngineWebRTC()
+   : mMutex("mozilla::MediaEngineWebRTC")
+diff --git a/content/media/webrtc/MediaEngineWebRTCAudio.cpp b/content/media/webrtc/MediaEngineWebRTCAudio.cpp
+--- a/content/media/webrtc/MediaEngineWebRTCAudio.cpp
++++ b/content/media/webrtc/MediaEngineWebRTCAudio.cpp
+@@ -44,115 +44,124 @@ MediaEngineWebRTCAudioSource::GetUUID(ns
+   }
+ 
+   return;
+ }
+ 
+ nsresult
+ MediaEngineWebRTCAudioSource::Allocate()
+ {
+-  if (mState != kReleased) {
+-    return NS_ERROR_FAILURE;
+-  }
+-
+-  webrtc::VoEHardware* ptrVoEHw = webrtc::VoEHardware::GetInterface(mVoiceEngine);
+-  int res = ptrVoEHw->SetRecordingDevice(mCapIndex);
+-  ptrVoEHw->Release();
+-  if (res) {
+-    return NS_ERROR_FAILURE;
++  if (mState == kReleased && mInitDone) {
++    webrtc::VoEHardware* ptrVoEHw = webrtc::VoEHardware::GetInterface(mVoiceEngine);
++    int res = ptrVoEHw->SetRecordingDevice(mCapIndex);
++    ptrVoEHw->Release();
++    if (res) {
++      return NS_ERROR_FAILURE;
++    }
++    mState = kAllocated;
+   }
+ 
+   LOG(("Audio device %d allocated", mCapIndex));
+-  mState = kAllocated;
+   return NS_OK;
+ }
+ 
+ nsresult
+ MediaEngineWebRTCAudioSource::Deallocate()
+ {
+-  if (mState != kStopped && mState != kAllocated) {
+-    return NS_ERROR_FAILURE;
++  if (mSources.IsEmpty()) {
++    if (mState != kStopped && mState != kAllocated) {
++      return NS_ERROR_FAILURE;
++    }
++
++    mState = kReleased;
+   }
+-
+-  mState = kReleased;
+   return NS_OK;
+ }
+ 
+ nsresult
+ MediaEngineWebRTCAudioSource::Start(SourceMediaStream* aStream, TrackID aID)
+ {
+-  if (!mInitDone || mState != kAllocated) {
+-    return NS_ERROR_FAILURE;
+-  }
+-  if (!aStream) {
++  if (!mInitDone || !aStream) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+-  mSource = aStream;
++  mSources.AppendElement(aStream);
+ 
+   AudioSegment* segment = new AudioSegment();
+   segment->Init(CHANNELS);
+-  mSource->AddTrack(aID, SAMPLE_FREQUENCY, 0, segment);
+-  mSource->AdvanceKnownTracksTime(STREAM_TIME_MAX);
++  aStream->AddTrack(aID, SAMPLE_FREQUENCY, 0, segment);
++  aStream->AdvanceKnownTracksTime(STREAM_TIME_MAX);
+   LOG(("Initial audio"));
+   mTrackID = aID;
+ 
++  if (mState == kStarted) {
++    return NS_OK;
++  }
++  mState = kStarted;
++
+   if (mVoEBase->StartReceive(mChannel)) {
+     return NS_ERROR_FAILURE;
+   }
+   if (mVoEBase->StartSend(mChannel)) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   // Attach external media processor, so this::Process will be called.
+   mVoERender->RegisterExternalMediaProcessing(mChannel, webrtc::kRecordingPerChannel, *this);
+ 
+-  mState = kStarted;
+   return NS_OK;
+ }
+ 
+ nsresult
+-MediaEngineWebRTCAudioSource::Stop()
++MediaEngineWebRTCAudioSource::Stop(SourceMediaStream *aSource, TrackID aID)
+ {
++  if (!mSources.RemoveElement(aSource)) {
++    // Already stopped - this is allowed
++    return NS_OK;
++  }
++  if (!mSources.IsEmpty()) {
++    return NS_OK;
++  }
+   if (mState != kStarted) {
+     return NS_ERROR_FAILURE;
+   }
+   if (!mVoEBase) {
+     return NS_ERROR_FAILURE;
+   }
+ 
++  {
++    ReentrantMonitorAutoEnter enter(mMonitor);
++    mState = kStopped;
++    aSource->EndTrack(aID);
++  }
++
+   mVoERender->DeRegisterExternalMediaProcessing(mChannel, webrtc::kRecordingPerChannel);
+ 
+   if (mVoEBase->StopSend(mChannel)) {
+     return NS_ERROR_FAILURE;
+   }
+   if (mVoEBase->StopReceive(mChannel)) {
+     return NS_ERROR_FAILURE;
+   }
+-
+-  {
+-    ReentrantMonitorAutoEnter enter(mMonitor);
+-    mState = kStopped;
+-    mSource->EndTrack(mTrackID);
+-  }
+-
+   return NS_OK;
+ }
+ 
+ void
+ MediaEngineWebRTCAudioSource::NotifyPull(MediaStreamGraph* aGraph,
+-                                         StreamTime aDesiredTime)
++                                         SourceMediaStream *aSource,
++                                         TrackID aID,
++                                         StreamTime aDesiredTime,
++                                         TrackTicks &aLastEndTime)
+ {
+   // Ignore - we push audio data
+ #ifdef DEBUG
+-  static TrackTicks mLastEndTime = 0;
+   TrackTicks target = TimeToTicksRoundUp(SAMPLE_FREQUENCY, aDesiredTime);
+-  TrackTicks delta = target - mLastEndTime;
+-  LOG(("Audio:NotifyPull: target %lu, delta %lu",(uint32_t) target, (uint32_t) delta));
+-  mLastEndTime = target;
++  TrackTicks delta = target - aLastEndTime;
++  LOG(("Audio:NotifyPull: target %lu, delta %lu",(uint64_t) target, (uint64_t) delta));
++  aLastEndTime = target;
+ #endif
+ }
+ 
+ nsresult
+ MediaEngineWebRTCAudioSource::Snapshot(uint32_t aDuration, nsIDOMFile** aFile)
+ {
+    return NS_ERROR_NOT_IMPLEMENTED;
+ }
+@@ -230,20 +239,22 @@ MediaEngineWebRTCAudioSource::Shutdown()
+     if (mNullTransport) {
+       delete mNullTransport;
+     }
+ 
+     return;
+   }
+ 
+   if (mState == kStarted) {
+-    Stop();
++    while (!mSources.IsEmpty())
++      Stop(mSources[0], kAudioTrack); // XXX change to support multiple tracks
++    MOZ_ASSERT(mState == kStopped);
+   }
+ 
+-  if (mState == kAllocated) {
++  if (mState == kAllocated || mState == kStopped) {
+     Deallocate();
+   }
+ 
+   mVoEBase->Terminate();
+   if (mChannel != -1) {
+     mVoENetwork->DeRegisterExternalTransport(mChannel);
+   }
+ 
+@@ -264,24 +275,29 @@ void
+ MediaEngineWebRTCAudioSource::Process(const int channel,
+   const webrtc::ProcessingTypes type, sample* audio10ms,
+   const int length, const int samplingFreq, const bool isStereo)
+ {
+   ReentrantMonitorAutoEnter enter(mMonitor);
+   if (mState != kStarted)
+     return;
+ 
+-  nsRefPtr<SharedBuffer> buffer = SharedBuffer::Create(length * sizeof(sample));
++  uint32_t len = mSources.Length();
++  for (uint32_t i = 0; i < len; i++) {
++    nsRefPtr<SharedBuffer> buffer = SharedBuffer::Create(length * sizeof(sample));
+ 
+-  sample* dest = static_cast<sample*>(buffer->Data());
+-  memcpy(dest, audio10ms, length * sizeof(sample));
++    sample* dest = static_cast<sample*>(buffer->Data());
++    memcpy(dest, audio10ms, length * sizeof(sample));
+ 
+-  AudioSegment segment;
+-  segment.Init(CHANNELS);
+-  segment.AppendFrames(
+-    buffer.forget(), length, 0, length, AUDIO_FORMAT_S16
+-  );
+-  mSource->AppendToTrack(mTrackID, &segment);
++    AudioSegment segment;
++    segment.Init(CHANNELS);
++    segment.AppendFrames(
++      buffer.forget(), length, 0, length, AUDIO_FORMAT_S16
++                         );
++    SourceMediaStream *source = mSources[i];
++    if (source)
++      source->AppendToTrack(mTrackID, &segment);
++  }
+ 
+   return;
+ }
+ 
+ }
+diff --git a/content/media/webrtc/MediaEngineWebRTCVideo.cpp b/content/media/webrtc/MediaEngineWebRTCVideo.cpp
+--- a/content/media/webrtc/MediaEngineWebRTCVideo.cpp
++++ b/content/media/webrtc/MediaEngineWebRTCVideo.cpp
+@@ -92,35 +92,38 @@ MediaEngineWebRTCVideoSource::DeliverFra
+   return 0;
+ }
+ 
+ // Called if the graph thinks it's running out of buffered video; repeat
+ // the last frame for whatever minimum period it think it needs.  Note that
+ // this means that no *real* frame can be inserted during this period.
+ void
+ MediaEngineWebRTCVideoSource::NotifyPull(MediaStreamGraph* aGraph,
+-                                         StreamTime aDesiredTime)
++                                         SourceMediaStream *aSource,
++                                         TrackID aID,
++                                         StreamTime aDesiredTime,
++                                         TrackTicks &aLastEndTime)
+ {
+   VideoSegment segment;
+ 
+   ReentrantMonitorAutoEnter enter(mMonitor);
+   if (mState != kStarted)
+     return;
+ 
+   // Note: we're not giving up mImage here
+   nsRefPtr<layers::Image> image = mImage;
+   TrackTicks target = TimeToTicksRoundUp(USECS_PER_S, aDesiredTime);
+-  TrackTicks delta = target - mLastEndTime;
++  TrackTicks delta = target - aLastEndTime;
+ #ifdef LOG_ALL_FRAMES
+   LOG(("NotifyPull, target = %lu, delta = %lu", (uint64_t) target, (uint64_t) delta));
+ #endif
+   // NULL images are allowed
+   segment.AppendFrame(image ? image.forget() : nullptr, delta, gfxIntSize(mWidth, mHeight));
+-  mSource->AppendToTrack(mTrackID, &(segment));
+-  mLastEndTime = target;
++  aSource->AppendToTrack(aID, &(segment));
++  aLastEndTime = target;
+ }
+ 
+ void
+ MediaEngineWebRTCVideoSource::ChooseCapability(uint32_t aWidth, uint32_t aHeight, uint32_t aMinFPS)
+ {
+   int num = mViECapture->NumberOfCapabilities(mUniqueId, KMaxUniqueIdLength);
+ 
+   NS_WARN_IF_FALSE(!mCapabilityChosen,"Shouldn't select capability of a device twice");
+@@ -184,80 +187,74 @@ MediaEngineWebRTCVideoSource::GetUUID(ns
+ {
+   // mUniqueId is UTF8
+   CopyUTF8toUTF16(mUniqueId, aUUID);
+ }
+ 
+ nsresult
+ MediaEngineWebRTCVideoSource::Allocate()
+ {
+-  if (mState != kReleased) {
+-    return NS_ERROR_FAILURE;
+-  }
+-
+   if (!mCapabilityChosen) {
+     // XXX these should come from constraints
+     ChooseCapability(mWidth, mHeight, mMinFps);
+   }
+ 
+-  if (mViECapture->AllocateCaptureDevice(mUniqueId, KMaxUniqueIdLength, mCaptureIndex)) {
+-    return NS_ERROR_FAILURE;
++  if (mState == kReleased && mInitDone) {
++    if (mViECapture->AllocateCaptureDevice(mUniqueId, KMaxUniqueIdLength, mCaptureIndex)) {
++      return NS_ERROR_FAILURE;
++    }
++    mState = kAllocated;
+   }
+ 
+-  mState = kAllocated;
+   return NS_OK;
+ }
+ 
+ nsresult
+ MediaEngineWebRTCVideoSource::Deallocate()
+ {
+-  if (mState != kStopped && mState != kAllocated) {
+-    return NS_ERROR_FAILURE;
++  if (mSources.IsEmpty()) {
++    if (mState != kStopped && mState != kAllocated) {
++      return NS_ERROR_FAILURE;
++    }
++
++    mViECapture->ReleaseCaptureDevice(mCaptureIndex);
++    mState = kReleased;
+   }
+-
+-  mViECapture->ReleaseCaptureDevice(mCaptureIndex);
+-  mState = kReleased;
+   return NS_OK;
+ }
+ 
+ const MediaEngineVideoOptions*
+ MediaEngineWebRTCVideoSource::GetOptions()
+ {
+   if (!mCapabilityChosen) {
+     ChooseCapability(mWidth, mHeight, mMinFps);
+   }
+   return &mOpts;
+ }
+ 
+ nsresult
+ MediaEngineWebRTCVideoSource::Start(SourceMediaStream* aStream, TrackID aID)
+ {
+   int error = 0;
+-  if (!mInitDone || mState != kAllocated) {
++  if (!mInitDone || !aStream) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+-  if (!aStream) {
+-    return NS_ERROR_FAILURE;
+-  }
++  mSources.AppendElement(aStream);
++
++  aStream->AddTrack(aID, USECS_PER_S, 0, new VideoSegment());
++  aStream->AdvanceKnownTracksTime(STREAM_TIME_MAX);
+ 
+   if (mState == kStarted) {
+     return NS_OK;
+   }
+-
+-  mSource = aStream;
+-  mTrackID = aID;
++  mState = kStarted;
+ 
+   mImageContainer = layers::LayerManager::CreateImageContainer();
+ 
+-  mSource->AddTrack(aID, USECS_PER_S, 0, new VideoSegment());
+-  mSource->AdvanceKnownTracksTime(STREAM_TIME_MAX);
+-  mLastEndTime = 0;
+-  mState = kStarted;
+-
+   error = mViERender->AddRenderer(mCaptureIndex, webrtc::kVideoI420, (webrtc::ExternalRenderer*)this);
+   if (error == -1) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   error = mViERender->StartRender(mCaptureIndex);
+   if (error == -1) {
+     return NS_ERROR_FAILURE;
+@@ -266,26 +263,34 @@ MediaEngineWebRTCVideoSource::Start(Sour
+   if (mViECapture->StartCapture(mCaptureIndex, mCapability) < 0) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   return NS_OK;
+ }
+ 
+ nsresult
+-MediaEngineWebRTCVideoSource::Stop()
++MediaEngineWebRTCVideoSource::Stop(SourceMediaStream *aSource, TrackID aID)
+ {
++  if (!mSources.RemoveElement(aSource)) {
++    // Already stopped - this is allowed
++    return NS_OK;
++  }
++  if (!mSources.IsEmpty()) {
++    return NS_OK;
++  }
++
+   if (mState != kStarted) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   {
+     ReentrantMonitorAutoEnter enter(mMonitor);
+     mState = kStopped;
+-    mSource->EndTrack(mTrackID);
++    aSource->EndTrack(aID);
+   }
+ 
+   mViERender->StopRender(mCaptureIndex);
+   mViERender->RemoveRenderer(mCaptureIndex);
+   mViECapture->StopCapture(mCaptureIndex);
+ 
+   return NS_OK;
+ }
+@@ -418,32 +423,28 @@ MediaEngineWebRTCVideoSource::Init()
+   }
+ 
+   mInitDone = true;
+ }
+ 
+ void
+ MediaEngineWebRTCVideoSource::Shutdown()
+ {
+-  bool continueShutdown = false;
+-
+   if (!mInitDone) {
+     return;
+   }
+ 
+   if (mState == kStarted) {
+-    mViERender->StopRender(mCaptureIndex);
+-    mViERender->RemoveRenderer(mCaptureIndex);
+-    continueShutdown = true;
++    while (!mSources.IsEmpty())
++      Stop(mSources[0], kVideoTrack); // XXX change to support multiple tracks
++    MOZ_ASSERT(mState == kStopped);
+   }
+ 
+-  if (mState == kAllocated || continueShutdown) {
+-    mViECapture->StopCapture(mCaptureIndex);
+-    mViECapture->ReleaseCaptureDevice(mCaptureIndex);
+-    continueShutdown = false;
++  if (mState == kAllocated || mState == kStopped) {
++    Deallocate();
+   }
+ 
+   mViECapture->Release();
+   mViERender->Release();
+   mViEBase->Release();
+   mState = kReleased;
+   mInitDone = false;
+ }
+diff --git a/dom/media/MediaManager.cpp b/dom/media/MediaManager.cpp
+--- a/dom/media/MediaManager.cpp
++++ b/dom/media/MediaManager.cpp
+@@ -665,32 +665,28 @@ public:
+     nsTArray<nsRefPtr<MediaEngineAudioSource> > audioSources;
+     mManager->GetBackend()->EnumerateAudioDevices(&audioSources);
+     audioCount = audioSources.Length();
+ 
+     nsTArray<nsCOMPtr<nsIMediaDevice> > *devices =
+       new nsTArray<nsCOMPtr<nsIMediaDevice> >;
+ 
+     /**
+-     * We only display available devices in the UI for now. We can easily
+-     * change this later, when we implement a more sophisticated UI that
+-     * lets the user revoke a device currently held by another tab (or
+-     * we decide to provide a stream from a device already allocated).
++     * We're allowing multiple tabs to access the same camera for parity
++     * with Chrome.  See bug 811757 for some of the issues surrounding
++     * this decision.  To disallow, we'd filter by IsAvailable() as we used
++     * to.
+      */
+     for (i = 0; i < videoCount; i++) {
+       MediaEngineVideoSource *vSource = videoSources[i];
+-      if (vSource->IsAvailable()) {
+-        devices->AppendElement(new MediaDevice(vSource));
+-      }
++      devices->AppendElement(new MediaDevice(vSource));
+     }
+     for (i = 0; i < audioCount; i++) {
+       MediaEngineAudioSource *aSource = audioSources[i];
+-      if (aSource->IsAvailable()) {
+-        devices->AppendElement(new MediaDevice(aSource));
+-      }
++      devices->AppendElement(new MediaDevice(aSource));
+     }
+ 
+     NS_DispatchToMainThread(new DeviceSuccessCallbackRunnable(
+       mSuccess, mError, *devices
+     ));
+     return NS_OK;
+   }
+ 
+diff --git a/dom/media/MediaManager.h b/dom/media/MediaManager.h
+--- a/dom/media/MediaManager.h
++++ b/dom/media/MediaManager.h
+@@ -22,22 +22,16 @@ namespace mozilla {
+ 
+ #ifdef PR_LOGGING
+ extern PRLogModuleInfo* GetMediaManagerLog();
+ #define MM_LOG(msg) PR_LOG(GetMediaManagerLog(), PR_LOG_DEBUG, msg)
+ #else
+ #define MM_LOG(msg)
+ #endif
+ 
+-// We only support 1 audio and 1 video track for now.
+-enum {
+-  kVideoTrack = 1,
+-  kAudioTrack = 2
+-};
+-
+ class GetUserMediaNotificationEvent: public nsRunnable
+ {
+   public:
+     enum GetUserMediaStatus {
+       STARTING,
+       STOPPING
+     };
+     GetUserMediaNotificationEvent(GetUserMediaStatus aStatus)
+@@ -150,21 +144,21 @@ public:
+           NS_DispatchToMainThread(event, NS_DISPATCH_NORMAL);
+         }
+         break;
+ 
+       case MEDIA_STOP:
+         {
+           NS_ASSERTION(!NS_IsMainThread(), "Never call on main thread");
+           if (mAudioSource) {
+-            mAudioSource->Stop();
++            mAudioSource->Stop(mSourceStream, kAudioTrack);
+             mAudioSource->Deallocate();
+           }
+           if (mVideoSource) {
+-            mVideoSource->Stop();
++            mVideoSource->Stop(mSourceStream, kVideoTrack);
+             mVideoSource->Deallocate();
+           }
+           // Do this after stopping all tracks with EndTrack()
+           mSourceStream->Finish();
+ 
+           nsRefPtr<GetUserMediaNotificationEvent> event =
+             new GetUserMediaNotificationEvent(GetUserMediaNotificationEvent::STOPPING);
+ 
+@@ -197,17 +191,20 @@ class GetUserMediaCallbackMediaStreamLis
+ public:
+   GetUserMediaCallbackMediaStreamListener(nsIThread *aThread,
+     nsDOMMediaStream* aStream,
+     MediaEngineSource* aAudioSource,
+     MediaEngineSource* aVideoSource)
+     : mMediaThread(aThread)
+     , mAudioSource(aAudioSource)
+     , mVideoSource(aVideoSource)
+-    , mStream(aStream) {}
++    , mStream(aStream)
++    , mSourceStream(aStream->GetStream()->AsSourceStream())
++    , mLastEndTimeAudio(0)
++    , mLastEndTimeVideo(0) {}
+ 
+   ~GetUserMediaCallbackMediaStreamListener()
+   {
+     // In theory this could be released from the MediaStreamGraph thread (RemoveListener)
+     if (mStream) {
+       nsCOMPtr<nsIThread> mainThread = do_GetMainThread();
+       nsDOMMediaStream *stream;
+       mStream.forget(&stream);
+@@ -226,18 +223,17 @@ public:
+     // XXX FIX! I'm cheating and passing a raw pointer to the sourcestream
+     // which is valid as long as the mStream pointer here is.
+     // Solutions (see bug 825235):
+     // a) if on MainThread, pass mStream and let it addref
+     //    (MediaOperation will need to ProxyRelease however)
+     // b) if on MediaStreamGraph thread, dispatch a runnable to MainThread
+     //    to call Invalidate() (with a strong ref to this listener)
+     runnable = new MediaOperationRunnable(MEDIA_STOP,
+-                                          mStream->GetStream()->AsSourceStream(),
+-                                          mAudioSource, mVideoSource);
++                                          mSourceStream, mAudioSource, mVideoSource);
+     mMediaThread->Dispatch(runnable, NS_DISPATCH_NORMAL);
+ 
+     return;
+   }
+ 
+   void
+   Remove()
+   {
+@@ -248,35 +244,38 @@ public:
+ 
+   // Proxy NotifyPull() to sources
+   void
+   NotifyPull(MediaStreamGraph* aGraph, StreamTime aDesiredTime)
+   {
+     // Currently audio sources ignore NotifyPull, but they could
+     // watch it especially for fake audio.
+     if (mAudioSource) {
+-      mAudioSource->NotifyPull(aGraph, aDesiredTime);
++      mAudioSource->NotifyPull(aGraph, mSourceStream, kAudioTrack, aDesiredTime, mLastEndTimeAudio);
+     }
+     if (mVideoSource) {
+-      mVideoSource->NotifyPull(aGraph, aDesiredTime);
++      mVideoSource->NotifyPull(aGraph, mSourceStream, kVideoTrack, aDesiredTime, mLastEndTimeVideo);
+     }
+   }
+ 
+   void
+   NotifyFinished(MediaStreamGraph* aGraph)
+   {
+     Invalidate();
+     // XXX right now this calls Finish, which isn't ideal but doesn't hurt
+   }
+ 
+ private:
+   nsCOMPtr<nsIThread> mMediaThread;
+   nsRefPtr<MediaEngineSource> mAudioSource;
+   nsRefPtr<MediaEngineSource> mVideoSource;
+   nsRefPtr<nsDOMMediaStream> mStream;
++  SourceMediaStream *mSourceStream; // mStream controls ownership
++  TrackTicks mLastEndTimeAudio;
++  TrackTicks mLastEndTimeVideo;
+ };
+ 
+ typedef nsTArray<nsRefPtr<GetUserMediaCallbackMediaStreamListener> > StreamListeners;
+ typedef nsClassHashtable<nsUint64HashKey, StreamListeners> WindowTable;
+ 
+ class MediaDevice : public nsIMediaDevice
+ {
+ public:

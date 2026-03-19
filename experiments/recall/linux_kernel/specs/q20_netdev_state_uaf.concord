@@ -1,0 +1,200 @@
+// =============================================================================
+// Q20: Netdev State-Sensitive UAF
+// =============================================================================
+// 目标:
+//   - 检测设备状态（reg_state）变化后的访问风险
+//   - 重点覆盖 NETREG_UNREGISTERED 状态后访问 netns/索引的 UAF
+//
+// 典型漏洞:
+//   - SYZBOT-1939f24bdb783e9e: __dev_get_by_index UAF after netdev_run_todo
+//   - SYZBOT-0fbc196372c111b4: l3mdev_master_ifindex_rcu UAF
+//   - SYZBOT-27ae1ae5c54e09f8: ip6_dst_destroy UAF
+//
+// 问题模式:
+//   - 设备注销后（reg_state == NETREG_UNREGISTERED），netns 可能已释放
+//   - 在 __rtnl_unlock() / netdev_run_todo() 之后访问 dev_net(dev) 不安全
+//   - 修复方式：在访问前检查 dev->reg_state
+//
+// 泛化性:
+//   - 适用于所有依赖设备状态的访问场景
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Pattern 1: netdev_run_todo 后的 netns 访问
+// -----------------------------------------------------------------------------
+// 检测: 在 netdev_run_todo / __rtnl_unlock 之后访问 dev_net 或索引查询
+// 这是最常见的 UAF 模式
+
+pattern NetdevTodoNetnsAccess {
+    use_topology: LinuxKernel;
+
+    // 设备进入 UNREGISTERED 状态的关键路径
+    event UnregisterPath matches call("netdev_run_todo")
+                        or matches call("__rtnl_unlock")
+                        or matches call("linkwatch_sync_dev", _);
+
+    // 访问设备关联的 netns 或通过索引查询
+    event NetnsAccess matches call("dev_net", $dev)
+                      or matches call("__dev_get_by_index", _, _)
+                      or matches call("dev_get_by_index", _, _)
+                      or matches call("__dev_get_by_name", _, _)
+                      or matches call("l3mdev_master_ifindex_rcu", _)
+                      or matches call("inet_lookup_ifaddr_rcu", _);
+
+    // RTNL 锁作为保护（持有 RTNL 时 netns 不会被释放）
+    event RTNLLock matches call("rtnl_lock");
+
+    check {
+        happens_before(UnregisterPath, NetnsAccess)
+    }
+
+    // 如果在 RTNL 保护下访问，则安全
+    guard RTNLProtection protects NetnsAccess when RTNLLock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 2: 设备状态检查缺失
+// -----------------------------------------------------------------------------
+// 检测: 访问 netns 但未检查 reg_state
+
+pattern MissingRegStateCheck {
+    use_topology: LinuxKernel;
+
+    // 设备注销相关路径
+    event UnregisterEvent matches call("unregister_netdevice", $dev)
+                         or matches call("unregister_netdevice_many", _)
+                         or matches call("rollback_registered_many", _);
+
+    // 访问 netns
+    event NetnsAccess matches call("dev_net", $dev)
+                      or matches call("__dev_get_by_index", _, _);
+
+    // 状态检查作为保护
+    event StateCheck matches call("netif_device_present", $dev)
+                     or matches mem_read($dev->reg_state);
+
+    check {
+        is_concurrent(UnregisterEvent, NetnsAccess)
+    }
+
+    guard StateCheckProtection protects NetnsAccess when StateCheck;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3: linkwatch 路径的 UAF 风险
+// -----------------------------------------------------------------------------
+// 检测: linkwatch 回调中访问可能已注销的设备
+
+pattern LinkwatchDeviceAccess {
+    use_topology: LinuxKernel;
+
+    // linkwatch 处理入口
+    event LinkwatchEntry matches call("linkwatch_do_dev", $dev)
+                        or matches call("__linkwatch_run_queue");
+
+    // 设备释放路径
+    event DeviceFree matches call("kobject_put", _)
+                     or matches call("free_netdev", $dev)
+                     or matches call("netdev_run_todo");
+
+    // 设备引用保护
+    event DevHold matches call("dev_hold", $dev)
+                  or matches call("netdev_hold", $dev, _, _);
+
+    check {
+        is_concurrent(LinkwatchEntry, DeviceFree)
+    }
+
+    guard DevHoldProtection protects LinkwatchEntry when DevHold;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 4: default_operstate 中的 UAF
+// -----------------------------------------------------------------------------
+// 检测: default_operstate 函数中访问 iflink 设备时的风险
+// 这是 SYZBOT-1939f24bdb783e9e 的精确模式
+
+pattern DefaultOperstateUAF {
+    use_topology: LinuxKernel;
+
+    // 获取 iflink
+    event GetIflink matches call("dev_get_iflink", $dev);
+
+    // 通过 iflink 查询设备
+    event LookupByIndex matches call("__dev_get_by_index", _, _);
+
+    // 设备注销状态
+    event DeviceUnregistered matches call("netdev_run_todo")
+                            or matches call("linkwatch_sync_dev", _);
+
+    // RTNL 保护或状态检查
+    event RTNLLock matches call("rtnl_lock");
+    event RTNLAssert matches call("ASSERT_RTNL");
+
+    check {
+        happens_before(GetIflink, LookupByIndex)
+        is_concurrent(DeviceUnregistered, LookupByIndex)
+    }
+
+    guard RTNLProtection protects LookupByIndex when RTNLLock;
+    guard RTNLAssertProtection protects LookupByIndex when RTNLAssert;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 5: mld/ipv6 路径的 netns 访问
+// -----------------------------------------------------------------------------
+// 检测: IPv6 多播相关路径访问 netns 的风险
+
+pattern IPv6McastNetnsAccess {
+    use_topology: LinuxKernel;
+
+    // IPv6 多播相关函数
+    event McastEntry matches call("mld_in_v1_mode", _)
+                    or matches call("mld_send_initial_cr", _)
+                    or matches call("mld_dad_timer_expire", _);
+
+    // 访问 netns
+    event NetnsAccess matches call("dev_net", $dev)
+                      or matches call("mld_force_mld_version", _);
+
+    // 设备释放
+    event DeviceFree matches call("netdev_name_node_alt_destroy", _, _)
+                     or matches call("free_netdev", _);
+
+    check {
+        is_concurrent(McastEntry, DeviceFree)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 6: netdev_name_node_alt_destroy 缺失关键校验导致悬挂指针
+// -----------------------------------------------------------------------------
+// 覆盖家族:
+//   - SYZBOT-f0472911e2983214 / SYZBOT-841c993f9f817343 等
+// 问题模式:
+//   - 销毁 alt name 节点后，其他路径继续读取 dev->name_node
+//   - 若销毁路径未做“主名称/归属”校验，可能触发 UAF
+// 误报控制:
+//   - 必须出现 destroy 与 dev->name_node 读取并发
+//   - 若存在显式一致性检查（name_node->dev / 主名称判断）则 suppress
+pattern NameNodeDestroyDanglingPointer {
+    use_topology: LinuxKernel;
+
+    event DestroyAltName matches call("netdev_name_node_alt_destroy", $dev, _);
+
+    event NameNodeRead matches mem_read($dev->name_node)
+                        or matches call("dev_get_by_index_rcu", _)
+                        or matches call("l3mdev_master_ifindex_rcu", _)
+                        or matches call("ipv6_get_ifaddr", _);
+
+    // 常见修复会新增 owner/primary 检查；出现该类读取则视作保护信号
+    event OwnershipCheck matches mem_read($name_node->dev)
+                        or matches mem_read($dev->name)
+                        or matches call("strcmp", _, _);
+
+    check {
+        is_concurrent(DestroyAltName, NameNodeRead)
+    }
+
+    guard OwnershipValidation protects DestroyAltName when OwnershipCheck;
+}

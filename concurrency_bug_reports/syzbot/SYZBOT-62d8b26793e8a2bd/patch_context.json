@@ -1,0 +1,109 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "include/linux/bpf.h",
+          "changed_lines": [
+            "-\tstruct work_struct work;",
+            "+\t/* rcu is used before freeing, work can be used to schedule that",
+            "+\t * RCU-based freeing before that, so they never overlap",
+            "+\t */",
+            "+\tunion {",
+            "+\t\tstruct rcu_head rcu;",
+            "+\t\tstruct work_struct work;",
+            "+\t};",
+            "+\t/* deallocate link resources callback, called without RCU grace period",
+            "+\t * waiting",
+            "+\t */",
+            "+\t/* deallocate link resources callback, called after RCU grace period;",
+            "+\t * if underlying BPF program is sleepable we go through tasks trace",
+            "+\t * RCU GP and then \"classic\" RCU GP",
+            "+\t */",
+            "+\tvoid (*dealloc_deferred)(struct bpf_link *link);"
+          ],
+          "hunks": [
+            {
+              "old_start": 1574,
+              "new_start": 1574
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "kernel/bpf/syscall.c",
+          "changed_lines": [
+            "+static void bpf_link_defer_dealloc_rcu_gp(struct rcu_head *rcu)",
+            "+{",
+            "+\tstruct bpf_link *link = container_of(rcu, struct bpf_link, rcu);",
+            "+",
+            "+\t/* free bpf_link and its containing memory */",
+            "+\tlink->ops->dealloc_deferred(link);",
+            "+}",
+            "+",
+            "+static void bpf_link_defer_dealloc_mult_rcu_gp(struct rcu_head *rcu)",
+            "+{",
+            "+\tif (rcu_trace_implies_rcu_gp())",
+            "+\t\tbpf_link_defer_dealloc_rcu_gp(rcu);",
+            "+\telse",
+            "+\t\tcall_rcu(rcu, bpf_link_defer_dealloc_rcu_gp);",
+            "+}",
+            "+",
+            "+\tbool sleepable = false;",
+            "+",
+            "+\t\tsleepable = link->prog->sleepable;",
+            "-\t/* free bpf_link and its containing memory */",
+            "-\tlink->ops->dealloc(link);",
+            "+\tif (link->ops->dealloc_deferred) {",
+            "+\t\t/* schedule BPF link deallocation; if underlying BPF program",
+            "+\t\t * is sleepable, we need to first wait for RCU tasks trace",
+            "+\t\t * sync, then go through \"classic\" RCU grace period",
+            "+\t\t */",
+            "+\t\tif (sleepable)",
+            "+\t\t\tcall_rcu_tasks_trace(&link->rcu, bpf_link_defer_dealloc_mult_rcu_gp);",
+            "+\t\telse",
+            "+\t\t\tcall_rcu(&link->rcu, bpf_link_defer_dealloc_rcu_gp);",
+            "+\t}",
+            "+\tif (link->ops->dealloc)",
+            "+\t\tlink->ops->dealloc(link);",
+            "-\t.dealloc = bpf_raw_tp_link_dealloc,",
+            "+\t.dealloc_deferred = bpf_raw_tp_link_dealloc,"
+          ],
+          "hunks": [
+            {
+              "old_start": 3024,
+              "new_start": 3024
+            },
+            {
+              "old_start": 3544,
+              "new_start": 3573
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "kernel/trace/bpf_trace.c",
+          "changed_lines": [
+            "-\t.dealloc = bpf_kprobe_multi_link_dealloc,",
+            "+\t.dealloc_deferred = bpf_kprobe_multi_link_dealloc,",
+            "-\t.dealloc = bpf_uprobe_multi_link_dealloc,",
+            "+\t.dealloc_deferred = bpf_uprobe_multi_link_dealloc,"
+          ],
+          "hunks": [
+            {
+              "old_start": 2728,
+              "new_start": 2728
+            },
+            {
+              "old_start": 3242,
+              "new_start": 3242
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] bpf: support deferring bpf_link dealloc to after RCU grace\n period\n\nBPF link for some program types is passed as a \"context\" which can be\nused by those BPF programs to look up additional information. E.g., for\nmulti-kprobes and multi-uprobes, link is used to fetch BPF cookie values.\n\nBecause of this runtime dependency, when bpf_link refcnt drops to zero\nthere could still be active BPF programs running accessing link data.\n\nThis patch adds generic support to defer bpf_link dealloc callback to\nafter RCU GP, if requested. This is done by exposing two different\ndeallocation callbacks, one synchronous and one deferred. If deferred\none is provided, bpf_link_free() will schedule dealloc_deferred()\ncallback to happen after RCU GP.\n\nBPF is using two flavors of RCU: \"classic\" non-sleepable one and RCU\ntasks trace one. The latter is used when sleepable BPF programs are\nused. bpf_link_free() accommodates that by checking underlying BPF\nprogram's sleepable flag, and goes either through normal RCU GP only for\nnon-sleepable, or through RCU tasks trace GP *and* then normal RCU GP\n(taking into account rcu_trace_implies_rcu_gp() optimization), if BPF\nprogram is sleepable.\n\nWe use this for multi-kprobe and multi-uprobe links, which dereference\nlink during program run. We also preventively switch raw_tp link to use\ndeferred dealloc callback, as upcoming changes in bpf-next tree expose\nraw_tp link data (specifically, cookie value) to BPF program at runtime\nas well.\n\nFixes: 0dcac2725406 (\"bpf: Add multi kprobe link\")\nFixes: 89ae89f53d20 (\"bpf: Add multi uprobe link\")\nReported-by: syzbot+981935d9485a560bfbcb@syzkaller.appspotmail.com\nReported-by: syzbot+2cb5a6c573e98db598cc@syzkaller.appspotmail.com\nReported-by: syzbot+62d8b26793e8a2bd0516@syzkaller.appspotmail.com\nSigned-off-by: Andrii Nakryiko <andrii@kernel.org>\nAcked-by: Jiri Olsa <jolsa@kernel.org>\nLink: https://lore.kernel.org/r/20240328052426.3042617-2-andrii@kernel.org\nSigned-off-by: Alexei Starovoitov <ast@kernel.org>\n---",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=1a80dbcb2dbaf6e4c216e62e30fa7d3daa8001ce"
+    }
+  ]
+}

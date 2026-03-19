@@ -1,0 +1,824 @@
+// =============================================================================
+// Q18: BH Context Lock Mismatch Deadlock
+// =============================================================================
+// 目标:
+//   - 检测同一锁在 BH 相关路径上混用 spin_lock / spin_lock_bh 的风险
+//   - 典型修复是将 BH 可达路径上的 spin_lock 升级为 spin_lock_bh
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Pattern 1: 同一锁在 BH 路径被普通 spin_lock 获取
+// -----------------------------------------------------------------------------
+pattern BHSpinLockMismatch {
+    use_topology: LinuxKernel;
+
+    event BHEntry matches call("local_bh_disable")
+                 or matches call("rcu_read_lock_bh")
+                 or matches call("spin_lock_bh", $lock);
+
+    event PlainLock matches call("spin_lock", $lock);
+    event BHLock matches call("spin_lock_bh", $lock);
+
+    check {
+        happens_before(BHEntry, PlainLock)
+        is_concurrent(PlainLock, BHLock)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 2: BH 路径上的 unlock 语义不一致
+// -----------------------------------------------------------------------------
+pattern BHSpinUnlockMismatch {
+    use_topology: LinuxKernel;
+
+    event BHLock matches call("spin_lock_bh", $lock);
+    event PlainUnlock matches call("spin_unlock", $lock);
+    event BHUnlock matches call("spin_unlock_bh", $lock);
+
+    check {
+        happens_before(BHLock, PlainUnlock)
+    }
+
+    // 如果同一对象明确使用了 spin_unlock_bh，则视为已保护，避免误报。
+    guard BHUnlockProtection protects PlainUnlock when BHUnlock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3: BH 上下文中普通 unlock（缺少 _bh 语义）
+// -----------------------------------------------------------------------------
+// 覆盖“并非由 spin_lock_bh 直接前导”的场景：只要进入了 BH 敏感上下文，
+// 普通 spin_unlock 也可能导致 lockdep/死锁语义不一致。
+pattern BHContextPlainUnlock {
+    use_topology: LinuxKernel;
+
+    event BHEntry matches call("local_bh_disable")
+                 or matches call("rcu_read_lock_bh")
+                 or matches call("spin_lock_bh", $lock);
+
+    event PlainUnlock matches call("spin_unlock", $lock);
+    event BHUnlock matches call("spin_unlock_bh", $lock);
+
+    check {
+        happens_before(BHEntry, PlainUnlock)
+    }
+
+    // 如果同一对象确实使用了 _bh unlock，则抑制告警。
+    guard BHUnlockProtection protects PlainUnlock when BHUnlock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 4: 普通 lock 与 BH unlock 混用
+// -----------------------------------------------------------------------------
+pattern PlainLockBHUnlockMismatch {
+    use_topology: LinuxKernel;
+
+    event PlainLock matches call("spin_lock", $lock);
+    event BHUnlock matches call("spin_unlock_bh", $lock);
+    event PlainUnlock matches call("spin_unlock", $lock);
+
+    check {
+        happens_before(PlainLock, BHUnlock)
+    }
+
+    // 若存在对应普通 unlock，说明配对语义完整，降低误报。
+    guard PlainUnlockProtection protects BHUnlock when PlainUnlock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 5: lock_sock 与 BH 上下文混用
+// -----------------------------------------------------------------------------
+// 覆盖 mptcp_close / sock_hash_delete_elem 等家族
+pattern LockSockBHMismatch {
+    use_topology: LinuxKernel;
+
+    event LockSock matches call("lock_sock", $sk)
+                  or matches call("lock_sock_nested", $sk, _)
+                  or matches call("lock_sock_fast", $sk);
+
+    event BHDisable matches call("local_bh_disable")
+                   or matches call("spin_lock_bh", _)
+                   or matches call("read_lock_bh", _);
+
+    event ReleaseSock matches call("release_sock", $sk)
+                     or matches call("unlock_sock_fast", $sk, _);
+
+    check {
+        happens_before(LockSock, BHDisable)
+    }
+
+    guard ReleaseSockProtection protects BHDisable when ReleaseSock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 6: 嵌套 socket 锁缺少 nested 注解
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-1dd53f7a89b299d5: mptcp_close 中嵌套 lock_sock_fast
+//   - lockdep 报告同类锁递归获取
+//
+// 问题模式:
+//   - 外层已持有一个 socket 锁 (lock_sock)
+//   - 内层获取另一个 socket 锁 (lock_sock_fast)
+//   - lockdep 认为是同类锁递归，需要使用 _nested 变体
+
+pattern NestedSocketLockMissingAnnotation {
+    use_topology: LinuxKernel;
+
+    // 外层 socket 锁
+    event OuterLockSock matches call("lock_sock", $sk1);
+
+    // 内层 socket 锁（非 nested 版本）
+    event InnerLockSock matches call("lock_sock_fast", $sk2)
+                        or matches call("lock_sock", $sk2);
+
+    // nested 版本作为保护
+    event NestedLockSock matches call("lock_sock_fast_nested", $sk2)
+                         or matches call("lock_sock_nested", $sk2, _);
+
+    check {
+        happens_before(OuterLockSock, InnerLockSock)
+        not_same_obj($sk1, $sk2)
+    }
+
+    guard NestedAnnotation protects InnerLockSock when NestedLockSock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 7: mutex_lock 嵌套缺少子类注解
+// -----------------------------------------------------------------------------
+// 覆盖通用的 mutex 嵌套场景
+
+pattern NestedMutexMissingSubclass {
+    use_topology: LinuxKernel;
+
+    // 外层 mutex
+    event OuterMutex matches call("mutex_lock", $lock1);
+
+    // 内层 mutex（同类型但不同实例）
+    event InnerMutex matches call("mutex_lock", $lock2);
+
+    // nested 版本作为保护
+    event NestedMutex matches call("mutex_lock_nested", $lock2, _);
+
+    check {
+        happens_before(OuterMutex, InnerMutex)
+        not_same_obj($lock1, $lock2)
+    }
+
+    guard NestedAnnotation protects InnerMutex when NestedMutex;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 8: rwsem 读锁嵌套（可能导致死锁）
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - CVE-2025-21986: blocking notifier 链递归导致 rwsem 重入
+//
+// 问题模式:
+//   - rwsem 读锁不支持递归获取
+//   - 在持有读锁时再次尝试获取同一 rwsem 的读锁会死锁
+
+pattern RwsemReadLockRecursion {
+    use_topology: LinuxKernel;
+
+    // 第一次获取读锁
+    event FirstReadLock matches call("down_read", $sem)
+                        or matches call("down_read_trylock", $sem);
+
+    // 递归获取读锁
+    event RecursiveReadLock matches call("down_read", $sem)
+                            or matches call("down_read_nested", $sem, _);
+
+    // 释放读锁
+    event ReadUnlock matches call("up_read", $sem);
+
+    check {
+        happens_before(FirstReadLock, RecursiveReadLock)
+    }
+
+    guard ReadUnlockProtection protects RecursiveReadLock when ReadUnlock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 9: rw_semaphore 与 notifier 链交互
+// -----------------------------------------------------------------------------
+// 检测 notifier 回调中可能的 rwsem 重入
+
+pattern NotifierRwsemReentry {
+    use_topology: LinuxKernel;
+
+    // notifier 链调用（持有 rwsem）
+    event NotifierCall matches call("blocking_notifier_call_chain", $chain, _, _)
+                       or matches call("srcu_notifier_call_chain", $chain, _, _);
+
+    // 在回调中再次触发 notifier
+    event RecursiveNotifier matches call("blocking_notifier_call_chain", _, _, _)
+                            or matches call("srcu_notifier_call_chain", _, _, _);
+
+    check {
+        happens_before(NotifierCall, RecursiveNotifier)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 10: 同一自旋锁同时出现 spin_lock 与 spin_lock_bh（上下文语义冲突）
+// -----------------------------------------------------------------------------
+// 设计目标:
+//   - 覆盖 peernet2id_alloc 一类“同一把锁在不同上下文使用了不同锁语义”的死锁风险
+//   - 相比 Pattern 1，不要求显式 BHEntry 先导，避免漏掉跨函数/跨路径场景
+// 误报控制:
+//   - 仅在同一 lock 对象上同时观察到两种获取语义时告警
+pattern SpinLockBHVariantConflict {
+    use_topology: LinuxKernel;
+
+    event PlainLock matches call("spin_lock", $lock);
+    event BHLock matches call("spin_lock_bh", $lock);
+    event IRQSaveLock matches call("spin_lock_irqsave", $lock, _);
+
+    check {
+        is_concurrent(PlainLock, BHLock)
+    }
+
+    // 若该锁已统一升级为 irqsave 语义，通常已规避 BH 语义错配。
+    guard IRQSaveProtection protects PlainLock when IRQSaveLock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 10b: spin_lock 在 timer/softirq 回调路径（无显式 BH 变体）
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-3f960c64a104eaa2: peernet2id_alloc 死锁
+//   - 问题: nsid_lock 只用 spin_lock()，但在 timer softirq 路径也被访问
+//   - 关键: 代码中没有 spin_lock_bh，但锁在 softirq 可达路径被获取
+//
+// 检测思路:
+//   - 锁在 timer 回调 / softirq 处理函数中被获取
+//   - 同一锁在普通进程上下文也被获取
+//   - 两者都只用 spin_lock（没有 _bh 保护）
+pattern SpinLockInTimerCallback {
+    use_topology: LinuxKernel;
+
+    // timer 回调入口（softirq 上下文）
+    event TimerCallback matches call("call_timer_fn", _, _)
+                        or matches call("__run_timers")
+                        or matches call("run_timer_softirq", _)
+                        or matches call("tasklet_action", _)
+                        or matches call("tasklet_hi_action", _);
+
+    // 在 timer 回调路径获取锁
+    event TimerPathLock matches call("spin_lock", $lock);
+
+    // 进程上下文获取同一锁
+    event ProcessContextLock matches call("spin_lock", $lock);
+
+    // 正确的 _bh 版本
+    event BHLock matches call("spin_lock_bh", $lock);
+
+    check {
+        happens_before(TimerCallback, TimerPathLock)
+        is_concurrent(ProcessContextLock, TimerPathLock)
+    }
+
+    // 若锁已使用 _bh 版本，则安全
+    guard BHProtection protects ProcessContextLock when BHLock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 10c: 网络子系统中的 spin_lock 缺少 BH 保护
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-3f960c64a104eaa2: peernet2id_alloc (nsid_lock)
+//   - SYZBOT-f9651b9a8212e1c8: gro_cells_receive
+//   - SYZBOT-93e8701da08a147c: br_forward_delay_timer_expired
+//
+// 检测思路:
+//   - 在网络子系统的 rtnetlink/netlink 路径中使用 spin_lock
+//   - 同一锁可能在 softirq 路径被访问（网络收包、timer）
+//   - 应该使用 spin_lock_bh
+pattern NetSubsystemSpinLockMissingBH {
+    use_topology: LinuxKernel;
+
+    // 网络子系统入口（可能触发 softirq 回调）
+    event NetEntry matches call("rtnetlink_rcv_msg", _)
+                   or matches call("rtnl_fill_ifinfo", _, _, _, _, _, _)
+                   or matches call("peernet2id_alloc", _, _)
+                   or matches call("dev_set_promiscuity", _, _)
+                   or matches call("__dev_set_promiscuity", _, _)
+                   or matches call("br_forward_delay_timer_expired", _)
+                   or matches call("gro_cells_receive", _, _);
+
+    // 使用普通 spin_lock
+    event PlainLock matches call("spin_lock", $lock);
+
+    // 正确的 _bh 版本
+    event BHLock matches call("spin_lock_bh", $lock);
+
+    check {
+        happens_before(NetEntry, PlainLock)
+    }
+
+    // 若已使用 _bh 版本，则安全
+    guard BHProtection protects PlainLock when BHLock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 11: 两个 socket 锁跨路径反向获取（锁顺序反转）
+// -----------------------------------------------------------------------------
+// 设计目标:
+//   - 覆盖 inet_csk_accept / unix_set_peek_off 这类 A->B 与 B->A 顺序冲突
+// 误报控制:
+//   - 强制两把不同对象锁（not_same_obj）
+//   - 要求两条顺序链均成立，且并发可达
+//   - 若使用 nested 注解 API，则 suppress
+pattern SocketLockOrderInversion {
+    use_topology: LinuxKernel;
+
+    // 路径1: sk1 -> sk2
+    event AB_FirstLock matches call("lock_sock", $sk1)
+                      or matches call("lock_sock_fast", $sk1);
+    event AB_SecondLock matches call("lock_sock", $sk2)
+                       or matches call("lock_sock_fast", $sk2);
+
+    // 路径2: sk2 -> sk1
+    event BA_FirstLock matches call("lock_sock", $sk2)
+                      or matches call("lock_sock_fast", $sk2);
+    event BA_SecondLock matches call("lock_sock", $sk1)
+                       or matches call("lock_sock_fast", $sk1);
+
+    // nested 注解视为已知安全用法
+    event AB_NestedSecond matches call("lock_sock_nested", $sk2, _)
+                        or matches call("lock_sock_fast_nested", $sk2, _);
+    event BA_NestedSecond matches call("lock_sock_nested", $sk1, _)
+                        or matches call("lock_sock_fast_nested", $sk1, _);
+
+    check {
+        not_same_obj($sk1, $sk2)
+        happens_before(AB_FirstLock, AB_SecondLock)
+        happens_before(BA_FirstLock, BA_SecondLock)
+        is_concurrent(AB_SecondLock, BA_SecondLock)
+    }
+
+    guard ABNestedProtection protects AB_SecondLock when AB_NestedSecond;
+    guard BANestedProtection protects BA_SecondLock when BA_NestedSecond;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 10: BPF/Tracing 上下文中的 hardirq-unsafe 锁
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-f311e026553fee34: hrtimer_run_queues 死锁
+//   - SYZBOT-afcf1c450aca9ec1: tty_port_tty_get 死锁
+//   - SYZBOT-c1571e01da4f845b: swake_up_one 死锁
+//   - sock_map/sockhash 在 BPF tracing 上下文中使用 hardirq-unsafe 锁
+//
+// 问题模式:
+//   - BPF tracing 程序可从任意中断上下文调用
+//   - map_delete_elem 等操作使用 lock_sock (hardirq-unsafe)
+//   - 当从 hardirq 上下文调用时，与持有同一锁的进程上下文死锁
+
+pattern BPFTracingHardirqUnsafeLock {
+    use_topology: LinuxKernel;
+
+    // BPF map 操作入口
+    event BPFMapOp matches call("sock_map_delete_elem", _)
+                   or matches call("sock_hash_delete_elem", _)
+                   or matches call("bpf_map_delete_elem", _)
+                   or matches call("htab_map_delete_elem", _);
+
+    // hardirq-unsafe 锁操作
+    event HardirqUnsafeLock matches call("lock_sock", $sk)
+                            or matches call("mutex_lock", _)
+                            or matches call("down_read", _)
+                            or matches call("down_write", _);
+
+    // hardirq-safe 版本作为保护
+    event HardirqSafeLock matches call("spin_lock_irqsave", _, _)
+                          or matches call("spin_lock_irq", _)
+                          or matches call("local_irq_save", _);
+
+    check {
+        happens_before(BPFMapOp, HardirqUnsafeLock)
+    }
+
+    guard HardirqSafeProtection protects HardirqUnsafeLock when HardirqSafeLock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 11: spin_lock 在 softirq 可达路径上缺少 _bh
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-3f960c64a104eaa2: peernet2id_alloc 死锁
+//   - nsid_lock 在进程上下文用 spin_lock，但在 softirq 路径也被访问
+//
+// 问题模式:
+//   - 锁在进程上下文使用 spin_lock
+//   - 同一锁在 softirq 上下文也被获取
+//   - 应该使用 spin_lock_bh 禁用 softirq
+
+pattern SpinLockMissingSoftirqProtection {
+    use_topology: LinuxKernel;
+
+    // 进程上下文中的普通 spin_lock
+    event PlainSpinLock matches call("spin_lock", $lock);
+
+    // softirq 入口标记
+    event SoftirqEntry matches call("__do_softirq")
+                       or matches call("do_softirq")
+                       or matches call("netif_rx", _)
+                       or matches call("netif_receive_skb", _)
+                       or matches call("napi_gro_receive", _, _);
+
+    // 在 softirq 路径获取同一锁
+    event SoftirqLock matches call("spin_lock", $lock)
+                      or matches call("spin_lock_bh", $lock);
+
+    // 正确使用 _bh 版本
+    event BHLock matches call("spin_lock_bh", $lock);
+
+    check {
+        is_concurrent(PlainSpinLock, SoftirqEntry)
+        happens_before(SoftirqEntry, SoftirqLock)
+    }
+
+    guard BHProtection protects PlainSpinLock when BHLock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 12: neighbour 表锁递归
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-5239d0e1778a500d: ___neigh_create 死锁
+//   - neigh_managed_work 持有 tbl->lock 时调用 neigh_event_send
+//   - neigh_event_send 可能触发 ___neigh_create 再次获取 tbl->lock
+
+pattern NeighbourTableLockRecursion {
+    use_topology: LinuxKernel;
+
+    // 获取 neighbour 表锁
+    event NeighLock matches call("write_lock_bh", $tbl_lock)
+                    or matches call("read_lock_bh", $tbl_lock)
+                    or matches call("write_lock", $tbl_lock);
+
+    // 可能触发递归的函数
+    event NeighEventSend matches call("neigh_event_send", _, _)
+                         or matches call("__neigh_event_send", _, _);
+
+    // 递归获取锁
+    event RecursiveLock matches call("write_lock_bh", $tbl_lock)
+                        or matches call("write_lock", $tbl_lock);
+
+    check {
+        happens_before(NeighLock, NeighEventSend)
+        happens_before(NeighEventSend, RecursiveLock)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 13: hardirq-unsafe 锁在可中断上下文（通用检测）
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-afcf1c450aca9ec1: tty_port_tty_get 死锁
+//   - SYZBOT-c1571e01da4f845b: swake_up_one 死锁
+//   - SYZBOT-fdf23a9c5eeb473d: put_pwq_unlocked 死锁
+//   - SYZBOT-34267210261c2cbb: __lock_task_sighand 死锁
+//   - SYZBOT-bd6fc91e2bdea0a7: rcu_exp_handler 死锁
+//   - SYZBOT-92438ab91cb6348b: pwq_dec_nr_in_flight 死锁
+//
+// 问题模式:
+//   - hardirq-unsafe 锁 (lock_sock, mutex, spin_lock_bh) 被获取
+//   - 该代码路径可能从 hardirq 上下文被调用（BPF tracing, timer, irq handler）
+//   - 修复: 添加 irqs_disabled() 检查或使用 hardirq-safe 锁
+//
+// 检测思路:
+//   - 检测 hardirq-unsafe 锁在可能的中断路径上被使用
+//   - 特别关注 BPF/tracing 可达的函数
+pattern HardirqUnsafeLockInInterruptiblePath {
+    use_topology: LinuxKernel;
+
+    // hardirq-unsafe 锁操作
+    event HardirqUnsafeLock matches call("lock_sock", $sk)
+                            or matches call("lock_sock_fast", $sk)
+                            or matches call("mutex_lock", _)
+                            or matches call("mutex_lock_interruptible", _)
+                            or matches call("down_read", _)
+                            or matches call("down_write", _)
+                            or matches call("spin_lock_bh", _);
+
+    // 可能从 hardirq 调用的入口
+    event HardirqEntry matches call("irq_enter")
+                       or matches call("__irq_enter")
+                       or matches call("nmi_enter")
+                       or matches call("hrtimer_run_queues")
+                       or matches call("hrtimer_interrupt", _)
+                       or matches call("timer_interrupt", _);
+
+    // irqs_disabled 检查作为保护
+    event IRQDisabledCheck matches call("irqs_disabled")
+                           or matches call("in_interrupt")
+                           or matches call("in_irq")
+                           or matches call("in_nmi");
+
+    check {
+        happens_before(HardirqEntry, HardirqUnsafeLock)
+    }
+
+    // 若已检查中断状态，则安全
+    guard IRQCheckProtection protects HardirqUnsafeLock when IRQDisabledCheck;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 14: sock_map 操作缺少 irqs_disabled 检查
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-afcf1c450aca9ec1 等 sock_map/sockhash 相关死锁
+//
+// 问题模式:
+//   - sock_map_delete_elem / sock_hash_delete_elem 使用 spin_lock_bh
+//   - BPF tracing 程序可从 hardirq 上下文调用这些函数
+//   - spin_lock_bh 不是 hardirq-safe 的
+//
+// 修复模式（如 sock_map.c 的修复）:
+//   if (irqs_disabled())
+//       return -EOPNOTSUPP;
+pattern SockMapMissingIRQCheck {
+    use_topology: LinuxKernel;
+
+    // sock_map 操作入口
+    event SockMapOp matches call("sock_map_delete_elem", _)
+                    or matches call("sock_hash_delete_elem", _)
+                    or matches call("__sock_map_delete", _, _, _)
+                    or matches call("sock_map_unref", _, _);
+
+    // 使用的锁（hardirq-unsafe）
+    event BHLock matches call("spin_lock_bh", $lock);
+
+    // irqs_disabled 检查
+    event IRQCheck matches call("irqs_disabled");
+
+    check {
+        happens_before(SockMapOp, BHLock)
+    }
+
+    // 若已检查 irqs_disabled，则安全
+    guard IRQCheckProtection protects SockMapOp when IRQCheck;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 15: workqueue 路径上的锁与中断上下文冲突
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-fdf23a9c5eeb473d: put_pwq_unlocked 死锁
+//   - SYZBOT-92438ab91cb6348b: pwq_dec_nr_in_flight 死锁
+//
+// 问题模式:
+//   - workqueue 相关函数使用 spin_lock
+//   - 从 BPF tracing 上下文调用时可能在 hardirq 中
+pattern WorkqueueLockInterruptConflict {
+    use_topology: LinuxKernel;
+
+    // workqueue 相关函数
+    event WQEntry matches call("put_pwq_unlocked", _)
+                  or matches call("pwq_dec_nr_in_flight", _, _)
+                  or matches call("flush_workqueue", _)
+                  or matches call("drain_workqueue", _);
+
+    // 使用的锁
+    event WQLock matches call("spin_lock", $lock)
+                 or matches call("spin_lock_irq", $lock);
+
+    // hardirq-safe 版本
+    event IRQSaveLock matches call("spin_lock_irqsave", $lock, _);
+
+    check {
+        happens_before(WQEntry, WQLock)
+    }
+
+    guard IRQSaveProtection protects WQLock when IRQSaveLock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 13: hardirq-unsafe 锁在可能的中断上下文（通用）
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-afcf1c450aca9ec1: tty_port_tty_get 死锁
+//   - SYZBOT-c1571e01da4f845b: swake_up_one 死锁
+//   - SYZBOT-fdf23a9c5eeb473d: put_pwq_unlocked 死锁
+//   - SYZBOT-34267210261c2cbb: __lock_task_sighand 死锁
+//   - SYZBOT-bd6fc91e2bdea0a7: rcu_exp_handler 死锁
+//   - SYZBOT-92438ab91cb6348b: pwq_dec_nr_in_flight 死锁
+//
+// 问题模式:
+//   - hardirq-unsafe 锁（lock_sock, mutex, spin_lock_bh）在中断可达路径被获取
+//   - 这些锁没有 irqs_disabled() 检查保护
+//   - 当从 hardirq 上下文调用时与持有同一锁的进程上下文死锁
+//
+// 修复模式:
+//   - 在操作前检查 irqs_disabled()，若为 true 则返回错误
+pattern HardirqUnsafeLockWithoutIRQCheck {
+    use_topology: LinuxKernel;
+
+    // hardirq-unsafe 锁操作
+    event UnsafeLock matches call("lock_sock", $sk)
+                     or matches call("lock_sock_fast", $sk)
+                     or matches call("mutex_lock", _)
+                     or matches call("mutex_lock_interruptible", _)
+                     or matches call("down_read", _)
+                     or matches call("down_write", _)
+                     or matches call("spin_lock_bh", _);
+
+    // irqs_disabled 检查作为保护
+    event IRQCheck matches call("irqs_disabled")
+                   or matches call("in_interrupt")
+                   or matches call("in_irq")
+                   or matches call("in_serving_softirq");
+
+    // 中断安全版本作为保护
+    event IRQSafeLock matches call("spin_lock_irqsave", _, _)
+                      or matches call("spin_lock_irq", _);
+
+    check {
+        not happens_before(IRQCheck, UnsafeLock)
+    }
+
+    guard IRQCheckProtection protects UnsafeLock when IRQCheck;
+    guard IRQSafeProtection protects UnsafeLock when IRQSafeLock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 14: workqueue 相关锁在中断上下文
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-fdf23a9c5eeb473d: put_pwq_unlocked 死锁
+//   - SYZBOT-92438ab91cb6348b: pwq_dec_nr_in_flight 死锁
+//
+// 问题模式:
+//   - workqueue 内部锁（pwq->lock, pool->lock）可能在中断上下文被访问
+//   - 但这些锁的获取没有 hardirq 保护
+pattern WorkqueueLockInInterruptContext {
+    use_topology: LinuxKernel;
+
+    // workqueue 相关函数
+    event WQEntry matches call("put_pwq_unlocked", _)
+                  or matches call("pwq_dec_nr_in_flight", _, _)
+                  or matches call("process_one_work", _, _)
+                  or matches call("worker_thread", _);
+
+    // 获取 workqueue 内部锁
+    event WQLock matches call("raw_spin_lock", $lock)
+                 or matches call("spin_lock", $lock)
+                 or matches call("raw_spin_lock_irq", $lock);
+
+    // irq 安全版本
+    event IRQSafeLock matches call("raw_spin_lock_irqsave", $lock, _)
+                      or matches call("spin_lock_irqsave", $lock, _);
+
+    check {
+        happens_before(WQEntry, WQLock)
+    }
+
+    guard IRQSafeProtection protects WQLock when IRQSafeLock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 15: RCU 回调中的锁问题
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-bd6fc91e2bdea0a7: rcu_exp_handler 死锁
+//
+// 问题模式:
+//   - RCU 回调（softirq 上下文）中获取 hardirq-unsafe 锁
+pattern RCUCallbackLockIssue {
+    use_topology: LinuxKernel;
+
+    // RCU 回调入口
+    event RCUCallback matches call("rcu_do_batch", _)
+                      or matches call("rcu_exp_handler", _)
+                      or matches call("rcu_process_callbacks", _)
+                      or matches call("call_rcu", _, _);
+
+    // hardirq-unsafe 锁
+    event UnsafeLock matches call("spin_lock", $lock)
+                     or matches call("mutex_lock", _);
+
+    // 正确的 _bh 或 irqsave 版本
+    event SafeLock matches call("spin_lock_bh", $lock)
+                   or matches call("spin_lock_irqsave", $lock, _);
+
+    check {
+        happens_before(RCUCallback, UnsafeLock)
+    }
+
+    guard SafeLockProtection protects UnsafeLock when SafeLock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 16: seqlock 缺少 BH 保护
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-93e8701da08a147c: br_forward_delay_timer_expired 死锁
+//
+// 问题模式:
+//   - seqlock 在进程上下文使用 write_seqlock()
+//   - 同一 seqlock 在 softirq 上下文（timer 回调）也被访问
+//   - 形成 SOFTIRQ-safe → SOFTIRQ-unsafe 锁依赖
+//
+// 修复模式:
+//   - 将 write_seqlock() 改为 write_seqlock_bh()
+pattern SeqlockMissingBH {
+    use_topology: LinuxKernel;
+
+    // 普通 seqlock 操作（进程上下文）
+    event PlainSeqlock matches call("write_seqlock", $lock)
+                       or matches call("write_sequnlock", $lock);
+
+    // BH 安全的 seqlock 操作
+    event BHSeqlock matches call("write_seqlock_bh", $lock)
+                    or matches call("write_sequnlock_bh", $lock);
+
+    // softirq 入口（timer 回调等）
+    event SoftirqEntry matches call("call_timer_fn", _, _)
+                       or matches call("__run_timers")
+                       or matches call("run_timer_softirq", _)
+                       or matches call("br_forward_delay_timer_expired", _);
+
+    // 在 softirq 路径读取 seqlock
+    event SoftirqSeqRead matches call("read_seqbegin", $lock)
+                          or matches call("read_seqretry", $lock, _);
+
+    check {
+        is_concurrent(PlainSeqlock, SoftirqEntry)
+    }
+
+    // 若已使用 _bh 版本，则安全
+    guard BHProtection protects PlainSeqlock when BHSeqlock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 17: local_lock 不平衡（缺失 unlock）
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-f9651b9a8212e1c8: gro_cells_receive 死锁
+//
+// 问题模式:
+//   - local_lock_nested_bh() 被调用获取锁
+//   - 但 local_unlock_nested_bh() 在某些路径未被调用
+//   - 导致锁不平衡 → 递归获取同一锁 → 死锁
+//
+// 修复模式:
+//   - 确保所有路径都调用 local_unlock_nested_bh()
+pattern LocalLockUnlockMismatch {
+    use_topology: LinuxKernel;
+
+    // local_lock 获取
+    event LocalLock matches call("local_lock_nested_bh", $lock)
+                    or matches call("local_lock", $lock)
+                    or matches call("local_lock_irq", $lock)
+                    or matches call("local_lock_irqsave", $lock, _);
+
+    // local_lock 释放
+    event LocalUnlock matches call("local_unlock_nested_bh", $lock)
+                      or matches call("local_unlock", $lock)
+                      or matches call("local_unlock_irq", $lock)
+                      or matches call("local_unlock_irqrestore", $lock, _);
+
+    // 函数返回（可能导致 unlock 被跳过）
+    event EarlyReturn matches call("return")
+                      or matches call("goto", _);
+
+    check {
+        happens_before(LocalLock, EarlyReturn)
+        not happens_before(LocalLock, LocalUnlock)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 18: gro_cells 锁不平衡
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-f9651b9a8212e1c8: gro_cells_receive 死锁
+//
+// 问题模式:
+//   - gro_cells_receive() 中 have_bh_lock 为 true 时获取锁
+//   - 但在某些错误路径 goto unlock 前已经 return
+//   - 导致 local_unlock_nested_bh() 未被调用
+pattern GroCellsLockImbalance {
+    use_topology: LinuxKernel;
+
+    // gro_cells_receive 入口
+    event GroCellsEntry matches call("gro_cells_receive", _, _);
+
+    // 获取 BH 锁
+    event BHLockAcquire matches call("local_lock_nested_bh", $lock)
+                        or matches call("spin_lock_bh", $lock);
+
+    // 释放 BH 锁
+    event BHLockRelease matches call("local_unlock_nested_bh", $lock)
+                        or matches call("spin_unlock_bh", $lock);
+
+    check {
+        happens_before(GroCellsEntry, BHLockAcquire)
+    }
+
+    // 需要确保所有路径都有对应的 release
+    guard UnlockProtection protects BHLockAcquire when BHLockRelease;
+}

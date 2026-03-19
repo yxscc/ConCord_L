@@ -1,0 +1,67 @@
+# SYZBOT-748e46660ec5ae21 - Syzbot Bug Report
+
+## Title
+KCSAN: data-race in wg_xmit / wg_xmit (4)
+
+- **Crash Type**: KCSAN
+- **Subsystem**: 
+- **Reproducer**: 6
+- **Bisect**: 
+- **Crash Count**: 
+
+## References
+- Syzbot: https://syzkaller.appspot.com/bug?id=748e46660ec5ae21e63e6c9f3f4157ab408c6f50
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=93da8d75a66568ba4bb5b14ad2833acd7304cd02 (wireguard: use DEV_STATS_INC())
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireguard/device.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n231 (drivers/net/wireguard/device.c:231)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/netdevice.h?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n4918 (include/linux/netdevice.h:4918)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/netdevice.h?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n4932 (include/linux/netdevice.h:4932)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/dev.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n3543 (net/core/dev.c:3543)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/dev.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n3559 (net/core/dev.c:3559)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/dev.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n4344 (net/core/dev.c:4344)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/netdevice.h?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n3112 (include/linux/netdevice.h:3112)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/filter.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n2132 (net/core/filter.c:2132)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/filter.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n2162 (net/core/filter.c:2162)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/filter.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n2185 (net/core/filter.c:2185)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/filter.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n2456 (net/core/filter.c:2456)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/filter.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n2428 (net/core/filter.c:2428)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/bpf/core.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n1958 (kernel/bpf/core.c:1958)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/bpf/core.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n2199 (kernel/bpf/core.c:2199)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/bpf.h?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n1192 (include/linux/bpf.h:1192)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/filter.h?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n651 (include/linux/filter.h:651)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/filter.h?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n658 (include/linux/filter.h:658)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/bpf/test_run.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n423 (net/bpf/test_run.c:423)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/bpf/test_run.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n1046 (net/bpf/test_run.c:1046)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/bpf/syscall.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n4040 (kernel/bpf/syscall.c:4040)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/bpf/syscall.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n5401 (kernel/bpf/syscall.c:5401)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/bpf/syscall.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n5487 (kernel/bpf/syscall.c:5487)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/bpf/syscall.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n5485 (kernel/bpf/syscall.c:5485)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/bpf/syscall.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n5485 (kernel/bpf/syscall.c:5485)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n51 (arch/x86/entry/common.c:51)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n82 (arch/x86/entry/common.c:82)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/drivers/net/wireguard/device.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n231 (drivers/net/wireguard/device.c:231)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/netdevice.h?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n4918 (include/linux/netdevice.h:4918)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/netdevice.h?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n4932 (include/linux/netdevice.h:4932)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/dev.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n3543 (net/core/dev.c:3543)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/dev.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n3559 (net/core/dev.c:3559)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/dev.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n4344 (net/core/dev.c:4344)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/netdevice.h?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n3112 (include/linux/netdevice.h:3112)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/filter.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n2132 (net/core/filter.c:2132)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/filter.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n2162 (net/core/filter.c:2162)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/filter.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n2185 (net/core/filter.c:2185)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/filter.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n2456 (net/core/filter.c:2456)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/core/filter.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n2428 (net/core/filter.c:2428)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/bpf/core.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n1958 (kernel/bpf/core.c:1958)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/bpf/core.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n2199 (kernel/bpf/core.c:2199)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/bpf.h?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n1192 (include/linux/bpf.h:1192)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/filter.h?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n651 (include/linux/filter.h:651)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/include/linux/filter.h?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n658 (include/linux/filter.h:658)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/bpf/test_run.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n423 (net/bpf/test_run.c:423)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/net/bpf/test_run.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n1046 (net/bpf/test_run.c:1046)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/bpf/syscall.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n4040 (kernel/bpf/syscall.c:4040)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/bpf/syscall.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n5401 (kernel/bpf/syscall.c:5401)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/bpf/syscall.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n5487 (kernel/bpf/syscall.c:5487)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/bpf/syscall.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n5485 (kernel/bpf/syscall.c:5485)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/kernel/bpf/syscall.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n5485 (kernel/bpf/syscall.c:5485)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n51 (arch/x86/entry/common.c:51)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f#n82 (arch/x86/entry/common.c:82)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=4bbdb725a36b0d235f3b832bd0c1e885f0442d9f (4bbdb725a36b)

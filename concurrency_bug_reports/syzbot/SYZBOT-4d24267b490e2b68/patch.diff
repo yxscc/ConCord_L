@@ -1,0 +1,708 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=49fd90b2cc332b8607a616d99d4bb792f18208b9 ---
+
+From 49fd90b2cc332b8607a616d99d4bb792f18208b9 Mon Sep 17 00:00:00 2001
+From: Kent Overstreet <kent.overstreet@linux.dev>
+Date: Wed, 25 Sep 2024 18:17:31 -0400
+Subject: [PATCH] bcachefs: Fix unlocked access to c->disk_sb.sb in
+ bch2_replicas_entry_validate()
+
+Signed-off-by: Kent Overstreet <kent.overstreet@linux.dev>
+---
+ fs/bcachefs/journal_io.c |  2 +-
+ fs/bcachefs/replicas.c   | 18 ++++++++++++++----
+ fs/bcachefs/replicas.h   |  2 +-
+ 3 files changed, 16 insertions(+), 6 deletions(-)
+
+diff --git a/fs/bcachefs/journal_io.c b/fs/bcachefs/journal_io.c
+index 30460bce04becc..954f6a96e0f4d8 100644
+--- a/fs/bcachefs/journal_io.c
++++ b/fs/bcachefs/journal_io.c
+@@ -605,7 +605,7 @@ static int journal_entry_data_usage_validate(struct bch_fs *c,
+ 		goto out;
+ 	}
+ 
+-	if (journal_entry_err_on(bch2_replicas_entry_validate(&u->r, c->disk_sb.sb, &err),
++	if (journal_entry_err_on(bch2_replicas_entry_validate(&u->r, c, &err),
+ 				 c, version, jset, entry,
+ 				 journal_entry_data_usage_bad_size,
+ 				 "invalid journal entry usage: %s", err.buf)) {
+diff --git a/fs/bcachefs/replicas.c b/fs/bcachefs/replicas.c
+index 998c0bd068023a..bcb3276747e008 100644
+--- a/fs/bcachefs/replicas.c
++++ b/fs/bcachefs/replicas.c
+@@ -66,9 +66,9 @@ void bch2_replicas_entry_to_text(struct printbuf *out,
+ 	prt_printf(out, "]");
+ }
+ 
+-int bch2_replicas_entry_validate(struct bch_replicas_entry_v1 *r,
+-				 struct bch_sb *sb,
+-				 struct printbuf *err)
++static int bch2_replicas_entry_validate_locked(struct bch_replicas_entry_v1 *r,
++					       struct bch_sb *sb,
++					       struct printbuf *err)
+ {
+ 	if (!r->nr_devs) {
+ 		prt_printf(err, "no devices in entry ");
+@@ -94,6 +94,16 @@ int bch2_replicas_entry_validate(struct bch_replicas_entry_v1 *r,
+ 	return -BCH_ERR_invalid_replicas_entry;
+ }
+ 
++int bch2_replicas_entry_validate(struct bch_replicas_entry_v1 *r,
++				 struct bch_fs *c,
++				 struct printbuf *err)
++{
++	mutex_lock(&c->sb_lock);
++	int ret = bch2_replicas_entry_validate_locked(r, c->disk_sb.sb, err);
++	mutex_unlock(&c->sb_lock);
++	return ret;
++}
++
+ void bch2_cpu_replicas_to_text(struct printbuf *out,
+ 			       struct bch_replicas_cpu *r)
+ {
+@@ -676,7 +686,7 @@ static int bch2_cpu_replicas_validate(struct bch_replicas_cpu *cpu_r,
+ 		struct bch_replicas_entry_v1 *e =
+ 			cpu_replicas_entry(cpu_r, i);
+ 
+-		int ret = bch2_replicas_entry_validate(e, sb, err);
++		int ret = bch2_replicas_entry_validate_locked(e, sb, err);
+ 		if (ret)
+ 			return ret;
+ 
+diff --git a/fs/bcachefs/replicas.h b/fs/bcachefs/replicas.h
+index 622482559c3db1..5aba2c1ce1331a 100644
+--- a/fs/bcachefs/replicas.h
++++ b/fs/bcachefs/replicas.h
+@@ -10,7 +10,7 @@ void bch2_replicas_entry_sort(struct bch_replicas_entry_v1 *);
+ void bch2_replicas_entry_to_text(struct printbuf *,
+ 				 struct bch_replicas_entry_v1 *);
+ int bch2_replicas_entry_validate(struct bch_replicas_entry_v1 *,
+-				 struct bch_sb *, struct printbuf *);
++				 struct bch_fs *, struct printbuf *);
+ void bch2_cpu_replicas_to_text(struct printbuf *, struct bch_replicas_cpu *);
+ 
+ static inline struct bch_replicas_entry_v1 *
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=87d6aab2389e5ce0197d8257d5f8ee965a67c4cd ---
+
+From bc0dcbc5c2c539f37004f2cce0e6e245b2e50b6c Mon Sep 17 00:00:00 2001
+From: Srujana Challa <schalla@marvell.com>
+Date: Mon, 16 Sep 2024 21:52:55 +0530
+Subject: [PATCH 1/5] vdpa/octeon_ep: Fix format specifier for pointers in
+ debug messages
+
+Updates the debug messages in octep_vdpa_hw.c to use the %p format
+specifier for pointers instead of casting them to u64.
+
+Fixes smatch warning:
+octep_hw_caps_read() warn: argument 3 to %016llx specifier is cast
+from pointer
+
+Fixes: 8b6c724cdab8 ("virtio: vdpa: vDPA driver for Marvell OCTEON DPU devices")
+Reported-by: kernel test robot <lkp@intel.com>
+Reported-by: Dan Carpenter <dan.carpenter@linaro.org>
+Closes: https://lore.kernel.org/r/202409160431.bRhZWhiU-lkp@intel.com/
+Signed-off-by: Srujana Challa <schalla@marvell.com>
+Message-Id: <20240916162255.677774-1-schalla@marvell.com>
+Signed-off-by: Michael S. Tsirkin <mst@redhat.com>
+---
+ drivers/vdpa/octeon_ep/octep_vdpa_hw.c | 12 ++++++------
+ 1 file changed, 6 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/vdpa/octeon_ep/octep_vdpa_hw.c b/drivers/vdpa/octeon_ep/octep_vdpa_hw.c
+index 11bd76ae18cf93..1d4767b33315e2 100644
+--- a/drivers/vdpa/octeon_ep/octep_vdpa_hw.c
++++ b/drivers/vdpa/octeon_ep/octep_vdpa_hw.c
+@@ -475,11 +475,11 @@ int octep_hw_caps_read(struct octep_hw *oct_hw, struct pci_dev *pdev)
+ 		dev_err(dev, "Incomplete PCI capabilities");
+ 		return -EIO;
+ 	}
+-	dev_info(dev, "common cfg mapped at: 0x%016llx\n", (u64)(uintptr_t)oct_hw->common_cfg);
+-	dev_info(dev, "device cfg mapped at: 0x%016llx\n", (u64)(uintptr_t)oct_hw->dev_cfg);
+-	dev_info(dev, "isr cfg mapped at: 0x%016llx\n", (u64)(uintptr_t)oct_hw->isr);
+-	dev_info(dev, "notify base: 0x%016llx, notify off multiplier: %u\n",
+-		 (u64)(uintptr_t)oct_hw->notify_base, oct_hw->notify_off_multiplier);
++	dev_info(dev, "common cfg mapped at: %p\n", oct_hw->common_cfg);
++	dev_info(dev, "device cfg mapped at: %p\n", oct_hw->dev_cfg);
++	dev_info(dev, "isr cfg mapped at: %p\n", oct_hw->isr);
++	dev_info(dev, "notify base: %p, notify off multiplier: %u\n",
++		 oct_hw->notify_base, oct_hw->notify_off_multiplier);
+ 
+ 	oct_hw->config_size = octep_get_config_size(oct_hw);
+ 	oct_hw->features = octep_hw_get_dev_features(oct_hw);
+@@ -511,7 +511,7 @@ int octep_hw_caps_read(struct octep_hw *oct_hw, struct pci_dev *pdev)
+ 	}
+ 	mbox = octep_get_mbox(oct_hw);
+ 	octep_mbox_init(mbox);
+-	dev_info(dev, "mbox mapped at: 0x%016llx\n", (u64)(uintptr_t)mbox);
++	dev_info(dev, "mbox mapped at: %p\n", mbox);
+ 
+ 	return 0;
+ }
+
+From 83c334ed521638c8dffe545ddf49d61430680308 Mon Sep 17 00:00:00 2001
+From: "Michael S. Tsirkin" <mst@redhat.com>
+Date: Thu, 12 Sep 2024 10:37:53 -0400
+Subject: [PATCH 2/5] virtio_ring: tag event_triggered as racy for KCSAN
+
+Setting event_triggered from the interrupt handler
+is fundamentally racy. There are races of 2 types:
+1. vq processing can read false value while interrupt
+   triggered and set it to true.
+   result will be a bit of extra work when disabling cbs, no big deal.
+
+1. vq processing can set false value then interrupt
+   immediately sets true value
+   since interrupt then triggers a callback which will
+   process buffers, this is also not an issue.
+
+However, looks like KCSAN can not figure all this out, and warns about
+the race between the write and the read.  Tag the access data_racy for
+now.  We should probably look at ways to make this more
+straight-forwardly correct.
+
+Message-ID: <6bdd771a4fb7625a9227971b3cf4745c34c31a32.1726153334.git.mst@redhat.com>
+Reported-by: syzbot+8a02104389c2e0ef5049@syzkaller.appspotmail.com
+Signed-off-by: Michael S. Tsirkin <mst@redhat.com>
+Acked-by: Jason Wang <jasowang@redhat.com>
+Acked-by: Marco Elver <elver@google.com>
+---
+ drivers/virtio/virtio_ring.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/virtio/virtio_ring.c b/drivers/virtio/virtio_ring.c
+index be7309b1e86027..98374ed7c57723 100644
+--- a/drivers/virtio/virtio_ring.c
++++ b/drivers/virtio/virtio_ring.c
+@@ -2588,7 +2588,7 @@ irqreturn_t vring_interrupt(int irq, void *_vq)
+ 
+ 	/* Just a hint for performance: so it's ok that this can be racy! */
+ 	if (vq->event)
+-		vq->event_triggered = true;
++		data_race(vq->event_triggered = true);
+ 
+ 	pr_debug("virtqueue callback for %p (%p)\n", vq, vq->vq.callback);
+ 	if (vq->vq.callback)
+
+From b9efbe2b8f0177fa97bfab290d60858900aa196b Mon Sep 17 00:00:00 2001
+From: "Michael S. Tsirkin" <mst@redhat.com>
+Date: Mon, 16 Sep 2024 14:16:44 -0400
+Subject: [PATCH 3/5] virtio_console: fix misc probe bugs
+
+This fixes the following issue discovered by code review:
+
+after vqs have been created, a buggy device can send an interrupt.
+
+A control vq callback will then try to schedule control_work which has
+not been initialized yet. Similarly for config interrupt.  Further, in
+and out vq callbacks invoke find_port_by_vq which attempts to take
+ports_lock which also has not been initialized.
+
+To fix, init all locks and work before creating vqs.
+
+Message-ID: <ad982e975a6160ad110c623c016041311ca15b4f.1726511547.git.mst@redhat.com>
+Fixes: 17634ba25544 ("virtio: console: Add a new MULTIPORT feature, support for generic ports")
+Signed-off-by: Michael S. Tsirkin <mst@redhat.com>
+---
+ drivers/char/virtio_console.c | 18 ++++++++++--------
+ 1 file changed, 10 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/char/virtio_console.c b/drivers/char/virtio_console.c
+index de7d720d99fa94..bcb05fc44c998d 100644
+--- a/drivers/char/virtio_console.c
++++ b/drivers/char/virtio_console.c
+@@ -2007,25 +2007,27 @@ static int virtcons_probe(struct virtio_device *vdev)
+ 		multiport = true;
+ 	}
+ 
+-	err = init_vqs(portdev);
+-	if (err < 0) {
+-		dev_err(&vdev->dev, "Error %d initializing vqs\n", err);
+-		goto free_chrdev;
+-	}
+-
+ 	spin_lock_init(&portdev->ports_lock);
+ 	INIT_LIST_HEAD(&portdev->ports);
+ 	INIT_LIST_HEAD(&portdev->list);
+ 
+-	virtio_device_ready(portdev->vdev);
+-
+ 	INIT_WORK(&portdev->config_work, &config_work_handler);
+ 	INIT_WORK(&portdev->control_work, &control_work_handler);
+ 
+ 	if (multiport) {
+ 		spin_lock_init(&portdev->c_ivq_lock);
+ 		spin_lock_init(&portdev->c_ovq_lock);
++	}
+ 
++	err = init_vqs(portdev);
++	if (err < 0) {
++		dev_err(&vdev->dev, "Error %d initializing vqs\n", err);
++		goto free_chrdev;
++	}
++
++	virtio_device_ready(portdev->vdev);
++
++	if (multiport) {
+ 		err = fill_queue(portdev->c_ivq, &portdev->c_ivq_lock);
+ 		if (err < 0) {
+ 			dev_err(&vdev->dev,
+
+From a194c985973276b2f280428c848f20369bb83734 Mon Sep 17 00:00:00 2001
+From: "Michael S. Tsirkin" <mst@redhat.com>
+Date: Wed, 2 Oct 2024 09:35:20 -0400
+Subject: [PATCH 4/5] vsock/virtio: use GFP_ATOMIC under RCU read lock
+
+virtio_transport_send_pkt in now called on transport fast path,
+under RCU read lock. In that case, we have a bug: virtio_add_sgs
+is called with GFP_KERNEL, and might sleep.
+
+Pass the gfp flags as an argument, and use GFP_ATOMIC on
+the fast path.
+
+Link: https://lore.kernel.org/all/hfcr2aget2zojmqpr4uhlzvnep4vgskblx5b6xf2ddosbsrke7@nt34bxgp7j2x
+Fixes: efcd71af38be ("vsock/virtio: avoid queuing packets when intermediate queue is empty")
+Reported-by: Christian Brauner <brauner@kernel.org>
+Cc: Stefano Garzarella <sgarzare@redhat.com>
+Cc: Luigi Leonardi <luigi.leonardi@outlook.com>
+Message-ID: <3fbfb6e871f625f89eb578c7228e127437b1975a.1727876449.git.mst@redhat.com>
+Signed-off-by: Michael S. Tsirkin <mst@redhat.com>
+Reviewed-by: Pankaj Gupta <pankaj.gupta@amd.com>
+Reviewed-by: Christian Brauner <brauner@kernel.org>
+Reviewed-by: Luigi Leonardi <luigi.leonardi@outlook.com>
+Reviewed-by: Stefano Garzarella <sgarzare@redhat.com>
+---
+ net/vmw_vsock/virtio_transport.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+diff --git a/net/vmw_vsock/virtio_transport.c b/net/vmw_vsock/virtio_transport.c
+index f992f9a216f054..0cd965f24609e5 100644
+--- a/net/vmw_vsock/virtio_transport.c
++++ b/net/vmw_vsock/virtio_transport.c
+@@ -96,7 +96,7 @@ static u32 virtio_transport_get_local_cid(void)
+ 
+ /* Caller need to hold vsock->tx_lock on vq */
+ static int virtio_transport_send_skb(struct sk_buff *skb, struct virtqueue *vq,
+-				     struct virtio_vsock *vsock)
++				     struct virtio_vsock *vsock, gfp_t gfp)
+ {
+ 	int ret, in_sg = 0, out_sg = 0;
+ 	struct scatterlist **sgs;
+@@ -140,7 +140,7 @@ static int virtio_transport_send_skb(struct sk_buff *skb, struct virtqueue *vq,
+ 		}
+ 	}
+ 
+-	ret = virtqueue_add_sgs(vq, sgs, out_sg, in_sg, skb, GFP_KERNEL);
++	ret = virtqueue_add_sgs(vq, sgs, out_sg, in_sg, skb, gfp);
+ 	/* Usually this means that there is no more space available in
+ 	 * the vq
+ 	 */
+@@ -178,7 +178,7 @@ virtio_transport_send_pkt_work(struct work_struct *work)
+ 
+ 		reply = virtio_vsock_skb_reply(skb);
+ 
+-		ret = virtio_transport_send_skb(skb, vq, vsock);
++		ret = virtio_transport_send_skb(skb, vq, vsock, GFP_KERNEL);
+ 		if (ret < 0) {
+ 			virtio_vsock_skb_queue_head(&vsock->send_pkt_queue, skb);
+ 			break;
+@@ -221,7 +221,7 @@ static int virtio_transport_send_skb_fast_path(struct virtio_vsock *vsock, struc
+ 	if (unlikely(ret == 0))
+ 		return -EBUSY;
+ 
+-	ret = virtio_transport_send_skb(skb, vq, vsock);
++	ret = virtio_transport_send_skb(skb, vq, vsock, GFP_ATOMIC);
+ 	if (ret == 0)
+ 		virtqueue_kick(vq);
+ 
+
+From 221af82f606d928ccef19a16d35633c63026f1be Mon Sep 17 00:00:00 2001
+From: Haoran Zhang <wh1sper@zju.edu.cn>
+Date: Tue, 1 Oct 2024 15:14:15 -0500
+Subject: [PATCH 5/5] vhost/scsi: null-ptr-dereference in vhost_scsi_get_req()
+
+Since commit 3f8ca2e115e5 ("vhost/scsi: Extract common handling code
+from control queue handler") a null pointer dereference bug can be
+triggered when guest sends an SCSI AN request.
+
+In vhost_scsi_ctl_handle_vq(), `vc.target` is assigned with
+`&v_req.tmf.lun[1]` within a switch-case block and is then passed to
+vhost_scsi_get_req() which extracts `vc->req` and `tpg`. However, for
+a `VIRTIO_SCSI_T_AN_*` request, tpg is not required, so `vc.target` is
+set to NULL in this branch. Later, in vhost_scsi_get_req(),
+`vc->target` is dereferenced without being checked, leading to a null
+pointer dereference bug. This bug can be triggered from guest.
+
+When this bug occurs, the vhost_worker process is killed while holding
+`vq->mutex` and the corresponding tpg will remain occupied
+indefinitely.
+
+Below is the KASAN report:
+Oops: general protection fault, probably for non-canonical address
+0xdffffc0000000000: 0000 [#1] PREEMPT SMP KASAN NOPTI
+KASAN: null-ptr-deref in range [0x0000000000000000-0x0000000000000007]
+CPU: 1 PID: 840 Comm: poc Not tainted 6.10.0+ #1
+Hardware name: QEMU Ubuntu 24.04 PC (i440FX + PIIX, 1996), BIOS
+1.16.3-debian-1.16.3-2 04/01/2014
+RIP: 0010:vhost_scsi_get_req+0x165/0x3a0
+Code: 00 fc ff df 48 89 fa 48 c1 ea 03 80 3c 02 00 0f 85 2b 02 00 00
+48 b8 00 00 00 00 00 fc ff df 4d 8b 65 30 4c 89 e2 48 c1 ea 03 <0f> b6
+04 02 4c 89 e2 83 e2 07 38 d0 7f 08 84 c0 0f 85 be 01 00 00
+RSP: 0018:ffff888017affb50 EFLAGS: 00010246
+RAX: dffffc0000000000 RBX: ffff88801b000000 RCX: 0000000000000000
+RDX: 0000000000000000 RSI: 0000000000000000 RDI: ffff888017affcb8
+RBP: ffff888017affb80 R08: 0000000000000000 R09: 0000000000000000
+R10: 0000000000000000 R11: 0000000000000000 R12: 0000000000000000
+R13: ffff888017affc88 R14: ffff888017affd1c R15: ffff888017993000
+FS:  000055556e076500(0000) GS:ffff88806b100000(0000) knlGS:0000000000000000
+CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+CR2: 00000000200027c0 CR3: 0000000010ed0004 CR4: 0000000000370ef0
+Call Trace:
+ <TASK>
+ ? show_regs+0x86/0xa0
+ ? die_addr+0x4b/0xd0
+ ? exc_general_protection+0x163/0x260
+ ? asm_exc_general_protection+0x27/0x30
+ ? vhost_scsi_get_req+0x165/0x3a0
+ vhost_scsi_ctl_handle_vq+0x2a4/0xca0
+ ? __pfx_vhost_scsi_ctl_handle_vq+0x10/0x10
+ ? __switch_to+0x721/0xeb0
+ ? __schedule+0xda5/0x5710
+ ? __kasan_check_write+0x14/0x30
+ ? _raw_spin_lock+0x82/0xf0
+ vhost_scsi_ctl_handle_kick+0x52/0x90
+ vhost_run_work_list+0x134/0x1b0
+ vhost_task_fn+0x121/0x350
+...
+ </TASK>
+---[ end trace 0000000000000000 ]---
+
+Let's add a check in vhost_scsi_get_req.
+
+Fixes: 3f8ca2e115e5 ("vhost/scsi: Extract common handling code from control queue handler")
+Signed-off-by: Haoran Zhang <wh1sper@zju.edu.cn>
+[whitespace fixes]
+Signed-off-by: Mike Christie <michael.christie@oracle.com>
+Message-Id: <b26d7ddd-b098-4361-88f8-17ca7f90adf7@oracle.com>
+Signed-off-by: Michael S. Tsirkin <mst@redhat.com>
+---
+ drivers/vhost/scsi.c | 27 +++++++++++++++------------
+ 1 file changed, 15 insertions(+), 12 deletions(-)
+
+diff --git a/drivers/vhost/scsi.c b/drivers/vhost/scsi.c
+index 006ffacf1c56cb..c50f3fb49a6686 100644
+--- a/drivers/vhost/scsi.c
++++ b/drivers/vhost/scsi.c
+@@ -1029,20 +1029,23 @@ vhost_scsi_get_req(struct vhost_virtqueue *vq, struct vhost_scsi_ctx *vc,
+ 		/* virtio-scsi spec requires byte 0 of the lun to be 1 */
+ 		vq_err(vq, "Illegal virtio-scsi lun: %u\n", *vc->lunp);
+ 	} else {
+-		struct vhost_scsi_tpg **vs_tpg, *tpg;
+-
+-		vs_tpg = vhost_vq_get_backend(vq);	/* validated at handler entry */
+-
+-		tpg = READ_ONCE(vs_tpg[*vc->target]);
+-		if (unlikely(!tpg)) {
+-			vq_err(vq, "Target 0x%x does not exist\n", *vc->target);
+-		} else {
+-			if (tpgp)
+-				*tpgp = tpg;
+-			ret = 0;
++		struct vhost_scsi_tpg **vs_tpg, *tpg = NULL;
++
++		if (vc->target) {
++			/* validated at handler entry */
++			vs_tpg = vhost_vq_get_backend(vq);
++			tpg = READ_ONCE(vs_tpg[*vc->target]);
++			if (unlikely(!tpg)) {
++				vq_err(vq, "Target 0x%x does not exist\n", *vc->target);
++				goto out;
++			}
+ 		}
+-	}
+ 
++		if (tpgp)
++			*tpgp = tpg;
++		ret = 0;
++	}
++out:
+ 	return ret;
+ }
+ 
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=bf4baaa087e2be0279991f1dbf9acaa7a4c9148c ---
+
+From bf4baaa087e2be0279991f1dbf9acaa7a4c9148c Mon Sep 17 00:00:00 2001
+From: Kent Overstreet <kent.overstreet@linux.dev>
+Date: Sat, 5 Oct 2024 17:37:02 -0400
+Subject: [PATCH] bcachefs: Fix lockdep splat in bch2_accounting_read
+
+We can't take sb_lock while holding mark_lock, so split out
+replicas_entry_validate() and replicas_entry_sb_validate() -
+replicas_entry_validate() now uses the normal online device interface.
+
+00039 ========= TEST   set_option
+00039
+00039 WATCHDOG 30
+00040 bcachefs (vdb): starting version 1.12: rebalance_work_acct_fix opts=errors=panic
+00040 bcachefs (vdb): initializing new filesystem
+00040 bcachefs (vdb): going read-write
+00040 bcachefs (vdb): marking superblocks
+00040 bcachefs (vdb): initializing freespace
+00040 bcachefs (vdb): done initializing freespace
+00040 bcachefs (vdb): reading snapshots table
+00040 bcachefs (vdb): reading snapshots done
+00040 bcachefs (vdb): done starting filesystem
+00040 zstd
+00041 bcachefs (vdb): shutting down
+00041 bcachefs (vdb): going read-only
+00041 bcachefs (vdb): finished waiting for writes to stop
+00041 bcachefs (vdb): flushing journal and stopping allocators, journal seq 3
+00041 bcachefs (vdb): flushing journal and stopping allocators complete, journal seq 11
+00041 bcachefs (vdb): shutdown complete, journal seq 12
+00041 bcachefs (vdb): marking filesystem clean
+00041 bcachefs (vdb): shutdown complete
+00041 Setting option on offline fs
+00041 bch2_write_super(): fatal error : attempting to write superblock that wasn't version downgraded (1.12: (unknown version) > 1.10: disk_accounting_v3)
+00041 fatal error - emergency read only
+00041 bch2_write_super(): fatal error : attempting to write superblock that wasn't version downgraded (1.12: (unknown version) > 1.10: disk_accounting_v3)
+00042 bcachefs (vdb): starting version 1.12: rebalance_work_acct_fix opts=errors=panic,compression=zstd
+00042 bcachefs (vdb): recovering from clean shutdown, journal seq 12
+00042 bcachefs (vdb): accounting_read...
+00042
+00042 ======================================================
+00042 WARNING: possible circular locking dependency detected
+00042 6.12.0-rc1-ktest-g805e938a8502 #6807 Not tainted
+00042 ------------------------------------------------------
+00042 mount.bcachefs/665 is trying to acquire lock:
+00045 ffffff80cc280908 (&c->sb_lock){+.+.}-{3:3}, at: bch2_replicas_entry_validate (fs/bcachefs/replicas.c:102)
+00045
+00045 but task is already holding lock:
+00048 ffffff80cc284870 (&c->mark_lock){++++}-{0:0}, at: bch2_accounting_read (fs/bcachefs/disk_accounting.c:670 (discriminator 1))
+00048
+00048 which lock already depends on the new lock.
+00048
+00048
+00048 the existing dependency chain (in reverse order) is:
+00048
+00048 -> #1 (&c->mark_lock){++++}-{0:0}:
+00049 percpu_down_write (kernel/locking/percpu-rwsem.c:232)
+00052 bch2_sb_replicas_to_cpu_replicas (fs/bcachefs/replicas.c:583)
+00055 bch2_sb_to_fs (fs/bcachefs/super-io.c:614)
+00057 bch2_fs_open (fs/bcachefs/super.c:828 fs/bcachefs/super.c:2050)
+00060 bch2_fs_get_tree (fs/bcachefs/fs.c:2067)
+00062 vfs_get_tree (fs/super.c:1801)
+00064 path_mount (fs/namespace.c:3507 fs/namespace.c:3834)
+00066 __arm64_sys_mount (fs/namespace.c:3847 fs/namespace.c:4055 fs/namespace.c:4032 fs/namespace.c:4032)
+00067 invoke_syscall.constprop.0 (arch/arm64/include/asm/syscall.h:61 arch/arm64/kernel/syscall.c:54)
+00068 do_el0_svc (include/linux/thread_info.h:127 (discriminator 2) arch/arm64/kernel/syscall.c:140 (discriminator 2) arch/arm64/kernel/syscall.c:151 (discriminator 2))
+00069 el0_svc (arch/arm64/include/asm/irqflags.h:82 arch/arm64/include/asm/irqflags.h:123 arch/arm64/include/asm/irqflags.h:136 arch/arm64/kernel/entry-common.c:165 arch/arm64/kernel/entry-common.c:178 arch/arm64/kernel/entry-common.c:713)
+00069 ========= FAILED TIMEOUT set_option in 30s
+
+Signed-off-by: Kent Overstreet <kent.overstreet@linux.dev>
+---
+ fs/bcachefs/replicas.c | 34 ++++++++++++++++++++++++++--------
+ 1 file changed, 26 insertions(+), 8 deletions(-)
+
+diff --git a/fs/bcachefs/replicas.c b/fs/bcachefs/replicas.c
+index bcb3276747e008..797da103231897 100644
+--- a/fs/bcachefs/replicas.c
++++ b/fs/bcachefs/replicas.c
+@@ -66,9 +66,9 @@ void bch2_replicas_entry_to_text(struct printbuf *out,
+ 	prt_printf(out, "]");
+ }
+ 
+-static int bch2_replicas_entry_validate_locked(struct bch_replicas_entry_v1 *r,
+-					       struct bch_sb *sb,
+-					       struct printbuf *err)
++static int bch2_replicas_entry_sb_validate(struct bch_replicas_entry_v1 *r,
++					   struct bch_sb *sb,
++					   struct printbuf *err)
+ {
+ 	if (!r->nr_devs) {
+ 		prt_printf(err, "no devices in entry ");
+@@ -98,10 +98,28 @@ int bch2_replicas_entry_validate(struct bch_replicas_entry_v1 *r,
+ 				 struct bch_fs *c,
+ 				 struct printbuf *err)
+ {
+-	mutex_lock(&c->sb_lock);
+-	int ret = bch2_replicas_entry_validate_locked(r, c->disk_sb.sb, err);
+-	mutex_unlock(&c->sb_lock);
+-	return ret;
++	if (!r->nr_devs) {
++		prt_printf(err, "no devices in entry ");
++		goto bad;
++	}
++
++	if (r->nr_required > 1 &&
++	    r->nr_required >= r->nr_devs) {
++		prt_printf(err, "bad nr_required in entry ");
++		goto bad;
++	}
++
++	for (unsigned i = 0; i < r->nr_devs; i++)
++		if (r->devs[i] != BCH_SB_MEMBER_INVALID &&
++		    !bch2_dev_exists(c, r->devs[i])) {
++			prt_printf(err, "invalid device %u in entry ", r->devs[i]);
++			goto bad;
++		}
++
++	return 0;
++bad:
++	bch2_replicas_entry_to_text(err, r);
++	return -BCH_ERR_invalid_replicas_entry;
+ }
+ 
+ void bch2_cpu_replicas_to_text(struct printbuf *out,
+@@ -686,7 +704,7 @@ static int bch2_cpu_replicas_validate(struct bch_replicas_cpu *cpu_r,
+ 		struct bch_replicas_entry_v1 *e =
+ 			cpu_replicas_entry(cpu_r, i);
+ 
+-		int ret = bch2_replicas_entry_validate_locked(e, sb, err);
++		int ret = bch2_replicas_entry_sb_validate(e, sb, err);
+ 		if (ret)
+ 			return ret;
+ 
+
+
+# --- Patch from: https://github.com/koverstreet/bcachefs/commit/1166d22b67675611902976b36dbf38d45848826f ---
+
+From 1166d22b67675611902976b36dbf38d45848826f Mon Sep 17 00:00:00 2001
+From: Kent Overstreet <kent.overstreet@linux.dev>
+Date: Mon, 30 Sep 2024 00:38:13 -0400
+Subject: [PATCH] bcachefs: Kill bch2_propagate_key_to_snapshot_leaves()
+
+Dead code now.
+
+Signed-off-by: Kent Overstreet <kent.overstreet@linux.dev>
+---
+ fs/bcachefs/snapshot.c | 97 ------------------------------------------
+ fs/bcachefs/snapshot.h |  3 --
+ 2 files changed, 100 deletions(-)
+
+diff --git a/fs/bcachefs/snapshot.c b/fs/bcachefs/snapshot.c
+index 1809442b00ee4..9f4d13faf7aaa 100644
+--- a/fs/bcachefs/snapshot.c
++++ b/fs/bcachefs/snapshot.c
+@@ -1732,103 +1732,6 @@ int __bch2_key_has_snapshot_overwrites(struct btree_trans *trans,
+ 	return ret;
+ }
+ 
+-static u32 bch2_snapshot_smallest_child(struct bch_fs *c, u32 id)
+-{
+-	const struct snapshot_t *s = snapshot_t(c, id);
+-
+-	return s->children[1] ?: s->children[0];
+-}
+-
+-static u32 bch2_snapshot_smallest_descendent(struct bch_fs *c, u32 id)
+-{
+-	u32 child;
+-
+-	while ((child = bch2_snapshot_smallest_child(c, id)))
+-		id = child;
+-	return id;
+-}
+-
+-static int bch2_propagate_key_to_snapshot_leaf(struct btree_trans *trans,
+-					       enum btree_id btree,
+-					       struct bkey_s_c interior_k,
+-					       u32 leaf_id, struct bpos *new_min_pos)
+-{
+-	struct btree_iter iter;
+-	struct bpos pos = interior_k.k->p;
+-	struct bkey_s_c k;
+-	struct bkey_i *new;
+-	int ret;
+-
+-	pos.snapshot = leaf_id;
+-
+-	bch2_trans_iter_init(trans, &iter, btree, pos, BTREE_ITER_intent);
+-	k = bch2_btree_iter_peek_slot(&iter);
+-	ret = bkey_err(k);
+-	if (ret)
+-		goto out;
+-
+-	/* key already overwritten in this snapshot? */
+-	if (k.k->p.snapshot != interior_k.k->p.snapshot)
+-		goto out;
+-
+-	if (bpos_eq(*new_min_pos, POS_MIN)) {
+-		*new_min_pos = k.k->p;
+-		new_min_pos->snapshot = leaf_id;
+-	}
+-
+-	new = bch2_bkey_make_mut_noupdate(trans, interior_k);
+-	ret = PTR_ERR_OR_ZERO(new);
+-	if (ret)
+-		goto out;
+-
+-	new->k.p.snapshot = leaf_id;
+-	ret = bch2_trans_update(trans, &iter, new, 0);
+-out:
+-	bch2_set_btree_iter_dontneed(&iter);
+-	bch2_trans_iter_exit(trans, &iter);
+-	return ret;
+-}
+-
+-int bch2_propagate_key_to_snapshot_leaves(struct btree_trans *trans,
+-					  enum btree_id btree,
+-					  struct bkey_s_c k,
+-					  struct bpos *new_min_pos)
+-{
+-	struct bch_fs *c = trans->c;
+-	struct bkey_buf sk;
+-	u32 restart_count = trans->restart_count;
+-	int ret = 0;
+-
+-	bch2_bkey_buf_init(&sk);
+-	bch2_bkey_buf_reassemble(&sk, c, k);
+-	k = bkey_i_to_s_c(sk.k);
+-
+-	*new_min_pos = POS_MIN;
+-
+-	for (u32 id = bch2_snapshot_smallest_descendent(c, k.k->p.snapshot);
+-	     id < k.k->p.snapshot;
+-	     id++) {
+-		if (!bch2_snapshot_is_ancestor(c, id, k.k->p.snapshot) ||
+-		    !bch2_snapshot_is_leaf(c, id))
+-			continue;
+-again:
+-		ret =   btree_trans_too_many_iters(trans) ?:
+-			bch2_propagate_key_to_snapshot_leaf(trans, btree, k, id, new_min_pos) ?:
+-			bch2_trans_commit(trans, NULL, NULL, 0);
+-		if (ret && bch2_err_matches(ret, BCH_ERR_transaction_restart)) {
+-			bch2_trans_begin(trans);
+-			goto again;
+-		}
+-
+-		if (ret)
+-			break;
+-	}
+-
+-	bch2_bkey_buf_exit(&sk, c);
+-
+-	return ret ?: trans_was_restarted(trans, restart_count);
+-}
+-
+ static int bch2_check_snapshot_needs_deletion(struct btree_trans *trans, struct bkey_s_c k)
+ {
+ 	struct bch_fs *c = trans->c;
+diff --git a/fs/bcachefs/snapshot.h b/fs/bcachefs/snapshot.h
+index eb5ef64221d6e..29c94716293e1 100644
+--- a/fs/bcachefs/snapshot.h
++++ b/fs/bcachefs/snapshot.h
+@@ -259,9 +259,6 @@ static inline int bch2_key_has_snapshot_overwrites(struct btree_trans *trans,
+ 	return __bch2_key_has_snapshot_overwrites(trans, id, pos);
+ }
+ 
+-int bch2_propagate_key_to_snapshot_leaves(struct btree_trans *, enum btree_id,
+-					  struct bkey_s_c, struct bpos *);
+-
+ int bch2_snapshots_read(struct bch_fs *);
+ void bch2_fs_snapshots_exit(struct bch_fs *);
+ 

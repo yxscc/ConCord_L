@@ -1,0 +1,100 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f6db9096416209474090d64d8284e7c16c3d8873 ---
+
+From f6db9096416209474090d64d8284e7c16c3d8873 Mon Sep 17 00:00:00 2001
+From: Xin Long <lucien.xin@gmail.com>
+Date: Thu, 20 Aug 2020 15:34:47 +0800
+Subject: [PATCH] tipc: call rcu_read_lock() in tipc_aead_encrypt_done()
+
+b->media->send_msg() requires rcu_read_lock(), as we can see
+elsewhere in tipc,  tipc_bearer_xmit, tipc_bearer_xmit_skb
+and tipc_bearer_bc_xmit().
+
+Syzbot has reported this issue as:
+
+  net/tipc/bearer.c:466 suspicious rcu_dereference_check() usage!
+  Workqueue: cryptd cryptd_queue_worker
+  Call Trace:
+   tipc_l2_send_msg+0x354/0x420 net/tipc/bearer.c:466
+   tipc_aead_encrypt_done+0x204/0x3a0 net/tipc/crypto.c:761
+   cryptd_aead_crypt+0xe8/0x1d0 crypto/cryptd.c:739
+   cryptd_queue_worker+0x118/0x1b0 crypto/cryptd.c:181
+   process_one_work+0x94c/0x1670 kernel/workqueue.c:2269
+   worker_thread+0x64c/0x1120 kernel/workqueue.c:2415
+   kthread+0x3b5/0x4a0 kernel/kthread.c:291
+   ret_from_fork+0x1f/0x30 arch/x86/entry/entry_64.S:293
+
+So fix it by calling rcu_read_lock() in tipc_aead_encrypt_done()
+for b->media->send_msg().
+
+Fixes: fc1b6d6de220 ("tipc: introduce TIPC encryption & authentication")
+Reported-by: syzbot+47bbc6b678d317cccbe0@syzkaller.appspotmail.com
+Signed-off-by: Xin Long <lucien.xin@gmail.com>
+Signed-off-by: David S. Miller <davem@davemloft.net>
+---
+ net/tipc/crypto.c | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/net/tipc/crypto.c b/net/tipc/crypto.c
+index 001bcb0f2480dc..c38babaa4e579b 100644
+--- a/net/tipc/crypto.c
++++ b/net/tipc/crypto.c
+@@ -757,10 +757,12 @@ static void tipc_aead_encrypt_done(struct crypto_async_request *base, int err)
+ 	switch (err) {
+ 	case 0:
+ 		this_cpu_inc(tx->stats->stat[STAT_ASYNC_OK]);
++		rcu_read_lock();
+ 		if (likely(test_bit(0, &b->up)))
+ 			b->media->send_msg(net, skb, b, &tx_ctx->dst);
+ 		else
+ 			kfree_skb(skb);
++		rcu_read_unlock();
+ 		break;
+ 	case -EINPROGRESS:
+ 		return;
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=786a2aa281f4c4ba424ea8b8ea1e85ab62c4a57c ---
+
+From 786a2aa281f4c4ba424ea8b8ea1e85ab62c4a57c Mon Sep 17 00:00:00 2001
+From: Jarkko Sakkinen <jarkko.sakkinen@linux.intel.com>
+Date: Mon, 6 Jul 2020 23:53:42 +0300
+Subject: [PATCH] Revert commit e918e570415c ("tpm_tis: Remove the HID
+ IFX0102")
+
+Removing IFX0102 from tpm_tis was not a right move because both tpm_tis
+and tpm_infineon use the same device ID. Revert the commit and add a
+remark about a bug caused by commit 93e1b7d42e1e ("[PATCH] tpm: add HID
+module parameter").
+
+Fixes: e918e570415c ("tpm_tis: Remove the HID IFX0102")
+Reported-by: Peter Huewe <peterhuewe@gmx.de>
+Reviewed-by: Jerry Snitselaar <jsnitsel@redhat.com>
+Signed-off-by: Jarkko Sakkinen <jarkko.sakkinen@linux.intel.com>
+---
+ drivers/char/tpm/tpm_tis.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/char/tpm/tpm_tis.c b/drivers/char/tpm/tpm_tis.c
+index c58ea10fc92f6a..0b214963539de2 100644
+--- a/drivers/char/tpm/tpm_tis.c
++++ b/drivers/char/tpm/tpm_tis.c
+@@ -235,9 +235,17 @@ static int tpm_tis_pnp_init(struct pnp_dev *pnp_dev,
+ 	return tpm_tis_init(&pnp_dev->dev, &tpm_info);
+ }
+ 
++/*
++ * There is a known bug caused by 93e1b7d42e1e ("[PATCH] tpm: add HID module
++ * parameter"). This commit added IFX0102 device ID, which is also used by
++ * tpm_infineon but ignored to add quirks to probe which driver ought to be
++ * used.
++ */
++
+ static struct pnp_device_id tpm_pnp_tbl[] = {
+ 	{"PNP0C31", 0},		/* TPM */
+ 	{"ATM1200", 0},		/* Atmel */
++	{"IFX0102", 0},		/* Infineon */
+ 	{"BCM0101", 0},		/* Broadcom */
+ 	{"BCM0102", 0},		/* Broadcom */
+ 	{"NSC1200", 0},		/* National */

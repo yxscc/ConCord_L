@@ -1,0 +1,165 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/10cd53bd8a0cd6cd8198fa68cea4c6d0c90d7c12 ---
+
+From 10cd53bd8a0cd6cd8198fa68cea4c6d0c90d7c12 Mon Sep 17 00:00:00 2001
+From: Anibal Pinto <anibal.pinto@oracle.com>
+Date: Thu, 22 Nov 2018 12:18:36 +0100
+Subject: [PATCH] BUG#28911989: LOCK_ORDER: GROUP_REPLICATION PLUGIN MISSING
+ INSTRUMENTATION
+
+Register instrumentation of hold transactions keys and
+Group_member_info_manager::update_lock.
+---
+ mysql-test/suite/group_replication/r/gr_psi_keys.result   | 3 +++
+ plugin/group_replication/include/member_info.h            | 6 +++++-
+ plugin/group_replication/include/plugin_psi.h             | 1 +
+ plugin/group_replication/src/member_info.cc               | 5 ++---
+ plugin/group_replication/src/plugin_psi.cc                | 8 ++++++++
+ .../group_replication/group_replication_member_info-t.cc  | 3 ++-
+ 6 files changed, 21 insertions(+), 5 deletions(-)
+
+diff --git a/mysql-test/suite/group_replication/r/gr_psi_keys.result b/mysql-test/suite/group_replication/r/gr_psi_keys.result
+index 846b4903781e..1d0072f031c2 100644
+--- a/mysql-test/suite/group_replication/r/gr_psi_keys.result
++++ b/mysql-test/suite/group_replication/r/gr_psi_keys.result
+@@ -40,6 +40,7 @@ wait/synch/mutex/group_rpl/LOCK_primary_election_primary_process_run	YES	YES	sin
+ wait/synch/mutex/group_rpl/LOCK_primary_election_running_flag	YES	YES	singleton	0	NULL
+ wait/synch/mutex/group_rpl/LOCK_primary_election_secondary_process_run	YES	YES	singleton	0	NULL
+ wait/synch/mutex/group_rpl/LOCK_primary_election_validation_notification	YES	YES	singleton	0	NULL
++wait/synch/mutex/group_rpl/LOCK_primary_promotion_policy	YES	YES	singleton	0	NULL
+ wait/synch/mutex/group_rpl/LOCK_recovery	YES	YES	singleton	0	NULL
+ wait/synch/mutex/group_rpl/LOCK_recovery_donor_selection	YES	YES	singleton	0	NULL
+ wait/synch/mutex/group_rpl/LOCK_recovery_module_run	YES	YES	singleton	0	NULL
+@@ -49,6 +50,7 @@ wait/synch/mutex/group_rpl/LOCK_session_thread_run	YES	YES	singleton	0	NULL
+ wait/synch/mutex/group_rpl/LOCK_stage_monitor_handler	YES	YES	singleton	0	NULL
+ wait/synch/mutex/group_rpl/LOCK_synchronized_queue	YES	YES	singleton	0	NULL
+ wait/synch/mutex/group_rpl/LOCK_transaction_unblocking	YES	YES	singleton	0	NULL
++wait/synch/mutex/group_rpl/LOCK_group_member_info_manager_update_lock	YES	YES	singleton	0	NULL
+ wait/synch/mutex/group_rpl/LOCK_view_modification_wait	YES	YES	singleton	0	NULL
+ wait/synch/mutex/group_rpl/LOCK_wait_ticket	YES	YES	singleton	0	NULL
+ wait/synch/mutex/group_rpl/LOCK_write_lock_protection	YES	YES	singleton	0	NULL
+@@ -92,6 +94,7 @@ wait/synch/cond/group_rpl/COND_primary_election_secondary_process_run	YES	YES	si
+ wait/synch/cond/group_rpl/COND_primary_election_validation_notification	YES	YES	singleton	0	NULL
+ wait/synch/cond/group_rpl/COND_write_lock_protection	YES	YES	singleton	0	NULL
+ wait/synch/cond/group_rpl/COND_plugin_online	YES	YES	singleton	0	NULL
++wait/synch/cond/group_rpl/COND_primary_promotion_policy	YES	YES	singleton	0	NULL
+ stage/group_rpl/Multi-primary Switch: waiting for pending transactions to finish	YES	YES	progress	0	NULL
+ stage/group_rpl/Multi-primary Switch: waiting on another member step completion	YES	YES	progress	0	NULL
+ stage/group_rpl/Multi-primary Switch: applying buffered transactions	YES	YES	progress	0	NULL
+diff --git a/plugin/group_replication/include/member_info.h b/plugin/group_replication/include/member_info.h
+index e410cdc1e5b5..c0a3afec0c9e 100644
+--- a/plugin/group_replication/include/member_info.h
++++ b/plugin/group_replication/include/member_info.h
+@@ -44,6 +44,7 @@
+ #include "my_sys.h"
+ #include "plugin/group_replication/include/gcs_plugin_messages.h"
+ #include "plugin/group_replication/include/member_version.h"
++#include "plugin/group_replication/include/plugin_psi.h"
+ #include "plugin/group_replication/include/services/notification/notification.h"
+ #include "plugin/group_replication/libmysqlgcs/include/mysql/gcs/gcs_member_identifier.h"
+ 
+@@ -729,7 +730,10 @@ class Group_member_info_manager_interface {
+  */
+ class Group_member_info_manager : public Group_member_info_manager_interface {
+  public:
+-  Group_member_info_manager(Group_member_info *local_member_info);
++  Group_member_info_manager(
++      Group_member_info *local_member_info,
++      PSI_mutex_key psi_mutex_key =
++          key_GR_LOCK_group_member_info_manager_update_lock);
+ 
+   virtual ~Group_member_info_manager();
+ 
+diff --git a/plugin/group_replication/include/plugin_psi.h b/plugin/group_replication/include/plugin_psi.h
+index 9f1302f86c5d..08eebe9af2ba 100644
+--- a/plugin/group_replication/include/plugin_psi.h
++++ b/plugin/group_replication/include/plugin_psi.h
+@@ -112,6 +112,7 @@ extern PSI_mutex_key key_GR_LOCK_applier_module_run,
+     key_GR_LOCK_stage_monitor_handler,
+     key_GR_LOCK_synchronized_queue,
+     key_GR_LOCK_trx_unlocking,
++    key_GR_LOCK_group_member_info_manager_update_lock,
+     key_GR_LOCK_view_modification_wait,
+     key_GR_LOCK_wait_ticket,
+     key_GR_LOCK_write_lock_protection,
+diff --git a/plugin/group_replication/src/member_info.cc b/plugin/group_replication/src/member_info.cc
+index bf8f3bddcc17..9eacb2563ce0 100644
+--- a/plugin/group_replication/src/member_info.cc
++++ b/plugin/group_replication/src/member_info.cc
+@@ -27,7 +27,6 @@
+ #include "my_byteorder.h"
+ #include "my_dbug.h"
+ #include "plugin/group_replication/include/plugin_constants.h"
+-#include "plugin/group_replication/include/plugin_psi.h"
+ 
+ using std::map;
+ using std::string;
+@@ -537,11 +536,11 @@ bool Group_member_info::has_greater_weight(Group_member_info *other) {
+ }
+ 
+ Group_member_info_manager::Group_member_info_manager(
+-    Group_member_info *local_member_info) {
++    Group_member_info *local_member_info, PSI_mutex_key psi_mutex_key) {
+   members = new map<string, Group_member_info *>();
+   this->local_member_info = local_member_info;
+ 
+-  mysql_mutex_init(PSI_NOT_INSTRUMENTED, &update_lock, MY_MUTEX_INIT_FAST);
++  mysql_mutex_init(psi_mutex_key, &update_lock, MY_MUTEX_INIT_FAST);
+ 
+   add(local_member_info);
+ }
+diff --git a/plugin/group_replication/src/plugin_psi.cc b/plugin/group_replication/src/plugin_psi.cc
+index 4a2f660b07de..1fea16e851b7 100644
+--- a/plugin/group_replication/src/plugin_psi.cc
++++ b/plugin/group_replication/src/plugin_psi.cc
+@@ -66,6 +66,7 @@ PSI_mutex_key key_GR_LOCK_applier_module_run,
+     key_GR_LOCK_stage_monitor_handler,
+     key_GR_LOCK_synchronized_queue,
+     key_GR_LOCK_trx_unlocking,
++    key_GR_LOCK_group_member_info_manager_update_lock,
+     key_GR_LOCK_view_modification_wait,
+     key_GR_LOCK_wait_ticket,
+     key_GR_LOCK_write_lock_protection;
+@@ -252,6 +253,8 @@ static PSI_mutex_info all_group_replication_psi_mutex_keys[] = {
+     {&key_GR_LOCK_primary_election_validation_notification,
+      "LOCK_primary_election_validation_notification", PSI_FLAG_SINGLETON, 0,
+      PSI_DOCUMENT_ME},
++    {&key_GR_LOCK_primary_promotion_policy, "LOCK_primary_promotion_policy",
++     PSI_FLAG_SINGLETON, 0, PSI_DOCUMENT_ME},
+     {&key_GR_LOCK_recovery, "LOCK_recovery", PSI_FLAG_SINGLETON, 0,
+      PSI_DOCUMENT_ME},
+     {&key_GR_LOCK_recovery_donor_selection, "LOCK_recovery_donor_selection",
+@@ -271,6 +274,9 @@ static PSI_mutex_info all_group_replication_psi_mutex_keys[] = {
+      PSI_FLAG_SINGLETON, 0, PSI_DOCUMENT_ME},
+     {&key_GR_LOCK_trx_unlocking, "LOCK_transaction_unblocking",
+      PSI_FLAG_SINGLETON, 0, PSI_DOCUMENT_ME},
++    {&key_GR_LOCK_group_member_info_manager_update_lock,
++     "LOCK_group_member_info_manager_update_lock", PSI_FLAG_SINGLETON, 0,
++     PSI_DOCUMENT_ME},
+     {&key_GR_LOCK_view_modification_wait, "LOCK_view_modification_wait",
+      PSI_FLAG_SINGLETON, 0, PSI_DOCUMENT_ME},
+     {&key_GR_LOCK_wait_ticket, "LOCK_wait_ticket", PSI_FLAG_SINGLETON, 0,
+@@ -347,6 +353,8 @@ static PSI_cond_info all_group_replication_psi_condition_keys[] = {
+      PSI_FLAG_SINGLETON, 0, PSI_DOCUMENT_ME},
+     {&key_GR_COND_plugin_online, "COND_plugin_online", PSI_FLAG_SINGLETON, 0,
+      PSI_DOCUMENT_ME},
++    {&key_GR_COND_primary_promotion_policy, "COND_primary_promotion_policy",
++     PSI_FLAG_SINGLETON, 0, PSI_DOCUMENT_ME},
+ };
+ 
+ static PSI_thread_info all_group_replication_psi_thread_keys[] = {
+diff --git a/unittest/gunit/group_replication/group_replication_member_info-t.cc b/unittest/gunit/group_replication/group_replication_member_info-t.cc
+index 433975124c9d..d68d9b8207b0 100644
+--- a/unittest/gunit/group_replication/group_replication_member_info-t.cc
++++ b/unittest/gunit/group_replication/group_replication_member_info-t.cc
+@@ -137,7 +137,8 @@ class ClusterMemberInfoManagerTest : public ::testing::Test {
+         has_enforces_update_everywhere_checks, member_weight,
+         lower_case_table_names);
+ 
+-    cluster_member_mgr = new Group_member_info_manager(local_node);
++    cluster_member_mgr =
++        new Group_member_info_manager(local_node, PSI_NOT_INSTRUMENTED);
+   }
+ 
+   virtual void TearDown() {

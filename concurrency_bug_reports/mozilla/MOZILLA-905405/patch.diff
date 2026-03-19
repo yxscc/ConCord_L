@@ -1,0 +1,108 @@
+# --- Patch attachment: 905405 (id=795270) ---
+From: Robert O'Callahan <robert@ocallahan.org>
+Bug 905405. Wrap mLastNativeEventScheduled in a mutex to avoid racing on it. r=bsmedberg
+
+diff --git a/widget/windows/nsAppShell.cpp b/widget/windows/nsAppShell.cpp
+--- a/widget/windows/nsAppShell.cpp
++++ b/widget/windows/nsAppShell.cpp
+@@ -156,19 +156,22 @@ nsAppShell::DoProcessMoreGeckoEvents()
+   }
+ }
+ 
+ void
+ nsAppShell::ScheduleNativeEventCallback()
+ {
+   // Post a message to the hidden message window
+   NS_ADDREF_THIS(); // will be released when the event is processed
+-  // Time stamp this event so we can detect cases where the event gets
+-  // dropping in sub classes / modal loops we do not control. 
+-  mLastNativeEventScheduled = TimeStamp::NowLoRes();
++  {
++    MutexAutoLock lock(mLastNativeEventScheduledMutex);
++    // Time stamp this event so we can detect cases where the event gets
++    // dropping in sub classes / modal loops we do not control.
++    mLastNativeEventScheduled = TimeStamp::NowLoRes();
++  }
+   ::PostMessage(mEventWnd, sAppShellGeckoMsgId, 0, reinterpret_cast<LPARAM>(this));
+ }
+ 
+ bool
+ nsAppShell::ProcessNextNativeEvent(bool mayWait)
+ {
+   // Notify ipc we are spinning a (possibly nested) gecko event loop.
+   mozilla::ipc::RPCChannel::NotifyGeckoEventDispatch();
+@@ -233,15 +236,20 @@ nsAppShell::ProcessNextNativeEvent(bool 
+   if (mNativeCallbackPending && mEventloopNestingLevel == 1)
+     DoProcessMoreGeckoEvents();
+ 
+   // Check for starved native callbacks. If we haven't processed one
+   // of these events in NATIVE_EVENT_STARVATION_LIMIT, fire one off.
+   static const mozilla::TimeDuration nativeEventStarvationLimit =
+     mozilla::TimeDuration::FromSeconds(NATIVE_EVENT_STARVATION_LIMIT);
+ 
+-  if ((TimeStamp::NowLoRes() - mLastNativeEventScheduled) >
+-      nativeEventStarvationLimit) {
++  TimeDuration timeSinceLastNativeEventScheduled;
++  {
++    MutexAutoLock lock(mLastNativeEventScheduledMutex);
++    timeSinceLastNativeEventScheduled =
++        TimeStamp::NowLoRes() - mLastNativeEventScheduled;
++  }
++  if (timeSinceLastNativeEventScheduled > nativeEventStarvationLimit) {
+     ScheduleNativeEventCallback();
+   }
+   
+   return gotMessage;
+ }
+diff --git a/widget/windows/nsAppShell.h b/widget/windows/nsAppShell.h
+--- a/widget/windows/nsAppShell.h
++++ b/widget/windows/nsAppShell.h
+@@ -4,30 +4,32 @@
+  * file, You can obtain one at http://mozilla.org/MPL/2.0/. */
+ 
+ #ifndef nsAppShell_h__
+ #define nsAppShell_h__
+ 
+ #include "nsBaseAppShell.h"
+ #include <windows.h>
+ #include "mozilla/TimeStamp.h"
++#include "mozilla/Mutex.h"
+ 
+ // The maximum time we allow before forcing a native event callback.
+ // In seconds.
+ #define NATIVE_EVENT_STARVATION_LIMIT 1
+ 
+ /**
+  * Native Win32 Application shell wrapper
+  */
+ class nsAppShell : public nsBaseAppShell
+ {
+ public:
+   nsAppShell() :
+     mEventWnd(NULL),
+-    mNativeCallbackPending(false)
++    mNativeCallbackPending(false),
++    mLastNativeEventScheduledMutex("nsAppShell::mLastNativeEventScheduledMutex")
+   {}
+   typedef mozilla::TimeStamp TimeStamp;
+ 
+   nsresult Init();
+   void DoProcessMoreGeckoEvents();
+ 
+   static UINT GetTaskbarButtonCreatedMessage();
+ 
+@@ -38,12 +40,14 @@ protected:
+   virtual bool ProcessNextNativeEvent(bool mayWait);
+   virtual ~nsAppShell();
+ 
+   static LRESULT CALLBACK EventWindowProc(HWND, UINT, WPARAM, LPARAM);
+ 
+ protected:
+   HWND mEventWnd;
+   bool mNativeCallbackPending;
++
++  Mutex mLastNativeEventScheduledMutex;
+   TimeStamp mLastNativeEventScheduled;
+ };
+ 
+ #endif // nsAppShell_h__

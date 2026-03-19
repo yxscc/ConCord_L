@@ -1,0 +1,53 @@
+# --- Patch attachment: fix-debug-build-race (id=8764646) ---
+# HG changeset patch
+# User Jon Coppeard <jcoppeard@mozilla.com>
+# Parent  51eec953a5c86c9eaaeaa0710209ff4c38658d27
+
+diff --git a/js/src/gc/Marking.cpp b/js/src/gc/Marking.cpp
+--- a/js/src/gc/Marking.cpp
++++ b/js/src/gc/Marking.cpp
+@@ -179,17 +179,18 @@ js::CheckTracedThing(JSTracer* trc, T* t
+ {
+ #ifdef DEBUG
+     MOZ_ASSERT(trc);
+     MOZ_ASSERT(thing);
+ 
+     if (!trc->checkEdges())
+         return;
+ 
+-    thing = MaybeForwarded(thing);
++    if (IsForwarded(thing))
++        thing = Forwarded(thing);
+ 
+     /* This function uses data that's not available in the nursery. */
+     if (IsInsideNursery(thing))
+         return;
+ 
+     MOZ_ASSERT_IF(!IsMovingTracer(trc) && !trc->isTenuringTracer(), !IsForwarded(thing));
+ 
+     /*
+@@ -230,18 +231,23 @@ js::CheckTracedThing(JSTracer* trc, T* t
+         MOZ_ASSERT(!(zone->isGCSweeping() || zone->isGCFinished() || zone->isGCCompacting()));
+     }
+ 
+     /*
+      * Try to assert that the thing is allocated.  This is complicated by the
+      * fact that allocated things may still contain the poison pattern if that
+      * part has not been overwritten.  Also, background sweeping may be running
+      * and concurrently modifiying the free list.
++     *
++     * Tracing is done off main thread while compacting and reading the contents
++     * of the thing in IsThingPoisoned is racy so this check is skipped there.
+      */
+-    MOZ_ASSERT_IF(IsThingPoisoned(thing) && rt->isHeapBusy() && !rt->gc.isBackgroundSweeping(),
++    MOZ_ASSERT_IF(rt->isHeapBusy() && !zone->isGCCompacting() &&
++                  !rt->gc.isBackgroundSweeping() &&
++                  IsThingPoisoned(thing),
+                   !InFreeList(thing->asTenured().arena(), thing));
+ #endif
+ }
+ 
+ template <typename S>
+ struct CheckTracedFunctor : public VoidDefaultAdaptor<S> {
+     template <typename T> void operator()(T* t, JSTracer* trc) { CheckTracedThing(trc, t); }
+ };

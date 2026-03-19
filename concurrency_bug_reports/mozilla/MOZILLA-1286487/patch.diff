@@ -1,0 +1,982 @@
+# --- Patch attachment: crash.patch (id=8770678) ---
+# HG changeset patch
+# User Andrea Marchesini <amarchesini@mozilla.com>
+# Parent  63519442832f7178b68ad1533bbcf7cd193be1b9
+
+diff --git a/dom/base/WebSocket.cpp b/dom/base/WebSocket.cpp
+--- a/dom/base/WebSocket.cpp
++++ b/dom/base/WebSocket.cpp
+@@ -2628,24 +2628,26 @@ public:
+     : MainThreadWorkerRunnable(aWorkerPrivate)
+     , mImpl(aImpl)
+   {
+   }
+ 
+   bool WorkerRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate) override
+   {
+     aWorkerPrivate->AssertIsOnWorkerThread();
+-    aWorkerPrivate->ModifyBusyCountFromWorker(true);
++    aWorkerPrivate->
++      ModifyBusyCountFromWorker(WorkerPrivate::eIncreaseBusyCount);
+     return !NS_FAILED(mImpl->CancelInternal());
+   }
+ 
+   void PostRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate,
+                bool aRunResult) override
+   {
+-    aWorkerPrivate->ModifyBusyCountFromWorker(false);
++    aWorkerPrivate->
++      ModifyBusyCountFromWorker(WorkerPrivate::eDecreaseBusyCount);
+   }
+ 
+ private:
+   RefPtr<WebSocketImpl> mImpl;
+ };
+ 
+ } // namespace
+ 
+@@ -2777,31 +2779,31 @@ public:
+     , mWebSocketImpl(aImpl)
+     , mEvent(Move(aEvent))
+   {
+   }
+ 
+   bool WorkerRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate) override
+   {
+     aWorkerPrivate->AssertIsOnWorkerThread();
+-    aWorkerPrivate->ModifyBusyCountFromWorker(true);
++    aWorkerPrivate->ModifyBusyCountFromWorker(WorkerPrivate::eIncreaseBusyCount);
+ 
+     // No messages when disconnected.
+     if (mWebSocketImpl->mDisconnectingOrDisconnected) {
+       NS_WARNING("Dispatching a WebSocket event after the disconnection!");
+       return true;
+     }
+ 
+     return !NS_FAILED(mEvent->Run());
+   }
+ 
+   void PostRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate,
+                bool aRunResult) override
+   {
+-    aWorkerPrivate->ModifyBusyCountFromWorker(false);
++    aWorkerPrivate->ModifyBusyCountFromWorker(WorkerPrivate::eDecreaseBusyCount);
+   }
+ 
+   bool
+   PreDispatch(WorkerPrivate* aWorkerPrivate) override
+   {
+     // We don't call WorkerRunnable::PreDispatch because it would assert the
+     // wrong thing about which thread we're on.  We're on whichever thread the
+     // channel implementation is running on (probably the main thread or socket
+diff --git a/dom/indexedDB/ActorsChild.cpp b/dom/indexedDB/ActorsChild.cpp
+--- a/dom/indexedDB/ActorsChild.cpp
++++ b/dom/indexedDB/ActorsChild.cpp
+@@ -919,22 +919,25 @@ public:
+     MOZ_ASSERT(aFactory);
+     mWorkerPrivate->AssertIsOnWorkerThread();
+   }
+ 
+   bool
+   Dispatch()
+   {
+     mWorkerPrivate->AssertIsOnWorkerThread();
+-    if (NS_WARN_IF(!mWorkerPrivate->ModifyBusyCountFromWorker(true))) {
++    if (NS_WARN_IF(
++      !mWorkerPrivate->
++         ModifyBusyCountFromWorker(WorkerPrivate::eIncreaseBusyCount))) {
+       return false;
+     }
+ 
+     if (NS_WARN_IF(NS_FAILED(NS_DispatchToMainThread(this)))) {
+-      mWorkerPrivate->ModifyBusyCountFromWorker(false);
++      mWorkerPrivate->
++        ModifyBusyCountFromWorker(WorkerPrivate::eDecreaseBusyCount);
+       return false;
+     }
+ 
+     return true;
+   }
+ 
+   NS_IMETHOD
+   Run() override
+@@ -965,17 +968,18 @@ public:
+ 
+     RefPtr<IDBFactory> factory;
+     mFactory.swap(factory);
+ 
+     mActor->SendPermissionRetry();
+     mActor = nullptr;
+ 
+     mWorkerPrivate->AssertIsOnWorkerThread();
+-    mWorkerPrivate->ModifyBusyCountFromWorker(false);
++    mWorkerPrivate->
++      ModifyBusyCountFromWorker(WorkerPrivate::eDecreaseBusyCount);
+   }
+ 
+ private:
+   bool
+   RunInternal()
+   {
+     MOZ_ASSERT(NS_IsMainThread());
+ 
+diff --git a/dom/notification/Notification.cpp b/dom/notification/Notification.cpp
+--- a/dom/notification/Notification.cpp
++++ b/dom/notification/Notification.cpp
+@@ -369,26 +369,28 @@ protected:
+     : MainThreadWorkerRunnable(aWorkerPrivate)
+   {
+   }
+ 
+   bool
+   WorkerRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate) override
+   {
+     aWorkerPrivate->AssertIsOnWorkerThread();
+-    aWorkerPrivate->ModifyBusyCountFromWorker(true);
++    aWorkerPrivate->
++      ModifyBusyCountFromWorker(WorkerPrivate::eIncreaseBusyCount);
+     WorkerRunInternal(aWorkerPrivate);
+     return true;
+   }
+ 
+   void
+   PostRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate,
+           bool aRunResult) override
+   {
+-    aWorkerPrivate->ModifyBusyCountFromWorker(false);
++    aWorkerPrivate->
++      ModifyBusyCountFromWorker(WorkerPrivate::eDecreaseBusyCount);
+   }
+ 
+   virtual void
+   WorkerRunInternal(WorkerPrivate* aWorkerPrivate) = 0;
+ };
+ 
+ // Overrides dispatch and run handlers so we can directly dispatch from main
+ // thread to child workers.
+diff --git a/dom/workers/ServiceWorkerPrivate.cpp b/dom/workers/ServiceWorkerPrivate.cpp
+--- a/dom/workers/ServiceWorkerPrivate.cpp
++++ b/dom/workers/ServiceWorkerPrivate.cpp
+@@ -993,17 +993,18 @@ class AllowWindowInteractionHandler fina
+     WorkerGlobalScope* globalScope = aWorkerPrivate->GlobalScope();
+     if (!globalScope) {
+       return;
+     }
+ 
+     globalScope->ConsumeWindowInteraction();
+     mTimer->Cancel();
+     mTimer = nullptr;
+-    MOZ_ALWAYS_TRUE(aWorkerPrivate->ModifyBusyCountFromWorker(false));
++    MOZ_ALWAYS_TRUE(aWorkerPrivate->
++      ModifyBusyCountFromWorker(WorkerPrivate::eDecreaseBusyCount));
+   }
+ 
+   void
+   StartClearWindowTimer(WorkerPrivate* aWorkerPrivate)
+   {
+     MOZ_ASSERT(aWorkerPrivate);
+     aWorkerPrivate->AssertIsOnWorkerThread();
+     MOZ_ASSERT(!mTimer);
+@@ -1021,17 +1022,18 @@ class AllowWindowInteractionHandler fina
+       new TimerThreadEventTarget(aWorkerPrivate, r);
+ 
+     rv = timer->SetTarget(target);
+     if (NS_WARN_IF(NS_FAILED(rv))) {
+       return;
+     }
+ 
+     // The important stuff that *has* to be reversed.
+-    if (NS_WARN_IF(!aWorkerPrivate->ModifyBusyCountFromWorker(true))) {
++    if (NS_WARN_IF(!aWorkerPrivate->
++          ModifyBusyCountFromWorker(WorkerPrivate::eIncreaseBusyCount))) {
+       return;
+     }
+     aWorkerPrivate->GlobalScope()->AllowWindowInteraction();
+     timer.swap(mTimer);
+ 
+     // We swap first and then initialize the timer so that even if initializing
+     // fails, we still clean the busy count and interaction count correctly.
+     // The timer can't be initialized before modifying the busy count since the
+diff --git a/dom/workers/WorkerPrivate.cpp b/dom/workers/WorkerPrivate.cpp
+--- a/dom/workers/WorkerPrivate.cpp
++++ b/dom/workers/WorkerPrivate.cpp
+@@ -456,39 +456,42 @@ private:
+ 
+     mFinishedWorker->ClearSelfRef();
+     return NS_OK;
+   }
+ };
+ 
+ class ModifyBusyCountRunnable final : public WorkerControlRunnable
+ {
+-  bool mIncrease;
++  WorkerPrivate::BusyCountChange mChange;
+ 
+ public:
+-  ModifyBusyCountRunnable(WorkerPrivate* aWorkerPrivate, bool aIncrease)
++  ModifyBusyCountRunnable(WorkerPrivate* aWorkerPrivate,
++                          WorkerPrivate::BusyCountChange aChange)
+   : WorkerControlRunnable(aWorkerPrivate, ParentThreadUnchangedBusyCount),
+-    mIncrease(aIncrease)
++    mChange(aChange)
+   { }
+ 
+ private:
+   virtual bool
+   WorkerRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate) override
+   {
+-    return aWorkerPrivate->ModifyBusyCount(mIncrease);
++    return aWorkerPrivate->ModifyBusyCount(mChange);
+   }
+ 
+   virtual void
+   PostRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate, bool aRunResult)
+           override
+   {
+-    if (mIncrease) {
+-      WorkerControlRunnable::PostRun(aCx, aWorkerPrivate, aRunResult);
++    if (mChange == WorkerPrivate::eIncreaseBusyCount ||
++        mChange == WorkerPrivate::eIncreaseForCloseEvent) {
++      aWorkerPrivate->AssertIsOnParentThread();
+       return;
+     }
++
+     // Don't do anything here as it's possible that aWorkerPrivate has been
+     // deleted.
+   }
+ };
+ 
+ class CompileScriptRunnable final : public WorkerRunnable
+ {
+   nsString mScriptURL;
+@@ -647,17 +650,18 @@ private:
+   virtual void
+   PostRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate, bool aRunResult)
+           override
+   {
+     // Report errors.
+     WorkerRunnable::PostRun(aCx, aWorkerPrivate, aRunResult);
+ 
+     // Match the busy count increase from NotifyRunnable.
+-    aWorkerPrivate->ModifyBusyCountFromWorker(false);
++    aWorkerPrivate->
++      ModifyBusyCountFromWorker(WorkerPrivate::eDecreaseForCloseEvent);
+ 
+     aWorkerPrivate->CloseHandlerFinished();
+   }
+ };
+ 
+ class MessageEventRunnable final : public WorkerRunnable
+                                  , public StructuredCloneHolder
+ {
+@@ -879,27 +883,28 @@ public:
+ 
+ private:
+   virtual bool
+   PreDispatch(WorkerPrivate* aWorkerPrivate) override
+   {
+     aWorkerPrivate->AssertIsOnParentThread();
+     // Modify here, but not in PostRun! This busy count addition will be matched
+     // by the CloseEventRunnable.
+-    return aWorkerPrivate->ModifyBusyCount(true);
++    return
++      aWorkerPrivate->ModifyBusyCount(WorkerPrivate::eIncreaseForCloseEvent);
+   }
+ 
+   virtual void
+   PostDispatch(WorkerPrivate* aWorkerPrivate, bool aDispatchResult) override
+   {
+     aWorkerPrivate->AssertIsOnParentThread();
+     if (!aDispatchResult) {
+       // We couldn't dispatch to the worker, which means it's already dead.
+       // Undo the busy count modification.
+-      aWorkerPrivate->ModifyBusyCount(false);
++      aWorkerPrivate->ModifyBusyCount(WorkerPrivate::eDecreaseForCloseEvent);
+     }
+   }
+ 
+   virtual bool
+   WorkerRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate) override
+   {
+     bool ok = aWorkerPrivate->NotifyInternal(aCx, mStatus);
+     MOZ_ASSERT(!JS_IsExceptionPending(aCx));
+@@ -914,18 +919,19 @@ public:
+   : WorkerControlRunnable(aWorkerPrivate, ParentThreadUnchangedBusyCount)
+   { }
+ 
+ private:
+   virtual bool
+   WorkerRun(JSContext* aCx, WorkerPrivate* aWorkerPrivate) override
+   {
+     // This busy count will be matched by the CloseEventRunnable.
+-    return aWorkerPrivate->ModifyBusyCount(true) &&
+-           aWorkerPrivate->Close();
++    return
++      aWorkerPrivate->ModifyBusyCount(WorkerPrivate::eIncreaseForCloseEvent) &&
++      aWorkerPrivate->Close();
+   }
+ };
+ 
+ class FreezeRunnable final : public WorkerControlRunnable
+ {
+ public:
+   explicit FreezeRunnable(WorkerPrivate* aWorkerPrivate)
+   : WorkerControlRunnable(aWorkerPrivate, WorkerThreadUnchangedBusyCount)
+@@ -2321,20 +2327,20 @@ WorkerPrivateParent<Derived>::WorkerPriv
+                                            WorkerType aWorkerType,
+                                            const nsACString& aWorkerName,
+                                            WorkerLoadInfo& aLoadInfo)
+ : mMutex("WorkerPrivateParent Mutex"),
+   mCondVar(mMutex, "WorkerPrivateParent CondVar"),
+   mMemoryReportCondVar(mMutex, "WorkerPrivateParent Memory Report CondVar"),
+   mParent(aParent), mScriptURL(aScriptURL),
+   mWorkerName(aWorkerName), mLoadingWorkerScript(false),
+-  mBusyCount(0), mParentStatus(Pending), mParentFrozen(false),
+-  mParentSuspended(false), mIsChromeWorker(aIsChromeWorker),
+-  mMainThreadObjectsForgotten(false), mWorkerType(aWorkerType),
+-  mCreationTimeStamp(TimeStamp::Now()),
++  mBusyCount(0), mBusyCountForCloseEvent(0), mParentStatus(Pending),
++  mParentFrozen(false), mParentSuspended(false),
++  mIsChromeWorker(aIsChromeWorker), mMainThreadObjectsForgotten(false),
++  mWorkerType(aWorkerType), mCreationTimeStamp(TimeStamp::Now()),
+   mCreationTimeHighRes((double)PR_Now() / PR_USEC_PER_MSEC)
+ {
+   MOZ_ASSERT_IF(!IsDedicatedWorker(),
+                 !aWorkerName.IsVoid() && NS_IsMainThread());
+   MOZ_ASSERT_IF(IsDedicatedWorker(), aWorkerName.IsEmpty());
+ 
+   if (aLoadInfo.mWindow) {
+     AssertIsOnMainThread();
+@@ -2870,38 +2876,62 @@ WorkerPrivateParent<Derived>::Close()
+     }
+   }
+ 
+   return true;
+ }
+ 
+ template <class Derived>
+ bool
+-WorkerPrivateParent<Derived>::ModifyBusyCount(bool aIncrease)
++WorkerPrivateParent<Derived>::ModifyBusyCount(BusyCountChange aChange)
+ {
+   AssertIsOnParentThread();
+ 
+-  NS_ASSERTION(aIncrease || mBusyCount, "Mismatched busy count mods!");
+-
+-  if (aIncrease) {
++#ifdef DEBUG
++  {
++    MutexAutoLock lock(mMutex);
++    MOZ_ASSERT(aChange == eIncreaseBusyCount ||
++               aChange == eIncreaseForCloseEvent ||
++               (mBusyCount + mBusyCountForCloseEvent), "Mismatched busy count mods!");
++  }
++#endif
++
++  if (aChange == eIncreaseBusyCount) {
++    MutexAutoLock lock(mMutex);
+     mBusyCount++;
+     return true;
+   }
+ 
+-  if (--mBusyCount == 0) {
+-
+-    bool shouldCancel;
+-    {
+-      MutexAutoLock lock(mMutex);
+-      shouldCancel = mParentStatus == Terminating;
+-    }
+-
+-    if (shouldCancel && !Cancel()) {
+-      return false;
+-    }
++  if (aChange == eIncreaseForCloseEvent) {
++    // This is touched only on this thread.
++    mBusyCountForCloseEvent++;
++    return true;
++  }
++
++  bool shouldCancel;
++
++  {
++    MutexAutoLock lock(mMutex);
++    if (aChange == eDecreaseBusyCount) {
++      --mBusyCount;
++    }
++
++    if (aChange == eDecreaseForCloseEvent) {
++      --mBusyCountForCloseEvent;
++    }
++
++    if ((mBusyCount + mBusyCountForCloseEvent)) {
++      return true;
++    }
++
++    shouldCancel = mParentStatus == Terminating;
++  }
++
++  if (shouldCancel && !Cancel()) {
++    return false;
+   }
+ 
+   return true;
+ }
+ 
+ template <class Derived>
+ void
+ WorkerPrivateParent<Derived>::ForgetOverridenLoadGroup(
+@@ -3608,17 +3638,18 @@ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_BEGIN_
+   // The WorkerPrivate::mSelfRef has a reference to itself, which is really
+   // held by the worker thread.  We traverse this reference if and only if our
+   // busy count is zero and we have not released the main thread reference.
+   // We do not unlink it.  This allows the CC to break cycles involving the
+   // WorkerPrivate and begin shutting it down (which does happen in unlink) but
+   // ensures that the WorkerPrivate won't be deleted before we're done shutting
+   // down the thread.
+ 
+-  if (!tmp->mBusyCount && !tmp->mMainThreadObjectsForgotten) {
++  if (tmp->IsBusyCountZero() && !tmp->mBusyCountForCloseEvent &&
++      !tmp->mMainThreadObjectsForgotten) {
+     NS_IMPL_CYCLE_COLLECTION_TRAVERSE(mSelfRef)
+   }
+ 
+   // The various strong references in LoadInfo are managed manually and cannot
+   // be cycle collected.
+ NS_IMPL_CYCLE_COLLECTION_TRAVERSE_END
+ 
+ template <class Derived>
+@@ -4540,19 +4571,19 @@ WorkerPrivate::DoRunLoop(JSContext* aCx)
+         // The state of the world may have changed, recheck it.
+         normalRunnablesPending = NS_HasPendingEvents(mThread);
+         // The debugger queue doesn't get cleared, so we can ignore that.
+       }
+ 
+       currentStatus = mStatus;
+     }
+ 
+-    // If the close handler has finished and all features are done then we can
+-    // kill this thread.
+-    if (currentStatus != Running && !HasActiveHolders()) {
++    // If the close handler has finished and nothing is keeping this worker
++    // alive, we can kill this thread.
++    if (currentStatus != Running && IsBusyCountZero()) {
+       if (mCloseHandlerFinished && currentStatus != Killing) {
+         NotifyInternal(aCx, Killing);
+         MOZ_ASSERT(!JS_IsExceptionPending(aCx));
+ 
+ #ifdef DEBUG
+         {
+           MutexAutoLock lock(mMutex);
+           currentStatus = mStatus;
+@@ -5186,32 +5217,32 @@ WorkerPrivate::TraceTimeouts(const Trace
+     aCallbacks.Trace(&info->mTimeoutCallable, "mTimeoutCallable", aClosure);
+     for (uint32_t index2 = 0; index2 < info->mExtraArgVals.Length(); index2++) {
+       aCallbacks.Trace(&info->mExtraArgVals[index2], "mExtraArgVals[i]", aClosure);
+     }
+   }
+ }
+ 
+ bool
+-WorkerPrivate::ModifyBusyCountFromWorker(bool aIncrease)
++WorkerPrivate::ModifyBusyCountFromWorker(BusyCountChange aChange)
+ {
+   AssertIsOnWorkerThread();
+ 
+   {
+     MutexAutoLock lock(mMutex);
+ 
+     // If we're in shutdown then the busy count is no longer being considered so
+     // just return now.
+     if (mStatus >= Killing) {
+       return true;
+     }
+   }
+ 
+   RefPtr<ModifyBusyCountRunnable> runnable =
+-    new ModifyBusyCountRunnable(this, aIncrease);
++    new ModifyBusyCountRunnable(this, aChange);
+   return runnable->Dispatch();
+ }
+ 
+ bool
+ WorkerPrivate::AddChildWorker(ParentType* aChildWorker)
+ {
+   AssertIsOnWorkerThread();
+ 
+@@ -5227,30 +5258,31 @@ WorkerPrivate::AddChildWorker(ParentType
+   }
+ #endif
+ 
+   NS_ASSERTION(!mChildWorkers.Contains(aChildWorker),
+                "Already know about this one!");
+   mChildWorkers.AppendElement(aChildWorker);
+ 
+   return mChildWorkers.Length() == 1 ?
+-         ModifyBusyCountFromWorker(true) :
++         ModifyBusyCountFromWorker(eIncreaseBusyCount) :
+          true;
+ }
+ 
+ void
+ WorkerPrivate::RemoveChildWorker(ParentType* aChildWorker)
+ {
+   AssertIsOnWorkerThread();
+ 
+   NS_ASSERTION(mChildWorkers.Contains(aChildWorker),
+                "Didn't know about this one!");
+   mChildWorkers.RemoveElement(aChildWorker);
+ 
+-  if (mChildWorkers.IsEmpty() && !ModifyBusyCountFromWorker(false)) {
++  if (mChildWorkers.IsEmpty() &&
++      !ModifyBusyCountFromWorker(eDecreaseBusyCount)) {
+     NS_WARNING("Failed to modify busy count!");
+   }
+ }
+ 
+ bool
+ WorkerPrivate::AddHolder(WorkerHolder* aHolder)
+ {
+   AssertIsOnWorkerThread();
+@@ -5260,33 +5292,35 @@ WorkerPrivate::AddHolder(WorkerHolder* a
+ 
+     if (mStatus >= Canceling) {
+       return false;
+     }
+   }
+ 
+   MOZ_ASSERT(!mHolders.Contains(aHolder), "Already know about this one!");
+ 
+-  if (mHolders.IsEmpty() && !ModifyBusyCountFromWorker(true)) {
++  if (mHolders.IsEmpty() &&
++      !ModifyBusyCountFromWorker(eIncreaseBusyCount)) {
+     return false;
+   }
+ 
+   mHolders.AppendElement(aHolder);
+   return true;
+ }
+ 
+ void
+ WorkerPrivate::RemoveHolder(WorkerHolder* aHolder)
+ {
+   AssertIsOnWorkerThread();
+ 
+   MOZ_ASSERT(mHolders.Contains(aHolder), "Didn't know about this one!");
+   mHolders.RemoveElement(aHolder);
+ 
+-  if (mHolders.IsEmpty() && !ModifyBusyCountFromWorker(false)) {
++  if (mHolders.IsEmpty() &&
++      !ModifyBusyCountFromWorker(eDecreaseBusyCount)) {
+     NS_WARNING("Failed to modify busy count!");
+   }
+ }
+ 
+ void
+ WorkerPrivate::NotifyHolders(JSContext* aCx, Status aStatus)
+ {
+   AssertIsOnWorkerThread();
+@@ -5336,17 +5370,17 @@ WorkerPrivate::CancelAllTimeouts()
+       mTimeouts[index]->mCanceled = true;
+     }
+ 
+     // If mRunningExpiredTimeouts, then the fact that they are all canceled now
+     // means that the currently executing RunExpiredTimeouts will deal with
+     // them.  Otherwise, we need to clean them up ourselves.
+     if (!mRunningExpiredTimeouts) {
+       mTimeouts.Clear();
+-      ModifyBusyCountFromWorker(false);
++      ModifyBusyCountFromWorker(eDecreaseBusyCount);
+     }
+ 
+     // Set mTimerRunning false even if mRunningExpiredTimeouts is true, so that
+     // if we get reentered under this same RunExpiredTimeouts call we don't
+     // assert above that !mTimeouts().IsEmpty(), because that's clearly false
+     // now.
+     mTimerRunning = false;
+   }
+@@ -6069,17 +6103,17 @@ WorkerPrivate::SetTimeout(JSContext* aCx
+         aRv.Throw(rv);
+         return 0;
+       }
+ 
+       mTimerRunnable = new TimerRunnable(this);
+     }
+ 
+     if (!mTimerRunning) {
+-      if (!ModifyBusyCountFromWorker(true)) {
++      if (!ModifyBusyCountFromWorker(eIncreaseBusyCount)) {
+         aRv.Throw(NS_ERROR_FAILURE);
+         return 0;
+       }
+       mTimerRunning = true;
+     }
+ 
+     if (!RescheduleTimeoutTimer(aCx)) {
+       aRv.Throw(NS_ERROR_FAILURE);
+@@ -6247,17 +6281,17 @@ WorkerPrivate::RunExpiredTimeouts(JSCont
+     }
+   }
+ 
+   mTimeouts.Sort(comparator);
+ 
+   // Either signal the parent that we're no longer using timeouts or reschedule
+   // the timer.
+   if (mTimeouts.IsEmpty()) {
+-    if (!ModifyBusyCountFromWorker(false)) {
++    if (!ModifyBusyCountFromWorker(eDecreaseBusyCount)) {
+       retval = false;
+     }
+     mTimerRunning = false;
+   }
+   else if (retval && !RescheduleTimeoutTimer(aCx)) {
+     retval = false;
+   }
+ 
+diff --git a/dom/workers/WorkerPrivate.h b/dom/workers/WorkerPrivate.h
+--- a/dom/workers/WorkerPrivate.h
++++ b/dom/workers/WorkerPrivate.h
+@@ -183,17 +183,22 @@ private:
+ 
+   // Protected by mMutex.
+   JSSettings mJSSettings;
+ 
+   // Only touched on the parent thread (currently this is always the main
+   // thread as SharedWorkers are always top-level).
+   nsTArray<RefPtr<SharedWorker>> mSharedWorkers;
+ 
++  // Protected by mMutex.
+   uint64_t mBusyCount;
++
++  // Touched only on the parent thread.
++  uint64_t mBusyCountForCloseEvent;
++
+   Status mParentStatus;
+   bool mParentFrozen;
+   bool mParentSuspended;
+   bool mIsChromeWorker;
+   bool mMainThreadObjectsForgotten;
+   WorkerType mWorkerType;
+   TimeStamp mCreationTimeStamp;
+   DOMHighResTimeStamp mCreationTimeHighRes;
+@@ -327,17 +332,32 @@ public:
+     AssertIsOnParentThread();
+     return TerminatePrivate();
+   }
+ 
+   bool
+   Close();
+ 
+   bool
+-  ModifyBusyCount(bool aIncrease);
++  IsBusyCountZero()
++  {
++    MutexAutoLock lock(mMutex);
++    return mBusyCount == 0;
++  }
++
++  enum BusyCountChange
++  {
++    eIncreaseBusyCount,
++    eDecreaseBusyCount,
++    eIncreaseForCloseEvent, // Internal only!
++    eDecreaseForCloseEvent, // Internal only!
++  };
++
++  bool
++  ModifyBusyCount(BusyCountChange change);
+ 
+   void
+   ForgetOverridenLoadGroup(nsCOMPtr<nsILoadGroup>& aLoadGroupOut);
+ 
+   void
+   ForgetMainThreadObjects(nsTArray<nsCOMPtr<nsISupports> >& aDoomed);
+ 
+   void
+@@ -1069,17 +1089,17 @@ public:
+ 
+   bool
+   ThawInternal();
+ 
+   void
+   TraceTimeouts(const TraceCallbacks& aCallbacks, void* aClosure) const;
+ 
+   bool
+-  ModifyBusyCountFromWorker(bool aIncrease);
++  ModifyBusyCountFromWorker(BusyCountChange aChange);
+ 
+   bool
+   AddChildWorker(ParentType* aChildWorker);
+ 
+   void
+   RemoveChildWorker(ParentType* aChildWorker);
+ 
+   void
+@@ -1437,23 +1457,16 @@ private:
+   bool
+   AddHolder(WorkerHolder* aHolder);
+ 
+   void
+   RemoveHolder(WorkerHolder* aHolder);
+ 
+   void
+   NotifyHolders(JSContext* aCx, Status aStatus);
+-
+-  bool
+-  HasActiveHolders()
+-  {
+-    return !(mChildWorkers.IsEmpty() && mTimeouts.IsEmpty() &&
+-             mHolders.IsEmpty());
+-  }
+ };
+ 
+ // This class is only used to trick the DOM bindings.  We never create
+ // instances of it, and static_casting to it is fine since it doesn't add
+ // anything to WorkerPrivate.
+ class ChromeWorkerPrivate : public WorkerPrivate
+ {
+ public:
+diff --git a/dom/workers/WorkerRunnable.cpp b/dom/workers/WorkerRunnable.cpp
+--- a/dom/workers/WorkerRunnable.cpp
++++ b/dom/workers/WorkerRunnable.cpp
+@@ -76,17 +76,17 @@ WorkerRunnable::PreDispatch(WorkerPrivat
+       break;
+ 
+     default:
+       MOZ_ASSERT_UNREACHABLE("Unknown behavior!");
+   }
+ #endif
+ 
+   if (mBehavior == WorkerThreadModifyBusyCount) {
+-    return aWorkerPrivate->ModifyBusyCount(true);
++    return aWorkerPrivate->ModifyBusyCount(WorkerPrivate::eIncreaseBusyCount);
+   }
+ 
+   return true;
+ }
+ 
+ bool
+ WorkerRunnable::Dispatch()
+ {
+@@ -146,17 +146,17 @@ WorkerRunnable::PostDispatch(WorkerPriva
+ 
+     default:
+       MOZ_ASSERT_UNREACHABLE("Unknown behavior!");
+   }
+ #endif
+ 
+   if (!aDispatchResult) {
+     if (mBehavior == WorkerThreadModifyBusyCount) {
+-      aWorkerPrivate->ModifyBusyCount(false);
++      aWorkerPrivate->ModifyBusyCount(WorkerPrivate::eDecreaseBusyCount);
+     }
+   }
+ }
+ 
+ bool
+ WorkerRunnable::PreRun(WorkerPrivate* aWorkerPrivate)
+ {
+   return true;
+@@ -184,17 +184,17 @@ WorkerRunnable::PostRun(JSContext* aCx, 
+       break;
+ 
+     default:
+       MOZ_ASSERT_UNREACHABLE("Unknown behavior!");
+   }
+ #endif
+ 
+   if (mBehavior == WorkerThreadModifyBusyCount) {
+-    aWorkerPrivate->ModifyBusyCountFromWorker(false);
++    aWorkerPrivate->ModifyBusyCountFromWorker(WorkerPrivate::eDecreaseBusyCount);
+   }
+ }
+ 
+ // static
+ WorkerRunnable*
+ WorkerRunnable::FromRunnable(nsIRunnable* aRunnable)
+ {
+   MOZ_ASSERT(aRunnable);
+@@ -648,17 +648,18 @@ void
+ WorkerSameThreadRunnable::PostDispatch(WorkerPrivate* aWorkerPrivate,
+                                        bool aDispatchResult)
+ {
+   // We don't call WorkerRunnable::PostDispatch, because we're using
+   // WorkerThreadModifyBusyCount for mBehavior, and WorkerRunnable will assert
+   // that PostDispatch is on the parent thread in that case.
+   aWorkerPrivate->AssertIsOnWorkerThread();
+   if (aDispatchResult) {
+-    DebugOnly<bool> willIncrement = aWorkerPrivate->ModifyBusyCountFromWorker(true);
++    DebugOnly<bool> willIncrement =
++      aWorkerPrivate->ModifyBusyCountFromWorker(WorkerPrivate::eIncreaseBusyCount);
+     // Should never fail since if this thread is still running, so should the
+     // parent and it should be able to process a control runnable.
+     MOZ_ASSERT(willIncrement);
+   }
+ }
+ 
+ WorkerProxyToMainThreadRunnable::WorkerProxyToMainThreadRunnable(WorkerPrivate* aWorkerPrivate)
+   : mWorkerPrivate(aWorkerPrivate)
+@@ -670,23 +671,24 @@ WorkerProxyToMainThreadRunnable::WorkerP
+ WorkerProxyToMainThreadRunnable::~WorkerProxyToMainThreadRunnable()
+ {}
+ 
+ bool
+ WorkerProxyToMainThreadRunnable::Dispatch()
+ {
+   mWorkerPrivate->AssertIsOnWorkerThread();
+ 
+-  if (NS_WARN_IF(!mWorkerPrivate->ModifyBusyCountFromWorker(true))) {
++  if (NS_WARN_IF(!mWorkerPrivate->ModifyBusyCountFromWorker(WorkerPrivate::eIncreaseBusyCount)))
++{
+     RunBackOnWorkerThread();
+     return false;
+   }
+ 
+   if (NS_WARN_IF(NS_FAILED(NS_DispatchToMainThread(this)))) {
+-    mWorkerPrivate->ModifyBusyCountFromWorker(false);
++    mWorkerPrivate->ModifyBusyCountFromWorker(WorkerPrivate::eDecreaseBusyCount);
+     RunBackOnWorkerThread();
+     return false;
+   }
+ 
+   return true;
+ }
+ 
+ NS_IMETHODIMP
+@@ -726,17 +728,17 @@ WorkerProxyToMainThreadRunnable::PostDis
+     WorkerRun(JSContext* aCx, workers::WorkerPrivate* aWorkerPrivate) override
+     {
+       MOZ_ASSERT(aWorkerPrivate);
+       aWorkerPrivate->AssertIsOnWorkerThread();
+ 
+       mRunnable->RunBackOnWorkerThread();
+ 
+       // Let's release the worker thread.
+-      aWorkerPrivate->ModifyBusyCountFromWorker(false);
++      aWorkerPrivate->ModifyBusyCountFromWorker(WorkerPrivate::eDecreaseBusyCount);
+       return true;
+     }
+ 
+   private:
+     ~ReleaseRunnable()
+     {}
+   };
+ 
+
+
+# --- Patch attachment: console.patch (id=8774034) ---
+# HG changeset patch
+# User Andrea Marchesini <amarchesini@mozilla.com>
+# Parent  01dbe877aa4658782e86d446061f8634d33f6ede
+
+diff --git a/dom/workers/WorkerRunnable.cpp b/dom/workers/WorkerRunnable.cpp
+--- a/dom/workers/WorkerRunnable.cpp
++++ b/dom/workers/WorkerRunnable.cpp
+@@ -672,23 +672,23 @@ WorkerProxyToMainThreadRunnable::WorkerP
+ WorkerProxyToMainThreadRunnable::~WorkerProxyToMainThreadRunnable()
+ {}
+ 
+ bool
+ WorkerProxyToMainThreadRunnable::Dispatch()
+ {
+   mWorkerPrivate->AssertIsOnWorkerThread();
+ 
+-  if (NS_WARN_IF(!mWorkerPrivate->ModifyBusyCountFromWorker(true))) {
++  if (NS_WARN_IF(!HoldWorker())) {
+     RunBackOnWorkerThread();
+     return false;
+   }
+ 
+   if (NS_WARN_IF(NS_FAILED(NS_DispatchToMainThread(this)))) {
+-    mWorkerPrivate->ModifyBusyCountFromWorker(false);
++    ReleaseWorker();
+     RunBackOnWorkerThread();
+     return false;
+   }
+ 
+   return true;
+ }
+ 
+ NS_IMETHODIMP
+@@ -728,21 +728,55 @@ WorkerProxyToMainThreadRunnable::PostDis
+     WorkerRun(JSContext* aCx, workers::WorkerPrivate* aWorkerPrivate) override
+     {
+       MOZ_ASSERT(aWorkerPrivate);
+       aWorkerPrivate->AssertIsOnWorkerThread();
+ 
+       mRunnable->RunBackOnWorkerThread();
+ 
+       // Let's release the worker thread.
+-      aWorkerPrivate->ModifyBusyCountFromWorker(false);
++      mRunnable->ReleaseWorker();
+       return true;
+     }
+ 
+   private:
+     ~ReleaseRunnable()
+     {}
+   };
+ 
+   RefPtr<WorkerControlRunnable> runnable =
+     new ReleaseRunnable(mWorkerPrivate, this);
+   NS_WARN_IF(!runnable->Dispatch());
+ }
++
++bool
++WorkerProxyToMainThreadRunnable::HoldWorker()
++{
++  mWorkerPrivate->AssertIsOnWorkerThread();
++  MOZ_ASSERT(!mWorkerHolder);
++
++  class SimpleWorkerHolder final : public WorkerHolder
++  {
++  public:
++    bool Notify(Status aStatus) override
++    {
++      // We don't care about the notification. We just want to keep the
++      // mWorkerPrivate alive.
++      return true;
++    }
++  };
++
++  UniquePtr<WorkerHolder> workerHolder(new SimpleWorkerHolder());
++  if (NS_WARN_IF(!workerHolder->HoldWorker(mWorkerPrivate))) {
++    return false;
++  }
++
++  mWorkerHolder = Move(workerHolder);
++  return true;
++}
++
++void
++WorkerProxyToMainThreadRunnable::ReleaseWorker()
++{
++  mWorkerPrivate->AssertIsOnWorkerThread();
++  MOZ_ASSERT(mWorkerHolder);
++  mWorkerHolder = nullptr;
++}
+diff --git a/dom/workers/WorkerRunnable.h b/dom/workers/WorkerRunnable.h
+--- a/dom/workers/WorkerRunnable.h
++++ b/dom/workers/WorkerRunnable.h
+@@ -428,18 +428,22 @@ protected:
+ public:
+   bool Dispatch();
+ 
+ private:
+   NS_IMETHOD Run() override;
+ 
+   void PostDispatchOnMainThread();
+ 
++  bool HoldWorker();
++  void ReleaseWorker();
++
+ protected:
+   WorkerPrivate* mWorkerPrivate;
++  UniquePtr<WorkerHolder> mWorkerHolder;
+ };
+ 
+ // Class for checking API exposure.  This totally violates the "MUST" in the
+ // comments on WorkerMainThreadRunnable::Dispatch, because API exposure checks
+ // can't throw.  Maybe we should change it so they _could_ throw.  But for now
+ // we are bad people and should be ashamed of ourselves.  Let's hope none of
+ // them happen while a worker is shutting down.
+ //

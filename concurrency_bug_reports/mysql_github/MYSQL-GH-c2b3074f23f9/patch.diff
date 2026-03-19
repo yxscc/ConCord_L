@@ -1,0 +1,1002 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/c2b3074f23f9fa6f06c084f0cae42d358192529f ---
+
+From c2b3074f23f9fa6f06c084f0cae42d358192529f Mon Sep 17 00:00:00 2001
+From: Ole John Aske <ole.john.aske@oracle.com>
+Date: Wed, 10 Jan 2024 14:28:36 +0100
+Subject: [PATCH] Bug#36113505 Revive NdbMutex_DeadlockDetector
+
+Patch is a fix of the deadlock *prediction* implemented by comparing the
+lock order we have previously seen among the mutex and collected in the
+before/after set of mutexes.
+
+Existing implementation detected lots of false positives as it did not
+take the different combinations of the locks seen into consideration.
+- It just flagged a deadlock if we now try to take a lock which has
+previously been taken 'before' any of the other lock we already hold.
+
+That turned out to be a too course 'filter' to decide deadlocking combinations.
+Thus this patch introduce collection of all the different lock combinations
+held 'before' each lock and check these when a new lock is to be taken.
+
+We also needed to rule out lock combinations where a common set of lock
+where held 'before', both by the current thread and the other locks
+combination seen before, e.g, if
+
+  before locks ---- thread now hold  --- try to take
+  [x, A, B]           [x, B]               [ A ]
+
+The reverse lock order of A,B, vs now trying to lock B,A could have
+been a classic deadlock. However as the before-combination also held
+the x-lock, which this thread also hold, it prevent the A/B locks
+from being taken at the same time -> no deadlocks
+
+Patch also add excemption logic for 'non-blocking' locks, that is:
+  - Try-locks
+  - 'Locks' not implemented as a mutex, but use some 'state' info
+    to guard against multiple thread entering  the same code region/state
+
+The later is supported by the new functions NdbMutex_EnterSerializedRegion()
+and NdbMutex_LeaveSerializedRegion() which enter the 'lock' information into
+the deadlock detector internal structures.
+
+Patch also has some refactoring of the DD-data structures
+1) Moved struct decl from header file into cpp-file
+2) Utilty functions made struct member methods.
+3) Removed 'extern C' declaration, it is now all C++
+4) Changed some arguments from taking a NdbMutex* to a mutex_state* instead
+5) Renamed variables from 'm', 't' and such to take fuller names
+6) Used std::vector to implement the arrays.
+
+Note that the patch diff might appear larger than it actually is due to
+the above.
+
+Change-Id: Ibe60ff4f82b35d21a12f6e016c834ff54197d92d
+---
+ storage/ndb/include/portlib/NdbMutex.h        |  19 +
+ storage/ndb/src/common/portlib/NdbMutex.cpp   |  39 +-
+ .../portlib/NdbMutex_DeadlockDetector.cpp     | 458 ++++++++++--------
+ .../portlib/NdbMutex_DeadlockDetector.h       |  51 +-
+ storage/ndb/src/common/portlib/NdbThread.cpp  |  14 +-
+ storage/ndb/src/ndbapi/TransporterFacade.cpp  |  34 +-
+ storage/ndb/src/ndbapi/TransporterFacade.hpp  |  16 +
+ 7 files changed, 365 insertions(+), 266 deletions(-)
+
+diff --git a/storage/ndb/include/portlib/NdbMutex.h b/storage/ndb/include/portlib/NdbMutex.h
+index f2c58106dd24..f9d63a17c3b7 100644
+--- a/storage/ndb/include/portlib/NdbMutex.h
++++ b/storage/ndb/include/portlib/NdbMutex.h
+@@ -110,6 +110,25 @@ int NdbMutex_Unlock(NdbMutex *p_mutex);
+  */
+ int NdbMutex_Trylock(NdbMutex *p_mutex);
+ 
++#ifdef NDB_MUTEX_DEADLOCK_DETECTOR
++/**
++ * In some cases the program logic guarantee serialized access to
++ * code region where we may lock mutexes in different order.
++ * In such cases the serialized access protects against deadlocks
++ * which we else would have encountered.
++ * As there are no NdbMutex::m_mutex_state's representing this
++ * lock protection in the DEADLOCK_DETECTOR(DD), it may predict
++ * false positives in such cases.
++ *
++ * The 'SerializedRegion' functions provide a way to represent
++ * these non-NdbMutex locks into the DEADLOCK_DETECTOR.
++ */
++ndb_mutex_state *NdbMutex_CreateSerializedRegion(void);
++void NdbMutex_DestroySerializedRegion(struct ndb_mutex_state *);
++void NdbMutex_EnterSerializedRegion(struct ndb_mutex_state *);
++void NdbMutex_LeaveSerializedRegion(struct ndb_mutex_state *);
++#endif
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/storage/ndb/src/common/portlib/NdbMutex.cpp b/storage/ndb/src/common/portlib/NdbMutex.cpp
+index 003fc9005d08..b70b19d3851a 100644
+--- a/storage/ndb/src/common/portlib/NdbMutex.cpp
++++ b/storage/ndb/src/common/portlib/NdbMutex.cpp
+@@ -153,7 +153,7 @@ static int NdbMutex_InitWithName_local(NdbMutex *pNdbMutex, const char *name,
+ 
+ #ifdef NDB_MUTEX_DEADLOCK_DETECTOR
+   if (result == 0) {
+-    ndb_mutex_created(pNdbMutex);
++    ndb_mutex_created(pNdbMutex->m_mutex_state);
+   }
+ #endif
+   DBUG_RETURN(result);
+@@ -165,7 +165,7 @@ int NdbMutex_Deinit(NdbMutex *p_mutex) {
+   if (p_mutex == nullptr) return -1;
+ 
+ #ifdef NDB_MUTEX_DEADLOCK_DETECTOR
+-  ndb_mutex_destoyed(p_mutex);
++  ndb_mutex_destroyed(p_mutex->m_mutex_state);
+ #endif
+ 
+ #ifdef NDB_MUTEX_STRUCT
+@@ -261,7 +261,7 @@ int NdbMutex_Lock(NdbMutex *p_mutex) {
+   assert(result == 0);
+ 
+ #ifdef NDB_MUTEX_DEADLOCK_DETECTOR
+-  ndb_mutex_locked(p_mutex);
++  ndb_mutex_locked(p_mutex->m_mutex_state);
+ #endif
+ 
+   return result;
+@@ -272,6 +272,10 @@ int NdbMutex_Unlock(NdbMutex *p_mutex) {
+ 
+   if (p_mutex == nullptr) return -1;
+ 
++#ifdef NDB_MUTEX_DEADLOCK_DETECTOR
++  ndb_mutex_unlocked(p_mutex->m_mutex_state);
++#endif
++
+ #ifdef NDB_MUTEX_STAT
+   {
+     Uint64 stop = now() - p_mutex->lock_start_time_ns;
+@@ -292,10 +296,6 @@ int NdbMutex_Unlock(NdbMutex *p_mutex) {
+ #endif
+   assert(result == 0);
+ 
+-#ifdef NDB_MUTEX_DEADLOCK_DETECTOR
+-  ndb_mutex_unlocked(p_mutex);
+-#endif
+-
+   return result;
+ }
+ 
+@@ -328,10 +328,31 @@ int NdbMutex_Trylock(NdbMutex *p_mutex) {
+   assert(result == 0 || result == EBUSY);
+ 
+ #ifdef NDB_MUTEX_DEADLOCK_DETECTOR
+-  if (result == 0) {
+-    ndb_mutex_try_locked(p_mutex);
++  if (result == 0) {  // trylock got the lock
++    ndb_mutex_locked(p_mutex->m_mutex_state, /*is_blocking=*/false);
+   }
+ #endif
+ 
+   return result;
+ }
++
++#ifdef NDB_MUTEX_DEADLOCK_DETECTOR
++ndb_mutex_state *NdbMutex_CreateSerializedRegion(void) {
++  ndb_mutex_state *mutex_state = nullptr;
++  ndb_mutex_created(mutex_state);
++  return mutex_state;
++}
++
++void NdbMutex_DestroySerializedRegion(struct ndb_mutex_state *mutex_state) {
++  ndb_mutex_destroyed(mutex_state);
++}
++
++void NdbMutex_EnterSerializedRegion(struct ndb_mutex_state *mutex_state) {
++  /* Note: Exclude the region 'lock' from deadlock detection */
++  ndb_mutex_locked(mutex_state, /*is_blocking=*/false);
++}
++
++void NdbMutex_LeaveSerializedRegion(struct ndb_mutex_state *mutex_state) {
++  ndb_mutex_unlocked(mutex_state);
++}
++#endif
+diff --git a/storage/ndb/src/common/portlib/NdbMutex_DeadlockDetector.cpp b/storage/ndb/src/common/portlib/NdbMutex_DeadlockDetector.cpp
+index 031f1bfb70d7..ff91d77bfeef 100644
+--- a/storage/ndb/src/common/portlib/NdbMutex_DeadlockDetector.cpp
++++ b/storage/ndb/src/common/portlib/NdbMutex_DeadlockDetector.cpp
+@@ -23,121 +23,175 @@
+ */
+ 
+ #include <NdbMutex.h>
+-#include <NdbThread.h>
++#include <Bitmask.hpp>
+ #include <cstring>
++#include <vector>
++
++#include "my_stacktrace.h"
++
+ #ifdef NDB_MUTEX_DEADLOCK_DETECTOR
+ 
+ #include "NdbMutex_DeadlockDetector.h"
+ 
++/**
++ * ndb_mutex_state and ndb_mutex_thr_state represents the lock-graph
++ * of locks being held and waited for by each thread.
++ */
++
++class nmdd_mask {
++ public:
++  nmdd_mask() : m_data() {}
++
++  unsigned size() const {  // Size in number of bits
++    return m_data.size() * 32;
++  }
++  void set(unsigned no);
++  void clear(unsigned no);
++  bool check(unsigned no) const;
++  bool equal(const nmdd_mask *mask) const;
++  bool overlaps(const nmdd_mask *mask) const;
++  unsigned first_zero_bit() const;
++
++ private:
++  std::vector<Uint32> m_data;
++};
++
++typedef std::vector<ndb_mutex_state *> nmdd_mutex_array;
++typedef std::vector<nmdd_mask> nmdd_mutex_combinations;
++
++/**
++ * mutex_set represent a set of locks being being held.
++ * The locks being held is registered both by its mutex-no in 'mask',
++ * as well with its 'mutex_state' in a list.
++ * - The mask provide a quick way of checking if lock(s) are held.
++ * - The list makes it possible to traverse the full set of locks
++ *   being in effect.
++ */
++struct nmdd_mutex_set {
++  nmdd_mutex_array m_list;
++  nmdd_mask m_mask;
++
++  void add(ndb_mutex_state *);
++  void remove(ndb_mutex_state *);
++};
++
++struct ndb_mutex_state {
++  const unsigned m_no; /* my mutex "id" (for access in masks) */
++
++  /**
++   * The locked_before_combinations contains the different set of locks
++   * we have seen being held before the lock represented by this mutex_state.
++   * This is the structure used to predict possible deadlocks.
++   */
++  nmdd_mutex_combinations m_locked_before_combinations;
++
++  /**
++   * The locked_before / after mutex_sets are required to keep track of
++   * which mutex_states referring to a mutex-no.
++   * Not used for deadlock prediction, needed in order to cleanup and
++   * recycle mutex-no's when NdbMutex's are destructed.
++   */
++  nmdd_mutex_set m_locked_before; /* Mutexes held when locking this mutex */
++  nmdd_mutex_set m_locked_after;  /* Mutexes locked when holding this mutex */
++
++  ndb_mutex_state(unsigned no) : m_no(no) {}
++};
++
++struct ndb_mutex_thr_state {
++  nmdd_mutex_set m_locked; /* Mutexes held by this thread */
++
++  void add_lock(ndb_mutex_state *m, bool is_blocking);
++  void remove(ndb_mutex_state *);
++};
++
+ static thread_local ndb_mutex_thr_state *NDB_THREAD_TLS_SELF = nullptr;
+ 
+-static NdbMutex
+-    g_mutex_no_mutex;  // We need a mutex to assign numbers to mutexes...
+-static nmdd_mask g_mutex_no_mask = {0, 0};
++/* Protects the lock graph structures. */
++static native_mutex_t g_serialize_mutex;
++
++/* Global map of used mutex_no's */
++static nmdd_mask g_mutex_no_mask;
+ 
+ static unsigned alloc_mutex_no();
+ static void release_mutex_no(unsigned no);
+ 
+-static NdbMutex *get_element(struct nmdd_mutex_array *, unsigned i);
+-static void add_mutex_to_array(struct nmdd_mutex_array *, NdbMutex *);
+-static void remove_mutex_from_array(struct nmdd_mutex_array *, NdbMutex *);
+-
+-static void set_bit(struct nmdd_mask *, unsigned no);
+-static void clear_bit(struct nmdd_mask *, unsigned no);
+-static bool check_bit(const struct nmdd_mask *, unsigned no);
++/* Detected a deadlock, print stack trace and crash */
++static void dump_stack(std::string msg) {
++  my_safe_printf_stderr("Deadlock detected: %s\n", msg.c_str());
++  my_print_stacktrace(nullptr, 0);
++  assert(false);
++  abort();
++}
+ 
+-static void release(struct nmdd_mutex_array *);
+-static void release(struct nmdd_mask *);
++void NdbMutex_DeadlockDetectorInit() {
++  const int result [[maybe_unused]] =
++      native_mutex_init(&g_serialize_mutex, nullptr);
++  assert(result == 0);
++}
+ 
+-extern "C" void NdbMutex_DeadlockDetectorInit() {
+-  NdbMutex_Init(&g_mutex_no_mutex);
++void NdbMutex_DeadlockDetectorEnd() {
++  native_mutex_destroy(&g_serialize_mutex);
+ }
+ 
+-extern "C" void NdbMutex_DeadlockDetectorEnd() { release(&g_mutex_no_mask); }
++static ndb_mutex_thr_state *get_thr() { return NDB_THREAD_TLS_SELF; }
++
++void ndb_mutex_thread_init(struct ndb_mutex_thr_state *&mutex_thr_state) {
++  mutex_thr_state = new (std::nothrow) ndb_mutex_thr_state();
++  NDB_THREAD_TLS_SELF = mutex_thr_state;
++}
+ 
+-extern "C" void ndb_mutex_created(NdbMutex *p) {
+-  p->m_mutex_state = (ndb_mutex_state *)malloc(sizeof(ndb_mutex_state));
+-  std::memset(p->m_mutex_state, 0, sizeof(ndb_mutex_state));
++void ndb_mutex_thread_exit(struct ndb_mutex_thr_state *&mutex_thr_state) {
++  delete mutex_thr_state;
++  mutex_thr_state = nullptr;
++}
+ 
++void ndb_mutex_created(ndb_mutex_state *&mutex_state) {
+   /**
+    * Assign mutex no
+    */
+-  p->m_mutex_state->m_no = alloc_mutex_no();
++  native_mutex_lock(&g_serialize_mutex);
++  const unsigned no = alloc_mutex_no();
++  native_mutex_unlock(&g_serialize_mutex);
++
++  mutex_state = new (std::nothrow) ndb_mutex_state(no);
+ }
+ 
+-extern "C" void ndb_mutex_destoyed(NdbMutex *p) {
+-  unsigned no = p->m_mutex_state->m_no;
++void ndb_mutex_destroyed(ndb_mutex_state *&mutex_state) {
++  native_mutex_lock(&g_serialize_mutex);
++  const unsigned no = mutex_state->m_no;
+ 
+   /**
+    * In order to be able to reuse mutex_no,
+-   *   we need to clear this no from all mutexes that has it in before map...
++   *   we need to clear this no from all mutex_state's referring to it
+    *   this is all mutexes in after map
+    */
+-  for (unsigned i = 0; i < p->m_mutex_state->m_locked_after_list.m_used; i++) {
+-    NdbMutex *m = get_element(&p->m_mutex_state->m_locked_after_list, i);
+-    assert(check_bit(&p->m_mutex_state->m_locked_after_mask,
+-                     m->m_mutex_state->m_no));
+-
+-    /**
+-     * And we need to lock it while doing this
+-     */
+-    NdbMutex_Lock(m);
+-    assert(check_bit(&m->m_mutex_state->m_locked_before_mask, no));
+-    clear_bit(&m->m_mutex_state->m_locked_before_mask, no);
+-    remove_mutex_from_array(&m->m_mutex_state->m_locked_before_list, p);
+-    NdbMutex_Unlock(m);
++  for (ndb_mutex_state *&after : mutex_state->m_locked_after.m_list) {
++    after->m_locked_before.remove(mutex_state);
++    for (nmdd_mask &mask : after->m_locked_before_combinations) {
++      mask.clear(no);
++    }
+   }
+-
+   /**
+-   * And we need to remove ourselves from after list of mutexes in out before
++   * And we need to remove ourselves from after list of mutexes in our before
+    * list
+    */
+-  for (unsigned i = 0; i < p->m_mutex_state->m_locked_before_list.m_used; i++) {
+-    NdbMutex *m = get_element(&p->m_mutex_state->m_locked_before_list, i);
+-    NdbMutex_Lock(m);
+-    assert(check_bit(&m->m_mutex_state->m_locked_after_mask, no));
+-    clear_bit(&m->m_mutex_state->m_locked_after_mask, no);
+-    remove_mutex_from_array(&m->m_mutex_state->m_locked_after_list, p);
+-    NdbMutex_Unlock(m);
++  for (ndb_mutex_state *&before : mutex_state->m_locked_before.m_list) {
++    before->m_locked_after.remove(mutex_state);
++    for (nmdd_mask &mask : before->m_locked_before_combinations) {
++      mask.clear(no);
++    }
+   }
+ 
+-  release(&p->m_mutex_state->m_locked_before_mask);
+-  release(&p->m_mutex_state->m_locked_before_list);
+-  release(&p->m_mutex_state->m_locked_after_mask);
+-  release(&p->m_mutex_state->m_locked_after_list);
++  // Release the mutex 'm_no' for reuse
+   release_mutex_no(no);
++  delete mutex_state;
++  mutex_state = nullptr;
++  native_mutex_unlock(&g_serialize_mutex);
+ }
+ 
+-static ndb_mutex_thr_state *get_thr() { return NDB_THREAD_TLS_SELF; }
+-
+-#define INC_SIZE 16
+-
+-static void add_lock_to_thread(ndb_mutex_thr_state *t, NdbMutex *m) {
+-  add_mutex_to_array(&t->m_mutexes_locked, m);
+-}
+-
+-static void add_lock_to_mutex_before_list(ndb_mutex_state *m1, NdbMutex *m2) {
+-  assert(m1 != m2->m_mutex_state);
+-  unsigned no = m2->m_mutex_state->m_no;
+-  if (!check_bit(&m1->m_locked_before_mask, no)) {
+-    set_bit(&m1->m_locked_before_mask, no);
+-    add_mutex_to_array(&m1->m_locked_before_list, m2);
+-  }
+-}
+-
+-static void add_lock_to_mutex_after_list(ndb_mutex_state *m1, NdbMutex *m2) {
+-  assert(m1 != m2->m_mutex_state);
+-  unsigned no = m2->m_mutex_state->m_no;
+-  if (!check_bit(&m1->m_locked_after_mask, no)) {
+-    set_bit(&m1->m_locked_after_mask, no);
+-    add_mutex_to_array(&m1->m_locked_after_list, m2);
+-  }
+-}
+-
+-extern "C" void ndb_mutex_locked(NdbMutex *p) {
+-  ndb_mutex_state *m = p->m_mutex_state;
++void ndb_mutex_locked(ndb_mutex_state *mutex_state, bool is_blocking) {
+   ndb_mutex_thr_state *thr = get_thr();
+-  if (thr == 0) {
++  if (thr == nullptr) {
+     /**
+      * These are threads not started with NdbThread_Create(...)
+      *   e.g mysql-server threads...ignore these for now
+@@ -145,185 +199,183 @@ extern "C" void ndb_mutex_locked(NdbMutex *p) {
+     return;
+   }
+ 
+-  for (unsigned i = 0; i < thr->m_mutexes_locked.m_used; i++) {
+-    /**
+-     * We want to lock m
+-     * Check that none of the mutex we curreny have locked
+-     *   have m in their *before* list
+-     */
+-    NdbMutex *h = get_element(&thr->m_mutexes_locked, i);
+-    if (check_bit(&h->m_mutex_state->m_locked_before_mask, m->m_no)) {
+-      abort();
+-    }
++  native_mutex_lock(&g_serialize_mutex);
+ 
++  /**
++   * Predict possible deadlocks if different lock order is found.
++   */
++  if (is_blocking) {
++    for (ndb_mutex_state *&other : thr->m_locked.m_list) {
++      /**
++       * We want to lock mutex having 'mutex_state', check that against
++       * all 'other' locks already held by this thread.
++       *  1) If any 'other' lock being held has ever seen this lock being
++       *     taken before itself in some cases, it as a *candidate* for
++       *     creating a deadlock -> need further DD-analysis
++       *  2) Check all the lock combinations for this 'other' lock.
++       *     It is a combination possibly creating a deadlock if:
++       *     2a) The before-lock combination involve 'this' lock  -- AND--
++       *     2b) The before-lock combination did not also hold any of the
++       *         other locks currently held by this thread. In such case
++       *         the common before-locks will prevent that the different
++       *         lock combinations can be held at the same time -> no deadlocks.
++       */
++      if (other->m_locked_before.m_mask.check(mutex_state->m_no)) {  // 1)
++        // A candidate for possible deadlock, need further check to conclude
++        for (nmdd_mask &mask : other->m_locked_before_combinations) {  // 2)
++          if (mask.check(mutex_state->m_no) &&                         // 2a)
++              !mask.overlaps(&thr->m_locked.m_mask)) {                 // 2b)
++            dump_stack("Predicted deadlock due to different lock order");
++          }
++        }
++      }
++    }
++  }
++  /**
++   * Register this mutex_state 'lock'.
++   */
++  for (ndb_mutex_state *&other : thr->m_locked.m_list) {
+     /**
+-     * Add h to m's list of before-locks
++     * We want to lock mutex having 'mutex_state'
++     * Check that none of the other mutexes we curreny have locked
++     *   have this 'mutex_state' in their *before* list
+      */
+-    add_lock_to_mutex_before_list(m, h);
+-
+     /**
+-     * Add m to h's list of after locks
++     * Add other-mutex to this mutex_state's list and mask of before-locks
+      */
+-    add_lock_to_mutex_after_list(h->m_mutex_state, p);
+-  }
+-
+-  add_lock_to_thread(thr, p);
+-}
+-
+-extern "C" void ndb_mutex_unlocked(NdbMutex *m) {
+-  ndb_mutex_thr_state *thr = get_thr();
+-  if (thr == 0) {
++    mutex_state->m_locked_before.add(other);
+     /**
+-     * These are threads not started with NdbThread_Create(...)
+-     *   e.g mysql-server threads...ignore these for now
++     * Add this mutex_state to other-mutex's list and mask of after-locks
+      */
+-    return;
++    other->m_locked_after.add(mutex_state);
+   }
+-  unsigned pos = thr->m_mutexes_locked.m_used;
+-  assert(pos > 0);
+-  assert(get_element(&thr->m_mutexes_locked, pos - 1) == m);
+-  thr->m_mutexes_locked.m_used--;
++  thr->add_lock(mutex_state, is_blocking);
++  native_mutex_unlock(&g_serialize_mutex);
+ }
+ 
+-extern "C" void ndb_mutex_try_locked(NdbMutex *p) {}
+-
+-extern "C" void ndb_mutex_thread_init(struct ndb_mutex_thr_state *p) {
+-  std::memset(p, 0, sizeof(*p));
+-  NDB_THREAD_TLS_SELF = p;
+-}
+-
+-extern "C" void ndb_mutex_thread_exit() {
++void ndb_mutex_unlocked(ndb_mutex_state *mutex_state) {
+   ndb_mutex_thr_state *thr = get_thr();
+-  if (thr == 0) {
++  if (thr == nullptr) {
+     /**
+      * These are threads not started with NdbThread_Create(...)
+      *   e.g mysql-server threads...ignore these for now
+      */
+     return;
+   }
+-  release(&thr->m_mutexes_locked);
++  native_mutex_lock(&g_serialize_mutex);
++  thr->remove(mutex_state);
++  native_mutex_unlock(&g_serialize_mutex);
+ }
+ 
+ /**
+  * util
+  */
+-static void set_bit(nmdd_mask *mask, unsigned no) {
+-  unsigned byte_no = no / 8;
+-  unsigned bit_no = no & 7;
+-  if (byte_no >= mask->m_len) {
+-    unsigned new_len = mask->m_len + INC_SIZE;
+-    if (byte_no >= new_len) {
+-      new_len = byte_no + 1;
++void nmdd_mask::set(unsigned no) {
++  const unsigned need_len = (no / 32) + 1;
++  const unsigned old_len = m_data.size();
++  if (need_len > old_len) {
++    m_data.reserve(need_len);
++    for (unsigned i = old_len; i < need_len; i++) {
++      m_data.push_back(0);
+     }
+-    unsigned char *new_arr = (unsigned char *)malloc(new_len);
+-    std::memset(new_arr, 0, new_len);
+-    if (mask->m_len != 0) {
+-      memcpy(new_arr, mask->m_mask, mask->m_len);
+-      free(mask->m_mask);
+-    }
+-    mask->m_len = new_len;
+-    mask->m_mask = new_arr;
+   }
+-
+-  mask->m_mask[byte_no] |= (1 << bit_no);
++  BitmaskImpl::set(m_data.size(), m_data.data(), no);
+ }
+ 
+-static void clear_bit(nmdd_mask *mask, unsigned no) {
+-  unsigned byte_no = no / 8;
+-  unsigned bit_no = no & 7;
+-  if (byte_no >= mask->m_len) {
+-    return;
+-  }
++void nmdd_mask::clear(unsigned no) {
++  if (no >= size()) return;
++  BitmaskImpl::clear(m_data.size(), m_data.data(), no);
++}
+ 
+-  mask->m_mask[byte_no] &= ~(unsigned char)(1 << bit_no);
++bool nmdd_mask::check(unsigned no) const {
++  if (no >= size()) return false;
++  return BitmaskImpl::get(m_data.size(), m_data.data(), no);
+ }
+ 
+-static bool check_bit(const nmdd_mask *mask, unsigned no) {
+-  unsigned byte_no = no / 8;
+-  unsigned bit_no = no & 7;
+-  if (byte_no >= mask->m_len) {
+-    return false;
+-  }
++bool nmdd_mask::overlaps(const nmdd_mask *mask) const {
++  const unsigned len = std::min(m_data.size(), mask->m_data.size());
++  return BitmaskImpl::overlaps(len, m_data.data(), mask->m_data.data());
++}
+ 
+-  return (mask->m_mask[byte_no] & (1 << bit_no)) != 0;
++bool nmdd_mask::equal(const nmdd_mask *mask) const {
++  const unsigned len = std::min(m_data.size(), mask->m_data.size());
++  return BitmaskImpl::equal(len, m_data.data(), mask->m_data.data()) &&
++         BitmaskImpl::isclear(m_data.size() - len, m_data.data() + len) &&
++         BitmaskImpl::isclear(mask->m_data.size() - len,
++                              mask->m_data.data() + len);
+ }
+ 
+-static void release(nmdd_mask *mask) {
+-  if (mask->m_len != 0) {
+-    free(mask->m_mask);
++unsigned nmdd_mask::first_zero_bit() const {
++  for (unsigned i = 0; i < m_data.size(); i++) {
++    const Uint32 word = m_data[i];
++    if (word != 0xffffffff) {
++      unsigned bit;
++      for (bit = 0; bit < 32; bit++) {
++        if ((word & (1 << bit)) == 0) break;
++      }
++      assert(bit < 32);
++      return (32 * i) + bit;
++    }
+   }
++  // First zero_bit is after all existing data[]
++  return m_data.size() * 32;
+ }
+ 
+-static NdbMutex *get_element(nmdd_mutex_array *arr, unsigned i) {
+-  assert(i < arr->m_used);
+-  return arr->m_array[i];
++void nmdd_mutex_set::add(ndb_mutex_state *mutex_state) {
++  const unsigned no = mutex_state->m_no;
++  if (!m_mask.check(no)) {
++    m_mask.set(no);
++    m_list.push_back(mutex_state);
++  }
+ }
+ 
+-static void add_mutex_to_array(nmdd_mutex_array *arr, NdbMutex *m) {
+-  unsigned pos = arr->m_used;
+-  if (arr->m_used == arr->m_array_len) {
+-    unsigned new_len = arr->m_array_len + INC_SIZE;
+-    NdbMutex **new_arr = (NdbMutex **)malloc(new_len * sizeof(NdbMutex *));
+-    if (arr->m_array_len != 0) {
+-      memcpy(new_arr, arr->m_array, arr->m_array_len * sizeof(NdbMutex *));
+-      free(arr->m_array);
++void nmdd_mutex_set::remove(ndb_mutex_state *mutex_state) {
++  const unsigned no = mutex_state->m_no;
++  // Set lock as not being held in this mutex_set' any longer
++  assert(m_mask.check(no));
++  m_mask.clear(no);
++
++  // Find 'mutex_state' in list and erase it
++  for (nmdd_mutex_array::iterator it = m_list.begin(); it != m_list.end();
++       it++) {
++    if (*it == mutex_state) {
++      m_list.erase(it);
++      return;
+     }
+-    arr->m_array = new_arr;
+-    arr->m_array_len = new_len;
+   }
+-  for (unsigned i = 0; i < arr->m_used; i++) assert(arr->m_array[i] != m);
+-
+-  arr->m_array[pos] = m;
+-  arr->m_used++;
++  assert(false);
+ }
+ 
+-static void remove_mutex_from_array(nmdd_mutex_array *arr, NdbMutex *m) {
+-  for (unsigned i = 0; i < arr->m_used; i++) {
+-    unsigned idx = arr->m_used - i - 1;
+-    if (arr->m_array[idx] == m) {
+-      memmove(arr->m_array + idx, arr->m_array + idx + 1,
+-              i * sizeof(NdbMutex *));
+-      arr->m_used--;
++static void add_mutex_combination(nmdd_mutex_combinations *comb,
++                                  nmdd_mask *locks) {
++  for (nmdd_mask &mask : *comb) {
++    if (mask.equal(locks)) {
++      // Skip if already existing
+       return;
+     }
+   }
+-  assert(false);
++  comb->push_back(*locks);
+ }
+ 
+-static void release(nmdd_mutex_array *arr) {
+-  if (arr->m_array_len) {
+-    free(arr->m_array);
++void ndb_mutex_thr_state::add_lock(ndb_mutex_state *m, bool is_blocking) {
++  if (is_blocking && m_locked.m_list.size() > 0) {
++    // Enlist current locks as a 'blocking' combination
++    add_mutex_combination(&m->m_locked_before_combinations, &m_locked.m_mask);
+   }
++  m_locked.add(m);  // Set lock to be held by this thread
+ }
+ 
+-static unsigned ff(unsigned char b) {
+-  for (unsigned i = 0; i < 8; i++)
+-    if ((b & (1 << i)) == 0) return i;
+-  assert(false);
++void ndb_mutex_thr_state::remove(ndb_mutex_state *mutex_state) {
++  m_locked.remove(mutex_state);
+ }
+ 
+ static unsigned alloc_mutex_no() {
+-  Guard g(&g_mutex_no_mutex);
+-  unsigned no = 0;
+-
+-  for (unsigned i = 0; i < g_mutex_no_mask.m_len; i++) {
+-    if (g_mutex_no_mask.m_mask[i] != 255) {
+-      no = (8 * i) + ff(g_mutex_no_mask.m_mask[i]);
+-      goto found;
+-    }
+-  }
+-
+-  no = 8 * g_mutex_no_mask.m_len;
+-found:
+-  set_bit(&g_mutex_no_mask, no);
+-  assert(check_bit(&g_mutex_no_mask, no));
++  const unsigned no = g_mutex_no_mask.first_zero_bit();
++  g_mutex_no_mask.set(no);
++  assert(g_mutex_no_mask.check(no));
+   return no;
+ }
+ 
+-static void release_mutex_no(unsigned no) {
+-  Guard g(&g_mutex_no_mutex);
+-  assert(check_bit(&g_mutex_no_mask, no));
+-  clear_bit(&g_mutex_no_mask, no);
+-}
++static void release_mutex_no(unsigned no) { g_mutex_no_mask.clear(no); }
+ 
+ #endif
+diff --git a/storage/ndb/src/common/portlib/NdbMutex_DeadlockDetector.h b/storage/ndb/src/common/portlib/NdbMutex_DeadlockDetector.h
+index 81e9b811f30b..c9ab4a15e098 100644
+--- a/storage/ndb/src/common/portlib/NdbMutex_DeadlockDetector.h
++++ b/storage/ndb/src/common/portlib/NdbMutex_DeadlockDetector.h
+@@ -25,54 +25,15 @@
+ #ifndef NDB_MUTEX_DEADLOCK_DETECTOR_H
+ #define NDB_MUTEX_DEADLOCK_DETECTOR_H
+ 
+-#include <NdbMutex.h>
+-
+-struct nmdd_mask {
+-  unsigned char *m_mask;
+-  unsigned m_len;
+-};
+-
+-struct nmdd_mutex_array {
+-  NdbMutex **m_array;
+-  unsigned m_used;
+-  unsigned m_array_len;
+-};
+-
+-struct ndb_mutex_state {
+-  struct nmdd_mask
+-      m_locked_before_mask; /* mutexes held when locking this mutex */
+-  struct nmdd_mutex_array
+-      m_locked_before_list; /* mutexes held when locking this mutex */
+-
+-  struct nmdd_mutex_array
+-      m_locked_after_list; /* mutexes locked when holding this mutex*/
+-  struct nmdd_mask m_locked_after_mask; /* mask (for quick check) */
+-
+-  unsigned m_no; /* my mutex "id" (for access in masks) */
+-};
+-
+-struct ndb_mutex_thr_state {
+-  struct nmdd_mutex_array m_mutexes_locked;
+-};
+-
+-#ifdef __cplusplus
+-extern "C" {
+-#endif
+-
+ void NdbMutex_DeadlockDetectorInit();
+ void NdbMutex_DeadlockDetectorEnd();
+ 
+-void ndb_mutex_created(NdbMutex *);
+-void ndb_mutex_destoyed(NdbMutex *);
+-void ndb_mutex_locked(NdbMutex *);
+-void ndb_mutex_unlocked(NdbMutex *);
+-void ndb_mutex_try_locked(NdbMutex *);
++void ndb_mutex_created(struct ndb_mutex_state *&);
++void ndb_mutex_destroyed(struct ndb_mutex_state *&);
++void ndb_mutex_locked(struct ndb_mutex_state *, bool is_blocking = true);
++void ndb_mutex_unlocked(struct ndb_mutex_state *);
+ 
+-void ndb_mutex_thread_init(struct ndb_mutex_thr_state *);
+-void ndb_mutex_thread_exit();
+-
+-#ifdef __cplusplus
+-}
+-#endif
++void ndb_mutex_thread_init(struct ndb_mutex_thr_state *&);
++void ndb_mutex_thread_exit(struct ndb_mutex_thr_state *&);
+ 
+ #endif
+diff --git a/storage/ndb/src/common/portlib/NdbThread.cpp b/storage/ndb/src/common/portlib/NdbThread.cpp
+index ad2ce2acebe3..0c65a265d3da 100644
+--- a/storage/ndb/src/common/portlib/NdbThread.cpp
++++ b/storage/ndb/src/common/portlib/NdbThread.cpp
+@@ -141,7 +141,7 @@ struct NdbThread {
+   void *object;
+   void *thread_key;
+ #ifdef NDB_MUTEX_DEADLOCK_DETECTOR
+-  struct ndb_mutex_thr_state m_mutex_thr_state;
++  struct ndb_mutex_thr_state *m_mutex_thr_state;
+ #endif
+ };
+ 
+@@ -246,7 +246,7 @@ static void *ndb_thread_wrapper(void *_ss) {
+ #endif
+ 
+ #ifdef NDB_MUTEX_DEADLOCK_DETECTOR
+-      ndb_mutex_thread_init(&ss->m_mutex_thr_state);
++      ndb_mutex_thread_init(ss->m_mutex_thr_state);
+ #endif
+       NDB_THREAD_TLS_NDB_THREAD = ss;
+       NdbMutex_Lock(ndb_thread_mutex);
+@@ -296,7 +296,7 @@ struct NdbThread *NdbThread_CreateObject(const char *name) {
+   tmpThread->inited = 1;
+ 
+ #ifdef NDB_MUTEX_DEADLOCK_DETECTOR
+-  ndb_mutex_thread_init(&tmpThread->m_mutex_thr_state);
++  ndb_mutex_thread_init(tmpThread->m_mutex_thr_state);
+ #endif
+ 
+   g_main_thread = tmpThread;
+@@ -434,7 +434,7 @@ struct NdbThread *NdbThread_CreateLockObject(int tid) {
+ #endif
+ 
+ #ifdef NDB_MUTEX_DEADLOCK_DETECTOR
+-  ndb_mutex_thread_init(&tmpThread->m_mutex_thr_state);
++  ndb_mutex_thread_init(tmpThread->m_mutex_thr_state);
+ #endif
+ 
+   DBUG_RETURN(tmpThread);
+@@ -443,6 +443,9 @@ struct NdbThread *NdbThread_CreateLockObject(int tid) {
+ void NdbThread_Destroy(struct NdbThread **p_thread) {
+   DBUG_ENTER("NdbThread_Destroy");
+   if (*p_thread != nullptr) {
++#ifdef NDB_MUTEX_DEADLOCK_DETECTOR
++    ndb_mutex_thread_exit((*p_thread)->m_mutex_thr_state);
++#endif
+ #ifdef _WIN32
+     HANDLE thread_handle = (*p_thread)->thread_handle;
+     if (thread_handle) CloseHandle(thread_handle);
+@@ -1649,6 +1652,9 @@ void NdbThread_End() {
+   }
+ 
+   if (g_main_thread) {
++#ifdef NDB_MUTEX_DEADLOCK_DETECTOR
++    ndb_mutex_thread_exit(g_main_thread->m_mutex_thr_state);
++#endif
+     free(g_main_thread);
+     g_main_thread = nullptr;
+   }
+diff --git a/storage/ndb/src/ndbapi/TransporterFacade.cpp b/storage/ndb/src/ndbapi/TransporterFacade.cpp
+index b0c16b3d7af3..6b49f002f76e 100644
+--- a/storage/ndb/src/ndbapi/TransporterFacade.cpp
++++ b/storage/ndb/src/ndbapi/TransporterFacade.cpp
+@@ -1395,6 +1395,9 @@ TransporterFacade::TransporterFacade(GlobalDictCache *cache)
+       m_poll_queue_head(nullptr),
+       m_poll_queue_tail(nullptr),
+       m_poll_waiters(0),
++#ifdef NDB_MUTEX_DEADLOCK_DETECTOR
++      m_poll_owner_region(nullptr),
++#endif
+       m_locked_cnt(0),
+       m_locked_clients(),
+       m_num_active_clients(0),
+@@ -1452,6 +1455,10 @@ TransporterFacade::TransporterFacade(GlobalDictCache *cache)
+   apiSignalLog = nullptr;
+ #endif
+ 
++#ifdef NDB_MUTEX_DEADLOCK_DETECTOR
++  m_poll_owner_region = NdbMutex_CreateSerializedRegion();
++#endif
++
+   theClusterMgr = new ClusterMgr(*this);
+   DBUG_VOID_RETURN;
+ }
+@@ -1663,9 +1670,9 @@ void TransporterFacade::for_each(trp_client *sender,
+        * We skip sending signal to receive thread. The receive thread
+        * have no interest in signals sent as for_each.
+        */
+-      bool res = clnt->is_locked_for_poll();
+-      assert(clnt->check_if_locked() == res);
+-      if (res) {
++      const bool client_locked = clnt->is_locked_for_poll();
++      assert(clnt->check_if_locked() == client_locked);
++      if (client_locked) {
+         clnt->trp_deliver_signal(aSignal, ptr);
+       } else {
+         NdbMutex_Lock(clnt->m_mutex);
+@@ -1955,6 +1962,9 @@ TransporterFacade::~TransporterFacade() {
+   NdbCondition_Destroy(m_wakeup_thread_cond);
+ #ifdef API_TRACE
+   signalLogger.setOutputStream(nullptr);
++#endif
++#ifdef NDB_MUTEX_DEADLOCK_DETECTOR
++  NdbMutex_DestroySerializedRegion(m_poll_owner_region);
+ #endif
+   DBUG_VOID_RETURN;
+ }
+@@ -2690,7 +2700,7 @@ bool TransporterFacade::try_become_poll_owner(trp_client *clnt,
+     struct timespec wait_end;
+     NdbCondition_ComputeAbsTime(&wait_end, wait_time);
+ 
+-    while (true)  //(m_poll_owner != NULL)
++    while (true)  //(m_poll_owner != nullptr)
+     {
+       unlock_poll_mutex();  // Release while waiting
+       dbg("cond_wait(%p)", clnt);
+@@ -2760,6 +2770,12 @@ bool TransporterFacade::try_become_poll_owner(trp_client *clnt,
+   assert(m_poll_owner == nullptr);
+   m_poll_owner = clnt;
+   m_poll_owner_tid = my_thread_self();
++
++#ifdef NDB_MUTEX_DEADLOCK_DETECTOR
++  // We 'own' the poll lock even if we do not hold the poll_mutex itself
++  NdbMutex_EnterSerializedRegion(m_poll_owner_region);
++#endif
++
+   unlock_poll_mutex();
+ 
+   assert(clnt->m_poll.m_poll_owner == false);
+@@ -2959,6 +2975,9 @@ void TransporterFacade::do_poll(trp_client *clnt, Uint32 wait_time,
+      * suspended here.
+      */
+     if (!stay_poll_owner) {
++#ifdef NDB_MUTEX_DEADLOCK_DETECTOR
++      NdbMutex_LeaveSerializedRegion(m_poll_owner_region);
++#endif
+       clnt->m_poll.m_poll_owner = false;
+       m_poll_owner = nullptr;
+       /**
+@@ -3037,6 +3056,10 @@ bool TransporterFacade::check_if_locked(const trp_client *clnt,
+   return false;
+ }
+ 
++/**
++ * Note that it is a requirement that we check that 'clnt' is not yet
++ * 'is_locked_for_poll()' before we ::lock_client(), else it may deadlock.
++ */
+ void TransporterFacade::lock_client(trp_client *clnt) {
+   assert(m_locked_cnt <= MAX_LOCKED_CLIENTS);
+   assert(check_if_locked(clnt, 0) == false);
+@@ -3397,7 +3420,8 @@ Uint32 TransporterFacade::bytes_sent(TrpId trp_id, Uint32 bytes) {
+  * a race in ::open_clnt())
+  *
+  * Also see comments for these methods in TransporterCallback.hpp,
+- * and how ::open_clnt() synchronize its set of enabled nodes. */
++ * and how ::open_clnt() synchronize its set of enabled nodes.
++ */
+ void TransporterFacade::enable_send_buffer(TrpId trp_id) {
+   assert(is_poll_owner_thread());
+ 
+diff --git a/storage/ndb/src/ndbapi/TransporterFacade.hpp b/storage/ndb/src/ndbapi/TransporterFacade.hpp
+index 6ccb47ccbd15..cceaf59db7d3 100644
+--- a/storage/ndb/src/ndbapi/TransporterFacade.hpp
++++ b/storage/ndb/src/ndbapi/TransporterFacade.hpp
+@@ -231,6 +231,22 @@ class TransporterFacade : public TransporterCallback,
+   trp_client *m_poll_queue_head;  // First in queue
+   trp_client *m_poll_queue_tail;  // Last in queue
+   Uint32 m_poll_waiters;          // Number of clients in queue
++
++#ifdef NDB_MUTEX_DEADLOCK_DETECTOR
++  /**
++   * The poll owner locks the trp_clients delivered to in the delivery order.
++   * Deadlocks are avoided as there is only a single poll_owner at any time.
++   * However, the poll-owner does not hold the poll_mutex while being the
++   * poll-owner. Thus the DEADLOCK_DETECTOR is not able to detect this
++   * deadlock protection by traversing its internal lock-graphs.
++   *
++   * We need to make the DEADLOCK_DETECTOR aware of the pseudo lock
++   * being held by inserting a 'mutex_state' representing the poll-right
++   * protection when the 'right' is owned.
++   */
++  struct ndb_mutex_state *m_poll_owner_region;
++#endif
++
+   /* End poll owner stuff */
+ 
+   // heart beat received from a node (e.g. a signal came)

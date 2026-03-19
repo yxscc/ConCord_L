@@ -1,0 +1,49 @@
+bug_id: SYZBOT-93a5839deb355537
+concurrent_entities:
+- 'Thread A: rds_tcp_kill_sock (netns teardown / module unload)'
+- 'Thread B: new RDS connection creation and work enqueue'
+fix_detail: Introduced a consolidated rds_destroy_pending() check combining check_net()
+  for netns liveness and a module-level atomic unloading flag, protected by RCU, to
+  gate connection creation and work enqueue during teardown. New connections are checked
+  under rcu_read_lock before allocation, and synchronize_rcu is called after setting
+  the unloading flag to ensure all in-flight checks complete.
+fix_strategy: Refactor
+fix_year: '2018'
+interleaving_scenario: '# Thread A (rds_tcp_kill_sock): acquires rds_tcp_conn_lock,
+  moves existing connections to tmp_list
+
+  # Thread A: releases rds_tcp_conn_lock (line 528)
+
+  # Thread B: creates a new rds_connection, adds it to rds_tcp_conn_list, enqueues
+  work referencing netns
+
+  # Thread A: iterates tmp_list calling rds_conn_destroy(), misses Thread B''s new
+  connection
+
+  # Thread A: netns structures are freed
+
+  # Thread B: enqueued work executes, accesses freed netns → use-after-free'
+label_confidence: high
+primitive_category: Ad_Hoc
+publish_year: '2018'
+severity:
+  cvss_base_score: Unknown
+  cvss_severity: Unknown
+shared_resource: rds_tcp_conn_list and associated netns structures
+source: syzbot
+sync_error: Atomicity_Gap
+sync_error_detail: Between releasing rds_tcp_conn_lock and iterating the destroy list,
+  new connections could be created and work enqueued because the per-connection RDS_DESTROY_PENDING
+  flag was insufficient to prevent new connections from referencing a dying netns
+  or unloading module.
+sync_primitives_involved:
+- spin_lock_bh
+- rcu_read_lock
+- synchronize_rcu
+- atomic_set
+- atomic_read
+- check_net
+- test_bit
+system: Linux
+violation_form: AtomicityViolation
+vulnerability_type: Use-After-Free

@@ -1,0 +1,185 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "kernel/watch_queue.c",
+          "changed_lines": [
+            "+static int add_one_watch(struct watch *watch, struct watch_list *wlist, struct watch_queue *wqueue)",
+            "+{",
+            "+\tconst struct cred *cred;",
+            "+\tstruct watch *w;",
+            "+",
+            "+\thlist_for_each_entry(w, &wlist->watchers, list_node) {",
+            "+\t\tstruct watch_queue *wq = rcu_access_pointer(w->queue);",
+            "+\t\tif (wqueue == wq && watch->id == w->id)",
+            "+\t\t\treturn -EBUSY;",
+            "+\t}",
+            "+",
+            "+\tcred = current_cred();",
+            "+\tif (atomic_inc_return(&cred->user->nr_watches) > task_rlimit(current, RLIMIT_NOFILE)) {",
+            "+\t\tatomic_dec(&cred->user->nr_watches);",
+            "+\t\treturn -EAGAIN;",
+            "+\t}",
+            "+",
+            "+\twatch->cred = get_cred(cred);",
+            "+\trcu_assign_pointer(watch->watch_list, wlist);",
+            "+",
+            "+\tkref_get(&wqueue->usage);",
+            "+\tkref_get(&watch->usage);",
+            "+\thlist_add_head(&watch->queue_node, &wqueue->watches);",
+            "+\thlist_add_head_rcu(&watch->list_node, &wlist->watchers);",
+            "+\treturn 0;",
+            "+}",
+            "+",
+            "-\tstruct watch_queue *wqueue = rcu_access_pointer(watch->queue);",
+            "-\tstruct watch *w;",
+            "-",
+            "-\thlist_for_each_entry(w, &wlist->watchers, list_node) {",
+            "-\t\tstruct watch_queue *wq = rcu_access_pointer(w->queue);",
+            "-\t\tif (wqueue == wq && watch->id == w->id)",
+            "-\t\t\treturn -EBUSY;",
+            "-\t}",
+            "-",
+            "-\twatch->cred = get_current_cred();",
+            "-\trcu_assign_pointer(watch->watch_list, wlist);",
+            "+\tstruct watch_queue *wqueue;",
+            "+\tint ret = -ENOENT;",
+            "-\tif (atomic_inc_return(&watch->cred->user->nr_watches) >",
+            "-\t    task_rlimit(current, RLIMIT_NOFILE)) {",
+            "-\t\tatomic_dec(&watch->cred->user->nr_watches);",
+            "-\t\tput_cred(watch->cred);",
+            "-\t\treturn -EAGAIN;",
+            "-\t}",
+            "+\trcu_read_lock();",
+            "+\twqueue = rcu_access_pointer(watch->queue);",
+            "-\t\tkref_get(&wqueue->usage);",
+            "-\t\tkref_get(&watch->usage);",
+            "-\t\thlist_add_head(&watch->queue_node, &wqueue->watches);",
+            "+\t\tspin_lock(&wlist->lock);",
+            "+\t\tret = add_one_watch(watch, wlist, wqueue);",
+            "+\t\tspin_unlock(&wlist->lock);",
+            "-\thlist_add_head_rcu(&watch->list_node, &wlist->watchers);",
+            "-\treturn 0;",
+            "+\trcu_read_unlock();",
+            "+\treturn ret;"
+          ],
+          "hunks": [
+            {
+              "old_start": 454,
+              "new_start": 454
+            },
+            {
+              "old_start": 468,
+              "new_start": 495
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] watch_queue: Fix missing locking in add_watch_to_object()\n\nIf a watch is being added to a queue, it needs to guard against\ninterference from addition of a new watch, manual removal of a watch and\nremoval of a watch due to some other queue being destroyed.\n\nKEYCTL_WATCH_KEY guards against this for the same {key,queue} pair by\nholding the key->sem writelocked and by holding refs on both the key and\nthe queue - but that doesn't prevent interaction from other {key,queue}\npairs.\n\nWhile add_watch_to_object() does take the spinlock on the event queue,\nit doesn't take the lock on the source's watch list.  The assumption was\nthat the caller would prevent that (say by taking key->sem) - but that\ndoesn't prevent interference from the destruction of another queue.\n\nFix this by locking the watcher list in add_watch_to_object().\n\nFixes: c73be61cede5 (\"pipe: Add general notification queue support\")\nReported-by: syzbot+03d7b43290037d1f87ca@syzkaller.appspotmail.com\nSigned-off-by: David Howells <dhowells@redhat.com>\ncc: keyrings@vger.kernel.org\nSigned-off-by: Linus Torvalds <torvalds@linux-foundation.org>\n---\n kernel/watch_queue.c | 58 +++++++++++++++++++++++++++-----------------\n 1 file changed, 36 insertions(+), 22 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e64ab2dbd882933b65cd82ff6235d705ad65dbb6"
+    },
+    {
+      "files": [
+        {
+          "path": "include/uapi/asm-generic/fcntl.h",
+          "changed_lines": [
+            "+#ifndef HAVE_ARCH_STRUCT_FLOCK",
+            "+#endif /* HAVE_ARCH_STRUCT_FLOCK */"
+          ],
+          "hunks": [
+            {
+              "old_start": 192,
+              "new_start": 192
+            },
+            {
+              "old_start": 216,
+              "new_start": 217
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "tools/include/uapi/asm-generic/fcntl.h",
+          "changed_lines": [
+            "+/* SPDX-License-Identifier: GPL-2.0 WITH Linux-syscall-note */",
+            "-#define O_TMPFILE_MASK (__O_TMPFILE | O_DIRECTORY | O_CREAT)",
+            "+#define O_TMPFILE_MASK (__O_TMPFILE | O_DIRECTORY | O_CREAT)      ",
+            "+#if __BITS_PER_LONG == 32 || defined(__KERNEL__)",
+            "+#endif /* __BITS_PER_LONG == 32 || defined(__KERNEL__) */",
+            "+/*",
+            "+ * LOCK_MAND support has been removed from the kernel. We leave the symbols",
+            "+ * here to not break legacy builds, but these should not be used in new code.",
+            "+ */",
+            "+#ifndef HAVE_ARCH_STRUCT_FLOCK",
+            "+#endif /* HAVE_ARCH_STRUCT_FLOCK */"
+          ],
+          "hunks": [
+            {
+              "old_start": 1,
+              "new_start": 1
+            },
+            {
+              "old_start": 90,
+              "new_start": 91
+            },
+            {
+              "old_start": 115,
+              "new_start": 116
+            },
+            {
+              "old_start": 178,
+              "new_start": 181
+            },
+            {
+              "old_start": 185,
+              "new_start": 192
+            },
+            {
+              "old_start": 209,
+              "new_start": 217
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "include/asm-generic/io.h",
+          "changed_lines": [
+            "-#ifndef CONFIG_GENERIC_DEVMEM_IS_ALLOWED",
+            "-#endif"
+          ],
+          "hunks": [
+            {
+              "old_start": 1125,
+              "new_start": 1125
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH 1/2] tools: Fixed MIPS builds due to struct flock\n re-definition\n\nBuilding perf for MIPS failed after 9f79b8b72339 (\"uapi: simplify\n__ARCH_FLOCK{,64}_PAD a little\") with the following error:\n\n  CC\n/home/fainelli/work/buildroot/output/bmips/build/linux-custom/tools/perf/trace/beauty/fcntl.o\nIn file included from\n../../../../host/mipsel-buildroot-linux-gnu/sysroot/usr/include/asm/fcntl.h:77,\n                 from ../include/uapi/linux/fcntl.h:5,\n                 from trace/beauty/fcntl.c:10:\n../include/uapi/asm-generic/fcntl.h:188:8: error: redefinition of\n'struct flock'\n struct flock {\n        ^~~~~\nIn file included from ../include/uapi/linux/fcntl.h:5,\n                 from trace/beauty/fcntl.c:10:\n../../../../host/mipsel-buildroot-linux-gnu/sysroot/usr/include/asm/fcntl.h:63:8:\nnote: originally defined here\n struct flock {\n        ^~~~~\n\nThis is due to the local copy under\ntools/include/uapi/asm-generic/fcntl.h including the toolchain's kernel\nheaders which already define 'struct flock' and define\nHAVE_ARCH_STRUCT_FLOCK to future inclusions make a decision as to\nwhether re-defining 'struct flock' is appropriate or not.\n\nMake sure what do not re-define 'struct flock'\nwhen HAVE_ARCH_STRUCT_FLOCK is already defined.\n\nFixes: 9f79b8b72339 (\"uapi: simplify __ARCH_FLOCK{,64}_PAD a little\")\nSigned-off-by: Florian Fainelli <f.fainelli@gmail.com>\nReviewed-by: Christoph Hellwig <hch@lst.de>\n[arnd: sync with include/uapi/asm-generic/fcntl.h as well]\nSigned-off-by: Arnd Bergmann <arnd@arndb.de>\n---\n include/uapi/asm-generic/fcntl.h       |  2 ++\n tools/include/uapi/asm-generic/fcntl.h | 11 ++++++++++-\n 2 files changed, 12 insertions(+), 1 deletion(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=6e7765cb477a9753670d4351d14de93f1e9dbbd4"
+    },
+    {
+      "files": [
+        {
+          "path": "Makefile",
+          "changed_lines": [
+            "-EXTRAVERSION = -rc7",
+            "+EXTRAVERSION = -rc8"
+          ],
+          "hunks": [
+            {
+              "old_start": 2,
+              "new_start": 2
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] Linux 5.19-rc8\n\n---\n Makefile | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e0dccc3b76fb35bb257b4118367a883073d7390e"
+    }
+  ]
+}

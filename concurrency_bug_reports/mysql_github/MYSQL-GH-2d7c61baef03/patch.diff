@@ -1,0 +1,992 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/2d7c61baef03f94d5a66ef35eae2fa23bbbb3d10 ---
+
+From 2d7c61baef03f94d5a66ef35eae2fa23bbbb3d10 Mon Sep 17 00:00:00 2001
+From: Jan Kneschke <jan.kneschke@oracle.com>
+Date: Mon, 31 Mar 2025 09:47:59 +0200
+Subject: [PATCH] Bug#37303055 MySQL Router crashes and restarts
+
+TSAN reported a data race in the connection-pool when the async-idle
+check tries to close a connection while the same connection is tried to
+be taken from the connection pool by another thread.
+
+Change
+======
+
+- Synchronize the async_idle() and unstash()/pop*() with a mutex.
+- use a shared_ptr<> to keep the PooledConnection alive until all its
+  users are finished: ConnectionPool, async_idle(), async_recv_message()
+
+Change-Id: If0ea69c3743ef65c4ca850339ee034422bb31f95
+---
+ .../include/mysqlrouter/connection_pool.h     | 188 +++++---
+ .../connection_pool/src/connection_pool.cc    | 114 +++--
+ .../src/connection_pool/tests/CMakeLists.txt  |   8 +
+ .../tests/test_connection_pool_concurrency.cc | 445 ++++++++++++++++++
+ 4 files changed, 644 insertions(+), 111 deletions(-)
+ create mode 100644 router/src/connection_pool/tests/test_connection_pool_concurrency.cc
+
+diff --git a/router/src/connection_pool/include/mysqlrouter/connection_pool.h b/router/src/connection_pool/include/mysqlrouter/connection_pool.h
+index ff199927c74d..025c647dcfe2 100644
+--- a/router/src/connection_pool/include/mysqlrouter/connection_pool.h
++++ b/router/src/connection_pool/include/mysqlrouter/connection_pool.h
+@@ -34,55 +34,43 @@
+ #include <algorithm>  // find_if
+ #include <concepts>
+ #include <list>
++#include <memory>
++#include <mutex>
+ #include <optional>
+ 
+-#include "mysql/harness/net_ts/internet.h"
+ #include "mysql/harness/net_ts/timer.h"
+ #include "mysql/harness/stdx/monitor.h"
+ #include "mysql/harness/tls_types.h"  // Ssl
+-#include "mysqlrouter/classic_protocol_constants.h"
+-#include "mysqlrouter/classic_protocol_message.h"
+ #include "mysqlrouter/classic_protocol_state.h"
+ #include "mysqlrouter/connection_base.h"
+ 
+ // default max idle server connections set on bootstrap
+ static constexpr uint32_t kDefaultMaxIdleServerConnectionsBootstrap{64};
+ 
+-/**
+- * pooled connection.
+- */
+-class CONNECTION_POOL_EXPORT PooledConnectionBase {
+- public:
+-  /**
+-   * set a remove-callback.
+-   *
+-   * used when the pooled connection wants to remove itself from the
+-   * connection-pool.
+-   */
+-  void remover(std::function<void()> remover) { remover_ = std::move(remover); }
+-
+-  /**
+-   * calls remove-callback.
+-   */
+-  void remove_me();
+-
+-  void reset();
+-
+- private:
+-  std::function<void()> remover_;
+-};
++// A pooled connection:
++//
++// - is owned by the ConnectionPool's "pool" or "stash"
++//   as a shared_ptr<PooledConnection>
++// - owns Connection
++// - async-waits for recv() or timeout() on the Connection's socket.
++//
++// When a connection is taken from the stash/pool,
++//
++// - the async-waits are canceled
++// - the connection is released from the PooledConnection and
++// - the PooledConnection is erased from the ConnectionPool
+ 
+ /**
+  * pooled connection.
+  */
+ template <class T>
+-class PooledConnection : public PooledConnectionBase {
++class PooledConnection {
+  public:
+   using Ssl = mysql_harness::Ssl;
+   using connection_type = T;
+ 
+   PooledConnection(connection_type conn)
+-      : conn_{std::move(conn)}, idle_timer_(conn_.connection()->io_ctx()) {}
++      : conn_(std::move(conn)), idle_timer_(conn_.connection()->io_ctx()) {}
+ 
+   /**
+    * access to conn_.
+@@ -93,11 +81,22 @@ class PooledConnection : public PooledConnectionBase {
+ 
+   const connection_type &connection() const { return conn_; }
+ 
++  connection_type release() {
++    std::lock_guard lk(mtx());
++
++    pool_remover_ = nullptr;
++
++    return std::move(connection());
++  }
++
+   /**
+    * prepares for reusing the connection.
+    */
+   void reset() {
+-    PooledConnectionBase::reset();
++    {
++      std::lock_guard lk(mtx_);
++      pool_remover_ = nullptr;
++    }
+ 
+     (void)idle_timer_.cancel();
+     (void)conn_.cancel();
+@@ -105,59 +104,113 @@ class PooledConnection : public PooledConnectionBase {
+ 
+   friend class ConnectionPool;
+ 
++  /**
++   * set a remove-callback.
++   *
++   * used when the pooled connection wants to remove itself from the
++   * connection-pool.
++   */
++  void pool_remover(
++      std::function<void(std::shared_ptr<PooledConnection<T>>)> remover) {
++    std::lock_guard lk(mtx_);
++
++    pool_remover_ = std::move(remover);
++  }
++
++  /**
++   * calls remove-callback.
++   */
++  static void remove_from_pool(
++      std::shared_ptr<PooledConnection<T>> shared_this) {
++    decltype(pool_remover_) pool_remover;
++
++    // ensure that the remover is called at-most-once.
++    {
++      std::lock_guard lk(shared_this->mtx_);
++
++      if (shared_this->pool_remover_) {
++        pool_remover = std::exchange(shared_this->pool_remover_, nullptr);
++      }
++    }
++
++    if (pool_remover) {
++      pool_remover(shared_this);
++    }
++  }
++
++ protected:
++  std::mutex &mtx() { return mtx_; }
++
++  std::function<void(std::shared_ptr<PooledConnection<T>>)> pool_remover_;
++
+  private:
++  std::mutex mtx_;
++
+   /**
+    * wait for idle timeout.
+    */
+-  void async_idle(std::chrono::milliseconds idle_timeout) {
+-    auto &tmr = idle_timer_;
++  static void async_idle(std::shared_ptr<PooledConnection<T>> shared_this,
++                         std::chrono::milliseconds idle_timeout) {
++    auto &tmr = shared_this->idle_timer_;
+ 
+     tmr.expires_after(idle_timeout);
+ 
+     // if the idle_timer fires, close the connection and remove it from the
+     // pool.
+-    tmr.async_wait([this](std::error_code ec) {
+-      if (ec) return;  // cancelled ...
++    tmr.async_wait([shared_this](std::error_code ec) {
++      if (ec) {
++        return;  // cancelled ...
++      }
++
++      {
++        std::lock_guard lk(shared_this->mtx());
+ 
+-      // timed out.
+-      //
+-      // cancel the async_recv() and remove the connection.
+-      (void)conn_.cancel();
++        // timed out.
++        //
++        // cancel the async_recv() and remove the connection.
++        (void)shared_this->conn_.cancel();
++      }
+ 
+-      this->remove_me();
++      remove_from_pool(shared_this);
+     });
+ 
+-    async_recv_message();
++    async_recv_message(shared_this);
+   }
+ 
+   /**
+    * wait for server message and shutdown.
+    */
+-  void async_recv_message() {
++  static void async_recv_message(
++      std::shared_ptr<PooledConnection<T>> shared_this) {
+     // for classic we may receive a ERROR for shutdown. Ignore
+     // it and close the connection. for xprotocol we may
+     // receive a NOTICE for shutdown. Ignore it and close the
+     // connection.
+ 
+-    conn_.async_recv([this](std::error_code ec, size_t /* recved */) {
+-      if (ec) {
+-        if (ec == make_error_condition(net::stream_errc::eof)) {
+-          // cancel the timer and let that close the connection.
+-          idle_timer_.cancel();
++    shared_this->conn_.async_recv(
++        [shared_this](std::error_code ec, size_t /* recved */) {
++          if (ec) {
++            if (ec == make_error_condition(net::stream_errc::eof)) {
++              {
++                // cancel the timer and let that close the connection.
++                shared_this->idle_timer_.cancel();
+ 
+-          (void)conn_.close();
++                std::lock_guard lk(shared_this->mtx());
+ 
+-          this->remove_me();
+-        }
+-        return;
+-      }
++                (void)shared_this->conn_.close();
++              }
+ 
+-      // discard what has been received.
+-      conn_.channel().recv_buffer().clear();
++              remove_from_pool(shared_this);
++            }
++            return;
++          }
+ 
+-      // wait for the next bytes or connection-close.
+-      async_recv_message();
+-    });
++          // discard what has been received.
++          shared_this->conn_.channel().recv_buffer().clear();
++
++          // wait for the next bytes or connection-close.
++          async_recv_message(shared_this);
++        });
+   }
+ 
+   connection_type conn_;
+@@ -256,20 +309,18 @@ class CONNECTION_POOL_EXPORT ConnectionPool {
+ 
+           auto kv_it = std::find_if(
+               key_range.first, key_range.second,
+-              [pred](const auto &kv) { return pred(kv.second.connection()); });
++              [pred](const auto &kv) { return pred(kv.second->connection()); });
+           if (kv_it == key_range.second) return std::nullopt;
+ 
+           // found.
+ 
+-          auto pooled_conn = std::move(kv_it->second);
++          auto server_conn = kv_it->second->release();
+ 
+           pool.erase(kv_it);
+ 
+-          pooled_conn.reset();
+-
+           ++reused_;
+ 
+-          return std::move(pooled_conn.connection());
++          return server_conn;
+         });
+   }
+ 
+@@ -307,11 +358,12 @@ class CONNECTION_POOL_EXPORT ConnectionPool {
+    */
+   struct Stashed {
+     // constructor for the container's .emplace()
+-    Stashed(PooledConnection<ServerSideConnection> pc, ConnectionIdentifier ci,
+-            std::chrono::steady_clock::time_point tp)
++    Stashed(std::shared_ptr<PooledConnection<ServerSideConnection>> pc,
++            ConnectionIdentifier ci, std::chrono::steady_clock::time_point tp)
+         : pooled_conn(std::move(pc)), conn_id(ci), after(tp) {}
+ 
+-    PooledConnection<ServerSideConnection> pooled_conn;  //!< pooled connection.
++    std::shared_ptr<PooledConnection<ServerSideConnection>>
++        pooled_conn;               //!< pooled connection.
+     ConnectionIdentifier conn_id;  //!< opaque connection identifier
+     std::chrono::steady_clock::time_point after;  //!< stealable after ...
+   };
+@@ -335,12 +387,16 @@ class CONNECTION_POOL_EXPORT ConnectionPool {
+   [[nodiscard]] uint64_t reused_connections() const { return reused_; }
+ 
+  protected:
+-  using pool_type =
+-      std::unordered_multimap<std::string,
+-                              PooledConnection<ServerSideConnection>>;
++  using pool_type = std::unordered_multimap<
++      std::string, std::shared_ptr<PooledConnection<ServerSideConnection>>>;
+   using stash_type = std::unordered_multimap<std::string, Stashed>;
+ 
+   void erase(pool_type::iterator it);
++  void remove_pooled_connection(
++      std::string ep, std::shared_ptr<PooledConnection<ServerSideConnection>>);
++
++  void remove_stashed_connection(
++      std::string ep, std::shared_ptr<PooledConnection<ServerSideConnection>>);
+ 
+   const uint32_t max_pooled_connections_;
+   const std::chrono::milliseconds idle_timeout_;
+diff --git a/router/src/connection_pool/src/connection_pool.cc b/router/src/connection_pool/src/connection_pool.cc
+index 55a43764d727..07cb93b7631a 100644
+--- a/router/src/connection_pool/src/connection_pool.cc
++++ b/router/src/connection_pool/src/connection_pool.cc
+@@ -28,18 +28,15 @@
+ #include <openssl/bio.h>
+ #include <openssl/ssl.h>
+ #include <chrono>
++#include <memory>
+ #include <system_error>
+ #include <tuple>
+ #include <utility>
+ 
+ #include "harness_assert.h"
+-#include "hexify.h"
+ #include "mysql/harness/net_ts/buffer.h"
+-#include "mysql/harness/net_ts/impl/poll.h"
+-#include "mysql/harness/net_ts/impl/socket.h"
+ #include "mysql/harness/net_ts/socket.h"
+ 
+-#include "mysql/harness/tls_error.h"
+ #include "mysqlrouter/classic_protocol_codec.h"
+ #include "mysqlrouter/classic_protocol_frame.h"
+ #include "mysqlrouter/classic_protocol_message.h"
+@@ -112,13 +109,6 @@ void ConnectionPool::ConnectionCloser::await_quit_response(std::error_code ec,
+   });
+ }
+ 
+-void PooledConnectionBase::remove_me() {
+-  // call the remove_ callback once.
+-  if (remover_) std::exchange(remover_, nullptr)();
+-}
+-
+-void PooledConnectionBase::reset() { remover_ = nullptr; }
+-
+ void ConnectionPool::add(ConnectionPool::ServerSideConnection conn) {
+   auto is_full_res = add_if_not_full(std::move(conn));
+   if (is_full_res) {
+@@ -151,6 +141,47 @@ void ConnectionPool::async_close_connection(
+   });
+ }
+ 
++void ConnectionPool::remove_pooled_connection(
++    std::string ep,
++    std::shared_ptr<PooledConnection<ServerSideConnection>> pooled_conn) {
++  pool_([ep, pooled_conn = std::move(pooled_conn), this](auto &pool) {
++    auto conn = pooled_conn->release();
++    if (conn.is_open()) {
++      // move it to the async-closer.
++      async_close_connection(std::move(conn));
++    }
++
++    auto range = pool.equal_range(ep);
++    for (auto cur = range.first; cur != range.second; ++cur) {
++      if (cur->second == pooled_conn) {
++        pool.erase(cur);
++        break;
++      }
++    }
++  });
++}
++
++void ConnectionPool::remove_stashed_connection(
++    std::string ep,
++    std::shared_ptr<PooledConnection<ServerSideConnection>> pooled_conn) {
++  stash_([ep, pooled_conn = std::move(pooled_conn), this](auto &stash) {
++    auto conn = pooled_conn->release();
++
++    if (conn.is_open()) {
++      // move it to the async-closer.
++      async_close_connection(std::move(conn));
++    }
++
++    auto range = stash.equal_range(ep);
++    for (auto cur = range.first; cur != range.second; ++cur) {
++      if (cur->second.pooled_conn == pooled_conn) {
++        stash.erase(cur);
++        break;
++      }
++    }
++  });
++}
++
+ std::optional<ConnectionPool::ServerSideConnection>
+ ConnectionPool::add_if_not_full(ConnectionPool::ServerSideConnection conn) {
+   return pool_(
+@@ -161,17 +192,16 @@ ConnectionPool::add_if_not_full(ConnectionPool::ServerSideConnection conn) {
+ 
+         conn.prepare_for_pool();
+ 
+-        auto it = pool.emplace(conn.endpoint(), std::move(conn));
++        auto it = pool.emplace(
++            conn.endpoint(),
++            std::make_shared<PooledConnection<ServerSideConnection>>(
++                std::move(conn)));
+ 
+-        it->second.remover([this, it]() {
+-          if (it->second.connection().is_open()) {
+-            // move it to the async-closer.
+-            async_close_connection(std::move(it->second.connection()));
+-          }
+-
+-          erase(it);
+-        });
+-        it->second.async_idle(idle_timeout_);
++        it->second->pool_remover_ =
++            [this, ep = it->first](
++                const std::shared_ptr<PooledConnection<ServerSideConnection>> &
++                    pooled_conn) { remove_pooled_connection(ep, pooled_conn); };
++        it->second->async_idle(it->second, idle_timeout_);
+ 
+         return std::nullopt;
+       });
+@@ -185,20 +215,21 @@ void ConnectionPool::stash(ServerSideConnection conn, ConnectionIdentifier from,
+                  after =
+                      std::chrono::steady_clock::now() + delay](auto &stash) {
+     auto it = stash.emplace(
+-        std::piecewise_construct,                            //
+-        std::forward_as_tuple(ep),                           // key
+-        std::forward_as_tuple(std::move(conn), from, after)  // val
++        std::piecewise_construct,   //
++        std::forward_as_tuple(ep),  // key
++        std::forward_as_tuple(
++            std::make_unique<PooledConnection<ServerSideConnection>>(
++                std::move(conn)),
++            from, after)  // val
+     );
+ 
+-    it->second.pooled_conn.remover([this, it]() {
+-      if (it->second.pooled_conn.connection().is_open()) {
+-        // move it to the async-closer.
+-        async_close_connection(std::move(it->second.pooled_conn.connection()));
+-      }
++    auto pooled_conn = it->second.pooled_conn;
+ 
+-      erase_from_stash(it);
+-    });
+-    it->second.pooled_conn.async_idle(idle_timeout_);
++    pooled_conn->pool_remover_ =
++        [this, ep = it->first](
++            const std::shared_ptr<PooledConnection<ServerSideConnection>>
++                &pooled_conn) { remove_stashed_connection(ep, pooled_conn); };
++    pooled_conn->async_idle(pooled_conn, idle_timeout_);
+   });
+ }
+ 
+@@ -213,11 +244,10 @@ void ConnectionPool::discard_all_stashed(ConnectionIdentifier from) {
+         continue;
+       }
+ 
+-      // stop all callbacks.
+-      val.pooled_conn.reset();
++      auto server_conn = val.pooled_conn->release();
+ 
+       // move the connection to the pool.
+-      add(std::move(val.pooled_conn.connection()));
++      add(std::move(server_conn));
+ 
+       cur = pool.erase(cur);
+     }
+@@ -236,20 +266,17 @@ std::optional<ConnectionPool::ServerSideConnection> ConnectionPool::unstash_if(
+         ignore_sharing_delay
+             ? std::find_if(key_range.first, key_range.second,
+                            [pred](const auto &kv) {
+-                             return pred(kv.second.pooled_conn.connection());
++                             return pred(kv.second.pooled_conn->connection());
+                            })
+             : std::find_if(key_range.first, key_range.second,
+                            [pred, now = std::chrono::steady_clock::now()](
+                                const auto &kv) {
+                              return now >= kv.second.after &&
+-                                    pred(kv.second.pooled_conn.connection());
++                                    pred(kv.second.pooled_conn->connection());
+                            });
+     if (kv_it == key_range.second) return std::nullopt;
+ 
+-    kv_it->second.pooled_conn.reset();
+-
+-    ServerSideConnection server_conn =
+-        std::move(kv_it->second.pooled_conn.connection());
++    ServerSideConnection server_conn = kv_it->second.pooled_conn->release();
+ 
+     stash.erase(kv_it);
+ 
+@@ -269,10 +296,7 @@ ConnectionPool::unstash_mine(const std::string &ep,
+         [conn_id](const auto &kv) { return kv.second.conn_id == conn_id; });
+     if (kv_it == key_range.second) return std::nullopt;
+ 
+-    kv_it->second.pooled_conn.reset();
+-
+-    ServerSideConnection server_conn =
+-        std::move(kv_it->second.pooled_conn.connection());
++    ServerSideConnection server_conn = kv_it->second.pooled_conn->release();
+ 
+     stash.erase(kv_it);
+ 
+diff --git a/router/src/connection_pool/tests/CMakeLists.txt b/router/src/connection_pool/tests/CMakeLists.txt
+index 5a58421a2030..64b2588ea3d1 100644
+--- a/router/src/connection_pool/tests/CMakeLists.txt
++++ b/router/src/connection_pool/tests/CMakeLists.txt
+@@ -23,3 +23,11 @@
+ 
+ INCLUDE_DIRECTORIES(SYSTEM ${GMOCK_INCLUDE_DIRS})
+ INCLUDE_DIRECTORIES(${PROJECT_SOURCE_DIR}/tests/)
++
++SET(TEST_MODULE "connection_pool")
++
++ADD_TEST_FILE(test_connection_pool_concurrency.cc
++  MODULE ${TEST_MODULE}
++  LIB_DEPENDS
++    connection_pool
++)
+diff --git a/router/src/connection_pool/tests/test_connection_pool_concurrency.cc b/router/src/connection_pool/tests/test_connection_pool_concurrency.cc
+new file mode 100644
+index 000000000000..e279c43a0233
+--- /dev/null
++++ b/router/src/connection_pool/tests/test_connection_pool_concurrency.cc
+@@ -0,0 +1,445 @@
++/*
++  Copyright (c) 2025, Oracle and/or its affiliates.
++
++  This program is free software; you can redistribute it and/or modify
++  it under the terms of the GNU General Public License, version 2.0,
++  as published by the Free Software Foundation.
++
++  This program is designed to work with certain software (including
++  but not limited to OpenSSL) that is licensed under separate terms,
++  as designated in a particular file or component or in included license
++  documentation.  The authors of MySQL hereby grant you an additional
++  permission to link the program and your derivative works with the
++  separately licensed software that they have either included with
++  the program or referenced in the documentation.
++
++  This program is distributed in the hope that it will be useful,
++  but WITHOUT ANY WARRANTY; without even the implied warranty of
++  MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
++  GNU General Public License for more details.
++
++  You should have received a copy of the GNU General Public License
++  along with this program; if not, write to the Free Software
++  Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA  02110-1301  USA
++*/
++
++#include "mysql/harness/net_ts/buffer.h"
++#include "mysql/harness/net_ts/internet.h"
++#include "mysql/harness/net_ts/io_context.h"
++#include "mysql/harness/net_ts/socket.h"
++#include "mysql/harness/net_ts/timer.h"
++#include "mysqlrouter/connection_pool.h"
++
++#include <gtest/gtest.h>
++
++#include <atomic>
++#include <chrono>
++#include <thread>
++
++#include "mysql/harness/net_ts/impl/poll.h"
++#include "mysql/harness/tls_context.h"
++#include "stdx_expected_no_error.h"
++
++#include "tcp_port_pool.h"
++
++namespace {
++
++TcpPortPool tcp_port_pool;
++
++stdx::expected<void, std::error_code> socket_is_alive(int native_handle) {
++  std::array<net::impl::poll::poll_fd, 1> fds{{{native_handle, POLLIN, 0}}};
++  auto poll_res = net::impl::poll::poll(fds.data(), fds.size(),
++                                        std::chrono::milliseconds(0));
++  if (!poll_res) {
++    if (poll_res.error() != std::errc::timed_out) {
++      // shouldn't happen, but if it does, ignore the socket.
++      return stdx::unexpected(poll_res.error());
++    }
++
++    return {};
++  }
++
++  // there is data -> Error packet -> server closed the connection.
++  return stdx::unexpected(make_error_code(net::stream_errc::eof));
++}
++
++stdx::expected<void, std::error_code> socket_is_alive(
++    const ConnectionPool::ServerSideConnection &server_conn) {
++  return socket_is_alive(server_conn.connection()->native_handle());
++}
++
++class PoolAdder {
++ public:
++  PoolAdder(net::io_context &io_ctx, ConnectionPool &pool,
++            net::ip::tcp::endpoint server_ep)
++      : io_ctx_(io_ctx), pool_(pool), server_ep_(server_ep) {}
++
++  void add_new_connection() {
++    net::ip::tcp::socket sock(io_ctx_);
++
++    auto open_res = sock.open(server_ep_.protocol());
++    ASSERT_NO_ERROR(open_res) << open_res.error().message();
++    ASSERT_NO_ERROR(sock.native_non_blocking(true));
++    auto connect_res = sock.connect(server_ep_);
++
++    if (!connect_res) {
++      auto ec = connect_res.error();
++      ASSERT_EQ(ec, std::errc::operation_in_progress) << ec.message();
++
++      auto wait_res = sock.wait(net::socket_base::wait_write);
++      ASSERT_NO_ERROR(wait_res);
++
++      net::socket_base::error sock_err;
++      auto option_res = sock.get_option(sock_err);
++      ASSERT_NO_ERROR(option_res);
++
++      ASSERT_EQ(sock_err.value(), 0);
++    }
++
++    ConnectionPool::ServerSideConnection conn(
++        std::make_unique<TcpConnection>(std::move(sock), server_ep_),
++        SslMode::kPreferred, {});
++
++    ++added_;
++    pool_.add(std::move(conn));
++  }
++
++  void periodic_add_new_connection() {
++    add_timer_.expires_after(std::chrono::milliseconds(100));
++    add_timer_.async_wait([&](auto ec) {
++      if (ec) {
++        return;
++      }
++
++      add_new_connection();
++
++      // next round.
++      periodic_add_new_connection();
++    });
++  }
++
++  [[nodiscard]] uint64_t added() const { return added_; }
++
++ private:
++  net::io_context &io_ctx_;
++  ConnectionPool &pool_;
++
++  net::steady_timer add_timer_{io_ctx_};
++
++  uint64_t added_{};
++
++  net::ip::tcp::endpoint server_ep_;
++};
++
++class StashAdder {
++ public:
++  StashAdder(net::io_context &io_ctx, ConnectionPool &pool,
++             net::ip::tcp::endpoint server_ep)
++      : io_ctx_(io_ctx), pool_(pool), server_ep_(server_ep) {}
++
++  void add_new_connection() {
++    net::ip::tcp::socket sock(io_ctx_);
++
++    auto open_res = sock.open(server_ep_.protocol());
++    ASSERT_NO_ERROR(open_res) << open_res.error().message();
++    ASSERT_NO_ERROR(sock.native_non_blocking(true));
++    auto connect_res = sock.connect(server_ep_);
++
++    if (!connect_res) {
++      auto ec = connect_res.error();
++      ASSERT_EQ(ec, std::errc::operation_in_progress) << ec.message();
++
++      auto wait_res = sock.wait(net::socket_base::wait_write);
++      ASSERT_NO_ERROR(wait_res);
++
++      net::socket_base::error sock_err;
++      auto option_res = sock.get_option(sock_err);
++      ASSERT_NO_ERROR(option_res);
++
++      ASSERT_EQ(sock_err.value(), 0);
++    }
++
++    ConnectionPool::ServerSideConnection conn(
++        std::make_unique<TcpConnection>(std::move(sock), server_ep_),
++        SslMode::kPreferred, {});
++
++    ++added_;
++    pool_.stash(std::move(conn), nullptr, std::chrono::milliseconds(1000));
++  }
++
++  void periodic_add_new_connection() {
++    add_timer_.expires_after(std::chrono::milliseconds(100));
++    add_timer_.async_wait([&](auto ec) {
++      if (ec) {
++        return;
++      }
++
++      add_new_connection();
++
++      // next round.
++      periodic_add_new_connection();
++    });
++  }
++
++  [[nodiscard]] uint64_t added() const { return added_; }
++
++ private:
++  net::io_context &io_ctx_;
++  ConnectionPool &pool_;
++
++  net::steady_timer add_timer_{io_ctx_};
++
++  uint64_t added_{};
++
++  net::ip::tcp::endpoint server_ep_;
++};
++
++}  // namespace
++
++/**
++ * check that concurrently taking a connection from the pool while the
++ * ConnectionPool's "async_idle" handler is running isn't a problem.
++ *
++ * The test tries to run "pop_if()" in a similar interval as the
++ * ConnectionPool's idle_time, trying to unstash when idle_timeout kicks in.
++ * With TSAN, this is expected to be clean.
++ */
++TEST(ConnectionPoolTest, concurrent_pool_access) {
++  net::io_context io_ctx;
++  ConnectionPool pool(1024, std::chrono::milliseconds(1));
++
++  auto test_run_time = std::chrono::seconds(1);
++
++  std::atomic<uint64_t> popped{0};
++  std::atomic<uint64_t> alive{0};
++  std::atomic<uint64_t> dead{0};
++  std::atomic<bool> is_done{false};
++
++  net::ip::tcp::endpoint server_ep(net::ip::address_v4::loopback(),
++                                   tcp_port_pool.get_next_available());
++
++  net::ip::tcp::acceptor listener(io_ctx);
++
++  ASSERT_NO_ERROR(listener.open(net::ip::tcp::v4()));
++  auto bind_res = listener.bind(server_ep);
++  ASSERT_NO_ERROR(bind_res) << bind_res.error().message();
++  ASSERT_NO_ERROR(listener.listen(128));
++
++  std::thread accept_thread([&]() {
++    std::vector<net::ip::tcp::socket> client_sockets;
++
++    listener.native_non_blocking(true);
++
++    while (!is_done) {
++      // check every 100ms if the test is going down.
++      auto poll_time = std::chrono::milliseconds(100);
++
++      std::array<net::impl::poll::poll_fd, 1> fds{
++          {{listener.native_handle(), POLLIN, 0}}};
++      auto poll_res = net::impl::poll::poll(fds.data(), fds.size(), poll_time);
++      if (poll_res) {
++        auto accept_res = listener.accept();
++        if (accept_res) {
++          client_sockets.push_back(std::move(*accept_res));
++        }
++      }
++
++      // cleanup the closed client connections.
++
++      auto cur = client_sockets.begin();
++      auto end = client_sockets.end();
++
++      for (; cur != end;) {
++        if (socket_is_alive(cur->native_handle())) {
++          ++cur;
++        } else {
++          std::array<char, 1024> buf;
++
++          cur->read_some(net::buffer(buf));
++
++          cur = client_sockets.erase(cur);
++        }
++      }
++    }
++
++    // tell the client we want to shutdown.
++    for (auto &sock : client_sockets) {
++      sock.shutdown(net::socket_base::shutdown_send);
++    }
++
++    // wait until the client closed.
++    for (auto &sock : client_sockets) {
++      std::array<char, 1024> buf;
++      sock.read_some(net::buffer(buf));
++    }
++  });
++
++  std::thread pop_thread([&]() {
++    // try to take a connection from the pool while ConnectionPool in the
++    // main-thread checks that the socket is still alive.
++    while (!is_done) {
++      auto pop_res = pool.pop_if(server_ep.address().to_string(),
++                                 [](const auto &) { return true; });
++      if (pop_res) {
++        popped++;
++        auto alive_res = socket_is_alive(*pop_res);
++        if (alive_res) {
++          ++alive;
++        } else {
++          ++dead;
++          auto ec = alive_res.error();
++          if (ec != net::stream_errc::eof) {
++            // shouldn't happen.
++            std::cerr << ec << "\n";
++          }
++        }
++      }
++      std::this_thread::sleep_for(std::chrono::milliseconds(2));
++    }
++  });
++
++  PoolAdder adder(io_ctx, pool, server_ep);
++
++  adder.add_new_connection();
++  adder.periodic_add_new_connection();
++
++  /* auto run_res = */ io_ctx.run_for(test_run_time);
++
++  is_done = true;
++
++  pop_thread.join();
++
++  accept_thread.join();
++}
++
++/**
++ * check that concurrently taking a connection from the stash while the
++ * ConnectionPool's "async_idle" handler is running isn't a problem.
++ *
++ * The test tries to run "unstash" in a similar interval as the ConnectionPool's
++ * idle_time, trying to unstash when idle_timeout kicks in. With TSAN, this is
++ * expected to be clean.
++ */
++TEST(ConnectionPoolTest, concurrent_stash_access) {
++  net::io_context io_ctx;
++
++  ConnectionPool pool(0, std::chrono::milliseconds(1));
++
++  auto test_run_time = std::chrono::seconds(1);
++
++  std::atomic<uint64_t> popped{0};
++  std::atomic<uint64_t> alive{0};
++  std::atomic<uint64_t> dead{0};
++  std::atomic<bool> is_done{false};
++
++  net::ip::tcp::endpoint server_ep(net::ip::address_v4::loopback(),
++                                   tcp_port_pool.get_next_available());
++
++  net::ip::tcp::acceptor listener(io_ctx);
++
++  ASSERT_NO_ERROR(listener.open(net::ip::tcp::v4()));
++  auto bind_res = listener.bind(server_ep);
++  ASSERT_NO_ERROR(bind_res) << bind_res.error().message();
++  ASSERT_NO_ERROR(listener.listen(128));
++
++  std::thread accept_thread([&]() {
++    std::vector<net::ip::tcp::socket> client_sockets;
++
++    listener.native_non_blocking(true);
++
++    while (!is_done) {
++      // check every 100ms if the test is going down.
++      auto poll_time = std::chrono::milliseconds(100);
++
++      std::array<net::impl::poll::poll_fd, 1> fds{
++          {{listener.native_handle(), POLLIN, 0}}};
++      auto poll_res = net::impl::poll::poll(fds.data(), fds.size(), poll_time);
++      if (poll_res) {
++        auto accept_res = listener.accept();
++        if (accept_res) {
++          client_sockets.push_back(std::move(*accept_res));
++        }
++      }
++
++      // cleanup the closed client connections.
++
++      auto cur = client_sockets.begin();
++      auto end = client_sockets.end();
++
++      for (; cur != end;) {
++        if (socket_is_alive(cur->native_handle())) {
++          ++cur;
++        } else {
++          std::array<char, 1024> buf;
++
++          cur->read_some(net::buffer(buf));
++
++          cur = client_sockets.erase(cur);
++        }
++      }
++    }
++
++    // tell the client we want to shutdown.
++    for (auto &sock : client_sockets) {
++      sock.shutdown(net::socket_base::shutdown_send);
++    }
++
++    // wait until the client closed.
++    for (auto &sock : client_sockets) {
++      std::array<char, 1024> buf;
++      sock.read_some(net::buffer(buf));
++    }
++  });
++
++  std::thread pop_thread([&]() {
++    // take the connection from the stash again.
++    while (!is_done) {
++      auto pop_res =
++          pool.unstash_mine(server_ep.address().to_string(), nullptr);
++      if (pop_res) {
++        popped++;
++        auto alive_res = socket_is_alive(*pop_res);
++        if (alive_res) {
++          ++alive;
++        } else {
++          ++dead;
++          auto ec = alive_res.error();
++          if (ec != net::stream_errc::eof) {
++            std::cerr << ec << "\n";
++          }
++        }
++      }
++      std::this_thread::sleep_for(std::chrono::milliseconds(2));
++    }
++  });
++
++  StashAdder adder(io_ctx, pool, server_ep);
++
++  adder.add_new_connection();
++  adder.periodic_add_new_connection();
++
++  /* auto run_res = */ io_ctx.run_for(test_run_time);
++
++  is_done = true;
++
++  pop_thread.join();
++
++  accept_thread.join();
++
++  do {
++    // wait until everything is properly shut down.
++    auto poll_res = io_ctx.poll_one();
++
++    if (poll_res == 0) {
++      break;
++    }
++  } while (true);
++}
++
++int main(int argc, char *argv[]) {
++  TlsLibraryContext lib_ctx;
++
++  ::testing::InitGoogleTest(&argc, argv);
++
++  return RUN_ALL_TESTS();
++}

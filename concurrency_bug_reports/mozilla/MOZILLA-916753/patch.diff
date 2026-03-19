@@ -1,0 +1,127 @@
+# --- Patch attachment: patch.txt (id=805311) ---
+diff --git a/js/src/jsgc.cpp b/js/src/jsgc.cpp
+--- a/js/src/jsgc.cpp
++++ b/js/src/jsgc.cpp
+@@ -1930,16 +1930,20 @@ void
+ js::TriggerGC(JSRuntime *rt, JS::gcreason::Reason reason)
+ {
+     /* Wait till end of parallel section to trigger GC. */
+     if (InParallelSection()) {
+         ForkJoinSlice::Current()->requestGC(reason);
+         return;
+     }
+ 
++    /* Don't trigger GCs when allocating under the operation callback lock. */
++    if (rt->currentThreadOwnsOperationCallbackLock())
++        return;
++
+     JS_ASSERT(CurrentThreadCanAccessRuntime(rt));
+ 
+     if (rt->isHeapBusy())
+         return;
+ 
+     JS::PrepareForFullGC(rt);
+     TriggerOperationCallback(rt, reason);
+ }
+@@ -1953,16 +1957,20 @@ js::TriggerZoneGC(Zone *zone, JS::gcreas
+      */
+     if (InParallelSection()) {
+         ForkJoinSlice::Current()->requestZoneGC(zone, reason);
+         return;
+     }
+ 
+     JSRuntime *rt = zone->runtimeFromMainThread();
+ 
++    /* Don't trigger GCs when allocating under the operation callback lock. */
++    if (rt->currentThreadOwnsOperationCallbackLock())
++        return;
++
+     if (rt->isHeapBusy())
+         return;
+ 
+     if (rt->gcZeal() == ZealAllocValue) {
+         TriggerGC(rt, reason);
+         return;
+     }
+ 
+diff --git a/js/src/vm/Runtime.cpp b/js/src/vm/Runtime.cpp
+--- a/js/src/vm/Runtime.cpp
++++ b/js/src/vm/Runtime.cpp
+@@ -104,20 +104,18 @@ JSRuntime::JSRuntime(JSUseHelperThreads 
+ #endif
+     ),
+     mainThread(this),
+     interrupt(0),
+     handlingSignal(false),
+     operationCallback(NULL),
+ #ifdef JS_THREADSAFE
+     operationCallbackLock(NULL),
+-#ifdef DEBUG
+     operationCallbackOwner(NULL),
+ #endif
+-#endif
+ #ifdef JS_WORKER_THREADS
+     workerThreadState(NULL),
+     exclusiveAccessLock(NULL),
+     exclusiveAccessOwner(NULL),
+     mainThreadHasExclusiveAccess(false),
+     exclusiveThreadsPaused(false),
+     numExclusiveThreads(0),
+ #endif
+diff --git a/js/src/vm/Runtime.h b/js/src/vm/Runtime.h
+--- a/js/src/vm/Runtime.h
++++ b/js/src/vm/Runtime.h
+@@ -715,52 +715,46 @@ struct JSRuntime : public JS::shadow::Ru
+ 
+ #ifdef JS_THREADSAFE
+   private:
+     /*
+      * Lock taken when triggering the operation callback from another thread.
+      * Protects all data that is touched in this process.
+      */
+     PRLock *operationCallbackLock;
+-#ifdef DEBUG
+     PRThread *operationCallbackOwner;
+-#endif
+   public:
+ #endif // JS_THREADSAFE
+ 
+     class AutoLockForOperationCallback {
+ #ifdef JS_THREADSAFE
+         JSRuntime *rt;
+       public:
+         AutoLockForOperationCallback(JSRuntime *rt MOZ_GUARD_OBJECT_NOTIFIER_PARAM) : rt(rt) {
+             MOZ_GUARD_OBJECT_NOTIFIER_INIT;
+             PR_Lock(rt->operationCallbackLock);
+-#ifdef DEBUG
+             rt->operationCallbackOwner = PR_GetCurrentThread();
+-#endif
+         }
+         ~AutoLockForOperationCallback() {
+             JS_ASSERT(rt->operationCallbackOwner == PR_GetCurrentThread());
+-#ifdef DEBUG
+             rt->operationCallbackOwner = NULL;
+-#endif
+             PR_Unlock(rt->operationCallbackLock);
+         }
+ #else // JS_THREADSAFE
+       public:
+         AutoLockForOperationCallback(JSRuntime *rt MOZ_GUARD_OBJECT_NOTIFIER_PARAM) {
+             MOZ_GUARD_OBJECT_NOTIFIER_INIT;
+         }
+ #endif // JS_THREADSAFE
+ 
+         MOZ_DECL_USE_GUARD_OBJECT_NOTIFIER
+     };
+ 
+     bool currentThreadOwnsOperationCallbackLock() {
+-#if defined(JS_THREADSAFE) && defined(DEBUG)
++#if defined(JS_THREADSAFE)
+         return operationCallbackOwner == PR_GetCurrentThread();
+ #else
+         return true;
+ #endif
+     }
+ 
+ #if defined(JS_THREADSAFE) && defined(JS_ION)
+ # define JS_WORKER_THREADS

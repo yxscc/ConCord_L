@@ -1,0 +1,117 @@
+# --- Patch attachment: 706236-spdy-deadlock.0 (id=578291) ---
+# HG changeset patch
+# Parent c3d98123a289d48c196d6a362e81109f7599b215
+# User Patrick McManus <mcmanus@ducksong.com>
+bug 706236 spdy deadlock on TCP rst during frame body buffering
+
+diff --git a/netwerk/protocol/http/SpdySession.cpp b/netwerk/protocol/http/SpdySession.cpp
+--- a/netwerk/protocol/http/SpdySession.cpp
++++ b/netwerk/protocol/http/SpdySession.cpp
+@@ -123,17 +123,18 @@ SpdySession::Shutdown(nsAHttpTransaction
+   else
+     stream->Close(NS_ERROR_ABORT);
+ 
+   return PL_DHASH_NEXT;
+ }
+ 
+ SpdySession::~SpdySession()
+ {
+-  LOG3(("SpdySession::~SpdySession %p", this));
++  LOG3(("SpdySession::~SpdySession %p mDownstreamState=%X",
++        this, mDownstreamState));
+ 
+   inflateEnd(&mDownstreamZlib);
+   deflateEnd(&mUpstreamZlib);
+   
+   mStreamTransactionHash.Enumerate(Shutdown, this);
+   Telemetry::Accumulate(Telemetry::SPDY_PARALLEL_STREAMS, mConcurrentHighWater);
+   Telemetry::Accumulate(Telemetry::SPDY_TOTAL_STREAMS, (mNextStreamID - 1) / 2);
+   Telemetry::Accumulate(Telemetry::SPDY_SERVER_INITIATED_STREAMS,
+@@ -266,17 +267,17 @@ SpdySession::AddStream(nsAHttpTransactio
+ }
+ 
+ void
+ SpdySession::ActivateStream(SpdyStream *stream)
+ {
+   mConcurrent++;
+   if (mConcurrent > mConcurrentHighWater)
+     mConcurrentHighWater = mConcurrent;
+-  LOG3(("SpdySession::AddStream %p activating stream %p Currently %d"
++  LOG3(("SpdySession::AddStream %p activating stream %p Currently %d "
+         "streams in session, high water mark is %d",
+         this, stream, mConcurrent, mConcurrentHighWater));
+ 
+   mReadyForWrite.Push(stream);
+   SetWriteCallbacks(stream->Transaction());
+ 
+   // Kick off the SYN transmit without waiting for the poll loop
+   PRUint32 countRead;
+@@ -1331,19 +1332,21 @@ SpdySession::WriteSegments(nsAHttpSegmen
+     
+     NS_ABORT_IF_FALSE(mFrameBufferUsed < 8,
+                       "Frame Buffer Used Too Large for State");
+ 
+     rv = writer->OnWriteSegment(mFrameBuffer + mFrameBufferUsed,
+                                 8 - mFrameBufferUsed,
+                                 countWritten);
+     if (NS_FAILED(rv)) {
+-      if (rv == NS_BASE_STREAM_WOULD_BLOCK) {
++      LOG3(("SpdySession %p buffering frame header read failure %x\n",
++            this, rv));
++      // maybe just blocked reading from network
++      if (rv == NS_BASE_STREAM_WOULD_BLOCK)
+         ResumeRecv(nsnull);
+-      }
+       return rv;
+     }
+ 
+     LogIO(this, nsnull, "Reading Frame Header",
+           mFrameBuffer + mFrameBufferUsed, *countWritten);
+ 
+     mFrameBufferUsed += *countWritten;
+ 
+@@ -1474,18 +1477,20 @@ SpdySession::WriteSegments(nsAHttpSegmen
+       ChangeDownstreamState(BUFFERING_FRAME_HEADER);
+       *countWritten = 1;
+       return NS_OK;
+     }
+ 
+     rv = writer->OnWriteSegment(trash, count, countWritten);
+ 
+     if (NS_FAILED(rv)) {
++      LOG3(("SpdySession %p discard frame read failure %x\n", this, rv));
+       // maybe just blocked reading from network
+-      ResumeRecv(nsnull);
++      if (rv == NS_BASE_STREAM_WOULD_BLOCK)
++        ResumeRecv(nsnull);
+       return rv;
+     }
+ 
+     LogIO(this, nsnull, "Discarding Frame", trash, *countWritten);
+ 
+     mFrameDataRead += *countWritten;
+ 
+     if (mFrameDataRead == mFrameDataSize)
+@@ -1497,18 +1502,21 @@ SpdySession::WriteSegments(nsAHttpSegmen
+                     "Not in Bufering Control Frame State");
+   NS_ABORT_IF_FALSE(mFrameBufferUsed == 8,
+                     "Frame Buffer Header Not Present");
+ 
+   rv = writer->OnWriteSegment(mFrameBuffer + 8 + mFrameDataRead,
+                               mFrameDataSize - mFrameDataRead,
+                               countWritten);
+   if (NS_FAILED(rv)) {
++    LOG3(("SpdySession %p buffering control frame read failure %x\n",
++          this, rv));
+     // maybe just blocked reading from network
+-    ResumeRecv(nsnull);
++    if (rv == NS_BASE_STREAM_WOULD_BLOCK)
++      ResumeRecv(nsnull);
+     return rv;
+   }
+ 
+   LogIO(this, nsnull, "Reading Control Frame",
+         mFrameBuffer + 8 + mFrameDataRead, *countWritten);
+ 
+   mFrameDataRead += *countWritten;
+ 

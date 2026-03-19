@@ -1,0 +1,99 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "mm/mmap.c",
+          "changed_lines": [
+            "+\tvm_flags_t vm_flags;",
+            "-\tif (mmap_write_lock_killable(mm))",
+            "+\tif (mmap_read_lock_killable(mm))",
+            "+\t/*",
+            "+\t * Look up VMA under read lock first so we can perform the security",
+            "+\t * without holding locks (which can be problematic). We reacquire a",
+            "+\t * write lock later and check nothing changed underneath us.",
+            "+\t */",
+            "-\tif (!vma || !(vma->vm_flags & VM_SHARED))",
+            "+\tif (!vma || !(vma->vm_flags & VM_SHARED)) {",
+            "+\t\tmmap_read_unlock(mm);",
+            "+\t\treturn -EINVAL;",
+            "+\t}",
+            "+",
+            "+\tprot |= vma->vm_flags & VM_READ ? PROT_READ : 0;",
+            "+\tprot |= vma->vm_flags & VM_WRITE ? PROT_WRITE : 0;",
+            "+\tprot |= vma->vm_flags & VM_EXEC ? PROT_EXEC : 0;",
+            "+",
+            "+\tflags &= MAP_NONBLOCK;",
+            "+\tflags |= MAP_SHARED | MAP_FIXED | MAP_POPULATE;",
+            "+\tif (vma->vm_flags & VM_LOCKED)",
+            "+\t\tflags |= MAP_LOCKED;",
+            "+",
+            "+\t/* Save vm_flags used to calculate prot and flags, and recheck later. */",
+            "+\tvm_flags = vma->vm_flags;",
+            "+\tfile = get_file(vma->vm_file);",
+            "+",
+            "+\tmmap_read_unlock(mm);",
+            "+",
+            "+\t/* Call outside mmap_lock to be consistent with other callers. */",
+            "+\tret = security_mmap_file(file, prot, flags);",
+            "+\tif (ret) {",
+            "+\t\tfput(file);",
+            "+\t\treturn ret;",
+            "+\t}",
+            "+",
+            "+\tret = -EINVAL;",
+            "+",
+            "+\t/* OK security check passed, take write lock + let it rip. */",
+            "+\tif (mmap_write_lock_killable(mm)) {",
+            "+\t\tfput(file);",
+            "+\t\treturn -EINTR;",
+            "+\t}",
+            "+",
+            "+\tvma = vma_lookup(mm, start);",
+            "+",
+            "+\tif (!vma)",
+            "+\t\tgoto out;",
+            "+",
+            "+\t/* Make sure things didn't change under us. */",
+            "+\tif (vma->vm_flags != vm_flags)",
+            "+\t\tgoto out;",
+            "+\tif (vma->vm_file != file)",
+            "-\tprot |= vma->vm_flags & VM_READ ? PROT_READ : 0;",
+            "-\tprot |= vma->vm_flags & VM_WRITE ? PROT_WRITE : 0;",
+            "-\tprot |= vma->vm_flags & VM_EXEC ? PROT_EXEC : 0;",
+            "-",
+            "-\tflags &= MAP_NONBLOCK;",
+            "-\tflags |= MAP_SHARED | MAP_FIXED | MAP_POPULATE;",
+            "-\tif (vma->vm_flags & VM_LOCKED)",
+            "-\t\tflags |= MAP_LOCKED;",
+            "-",
+            "-\tfile = get_file(vma->vm_file);",
+            "-\tret = security_mmap_file(vma->vm_file, prot, flags);",
+            "-\tif (ret)",
+            "-\t\tgoto out_fput;",
+            "-out_fput:",
+            "-\tfput(file);",
+            "+\tfput(file);"
+          ],
+          "hunks": [
+            {
+              "old_start": 1642,
+              "new_start": 1642
+            },
+            {
+              "old_start": 1658,
+              "new_start": 1659
+            },
+            {
+              "old_start": 1691,
+              "new_start": 1740
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] mm: split critical region in remap_file_pages() and invoke\n LSMs in between\n\nCommit ea7e2d5e49c0 (\"mm: call the security_mmap_file() LSM hook in\nremap_file_pages()\") fixed a security issue, it added an LSM check when\ntrying to remap file pages, so that LSMs have the opportunity to evaluate\nsuch action like for other memory operations such as mmap() and\nmprotect().\n\nHowever, that commit called security_mmap_file() inside the mmap_lock\nlock, while the other calls do it before taking the lock, after commit\n8b3ec6814c83 (\"take security_mmap_file() outside of ->mmap_sem\").\n\nThis caused lock inversion issue with IMA which was taking the mmap_lock\nand i_mutex lock in the opposite way when the remap_file_pages() system\ncall was called.\n\nSolve the issue by splitting the critical region in remap_file_pages() in\ntwo regions: the first takes a read lock of mmap_lock, retrieves the VMA\nand the file descriptor associated, and calculates the 'prot' and 'flags'\nvariables; the second takes a write lock on mmap_lock, checks that the VMA\nflags and the VMA file descriptor are the same as the ones obtained in the\nfirst critical region (otherwise the system call fails), and calls\ndo_mmap().\n\nIn between, after releasing the read lock and before taking the write\nlock, call security_mmap_file(), and solve the lock inversion issue.\n\nLink: https://lkml.kernel.org/r/20241018161415.3845146-1-roberto.sassu@huaweicloud.com\nFixes: ea7e2d5e49c0 (\"mm: call the security_mmap_file() LSM hook in remap_file_pages()\")\nSigned-off-by: Kirill A. Shutemov <kirill.shutemov@linux.intel.com>\nSigned-off-by: Roberto Sassu <roberto.sassu@huawei.com>\nReported-by: syzbot+1cd571a672400ef3a930@syzkaller.appspotmail.com\nCloses: https://lore.kernel.org/linux-security-module/66f7b10e.050a0220.46d20.0036.GAE@google.com/\nTested-by: Roberto Sassu <roberto.sassu@huawei.com>\nReviewed-by: Roberto Sassu <roberto.sassu@huawei.com>\nReviewed-by: Jann Horn <jannh@google.com>\nReviewed-by: Lorenzo Stoakes <lorenzo.stoakes@ora",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=58a039e679fe72bd0efa8b2abe669a7914bb4429"
+    }
+  ]
+}

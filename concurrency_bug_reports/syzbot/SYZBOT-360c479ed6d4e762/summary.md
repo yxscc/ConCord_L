@@ -1,0 +1,73 @@
+# SYZBOT-360c479ed6d4e762 - Syzbot Bug Report
+
+## Title
+KASAN: use-after-free Read in fib6_remove_prefsrc
+
+- **Crash Type**: KASAN
+- **Subsystem**: 
+- **Reproducer**: 19
+- **Bisect**: 
+- **Crash Count**: 
+
+## References
+- Syzbot: https://syzkaller.appspot.com/bug?id=360c479ed6d4e762de8eec79789adab487847d34
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=591ff9ea51cec683e4cb378a3469228ba1d69010 (ipv6: don't let tb6_root node share routes with other node)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/route.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n3417 (net/ipv6/route.c:3417)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/lib/dump_stack.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n17 (lib/dump_stack.c:17)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/lib/dump_stack.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n53 (lib/dump_stack.c:53)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/mm/kasan/report.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n252 (mm/kasan/report.c:252)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/mm/kasan/report.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n351 (mm/kasan/report.c:351)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/mm/kasan/report.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n409 (mm/kasan/report.c:409)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/mm/kasan/report.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n430 (mm/kasan/report.c:430)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/route.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n3417 (net/ipv6/route.c:3417)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/ip6_fib.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n1912 (net/ipv6/ip6_fib.c:1912)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/ip6_fib.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n1838 (net/ipv6/ip6_fib.c:1838)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/ip6_fib.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n1886 (net/ipv6/ip6_fib.c:1886)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/ip6_fib.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n1963 (net/ipv6/ip6_fib.c:1963)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/ip6_fib.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n1979 (net/ipv6/ip6_fib.c:1979)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/ip6_fib.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n1990 (net/ipv6/ip6_fib.c:1990)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/route.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n3438 (net/ipv6/route.c:3438)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/addrconf.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n1264 (net/ipv6/addrconf.c:1264)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/addrconf.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n2928 (net/ipv6/addrconf.c:2928)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/addrconf.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n2973 (net/ipv6/addrconf.c:2973)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/af_inet6.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n525 (net/ipv6/af_inet6.c:525)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/socket.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n958 (net/socket.c:958)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/socket.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n1055 (net/socket.c:1055)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/fs/ioctl.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n46 (fs/ioctl.c:46)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/fs/ioctl.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n686 (fs/ioctl.c:686)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/fs/ioctl.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n701 (fs/ioctl.c:701)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/fs/ioctl.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n692 (fs/ioctl.c:692)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/mm/kasan/kasan.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n447 (mm/kasan/kasan.c:447)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/mm/kasan/kasan.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n459 (mm/kasan/kasan.c:459)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/mm/kasan/kasan.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n551 (mm/kasan/kasan.c:551)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/mm/kasan/kasan.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n489 (mm/kasan/kasan.c:489)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/mm/slab.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n3544 (mm/slab.c:3544)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/core/dst.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n104 (net/core/dst.c:104)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/route.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n361 (net/ipv6/route.c:361)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/route.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n376 (net/ipv6/route.c:376)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/route.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n2538 (net/ipv6/route.c:2538)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/route.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n2779 (net/ipv6/route.c:2779)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/route.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n3299 (net/ipv6/route.c:3299)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/ipv6/af_inet6.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n520 (net/ipv6/af_inet6.c:520)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/socket.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n958 (net/socket.c:958)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/socket.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n1055 (net/socket.c:1055)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/fs/ioctl.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n46 (fs/ioctl.c:46)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/fs/ioctl.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n686 (fs/ioctl.c:686)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/fs/ioctl.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n701 (fs/ioctl.c:701)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/fs/ioctl.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n692 (fs/ioctl.c:692)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/mm/kasan/kasan.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n447 (mm/kasan/kasan.c:447)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/mm/kasan/kasan.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n459 (mm/kasan/kasan.c:459)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/mm/kasan/kasan.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n524 (mm/kasan/kasan.c:524)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/mm/slab.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n3488 (mm/slab.c:3488)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/mm/slab.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n3746 (mm/slab.c:3746)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/core/dst.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n140 (net/core/dst.c:140)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/net/core/dst.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n153 (net/core/dst.c:153)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/kernel/rcu/rcu.h?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n195 (kernel/rcu/rcu.h:195)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/kernel/rcu/tree.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n2758 (kernel/rcu/tree.c:2758)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/kernel/rcu/tree.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n3012 (kernel/rcu/tree.c:3012)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/kernel/rcu/tree.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n2979 (kernel/rcu/tree.c:2979)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/kernel/rcu/tree.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n2996 (kernel/rcu/tree.c:2996)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/tree/kernel/softirq.c?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be#n285 (kernel/softirq.c:285)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/log/?id=6bd39bc3da0f4a301fae69c4a32db2768f5118be (6bd39bc3da0f)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/davem/net-next.git/log/?id=19d28fbd306e7ae7c1acf05c3e6968b56f0d196b (19d28fbd306e)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=3e53c741529444c474ad6dc2cf22ee9d894c8f87 (3e53c7415294)

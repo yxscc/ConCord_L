@@ -1,0 +1,246 @@
+下面给你一套可以直接粘到 prompt 里的“严格定义 + 判定规则”。我按你 YAML 字段逐项给出**可操作、可证据触发、可复现**的定义，并刻意避免“依赖直觉”。你可以整体加入 SYSTEM_PROMPT 或作为 USER_PROMPT 的“Labeling Rules”段落。
+
+---
+
+LABELING RULES (STRICT DEFINITIONS; FOLLOW EXACTLY)
+
+GENERAL
+- All non-metadata labels MUST be evidence-backed using `d2_mechanism.evidence_spans` (quotes copied verbatim from `commit_message` or `changed_lines`).
+- If evidence is insufficient or ambiguous, output `Unknown` (do NOT guess).
+- Choose exactly ONE `d2_mechanism.primary_mechanism` (or `Unknown`).
+- `d2_mechanism.secondary_tags` is multi-label (0..k), but each tag MUST have at least one supporting quote in `evidence_spans`.
+- For all boolean fields, use `true` only when the strict criteria below are met; otherwise use `false` (or `Unknown` if you truly cannot decide).
+
+1) `violation_form` (Lu-style)
+Choose the best fit based on the *core concurrency semantic violation* described or implied by patch/message.
+- `Deadlock`: explicit deadlock, lock inversion/ABBA, self-deadlock, or lockdep deadlock warnings; fix changes lock order or lock variant to avoid deadlock.
+  Evidence triggers: "deadlock", "ABBA", "lock inversion", "lockdep", "circular", "inconsistent lock state".
+- `OrderViolation`: correctness requires A happens-before B across threads/contexts, and bug is due to missing/incorrect ordering (e.g., read-before-ready, free-before-drain, unregister-before-callback stops).
+  Evidence triggers: "before X is ready", "set last", "must happen after/before", "race window", "read before", "use after unregister".
+- `AtomicityViolation`: a logically indivisible region is interleaved causing inconsistent state (check-then-act within a critical region) AND fix strengthens atomicity/critical section rather than introducing cross-thread ordering.
+  Evidence triggers: "atomicity", "partial update", "interrupted", "check then act" with critical section expansion.
+- `DataRace`: explicit unsynchronized conflicting memory accesses (not just the word “race condition”), typically fixed by adding lock/atomic/READ_ONCE/WRITE_ONCE to conflicting accesses.
+  Evidence triggers: "data race", "KCSAN", "TSAN", or fix introduces lock/atomic to protect a specific variable without mentioning ordering/lifecycle.
+- `Unknown`: none of the above can be justified.
+
+2) `d2_mechanism.primary_mechanism` (Mechanism taxonomy; choose ONE)
+Pick the mechanism that best explains *why* the bug occurs, not merely its symptom.
+
+2.1 `Deadlock`
+Definition: bug is a deadlock or lock-related livelock caused by lock order, reentrancy, or context constraints (e.g., taking same lock in process and softirq).
+Typical fixes: change lock order; use *_bh/_irqsave variants; avoid locking in interrupt; split locks; remove circular dependency.
+Evidence triggers: "deadlock", "lockdep", "ABBA", "inconsistent lock state", "takes ... a second time", "lock inversion".
+
+2.2 `MemoryOrderFailure`
+Definition: bug arises from incorrect memory ordering/visibility, not from mutual exclusion or lifetime issues.
+Typical fixes: add/change memory barriers, acquire/release atomics, READ_ONCE/WRITE_ONCE to enforce ordering.
+Evidence triggers in changed lines: `smp_mb`, `smp_rmb`, `smp_wmb`, `__atomic_thread_fence`, `atomic_*_acquire`, `atomic_*_release`, `READ_ONCE`, `WRITE_ONCE` with message explaining ordering/visibility.
+If only atomics exist without ordering rationale, do NOT select this; use `Unknown` or another mechanism.
+
+2.3 `LifecycleCoordinationFailure`
+Definition: bug arises because object/resource lifetime is not properly coordinated across concurrent paths (e.g., use-after-free, double-free, callback after unregister, destroy while tasks still pending).
+Typical fixes: drain/cancel/synchronize before free; add/refine refcount get/put; move free after quiescence; ensure unregister blocks callbacks.
+Evidence triggers: "use-after-free", "UAF", "free", "destroy", "teardown", "unregister", "release", "still running", "pending work/timer", "RCU", "synchronize_rcu", "cancel_*_sync", "del_timer_sync", "flush_*", "wait for completion", "drain".
+
+2.4 `StateGateFailure`
+Definition: bug arises because a logical *readiness/state gate* is missing, checked incorrectly, or not stabilized (e.g., read-before-ready, state flag checked but can change concurrently, phase not validated).
+Typical fixes: add a state/readiness check; validate flag/state; reject operations unless state is ready; strengthen state transitions.
+Evidence triggers: "until it's ready", "not yet fully set up", "state", "flag", "active", "initialized", "ready", "gate", or changed lines adding checks on state/flag fields (e.g., `if (!X || !X->ready)`).
+Important: If the gate is specifically about object lifetime (free/unregister), prefer `LifecycleCoordinationFailure`.
+
+2.5 `MutualExclusionFailure`
+Definition: bug arises because concurrent accesses are not properly mutually excluded (missing lock, wrong lock, insufficient lock scope), and fix primarily adds/expands/replaces locks to prevent overlap.
+Typical fixes: add lock/unlock; extend critical section; replace with stronger lock (mutex/spinlock) without lifecycle/drain semantics.
+Evidence triggers: changed lines add `mutex_lock/spin_lock` around accesses; message says "missing lock", "protect with lock", "serialize".
+
+2.6 `Unknown`
+Use when none of the above can be supported.
+
+Primary-mechanism tie-breakers:
+- If explicit deadlock evidence exists -> choose `Deadlock`.
+- If fix adds explicit barrier/acquire-release for ordering -> choose `MemoryOrderFailure`.
+- If fix is about free/unregister/drain/refcount -> choose `LifecycleCoordinationFailure`.
+- Else if fix is a readiness/state check -> choose `StateGateFailure`.
+- Else if fix is adding/expanding a lock -> choose `MutualExclusionFailure`.
+
+3) `d2_mechanism.secondary_tags` (multi-label; evidence required)
+Include a tag ONLY if evidence exists in commit_message or changed_lines.
+
+- `async_dispatch_semantics`
+  Definition: bug involves asynchronous dispatch primitives where a call schedules later execution (workqueue, timer, RCU callback, event loop).
+  Evidence triggers: `queue_work`, `schedule_work`, `mod_timer`, `add_timer`, `call_rcu`, "workqueue", "timer", "callback", "deferred", "async".
+
+- `interrupt_context`
+  Definition: bug involves interrupt/softirq/hardirq/bottom-half context constraints or reentrancy.
+  Evidence triggers: "softirq", "hardirq", "interrupt", "ISR", "bottom half", "bh", changed lines include `_bh`, `_irq`, `_irqsave`, `local_bh_disable`, `spin_lock_bh`.
+
+- `drain_barrier`
+  Definition: fix or bug involves draining/waiting for pending async tasks/callbacks to complete (quiescence barrier).
+  Evidence triggers: `flush_*`, `drain_*`, `cancel_*_sync`, `del_timer_sync`, `synchronize_rcu`, `rcu_barrier`, `wait_for_completion`, "wait for", "flush", "drain".
+
+- `registration_protocol`
+  Definition: bug relates to register/unregister (attach/detach) protocols where callbacks/operations must be blocked/drained after unregister.
+  Evidence triggers: "register", "unregister", "attach", "detach", "notifier", "handler", "probe/remove".
+
+- `refcount_protocol`
+  Definition: bug relates to reference counting/ownership pin/unpin semantics.
+  Evidence triggers: `refcount_*`, `kref_*`, "refcount", "get/put", "pin", "hold a reference".
+
+- `teardown_cliff`
+  Definition: bug occurs at the intersection of normal operations and teardown/cleanup/free/unregister paths.
+  Evidence triggers: "cleanup", "teardown", "destroy", "free", "release", "close", "remove", "unregister", "shutdown".
+
+- `lock_ordering_issue`
+  Definition: ABBA/lock inversion or ordering dependency among multiple locks.
+  Evidence triggers: "lock order", "ABBA", "lock inversion", "circular locking", lockdep output indicates inversion.
+
+- `wrong_lock_variant`
+  Definition: lock choice/variant is incorrect for context (e.g., needs *_bh/_irqsave, or mutex used in atomic context).
+  Evidence triggers: changed lines replace lock calls with `_bh/_irqsave/_irq` variants, or message says "atomic context", "softirq enabled", "cannot sleep".
+
+- `wrong_scope_locking`
+  Definition: lock exists but does not protect the correct invariant/object lifetime; protection domain mismatch.
+  Evidence triggers: message explicitly states lock was held but still unsafe, or fix changes which data is protected rather than simply adding a lock.
+
+- `cross_thread_ordering`
+  Definition: bug requires an explicit happens-before relation across threads/actors (signal/wait, publish/use) beyond mere overlap prevention.
+  Evidence triggers: "must happen before/after", "ensure X before Y", "wait", "signal", "complete", "wake up", "notify". (Do NOT infer this solely from the word “race”.)
+
+- `state_machine_transition`
+  Definition: bug involves phase/state transitions OR readiness/initialization ordering constraints (including “ready flag/field is set last” patterns).
+  Evidence triggers (any is sufficient):
+  - message contains "set last" / "not yet fully set up" / "until it's ready" / "ready"
+  - or changed lines add a readiness/state check (e.g., `if (!X || !X->ready)` / `if (!...->env_end)`)
+  - or message explicitly describes a transition/phase dependency ("must happen before/after", "transition")
+  Note: explicit enum states are NOT required for this tag.
+
+- `readiness_gate` (NEW; optional if you keep state_machine_transition broad)
+  Definition: fix gates access on a readiness/initialization field (single-gate readiness check).
+  Evidence triggers: commit message includes "until it's ready" / "not yet fully set up" / "initialized" / "ready",
+  OR changed lines add a readiness check like `if (!...->X)` or `if (!X || !X->ready)`.
+  Boundary: If the gate is specifically about free/unregister/drain, use LifecycleCoordinationFailure + teardown/drain tags instead.
+
+- `check_then_act_window`
+  Definition: TOCTOU window where a condition is checked and then acted upon, and another actor can change relevant state in between; fix adds re-check or moves check into protected region.
+  Evidence triggers: message says "check-then-act", "race window", or changed lines add a second check / move check next to use.
+  If the fix is simply “add readiness check before proceeding” (single gate), prefer `state_machine_transition` over this tag.
+
+4) `trigger` fields
+
+4.1 `trigger.actor_role_pair`
+Choose based on *actors involved in the interleaving*, not based on literal threads.
+- `Worker-Worker`: two normal process-context threads/tasks (e.g., two syscalls, two worker threads).
+- `Worker-Cleanup`: normal operations vs teardown/cleanup/unregister/free path.
+- `Worker-Interrupt`: normal thread vs ISR/softirq/hardirq/bottom-half.
+- `Worker-CallbackTimer`: normal thread vs scheduled callback/timer/workqueue/RCU callback (NOT hard interrupt).
+- `Worker-ErrorHandling`: normal path vs error handling path (fail/rollback) that runs asynchronously or concurrently.
+- `Other`: actors do not match above (e.g., User read vs kernel process-setup).
+- `Unknown`: cannot decide.
+
+4.2 `trigger.async_boundary_present` (STRICT)
+Definition: true ONLY if the interleaving crosses an explicit async scheduling boundary (workqueue/timer/RCU callback/event loop).
+Evidence triggers: same as `async_dispatch_semantics`.
+If concurrency is merely “another thread runs concurrently” without scheduling primitives, set `false`.
+
+4.3 `trigger.cleanup_phase_involved` (STRICT)
+Definition: true ONLY if teardown/cleanup/free/unregister/remove/close/shutdown is involved in the buggy interleaving or the fix.
+Evidence triggers: same as `teardown_cliff`.
+Else set `false`.
+
+5) `primitive_visibility` (STRICT)
+Classify the synchronization mechanism most central to the fix/bug.
+
+- `Tier3_Explicit`: standard explicit lock/sync APIs with clear semantics (mutex/spinlock/rwlock/semaphore/condvar/completion APIs used explicitly as synchronization).
+- `Tier2_ImplicitAPI`: identifiable APIs with ambiguous semantics or requiring composition (atomics, wait/wakeup, RCU primitives, barriers) when used as synchronization.
+- `Tier1_AdHoc`: plain reads/writes of custom fields, flags, bitmasks, counters used as gates without a dedicated sync API.
+- `Unknown`: cannot decide.
+
+Rule of thumb:
+- If the fix is a field check like `if (!obj->ready)` -> `Tier1_AdHoc`.
+- If fix changes lock API calls (mutex/spinlock/netif_tx_lock_bh) -> `Tier3_Explicit`.
+- If fix adds barrier/RCU/waitqueue/atomic acquire-release -> `Tier2_ImplicitAPI`.
+
+6) `protocol_level` (site-count based; MUST follow these definitions)
+Choose the best level justified by evidence; do NOT guess.
+
+Terminology: a "site" is a distinct code location / execution context that must participate in the synchronization protocol for correctness
+(e.g., a producer/trigger path, an async consumer callback, a teardown/free path, a readiness setter vs a readiness checker).
+
+- `Level-0` (Single-site): the fix is local to ONE function OR ONE lock scope; no cross-function coordination is required.
+  Typical evidence: lock-scope tweak, atomicity tweak, or local check within one function; no mention of another path that must set/check/drain.
+
+- `Level-1` (Two-site): correctness requires coordination between EXACTLY TWO distinct sites.
+  Canonical patterns:
+  - set/check gate (one site sets a state/readiness flag, another site checks it before use)
+  - schedule/cancel (one site schedules async work/timer/callback, another site cancels/drains it)
+  - register/unregister (one site registers/attaches, another site unregisters/detaches with proper stop/drain)
+
+- `Level-2` (Multi-site): correctness requires coordinating THREE OR MORE distinct sites/actors.
+  Canonical pattern: trigger/producer (IRQ/timeout/userspace) + async consumer (work/timer/RCU callback) + teardown/free (remove/close/unregister/free),
+  often with both "turn off the source" and "drain/wait" before the final free.
+
+8) `synchronization_scope` (Analysis Boundary)
+Defines the minimum program boundary required to identify the synchronization pattern or bug.
+Important override: if you must trace the SAME core object/pointer across functions/files to prove the bug (e.g., UAF use and free refer to the same object), then the scope is at least Inter-procedural (or Inter-file), NOT Intra-procedural.
+
+- `Intra-procedural` (Single Function):
+  All key event points (locks, accesses, atomic ops, waits, signals) are within the SAME function body.
+  Rule: No need to look inside any called function to understand the synchronization (RAII/Defer is treated as Intra).
+  Non-example: if you must confirm a pointer/handle used in this function is the same object freed elsewhere, this is NOT Intra.
+  Example: Lock/unlock pair or check-then-act logic completely contained in one function.
+
+- `Inter-procedural` (Cross-function, Same File):
+  Requires looking across at least one call/callback boundary, but the code remains within the SAME source file/compilation unit.
+  Rule: Sync behavior or object identity is distributed across functions (e.g., lock in A, access in B; or use/free of same pointer across functions).
+  Example: A caller holds a lock and calls a callee that performs the protected access; or UAF where free is in function A and use in function B within same file.
+
+- `Inter-file` (Cross-file / Inter-module):
+  Requires looking across different source files, libraries, or external API contracts.
+  Rule: Key event points or object identity are in different `.c/.cpp` files or involve external module boundaries.
+  Example: UAF where use is in one file and free is in another; synchronization logic is provided by a library (e.g., `pthread`, `RCU` core).
+
+Logic: First check if object identity (use/free) can be proven within one function. If not, it is at least Inter-procedural.
+Then check whether the needed evidence crosses files; if yes, it's Inter-file.
+
+7) `fix_strategy.superclass` (Dominant Fix Action)
+Choose exactly ONE category representing the *core* synchronization action that fixes the root cause.
+
+- `Mutex` (Enforce Mutual Exclusion):
+  Core: Ensures only one thread accesses a critical section/resource at a time (spatial isolation).
+  Hallmarks: New lock (`mutex`, `spinlock`, `rwsem`); expanded lock scope (move lock earlier/unlock later); fixed lock granularity/type; fixed lock order.
+  Distinction: If `if(state)` is added inside a lock but relies on the lock for correctness, it's `Mutex`. If the lock only guarantees atomic read of state but logic is gating, it's `Gating`.
+
+- `Wait/Drain` (Enforce Wait/Drain):
+  Core: Introduces a BLOCKING point where one thread (cleanup/state-change) actively waits for concurrent activities (work, timer, RCU, IRQ) to finish (temporal quiescence).
+  Hallmarks: `cancel_work_sync`, `del_timer_sync`, `flush_work`, `synchronize_rcu`, `wait_for_completion`, `while(atomic > 0) schedule`.
+  Distinction: This is ACTIVE BLOCKING. `Gating` is passive non-blocking check.
+
+- `Gating` (Enforce State Gating):
+  Core: Introduces a NON-BLOCKING condition check to verify "safe" state before proceeding (state-based access control).
+  Hallmarks: `if (!obj->ready)`, `if (state == SHUTDOWN)`, `refcount_inc_not_zero` (liveness gate), re-validation after lock acquisition.
+  Distinction: Does not block/wait; just checks and branches/fails.
+
+- `Ordering` (Enforce Ordering):
+  Core: Uses memory barriers or atomics to ensure visibility/order. No locks, no blocking.
+  Hallmarks: `smp_mb`, `READ_ONCE`, `WRITE_ONCE`, `smp_load_acquire`.
+  Distinction: Purest category. If fix involves locks or blocking, it is NOT `Ordering`.
+
+- `Refactor` (Refactor / Other):
+  Core: Avoids issue by design change or complex strategy not fitting above.
+  Hallmarks: Per-CPU data (eliminate sharing), context delegation (`queue_work` instead of running in IRQ), API replacement, complex algorithm change.
+  Requirement: If selected, you MUST provide a short description phrase in `fix_strategy.refactor_desc`.
+
+
+8) Output hygiene
+- Do not invent states or keywords not present unless they are obvious normalization of evidence (e.g., "ready" from "until it's ready" is okay).
+- Prefer minimal `involved_states` (0..3) derived from commit message/changed condition names (e.g., `env_end==0` vs `env_end!=0`).
+
+---
+
+你把上面这段直接加到你的 prompt 里（建议放到 SYSTEM_PROMPT 末尾或 USER_PROMPT 的 vocab 之后），效果会立刻变好：  
+- `async_boundary_present` 不会乱标 true  
+- `actor_role_pair` 会更常落到 `Other` 而不是硬填 Worker-Worker  
+- secondary tags 会减少“泛化滥用”，共现矩阵更可信  
+- `protocol_level` 会有可解释的、可统计的含义
+
+如果你希望我进一步帮你“防止模型输出 pipeline 不想要的字段”（比如 `unknown_flags`），我也可以把那部分约束再写成更强的 hard rule。

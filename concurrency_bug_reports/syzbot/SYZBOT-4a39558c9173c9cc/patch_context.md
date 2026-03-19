@@ -1,0 +1,125 @@
+# Patch Context: SYZBOT-4a39558c9173c9cc
+
+## Section 1
+- **Source**: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=56667da7399eb19af857e30f41bea89aa6fa812c
+
+### Commit Message
+```
+[PATCH] net: implement lockless setsockopt(SO_PEEK_OFF)
+
+syzbot reported a lockdep violation [1] involving af_unix
+support of SO_PEEK_OFF.
+
+Since SO_PEEK_OFF is inherently not thread safe (it uses a per-socket
+sk_peek_off field), there is really no point to enforce a pointless
+thread safety in the kernel.
+
+After this patch :
+
+- setsockopt(SO_PEEK_OFF) no longer acquires the socket lock.
+
+- skb_consume_udp() no longer has to acquire the socket lock.
+
+- af_unix no longer needs a special version of sk_set_peek_off(),
+  because it does not lock u->iolock anymore.
+
+As a followup, we could replace prot->set_peek_off to be a boolean
+and avoid an indirect call, since we always use sk_set_peek_off().
+
+[1]
+
+WARNING: possible circular locking dependency detected
+6.8.0-rc4-syzkaller-00267-g0f1dd5e91e2b #0 Not tainted
+
+syz-executor.2/30025 is trying to acquire lock:
+ ffff8880765e7d80 (&u->iolock){+.+.}-{3:3}, at: unix_set_peek_off+0x26/0xa0 net/unix/af_unix.c:789
+
+but task is already holding lock:
+ ffff8880765e7930 (sk_lock-AF_UNIX){+.+.}-{0:0}, at: lock_sock include/net/sock.h:1691 [inline]
+ ffff8880765e7930 (sk_lock-AF_UNIX){+.+.}-{0:0}, at: sockopt_lock_sock net/core/sock.c:1060 [inline]
+ ffff8880765e7930 (sk_lock-AF_UNIX){+.+.}-{0:0}, at: sk_setsockopt+0xe52/0x3360 net/core/sock.c:1193
+
+which lock already depends on the new lock.
+
+the existing dependency chain (in reverse order) is:
+
+-> #1 (sk_lock-AF_UNIX){+.+.}-{0:0}:
+        lock_acquire+0x1e3/0x530 kernel/locking/lockdep.c:5754
+        lock_sock_nested+0x48/0x100 net/core/sock.c:3524
+        lock_sock include/net/sock.h:1691 [inline]
+        __unix_dgram_recvmsg+0x1275/0x12c0 net/unix/af_unix.c:2415
+        sock_recvmsg_nosec+0x18e/0x1d0 net/socket.c:1046
+        ____sys_recvmsg+0x3c0/0x470 net/socket.c:2801
+        ___sys_recvmsg net/socket.c:2845 [inline]
+        do_recvmmsg+0x474/0xae0 net/socket.c:2939
+        __sys_recvmmsg net/socket.c:3018 [inline]
+        __do_sys_recvmmsg net/socket.c:3041 [inline]
+        __se_
+```
+
+### File: `net/core/sock.c`
+
+**Changed lines:**
+```diff
++	case SO_PEEK_OFF:
++		{
++		int (*set_peek_off)(struct sock *sk, int val);
++
++		set_peek_off = READ_ONCE(sock->ops)->set_peek_off;
++		if (set_peek_off)
++			ret = set_peek_off(sk, val);
++		else
++			ret = -EOPNOTSUPP;
++		return ret;
++		}
+-	case SO_PEEK_OFF:
+-		{
+-		int (*set_peek_off)(struct sock *sk, int val);
+-
+-		set_peek_off = READ_ONCE(sock->ops)->set_peek_off;
+-		if (set_peek_off)
+-			ret = set_peek_off(sk, val);
+-		else
+-			ret = -EOPNOTSUPP;
+-		break;
+-		}
+-
+```
+
+### File: `net/ipv4/udp.c`
+
+**Changed lines:**
+```diff
+-	if (unlikely(READ_ONCE(sk->sk_peek_off) >= 0)) {
+-		bool slow = lock_sock_fast(sk);
+-
+-		sk_peek_offset_bwd(sk, len);
+-		unlock_sock_fast(sk, slow);
+-	}
++	sk_peek_offset_bwd(sk, len);
+```
+
+### File: `net/unix/af_unix.c`
+
+**Changed lines:**
+```diff
+-static int unix_set_peek_off(struct sock *sk, int val)
+-{
+-	struct unix_sock *u = unix_sk(sk);
+-
+-	if (mutex_lock_interruptible(&u->iolock))
+-		return -EINTR;
+-
+-	WRITE_ONCE(sk->sk_peek_off, val);
+-	mutex_unlock(&u->iolock);
+-
+-	return 0;
+-}
+-
+-	.set_peek_off =	unix_set_peek_off,
++	.set_peek_off =	sk_set_peek_off,
+-	.set_peek_off =	unix_set_peek_off,
++	.set_peek_off =	sk_set_peek_off,
+-	.set_peek_off =	unix_set_peek_off,
++	.set_peek_off =	sk_set_peek_off,
+```

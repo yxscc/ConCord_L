@@ -1,0 +1,168 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "drivers/comedi/comedi_fops.c",
+          "changed_lines": [
+            "+\tlockdep_assert_held_write(&dev->attach_lock);",
+            "-\t\tif (s->async && comedi_buf_is_mmapped(s))",
+            "+\t\tif (!s->async)",
+            "+\t\t\tcontinue;",
+            "+\t\tif (comedi_buf_is_mmapped(s))",
+            "+\t\t\treturn 1;",
+            "+\t\t/*",
+            "+\t\t * There may be tasks still waiting on the subdevice's wait",
+            "+\t\t * queue, although they should already be about to be removed",
+            "+\t\t * from it since the subdevice has no active async command.",
+            "+\t\t */",
+            "+\t\tif (wq_has_sleeper(&s->async->wait_head))",
+            "-\t\tif (is_device_busy(dev))",
+            "-\t\t\treturn -EBUSY;",
+            "+\t\tint rc = 0;",
+            "+",
+            "-\t\t\tstruct module *driver_module = dev->driver->module;",
+            "+\t\t\tdown_write(&dev->attach_lock);",
+            "+\t\t\tif (is_device_busy(dev)) {",
+            "+\t\t\t\trc = -EBUSY;",
+            "+\t\t\t} else {",
+            "+\t\t\t\tstruct module *driver_module =",
+            "+\t\t\t\t\tdev->driver->module;",
+            "-\t\t\tcomedi_device_detach(dev);",
+            "-\t\t\tmodule_put(driver_module);",
+            "+\t\t\t\tcomedi_device_detach_locked(dev);",
+            "+\t\t\t\tmodule_put(driver_module);",
+            "+\t\t\t}",
+            "+\t\t\tup_write(&dev->attach_lock);",
+            "-\t\treturn 0;",
+            "+\t\treturn rc;"
+          ],
+          "hunks": [
+            {
+              "old_start": 787,
+              "new_start": 787
+            },
+            {
+              "old_start": 795,
+              "new_start": 796
+            },
+            {
+              "old_start": 825,
+              "new_start": 835
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/comedi/comedi_internal.h",
+          "changed_lines": [
+            "+void comedi_device_detach_locked(struct comedi_device *dev);"
+          ],
+          "hunks": [
+            {
+              "old_start": 50,
+              "new_start": 50
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/comedi/drivers.c",
+          "changed_lines": [
+            "-\tlockdep_assert_held(&dev->attach_lock);",
+            "+\tlockdep_assert_held_write(&dev->attach_lock);",
+            "-void comedi_device_detach(struct comedi_device *dev)",
+            "+void comedi_device_detach_locked(struct comedi_device *dev)",
+            "+\tlockdep_assert_held_write(&dev->attach_lock);",
+            "-\tdown_write(&dev->attach_lock);",
+            "+}",
+            "+",
+            "+void comedi_device_detach(struct comedi_device *dev)",
+            "+{",
+            "+\tlockdep_assert_held(&dev->mutex);",
+            "+\tdown_write(&dev->attach_lock);",
+            "+\tcomedi_device_detach_locked(dev);"
+          ],
+          "hunks": [
+            {
+              "old_start": 158,
+              "new_start": 158
+            },
+            {
+              "old_start": 196,
+              "new_start": 196
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] comedi: fix race between polling and detaching\n\nsyzbot reports a use-after-free in comedi in the below link, which is\ndue to comedi gladly removing the allocated async area even though poll\nrequests are still active on the wait_queue_head inside of it. This can\ncause a use-after-free when the poll entries are later triggered or\nremoved, as the memory for the wait_queue_head has been freed.  We need\nto check there are no tasks queued on any of the subdevices' wait queues\nbefore allowing the device to be detached by the `COMEDI_DEVCONFIG`\nioctl.\n\nTasks will read-lock `dev->attach_lock` before adding themselves to the\nsubdevice wait queue, so fix the problem in the `COMEDI_DEVCONFIG` ioctl\nhandler by write-locking `dev->attach_lock` before checking that all of\nthe subdevices are safe to be deleted.  This includes testing for any\nsleepers on the subdevices' wait queues.  It remains locked until the\ndevice has been detached.  This requires the `comedi_device_detach()`\nfunction to be refactored slightly, moving the bulk of it into new\nfunction `comedi_device_detach_locked()`.\n\nNote that the refactor of `comedi_device_detach()` results in\n`comedi_device_cancel_all()` now being called while `dev->attach_lock`\nis write-locked, which wasn't the case previously, but that does not\nmatter.\n\nThanks to Jens Axboe for diagnosing the problem and co-developing this\npatch.\n\nCc: stable <stable@kernel.org>\nFixes: 2f3fdcd7ce93 (\"staging: comedi: add rw_semaphore to protect against device detachment\")\nLink: https://lore.kernel.org/all/687bd5fe.a70a0220.693ce.0091.GAE@google.com/\nReported-by: syzbot+01523a0ae5600aef5895@syzkaller.appspotmail.com\nCloses: https://syzkaller.appspot.com/bug?extid=01523a0ae5600aef5895\nCo-developed-by: Jens Axboe <axboe@kernel.dk>\nSigned-off-by: Jens Axboe <axboe@kernel.dk>\nSigned-off-by: Ian Abbott <abbotti@mev.co.uk>\nTested-by: Jens Axboe <axboe@kernel.dk>\nLink: https://lore.kernel.org/r/20250722155316.27432-1-abbotti@mev.co.uk\nSigned-off-by: Greg Kroa",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=35b6fc51c666fc96355be5cd633ed0fe4ccf68b2"
+    },
+    {
+      "files": [
+        {
+          "path": "Makefile",
+          "changed_lines": [
+            "-EXTRAVERSION = -rc6",
+            "+EXTRAVERSION = -rc7"
+          ],
+          "hunks": [
+            {
+              "old_start": 2,
+              "new_start": 2
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] Linux 6.16-rc7\n\n---\n Makefile | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=89be9a83ccf1f88522317ce02f854f30d6115c41"
+    },
+    {
+      "files": [
+        {
+          "path": "arch/x86/coco/sev/Makefile",
+          "changed_lines": [
+            "-# GCC may fail to respect __no_sanitize_address when inlining",
+            "+# GCC may fail to respect __no_sanitize_address or __no_kcsan when inlining",
+            "+KCSAN_SANITIZE_sev-nmi.o\t:= n"
+          ],
+          "hunks": [
+            {
+              "old_start": 5,
+              "new_start": 5
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] x86/sev: Work around broken noinstr on GCC\n\nForcibly disable KCSAN for the sev-nmi.c source file, which only\ncontains functions annotated as 'noinstr' but is emitted with calls to\nKCSAN instrumentation nonetheless. E.g.,\n\n  vmlinux.o: error: objtool: __sev_es_nmi_complete+0x58: call to __kcsan_check_access() leaves .noinstr.text section\n  make[2]: *** [/usr/local/google/home/ardb/linux/scripts/Makefile.vmlinux_o:72: vmlinux.o] Error 1\n\nFixes: a3cbbb4717e1 (\"x86/boot: Move SEV startup code into startup/\")\nReported-by: Randy Dunlap <rdunlap@infradead.org>\nSigned-off-by: Ard Biesheuvel <ardb@kernel.org>\nSigned-off-by: Borislav Petkov (AMD) <bp@alien8.de>\nAcked-by: Randy Dunlap <rdunlap@infradead.org>\nTested-by: Randy Dunlap <rdunlap@infradead.org>\nLink: https://lore.kernel.org/20250714073402.4107091-2-ardb+git@google.com\n---\n arch/x86/coco/sev/Makefile | 3 ++-\n 1 file changed, 2 insertions(+), 1 deletion(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=07fa9cad54609df3eea00cd5b167df6088ce01a6"
+    },
+    {
+      "files": [
+        {
+          "path": "fs/efivarfs/super.c",
+          "changed_lines": [
+            "+static void efivarfs_free(struct fs_context *fc)",
+            "+{",
+            "+\tkfree(fc->s_fs_info);",
+            "+}",
+            "+",
+            "+\t.free\t\t= efivarfs_free,"
+          ],
+          "hunks": [
+            {
+              "old_start": 390,
+              "new_start": 390
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] efivarfs: Fix memory leak of efivarfs_fs_info in fs_context\n error paths\nMIME-Version: 1.0\nContent-Type: text/plain; charset=UTF-8\nContent-Transfer-Encoding: 8bit\n\nWhen processing mount options, efivarfs allocates efivarfs_fs_info (sfi)\nearly in fs_context initialization. However, sfi is associated with the\nsuperblock and typically freed when the superblock is destroyed. If the\nfs_context is released (final put) before fill_super is called—such as\non error paths or during reconfiguration—the sfi structure would leak,\nas ownership never transfers to the superblock.\n\nImplement the .free callback in efivarfs_context_ops to ensure any\nallocated sfi is properly freed if the fs_context is torn down before\nfill_super, preventing this memory leak.\n\nSuggested-by: James Bottomley <James.Bottomley@HansenPartnership.com>\nFixes: 5329aa5101f73c (\"efivarfs: Add uid/gid mount options\")\nSigned-off-by: Breno Leitao <leitao@debian.org>\nSigned-off-by: Ard Biesheuvel <ardb@kernel.org>\n---\n fs/efivarfs/super.c | 6 ++++++\n 1 file changed, 6 insertions(+)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f4a40a4282f467ec99745c6ba62cb84346e42139"
+    }
+  ]
+}

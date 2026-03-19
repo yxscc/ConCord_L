@@ -1,0 +1,647 @@
+
+
+# --- Patch from: https://github.com/robertosassu/linux/commit/31063ab73601af1cbb91f09e6d4f3833aa22799a ---
+
+From 31063ab73601af1cbb91f09e6d4f3833aa22799a Mon Sep 17 00:00:00 2001
+From: "Kirill A. Shutemov" <kirill.shutemov@linux.intel.com>
+Date: Fri, 18 Oct 2024 14:42:12 +0200
+Subject: [PATCH] mm: Split locks in remap_file_pages()
+
+Commit ea7e2d5e49c0 ("mm: call the security_mmap_file() LSM hook in
+remap_file_pages()") fixed a security issue, it added an LSM check when
+trying to remap file pages, so that LSMs have the opportunity to evaluate
+such action like for other memory operations such as mmap() and mprotect().
+
+However, that commit called security_mmap_file() inside the mmap_lock lock,
+while the other calls do it before taking the lock, after commit
+8b3ec6814c83 ("take security_mmap_file() outside of ->mmap_sem").
+
+This caused lock inversion issue with IMA which was taking the mmap_lock
+and i_mutex lock in the opposite way when the remap_file_pages() system
+call was called.
+
+Solve the issue by splitting the critical region in remap_file_pages() in
+two regions: the first takes a read lock of mmap_lock and retrieves the VMA
+and the file associated, and calculate the 'prot' and 'flags' variable; the
+second takes a write lock on mmap_lock, checks that the VMA flags and the
+VMA file descriptor are the same as the ones obtained in the first critical
+region (otherwise the system call fails), and calls do_mmap().
+
+In between, after releasing the read lock and taking the write lock, call
+security_mmap_file(), and solve the lock inversion issue.
+
+Fixes: ea7e2d5e49c0 ("mm: call the security_mmap_file() LSM hook in remap_file_pages()")
+Reported-by: syzbot+91ae49e1c1a2634d20c0@syzkaller.appspotmail.com
+Closes: https://lore.kernel.org/linux-security-module/66f7b10e.050a0220.46d20.0036.GAE@google.com/
+Reviewed-by: Roberto Sassu <roberto.sassu@huawei.com> (Calculate prot and flags earlier)
+Signed-off-by: Kirill A. Shutemov <kirill.shutemov@linux.intel.com>
+---
+ mm/mmap.c | 62 ++++++++++++++++++++++++++++++++++++++++---------------
+ 1 file changed, 45 insertions(+), 17 deletions(-)
+
+diff --git a/mm/mmap.c b/mm/mmap.c
+index 9c0fb43064b5f2..762944427e0361 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -1640,6 +1640,7 @@ SYSCALL_DEFINE5(remap_file_pages, unsigned long, start, unsigned long, size,
+ 	unsigned long populate = 0;
+ 	unsigned long ret = -EINVAL;
+ 	struct file *file;
++	vm_flags_t vm_flags;
+ 
+ 	pr_warn_once("%s (%d) uses deprecated remap_file_pages() syscall. See Documentation/mm/remap_file_pages.rst.\n",
+ 		     current->comm, current->pid);
+@@ -1656,12 +1657,53 @@ SYSCALL_DEFINE5(remap_file_pages, unsigned long, start, unsigned long, size,
+ 	if (pgoff + (size >> PAGE_SHIFT) < pgoff)
+ 		return ret;
+ 
+-	if (mmap_write_lock_killable(mm))
++	if (mmap_read_lock_killable(mm))
++		return -EINTR;
++
++	vma = vma_lookup(mm, start);
++
++	if (!vma || !(vma->vm_flags & VM_SHARED)) {
++		mmap_read_unlock(mm);
++		return -EINVAL;
++	}
++
++	prot |= vma->vm_flags & VM_READ ? PROT_READ : 0;
++	prot |= vma->vm_flags & VM_WRITE ? PROT_WRITE : 0;
++	prot |= vma->vm_flags & VM_EXEC ? PROT_EXEC : 0;
++
++	flags &= MAP_NONBLOCK;
++	flags |= MAP_SHARED | MAP_FIXED | MAP_POPULATE;
++	if (vma->vm_flags & VM_LOCKED)
++		flags |= MAP_LOCKED;
++
++	/* Save vm_flags used to calculate prot and flags, and recheck later. */
++	vm_flags = vma->vm_flags;
++	file = get_file(vma->vm_file);
++
++	mmap_read_unlock(mm);
++
++	ret = security_mmap_file(file, prot, flags);
++	if (ret) {
++		fput(file);
++		return ret;
++	}
++
++	ret = -EINVAL;
++
++	if (mmap_write_lock_killable(mm)) {
++		fput(file);
+ 		return -EINTR;
++	}
+ 
+ 	vma = vma_lookup(mm, start);
+ 
+-	if (!vma || !(vma->vm_flags & VM_SHARED))
++	if (!vma)
++		goto out;
++
++	if (vma->vm_flags != vm_flags)
++		goto out;
++
++	if (vma->vm_file != file)
+ 		goto out;
+ 
+ 	if (start + size > vma->vm_end) {
+@@ -1689,25 +1731,11 @@ SYSCALL_DEFINE5(remap_file_pages, unsigned long, start, unsigned long, size,
+ 			goto out;
+ 	}
+ 
+-	prot |= vma->vm_flags & VM_READ ? PROT_READ : 0;
+-	prot |= vma->vm_flags & VM_WRITE ? PROT_WRITE : 0;
+-	prot |= vma->vm_flags & VM_EXEC ? PROT_EXEC : 0;
+-
+-	flags &= MAP_NONBLOCK;
+-	flags |= MAP_SHARED | MAP_FIXED | MAP_POPULATE;
+-	if (vma->vm_flags & VM_LOCKED)
+-		flags |= MAP_LOCKED;
+-
+-	file = get_file(vma->vm_file);
+-	ret = security_mmap_file(vma->vm_file, prot, flags);
+-	if (ret)
+-		goto out_fput;
+ 	ret = do_mmap(vma->vm_file, start, size,
+ 			prot, flags, 0, pgoff, &populate, NULL);
+-out_fput:
+-	fput(file);
+ out:
+ 	mmap_write_unlock(mm);
++	fput(file);
+ 	if (populate)
+ 		mm_populate(ret, populate);
+ 	if (!IS_ERR_VALUE(ret))
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=ad46e8f95e931e113cb98253daf6d443ac244cde ---
+
+From 4c411cca33cf1c21946b710b2eb59aca9f646703 Mon Sep 17 00:00:00 2001
+From: Artem Bityutskiy <artem.bityutskiy@linux.intel.com>
+Date: Fri, 13 Sep 2024 19:51:43 +0300
+Subject: [PATCH] intel_idle: fix ACPI _CST matching for newer Xeon platforms
+
+Background
+~~~~~~~~~~
+
+The driver uses 'use_acpi = true' in C-state custom table for all Xeon
+platforms. The meaning of this flag is as follows.
+
+ 1. If a C-state from the custom table is defined in ACPI _CST (matched
+    by the mwait hint), then enable this C-state.
+
+ 2. Otherwise, disable this C-state, unless the C-sate definition in the
+    custom table has the 'CPUIDLE_FLAG_ALWAYS_ENABLE' flag set, in which
+    case enabled it.
+
+The goal is to honor BIOS C6 settings - If BIOS disables C6, disable it
+by default in the OS too (but it can be enabled via sysfs).
+
+This works well on Xeons that expose only one flavor of C6. This are all
+Xeons except for the newest Granite Rapids (GNR) and Sierra Forest (SRF).
+
+The problem
+~~~~~~~~~~~
+
+GNR and SRF have 2 flavors of C6: C6/C6P on GNR, C6S/C6SP on SRF. The
+the "P" flavor allows for the package C6, while the "non-P" flavor
+allows only for core/module C6.
+
+As far as this patch is concerned, both GNR and SRF platforms are
+handled the same way. Therefore, further discussion is focused on GNR,
+but it applies to SRF as well.
+
+On Intel Xeon platforms, BIOS exposes only 2 ACPI C-states: C1 and C2.
+Well, depending on BIOS settings, C2 may be named as C3. But there still
+will be only 2 states - C1 and C3. But this is a non-essential detail,
+so further discussion is focused on the ACPI C1 and C2 case.
+
+On pre-GNR/SRF Xeon platforms, ACPI C1 is mapped to C1 or C1E, and ACPI
+C2 is mapped to C6. The 'use_acpi' flag works just fine:
+
+ * If ACPI C2 enabled, enable C6.
+ * Otherwise, disable C6.
+
+However, on GNR there are 2 flavors of C6, so BIOS maps ACPI C2 to
+either C6 or C6P, depending on the user settings. As a result, due to
+the 'use_acpi' flag, 'intel_idle' disables least one of the C6 flavors.
+
+BIOS                   | OS                         | Verdict
+----------------------------------------------------|---------
+ACPI C2 disabled       | C6 disabled, C6P disabled  | OK
+ACPI C2 mapped to C6   | C6 enabled,  C6P disabled  | Not OK
+ACPI C2 mapped to C6P  | C6 disabled, C6P enabled   | Not OK
+
+The goal of 'use_acpi' is to honor BIOS ACPI C2 disabled case, which
+works fine. But if ACPI C2 is enabled, the goal is to enable all flavors
+of C6, not just one of the flavors. This was overlooked when enabling
+GNR/SRF platforms.
+
+In other words, before GNR/SRF, the ACPI C2 status was binary - enabled
+or disabled. But it is not binary on GNR/SRF, however the goal is to
+continue treat it as binary.
+
+The fix
+~~~~~~~
+
+Notice, that current algorithm matches ACPI and custom table C-states
+by the mwait hint. However, mwait hint consists of the 'state' and
+'sub-state' parts, and all C6 flavors have the same state value of 0x20,
+but different sub-state values.
+
+Introduce new C-state table flag - CPUIDLE_FLAG_PARTIAL_HINT_MATCH and
+add it to both C6 flavors of the GNR/SRF platforms.
+
+When matching ACPI _CST and custom table C-states, match only the start
+part if the C-state has CPUIDLE_FLAG_PARTIAL_HINT_MATCH, other wise
+match both state and sub-state parts (as before).
+
+With this fix, GNR C-states enabled/disabled status looks like this.
+
+BIOS                   | OS
+----------------------------------------------------
+ACPI C2 disabled       | C6 disabled, C6P disabled
+ACPI C2 mapped to C6   | C6 enabled, C6P enabled
+ACPI C2 mapped to C6P  | C6 enabled, C6P enabled
+
+Possible alternative
+~~~~~~~~~~~~~~~~~~~~
+
+The alternative would be to remove 'use_acpi' flag for GNR and SRF.
+This would be a simpler solution, but it would violate the principle of
+least surprise - users of Xeon platforms are used to the fact that
+intel_idle honors C6 enabled/disabled flag. It is more consistent user
+experience if GNR/SRF continue doing so.
+
+How tested
+~~~~~~~~~~
+
+Tested on GNR and SRF platform with all the 3 BIOS configurations: ACPI
+C2 disabled, mapped to C6/C6S, mapped to C6P/C6SP.
+
+Tested on Ice lake Xeon and Sapphire Rapids Xeon platforms with ACPI C2
+enabled and disabled, just to verify that the patch does not break older
+Xeons.
+
+Fixes: 92813fd5b156 ("intel_idle: add Sierra Forest SoC support")
+Fixes: 370406bf5738 ("intel_idle: add Granite Rapids Xeon support")
+Cc: 6.8+ <stable@vger.kernel.org> # 6.8+
+Signed-off-by: Artem Bityutskiy <artem.bityutskiy@linux.intel.com>
+Link: https://patch.msgid.link/20240913165143.4140073-1-dedekind1@gmail.com
+[ rjw: Changelog edits ]
+Signed-off-by: Rafael J. Wysocki <rafael.j.wysocki@intel.com>
+---
+ drivers/idle/intel_idle.c | 37 +++++++++++++++++++++++++++++--------
+ 1 file changed, 29 insertions(+), 8 deletions(-)
+
+diff --git a/drivers/idle/intel_idle.c b/drivers/idle/intel_idle.c
+index 9457e34b9e3299..67aebfe0fed665 100644
+--- a/drivers/idle/intel_idle.c
++++ b/drivers/idle/intel_idle.c
+@@ -120,6 +120,12 @@ static unsigned int mwait_substates __initdata;
+  */
+ #define CPUIDLE_FLAG_INIT_XSTATE	BIT(17)
+ 
++/*
++ * Ignore the sub-state when matching mwait hints between the ACPI _CST and
++ * custom tables.
++ */
++#define CPUIDLE_FLAG_PARTIAL_HINT_MATCH	BIT(18)
++
+ /*
+  * MWAIT takes an 8-bit "hint" in EAX "suggesting"
+  * the C-state (top nibble) and sub-state (bottom nibble)
+@@ -1043,7 +1049,8 @@ static struct cpuidle_state gnr_cstates[] __initdata = {
+ 		.name = "C6",
+ 		.desc = "MWAIT 0x20",
+ 		.flags = MWAIT2flg(0x20) | CPUIDLE_FLAG_TLB_FLUSHED |
+-					   CPUIDLE_FLAG_INIT_XSTATE,
++					   CPUIDLE_FLAG_INIT_XSTATE |
++					   CPUIDLE_FLAG_PARTIAL_HINT_MATCH,
+ 		.exit_latency = 170,
+ 		.target_residency = 650,
+ 		.enter = &intel_idle,
+@@ -1052,7 +1059,8 @@ static struct cpuidle_state gnr_cstates[] __initdata = {
+ 		.name = "C6P",
+ 		.desc = "MWAIT 0x21",
+ 		.flags = MWAIT2flg(0x21) | CPUIDLE_FLAG_TLB_FLUSHED |
+-					   CPUIDLE_FLAG_INIT_XSTATE,
++					   CPUIDLE_FLAG_INIT_XSTATE |
++					   CPUIDLE_FLAG_PARTIAL_HINT_MATCH,
+ 		.exit_latency = 210,
+ 		.target_residency = 1000,
+ 		.enter = &intel_idle,
+@@ -1354,7 +1362,8 @@ static struct cpuidle_state srf_cstates[] __initdata = {
+ 	{
+ 		.name = "C6S",
+ 		.desc = "MWAIT 0x22",
+-		.flags = MWAIT2flg(0x22) | CPUIDLE_FLAG_TLB_FLUSHED,
++		.flags = MWAIT2flg(0x22) | CPUIDLE_FLAG_TLB_FLUSHED |
++					   CPUIDLE_FLAG_PARTIAL_HINT_MATCH,
+ 		.exit_latency = 270,
+ 		.target_residency = 700,
+ 		.enter = &intel_idle,
+@@ -1362,7 +1371,8 @@ static struct cpuidle_state srf_cstates[] __initdata = {
+ 	{
+ 		.name = "C6SP",
+ 		.desc = "MWAIT 0x23",
+-		.flags = MWAIT2flg(0x23) | CPUIDLE_FLAG_TLB_FLUSHED,
++		.flags = MWAIT2flg(0x23) | CPUIDLE_FLAG_TLB_FLUSHED |
++					   CPUIDLE_FLAG_PARTIAL_HINT_MATCH,
+ 		.exit_latency = 310,
+ 		.target_residency = 900,
+ 		.enter = &intel_idle,
+@@ -1744,7 +1754,7 @@ static void __init intel_idle_init_cstates_acpi(struct cpuidle_driver *drv)
+ 	}
+ }
+ 
+-static bool __init intel_idle_off_by_default(u32 mwait_hint)
++static bool __init intel_idle_off_by_default(unsigned int flags, u32 mwait_hint)
+ {
+ 	int cstate, limit;
+ 
+@@ -1761,7 +1771,15 @@ static bool __init intel_idle_off_by_default(u32 mwait_hint)
+ 	 * the interesting states are ACPI_CSTATE_FFH.
+ 	 */
+ 	for (cstate = 1; cstate < limit; cstate++) {
+-		if (acpi_state_table.states[cstate].address == mwait_hint)
++		u32 acpi_hint = acpi_state_table.states[cstate].address;
++		u32 table_hint = mwait_hint;
++
++		if (flags & CPUIDLE_FLAG_PARTIAL_HINT_MATCH) {
++			acpi_hint &= ~MWAIT_SUBSTATE_MASK;
++			table_hint &= ~MWAIT_SUBSTATE_MASK;
++		}
++
++		if (acpi_hint == table_hint)
+ 			return false;
+ 	}
+ 	return true;
+@@ -1771,7 +1789,10 @@ static bool __init intel_idle_off_by_default(u32 mwait_hint)
+ 
+ static inline bool intel_idle_acpi_cst_extract(void) { return false; }
+ static inline void intel_idle_init_cstates_acpi(struct cpuidle_driver *drv) { }
+-static inline bool intel_idle_off_by_default(u32 mwait_hint) { return false; }
++static inline bool intel_idle_off_by_default(unsigned int flags, u32 mwait_hint)
++{
++	return false;
++}
+ #endif /* !CONFIG_ACPI_PROCESSOR_CSTATE */
+ 
+ /**
+@@ -2098,7 +2119,7 @@ static void __init intel_idle_init_cstates_icpu(struct cpuidle_driver *drv)
+ 
+ 		if ((disabled_states_mask & BIT(drv->state_count)) ||
+ 		    ((icpu->use_acpi || force_use_acpi) &&
+-		     intel_idle_off_by_default(mwait_hint) &&
++		     intel_idle_off_by_default(state->flags, mwait_hint) &&
+ 		     !(state->flags & CPUIDLE_FLAG_ALWAYS_ENABLE)))
+ 			state->flags |= CPUIDLE_FLAG_OFF;
+ 
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=58a039e679fe72bd0efa8b2abe669a7914bb4429 ---
+
+From 58a039e679fe72bd0efa8b2abe669a7914bb4429 Mon Sep 17 00:00:00 2001
+From: "Kirill A. Shutemov" <kirill.shutemov@linux.intel.com>
+Date: Fri, 18 Oct 2024 18:14:15 +0200
+Subject: [PATCH] mm: split critical region in remap_file_pages() and invoke
+ LSMs in between
+
+Commit ea7e2d5e49c0 ("mm: call the security_mmap_file() LSM hook in
+remap_file_pages()") fixed a security issue, it added an LSM check when
+trying to remap file pages, so that LSMs have the opportunity to evaluate
+such action like for other memory operations such as mmap() and
+mprotect().
+
+However, that commit called security_mmap_file() inside the mmap_lock
+lock, while the other calls do it before taking the lock, after commit
+8b3ec6814c83 ("take security_mmap_file() outside of ->mmap_sem").
+
+This caused lock inversion issue with IMA which was taking the mmap_lock
+and i_mutex lock in the opposite way when the remap_file_pages() system
+call was called.
+
+Solve the issue by splitting the critical region in remap_file_pages() in
+two regions: the first takes a read lock of mmap_lock, retrieves the VMA
+and the file descriptor associated, and calculates the 'prot' and 'flags'
+variables; the second takes a write lock on mmap_lock, checks that the VMA
+flags and the VMA file descriptor are the same as the ones obtained in the
+first critical region (otherwise the system call fails), and calls
+do_mmap().
+
+In between, after releasing the read lock and before taking the write
+lock, call security_mmap_file(), and solve the lock inversion issue.
+
+Link: https://lkml.kernel.org/r/20241018161415.3845146-1-roberto.sassu@huaweicloud.com
+Fixes: ea7e2d5e49c0 ("mm: call the security_mmap_file() LSM hook in remap_file_pages()")
+Signed-off-by: Kirill A. Shutemov <kirill.shutemov@linux.intel.com>
+Signed-off-by: Roberto Sassu <roberto.sassu@huawei.com>
+Reported-by: syzbot+1cd571a672400ef3a930@syzkaller.appspotmail.com
+Closes: https://lore.kernel.org/linux-security-module/66f7b10e.050a0220.46d20.0036.GAE@google.com/
+Tested-by: Roberto Sassu <roberto.sassu@huawei.com>
+Reviewed-by: Roberto Sassu <roberto.sassu@huawei.com>
+Reviewed-by: Jann Horn <jannh@google.com>
+Reviewed-by: Lorenzo Stoakes <lorenzo.stoakes@oracle.com>
+Reviewed-by: Liam R. Howlett <Liam.Howlett@Oracle.com>
+Reviewed-by: Paul Moore <paul@paul-moore.com>
+Tested-by: syzbot+1cd571a672400ef3a930@syzkaller.appspotmail.com
+Cc: Jarkko Sakkinen <jarkko@kernel.org>
+Cc: Dmitry Kasatkin <dmitry.kasatkin@gmail.com>
+Cc: Eric Snowberg <eric.snowberg@oracle.com>
+Cc: James Morris <jmorris@namei.org>
+Cc: Mimi Zohar <zohar@linux.ibm.com>
+Cc: "Serge E. Hallyn" <serge@hallyn.com>
+Cc: Shu Han <ebpqwerty472123@gmail.com>
+Cc: Vlastimil Babka <vbabka@suse.cz>
+Signed-off-by: Andrew Morton <akpm@linux-foundation.org>
+---
+ mm/mmap.c | 69 +++++++++++++++++++++++++++++++++++++++++--------------
+ 1 file changed, 52 insertions(+), 17 deletions(-)
+
+diff --git a/mm/mmap.c b/mm/mmap.c
+index 582036922d052a..1e0e34cb993f18 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -1642,6 +1642,7 @@ SYSCALL_DEFINE5(remap_file_pages, unsigned long, start, unsigned long, size,
+ 	unsigned long populate = 0;
+ 	unsigned long ret = -EINVAL;
+ 	struct file *file;
++	vm_flags_t vm_flags;
+ 
+ 	pr_warn_once("%s (%d) uses deprecated remap_file_pages() syscall. See Documentation/mm/remap_file_pages.rst.\n",
+ 		     current->comm, current->pid);
+@@ -1658,12 +1659,60 @@ SYSCALL_DEFINE5(remap_file_pages, unsigned long, start, unsigned long, size,
+ 	if (pgoff + (size >> PAGE_SHIFT) < pgoff)
+ 		return ret;
+ 
+-	if (mmap_write_lock_killable(mm))
++	if (mmap_read_lock_killable(mm))
+ 		return -EINTR;
+ 
++	/*
++	 * Look up VMA under read lock first so we can perform the security
++	 * without holding locks (which can be problematic). We reacquire a
++	 * write lock later and check nothing changed underneath us.
++	 */
+ 	vma = vma_lookup(mm, start);
+ 
+-	if (!vma || !(vma->vm_flags & VM_SHARED))
++	if (!vma || !(vma->vm_flags & VM_SHARED)) {
++		mmap_read_unlock(mm);
++		return -EINVAL;
++	}
++
++	prot |= vma->vm_flags & VM_READ ? PROT_READ : 0;
++	prot |= vma->vm_flags & VM_WRITE ? PROT_WRITE : 0;
++	prot |= vma->vm_flags & VM_EXEC ? PROT_EXEC : 0;
++
++	flags &= MAP_NONBLOCK;
++	flags |= MAP_SHARED | MAP_FIXED | MAP_POPULATE;
++	if (vma->vm_flags & VM_LOCKED)
++		flags |= MAP_LOCKED;
++
++	/* Save vm_flags used to calculate prot and flags, and recheck later. */
++	vm_flags = vma->vm_flags;
++	file = get_file(vma->vm_file);
++
++	mmap_read_unlock(mm);
++
++	/* Call outside mmap_lock to be consistent with other callers. */
++	ret = security_mmap_file(file, prot, flags);
++	if (ret) {
++		fput(file);
++		return ret;
++	}
++
++	ret = -EINVAL;
++
++	/* OK security check passed, take write lock + let it rip. */
++	if (mmap_write_lock_killable(mm)) {
++		fput(file);
++		return -EINTR;
++	}
++
++	vma = vma_lookup(mm, start);
++
++	if (!vma)
++		goto out;
++
++	/* Make sure things didn't change under us. */
++	if (vma->vm_flags != vm_flags)
++		goto out;
++	if (vma->vm_file != file)
+ 		goto out;
+ 
+ 	if (start + size > vma->vm_end) {
+@@ -1691,25 +1740,11 @@ SYSCALL_DEFINE5(remap_file_pages, unsigned long, start, unsigned long, size,
+ 			goto out;
+ 	}
+ 
+-	prot |= vma->vm_flags & VM_READ ? PROT_READ : 0;
+-	prot |= vma->vm_flags & VM_WRITE ? PROT_WRITE : 0;
+-	prot |= vma->vm_flags & VM_EXEC ? PROT_EXEC : 0;
+-
+-	flags &= MAP_NONBLOCK;
+-	flags |= MAP_SHARED | MAP_FIXED | MAP_POPULATE;
+-	if (vma->vm_flags & VM_LOCKED)
+-		flags |= MAP_LOCKED;
+-
+-	file = get_file(vma->vm_file);
+-	ret = security_mmap_file(vma->vm_file, prot, flags);
+-	if (ret)
+-		goto out_fput;
+ 	ret = do_mmap(vma->vm_file, start, size,
+ 			prot, flags, 0, pgoff, &populate, NULL);
+-out_fput:
+-	fput(file);
+ out:
+ 	mmap_write_unlock(mm);
++	fput(file);
+ 	if (populate)
+ 		mm_populate(ret, populate);
+ 	if (!IS_ERR_VALUE(ret))
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=ea7e2d5e49c05e5db1922387b09ca74aa40f46e2 ---
+
+From ea7e2d5e49c05e5db1922387b09ca74aa40f46e2 Mon Sep 17 00:00:00 2001
+From: Shu Han <ebpqwerty472123@gmail.com>
+Date: Tue, 17 Sep 2024 17:41:04 +0800
+Subject: [PATCH] mm: call the security_mmap_file() LSM hook in
+ remap_file_pages()
+
+The remap_file_pages syscall handler calls do_mmap() directly, which
+doesn't contain the LSM security check. And if the process has called
+personality(READ_IMPLIES_EXEC) before and remap_file_pages() is called for
+RW pages, this will actually result in remapping the pages to RWX,
+bypassing a W^X policy enforced by SELinux.
+
+So we should check prot by security_mmap_file LSM hook in the
+remap_file_pages syscall handler before do_mmap() is called. Otherwise, it
+potentially permits an attacker to bypass a W^X policy enforced by
+SELinux.
+
+The bypass is similar to CVE-2016-10044, which bypass the same thing via
+AIO and can be found in [1].
+
+The PoC:
+
+$ cat > test.c
+
+int main(void) {
+	size_t pagesz = sysconf(_SC_PAGE_SIZE);
+	int mfd = syscall(SYS_memfd_create, "test", 0);
+	const char *buf = mmap(NULL, 4 * pagesz, PROT_READ | PROT_WRITE,
+		MAP_SHARED, mfd, 0);
+	unsigned int old = syscall(SYS_personality, 0xffffffff);
+	syscall(SYS_personality, READ_IMPLIES_EXEC | old);
+	syscall(SYS_remap_file_pages, buf, pagesz, 0, 2, 0);
+	syscall(SYS_personality, old);
+	// show the RWX page exists even if W^X policy is enforced
+	int fd = open("/proc/self/maps", O_RDONLY);
+	unsigned char buf2[1024];
+	while (1) {
+		int ret = read(fd, buf2, 1024);
+		if (ret <= 0) break;
+		write(1, buf2, ret);
+	}
+	close(fd);
+}
+
+$ gcc test.c -o test
+$ ./test | grep rwx
+7f1836c34000-7f1836c35000 rwxs 00002000 00:01 2050 /memfd:test (deleted)
+
+Link: https://project-zero.issues.chromium.org/issues/42452389 [1]
+Cc: stable@vger.kernel.org
+Signed-off-by: Shu Han <ebpqwerty472123@gmail.com>
+Acked-by: Stephen Smalley <stephen.smalley.work@gmail.com>
+[PM: subject line tweaks]
+Signed-off-by: Paul Moore <paul@paul-moore.com>
+---
+ mm/mmap.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/mm/mmap.c b/mm/mmap.c
+index d0dfc85b209bbc..18fddcce03b851 100644
+--- a/mm/mmap.c
++++ b/mm/mmap.c
+@@ -3198,8 +3198,12 @@ SYSCALL_DEFINE5(remap_file_pages, unsigned long, start, unsigned long, size,
+ 		flags |= MAP_LOCKED;
+ 
+ 	file = get_file(vma->vm_file);
++	ret = security_mmap_file(vma->vm_file, prot, flags);
++	if (ret)
++		goto out_fput;
+ 	ret = do_mmap(vma->vm_file, start, size,
+ 			prot, flags, 0, pgoff, &populate, NULL);
++out_fput:
+ 	fput(file);
+ out:
+ 	mmap_write_unlock(mm);
+
+
+# --- Patch from: https://github.com/robertosassu/linux/commit/0438fbb6db8328e0b375699875649571b31c7ef0 ---
+
+From 0438fbb6db8328e0b375699875649571b31c7ef0 Mon Sep 17 00:00:00 2001
+From: Roberto Sassu <roberto.sassu@huawei.com>
+Date: Tue, 8 Oct 2024 16:18:16 +0200
+Subject: [PATCH] ima: Mark concurrent accesses to the iint pointer in the
+ inode security blob
+
+Use the READ_ONCE() and WRITE_ONCE() macros to mark concurrent read and
+write accesses to the portion of the inode security blob containing the
+iint pointer.
+
+Writers are serialized by the iint lock.
+
+Signed-off-by: Roberto Sassu <roberto.sassu@huawei.com>
+---
+ security/integrity/ima/ima.h | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/security/integrity/ima/ima.h b/security/integrity/ima/ima.h
+index 6474a15b584a76..3fe1651395cedb 100644
+--- a/security/integrity/ima/ima.h
++++ b/security/integrity/ima/ima.h
+@@ -215,7 +215,7 @@ ima_inode_get_iint(const struct inode *inode)
+ 		return NULL;
+ 
+ 	iint_lock = ima_inode_security(inode->i_security);
+-	return iint_lock->iint;
++	return READ_ONCE(iint_lock->iint);
+ }
+ 
+ static inline void ima_inode_set_iint(const struct inode *inode,
+@@ -227,7 +227,7 @@ static inline void ima_inode_set_iint(const struct inode *inode,
+ 		return;
+ 
+ 	iint_lock = ima_inode_security(inode->i_security);
+-	iint_lock->iint = iint;
++	WRITE_ONCE(iint_lock->iint, iint);
+ }
+ 
+ struct ima_iint_cache *ima_iint_find(struct inode *inode);

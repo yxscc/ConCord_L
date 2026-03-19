@@ -1,0 +1,155 @@
+# --- Patch attachment: 0001-Bug-Block-signals-to-avoid-mutex-deadlock-in-Mappabl.patch (id=780648) ---
+From 6f0ef4b0d823fb88a4af77d9c66c9c3f22e1bfcf Mon Sep 17 00:00:00 2001
+From: Jim Chen <nchen@mozilla.com>
+Date: Wed, 24 Jul 2013 18:44:43 -0400
+Subject: Bug ?????? - Block signals to avoid mutex deadlock in
+ MappableSeekableZStream::ensure; r=
+
+
+diff --git a/mozglue/linker/Mappable.cpp b/mozglue/linker/Mappable.cpp
+index 874e953..c5df699 100644
+--- a/mozglue/linker/Mappable.cpp
++++ b/mozglue/linker/Mappable.cpp
+@@ -416,26 +416,33 @@ MappableSeekableZStream::munmap(void *addr, size_t length)
+ 
+ void
+ MappableSeekableZStream::finalize() { }
+ 
+ class AutoLock {
+ public:
+   AutoLock(pthread_mutex_t *mutex): mutex(mutex)
+   {
++    sigset_t new_sigset;
++    if (sigfillset(&new_sigset) ||
++        pthread_sigmask(SIG_SETMASK, &new_sigset, &old_sigset))
++      MOZ_CRASH("pthread_sigmask failed");
+     if (pthread_mutex_lock(mutex))
+       MOZ_CRASH("pthread_mutex_lock failed");
+   }
+   ~AutoLock()
+   {
+     if (pthread_mutex_unlock(mutex))
+       MOZ_CRASH("pthread_mutex_unlock failed");
++    if (pthread_sigmask(SIG_SETMASK, &old_sigset, NULL))
++      MOZ_CRASH("pthread_sigmask failed");
+   }
+ private:
+   pthread_mutex_t *mutex;
++  sigset_t old_sigset;
+ };
+ 
+ bool
+ MappableSeekableZStream::ensure(const void *addr)
+ {
+   DEBUG_LOG("ensure @%p", addr);
+   const void *addrPage = PageAlignedPtr(addr);
+   /* Find the mapping corresponding to the given page */
+-- 
+1.8.0
+
+
+
+# --- Patch attachment: bug897723 (id=780883) ---
+# HG changeset patch
+# User Mike Hommey <mh+mozilla@glandium.org>
+# Date 1374746056 -32400
+#      Thu Jul 25 18:54:16 2013 +0900
+# Node ID 44c1b1098a9da4c8bbf691d7982519b8c59f37a5
+# Parent  7c78c3a9831376dd56a43af911c9904b004fd27c
+Bug 897723 - Allow faulty.lib's on-demand decompression to be reentrant
+
+diff --git a/mozglue/linker/Mappable.cpp b/mozglue/linker/Mappable.cpp
+--- a/mozglue/linker/Mappable.cpp
++++ b/mozglue/linker/Mappable.cpp
+@@ -339,17 +339,21 @@ MappableDeflate::GetLength() const
+ Mappable *
+ MappableSeekableZStream::Create(const char *name, Zip *zip,
+                                 Zip::Stream *stream)
+ {
+   MOZ_ASSERT(stream->GetType() == Zip::Stream::STORE);
+   mozilla::ScopedDeletePtr<MappableSeekableZStream> mappable;
+   mappable = new MappableSeekableZStream(zip);
+ 
+-  if (pthread_mutex_init(&mappable->mutex, NULL))
++  pthread_mutexattr_t recursiveAttr;
++  pthread_mutexattr_init(&recursiveAttr);
++  pthread_mutexattr_settype(&recursiveAttr, PTHREAD_MUTEX_RECURSIVE);
++
++  if (pthread_mutex_init(&mappable->mutex, &recursiveAttr))
+     return NULL;
+ 
+   if (!mappable->zStream.Init(stream->GetBuffer(), stream->GetSize()))
+     return NULL;
+ 
+   mappable->buffer = _MappableBuffer::Create(name,
+                               mappable->zStream.GetUncompressedSize());
+   if (!mappable->buffer)
+@@ -461,16 +465,29 @@ MappableSeekableZStream::ensure(const vo
+   if ((it == lazyMaps.end()) || (chunkEnd > it->endOffset())) {
+     /* The mapping "it" points at now is past the interesting one */
+     --it;
+     length = it->endOffset() - chunkStart;
+   }
+ 
+   length = PageAlignedSize(length);
+ 
++  /* The following lock can be re-acquired by the thread holding it.
++   * If this happens, it means the following code is interrupted somehow by
++   * some signal, and ends up retriggering a chunk decompression for the
++   * same MappableSeekableZStream.
++   * If the chunk to decompress is different the second time, then everything
++   * is safe as the only common data touched below is chunkAvailNum, and it is
++   * atomically updated (leaving out any chance of an interruption while it is
++   * updated affecting the result). If the chunk to decompress is the same, the
++   * worst thing that can happen is chunkAvailNum being incremented one too
++   * many times, which doesn't affect functionality. The chances of it
++   * happening being pretty slim, and the effect being harmless, we can just
++   * ignore the issue. Other than that, we'd just be wasting time decompressing
++   * the same chunk twice. */
+   AutoLock lock(&mutex);
+ 
+   /* The very first page is mapped and accessed separately of the rest, and
+    * as such, only the first page of the first chunk is decompressed this way.
+    * When we fault in the remaining pages of that chunk, we want to decompress
+    * the complete chunk again. Short of doing that, we would end up with
+    * no data between PageSize() and chunkSize, which would effectively corrupt
+    * symbol resolution in the underlying library. */
+@@ -517,17 +534,17 @@ MappableSeekableZStream::ensure(const vo
+   return false;
+ }
+ 
+ void
+ MappableSeekableZStream::stats(const char *when, const char *name) const
+ {
+   size_t nEntries = zStream.GetChunksNum();
+   DEBUG_LOG("%s: %s; %" PRIdSize "/%" PRIdSize " chunks decompressed",
+-            name, when, chunkAvailNum, nEntries);
++            name, when, static_cast<size_t>(chunkAvailNum), nEntries);
+ 
+   size_t len = 64;
+   mozilla::ScopedDeleteArray<char> map;
+   map = new char[len + 3];
+   map[0] = '[';
+ 
+   for (size_t i = 0, j = 1; i < nEntries; i++, j++) {
+     map[j] = chunkAvail[i] ? '*' : '_';
+diff --git a/mozglue/linker/Mappable.h b/mozglue/linker/Mappable.h
+--- a/mozglue/linker/Mappable.h
++++ b/mozglue/linker/Mappable.h
+@@ -260,15 +260,15 @@ private:
+   /* List of all mappings */
+   std::vector<LazyMap> lazyMaps;
+ 
+   /* Array keeping track of which chunks have already been decompressed.
+    * Each value is the number of pages decompressed for the given chunk. */
+   mozilla::ScopedDeleteArray<unsigned char> chunkAvail;
+ 
+   /* Number of chunks that have already been decompressed. */
+-  size_t chunkAvailNum;
++  mozilla::Atomic<size_t> chunkAvailNum;
+ 
+   /* Mutex protecting decompression */
+   pthread_mutex_t mutex;
+ };
+ 
+ #endif /* Mappable_h */

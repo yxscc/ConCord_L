@@ -1,0 +1,98 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/6edae1fbed4a96e28cb93e83bda38d4ee225e07f ---
+
+From 6edae1fbed4a96e28cb93e83bda38d4ee225e07f Mon Sep 17 00:00:00 2001
+From: Marek Szymczak <marek.szymczak@oracle.com>
+Date: Thu, 22 Nov 2018 14:32:26 +0100
+Subject: [PATCH] Bug#28938810 LOCK_ORDER: X PLUGIN STARTUP AND AUDIT PLUGIN
+ INSTALLATION DEADLOCKS
+
+Problem
+=======
+Audit Log plugin installation deadlocks randomly, when X Plugin is enabled.
+
+Analysis
+========
+X plugin is initialized in the deferred way at server startup. Audit Log plugin
+installed by executing the INSTALL PLUGIN query. Lock order of the LOCK_plugin
+and LOCK_global_system_variables mutexes used by both initialization can deadlock.
+
+Fix
+===
+Lock order of the mutexes used by the X Plugin initialization changed.
+
+Reviewed-by
+===========
+Marc Alff <marc.alff@oracle.com>
+Murthy Sidagam <vsidagam@oracle.com>
+---
+ sql/sql_plugin.cc | 37 ++++++++++++++++++++++++++++---------
+ 1 file changed, 28 insertions(+), 9 deletions(-)
+
+diff --git a/sql/sql_plugin.cc b/sql/sql_plugin.cc
+index b1ff80d48d96..594293a27e6f 100644
+--- a/sql/sql_plugin.cc
++++ b/sql/sql_plugin.cc
+@@ -2833,6 +2833,23 @@ static double *mysql_sys_var_double(THD *thd, int offset) {
+   return (double *)intern_sys_var_ptr(thd, offset, true);
+ }
+ 
++/*
++  Initialize variables within THD.
++
++  @param THD Session THD pointer.
++*/
++static void plugin_thd_init_variables(THD *thd) {
++  mysql_mutex_assert_owner(&LOCK_global_system_variables);
++
++  thd->variables = global_system_variables;
++  thd->variables.table_plugin = NULL;
++  thd->variables.temp_table_plugin = NULL;
++
++  thd->variables.dynamic_variables_version = 0;
++  thd->variables.dynamic_variables_size = 0;
++  thd->variables.dynamic_variables_ptr = 0;
++}
++
+ void plugin_thdvar_init(THD *thd, bool enable_plugins) {
+   plugin_ref old_table_plugin = thd->variables.table_plugin;
+   plugin_ref old_temp_table_plugin = thd->variables.temp_table_plugin;
+@@ -2842,26 +2859,28 @@ void plugin_thdvar_init(THD *thd, bool enable_plugins) {
+   thd->variables.temp_table_plugin = NULL;
+   cleanup_variables(thd, &thd->variables);
+ 
+-  mysql_mutex_lock(&LOCK_global_system_variables);
+-  thd->variables = global_system_variables;
+-  thd->variables.table_plugin = NULL;
+-  thd->variables.temp_table_plugin = NULL;
++  if (!enable_plugins) {
++    mysql_mutex_lock(&LOCK_global_system_variables);
+ 
+-  thd->variables.dynamic_variables_version = 0;
+-  thd->variables.dynamic_variables_size = 0;
+-  thd->variables.dynamic_variables_ptr = 0;
++    plugin_thd_init_variables(thd);
+ 
+-  if (enable_plugins) {
++    mysql_mutex_unlock(&LOCK_global_system_variables);
++  } else {
+     mysql_mutex_lock(&LOCK_plugin);
++    mysql_mutex_lock(&LOCK_global_system_variables);
++
++    plugin_thd_init_variables(thd);
++
+     thd->variables.table_plugin =
+         my_intern_plugin_lock(NULL, global_system_variables.table_plugin);
+     intern_plugin_unlock(NULL, old_table_plugin);
+     thd->variables.temp_table_plugin =
+         my_intern_plugin_lock(NULL, global_system_variables.temp_table_plugin);
+     intern_plugin_unlock(NULL, old_temp_table_plugin);
++
++    mysql_mutex_unlock(&LOCK_global_system_variables);
+     mysql_mutex_unlock(&LOCK_plugin);
+   }
+-  mysql_mutex_unlock(&LOCK_global_system_variables);
+ 
+   /* Initialize all Sys_var_charptr variables here. */
+ 

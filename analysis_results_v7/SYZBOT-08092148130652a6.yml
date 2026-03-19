@@ -1,0 +1,56 @@
+bug_id: SYZBOT-08092148130652a6
+concurrent_entities:
+- 'Thread A: handler callback (e.g., cma_ib_handler, cma_work_handler)'
+- 'Thread B: rdma_destroy_id or another handler callback'
+fix_detail: Consolidated the destruction pattern into destroy_id_handler_unlock()
+  which atomically sets state to RDMA_CM_DESTROYING under both the handler_mutex and
+  spinlock, ensuring no further handler callbacks can execute and the correct previous
+  state is preserved for cma_cancel_operation().
+fix_strategy: Refactor
+fix_year: '2020'
+interleaving_scenario: '# Thread A (handler callback):
+
+  #   Enters handler, acquires handler_mutex
+
+  #   Handler returns error, calls cma_exch(id_priv, RDMA_CM_DESTROYING)
+
+  #     -- sets state to DESTROYING but discards old state
+
+  #   Releases handler_mutex
+
+  #   Calls rdma_destroy_id() which re-acquires handler_mutex
+
+  #     -- cma_cancel_operation() sees DESTROYING instead of actual previous state
+
+  #     -- fails to cancel in-flight operations properly
+
+  #
+
+  # Thread B (concurrent handler/operation):
+
+  #   Between Thread A''s cma_exch() and rdma_destroy_id(), starts executing
+
+  #   Accesses id_priv resources that are being freed by Thread A
+
+  #   Use-after-free occurs because in-flight operations were not properly cancelled'
+label_confidence: high
+primitive_category: Explicit_Lock
+publish_year: '2020'
+severity:
+  cvss_base_score: Unknown
+  cvss_severity: Unknown
+shared_resource: struct rdma_id_private (rdma_cm_id state and associated resources)
+source: syzbot
+sync_error: Atomicity_Gap
+sync_error_detail: The state transition to RDMA_CM_DESTROYING via cma_exch() was performed
+  outside the handler_mutex, creating a window where concurrent handlers could observe
+  the old state and continue operating on the ID. The state change and handler exclusion
+  were not atomic with respect to each other.
+sync_primitives_involved:
+- mutex_lock
+- mutex_unlock
+- spin_lock_irqsave
+- spin_unlock_irqrestore
+system: Linux
+violation_form: AtomicityViolation
+vulnerability_type: Use-After-Free

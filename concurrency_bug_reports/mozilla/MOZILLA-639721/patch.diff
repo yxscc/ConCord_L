@@ -1,0 +1,1064 @@
+# --- Patch attachment: patch.txt (id=518259) ---
+# HG changeset patch
+# User Chris Double <chris.double@double.co.nz>
+# Date 1299723041 -46800
+# Node ID d063e24513f9dbc7af29142194887dff95d325a5
+# Parent  6a898157f842c4d8f47504c5df98e625652b15f3
+Bug 639721 - Fix data race on nsBuiltinDecoderReader::mInfo - r=???
+
+diff --git a/content/media/nsBuiltinDecoderReader.h b/content/media/nsBuiltinDecoderReader.h
+--- a/content/media/nsBuiltinDecoderReader.h
++++ b/content/media/nsBuiltinDecoderReader.h
+@@ -447,6 +447,7 @@
+ class nsBuiltinDecoderReader : public nsRunnable {
+ public:
+   typedef mozilla::Monitor Monitor;
++  typedef mozilla::MonitorAutoEnter MonitorAutoEnter;
+ 
+   nsBuiltinDecoderReader(nsBuiltinDecoder* aDecoder);
+   ~nsBuiltinDecoderReader();
+@@ -497,8 +498,9 @@
+                         PRInt64 aCurrentTime) = 0;
+ 
+   // Gets presentation info required for playback.
+-  const nsVideoInfo& GetInfo() {
+-    return mInfo;
++  void GetInfo(nsVideoInfo* aInfo) {
++    MonitorAutoEnter mon(mMonitor);
++    *aInfo = mInfo;
+   }
+ 
+   // Queue of audio samples. This queue is threadsafe.
+@@ -573,7 +575,8 @@
+   // Used to seek to media start time.
+   PRInt64 mDataOffset;
+ 
+-  // Stores presentation info required for playback.
++  // Stores presentation info required for playback. The reader's monitor
++  // must be held when accessing this.
+   nsVideoInfo mInfo;
+ };
+ 
+diff --git a/content/media/nsBuiltinDecoderStateMachine.cpp b/content/media/nsBuiltinDecoderStateMachine.cpp
+--- a/content/media/nsBuiltinDecoderStateMachine.cpp
++++ b/content/media/nsBuiltinDecoderStateMachine.cpp
+@@ -385,8 +385,8 @@
+     MonitorAutoEnter mon(mDecoder->GetMonitor());
+     mAudioCompleted = PR_FALSE;
+     audioStartTime = mAudioStartTime;
+-    channels = mReader->GetInfo().mAudioChannels;
+-    rate = mReader->GetInfo().mAudioRate;
++    channels = mInfo.mAudioChannels;
++    rate = mInfo.mAudioRate;
+     NS_ASSERTION(audioStartTime != -1, "Should have audio start time by now");
+   }
+   while (1) {
+@@ -680,20 +680,22 @@
+   LOG(PR_LOG_DEBUG, ("%p StartPlayback", mDecoder));
+   mDecoder->mPlaybackStatistics.Start(TimeStamp::Now());
+   if (HasAudio()) {
+-    MonitorAutoExit exitMon(mDecoder->GetMonitor());
+-    MonitorAutoEnter audioMon(mAudioMonitor);
+-    if (mAudioStream) {
+-      // We have an audiostream, so it must have been paused the last time
+-      // StopPlayback() was called.
+-      mAudioStream->Resume();
+-    } else {
+-      // No audiostream, create one.
+-      const nsVideoInfo& info = mReader->GetInfo();
+-      mAudioStream = nsAudioStream::AllocateStream();
+-      mAudioStream->Init(info.mAudioChannels,
+-                         info.mAudioRate,
+-                         MOZ_SOUND_DATA_FORMAT);
+-      mAudioStream->SetVolume(mVolume);
++    PRInt32 rate = mInfo.mAudioRate;
++    PRInt32 channels = mInfo.mAudioChannels;
++
++    {
++      MonitorAutoExit exitMon(mDecoder->GetMonitor());
++      MonitorAutoEnter audioMon(mAudioMonitor);
++      if (mAudioStream) {
++        // We have an audiostream, so it must have been paused the last time
++        // StopPlayback() was called.
++        mAudioStream->Resume();
++      } else {
++        // No audiostream, create one.
++        mAudioStream = nsAudioStream::AllocateStream();
++        mAudioStream->Init(channels, rate, MOZ_SOUND_DATA_FORMAT);
++        mAudioStream->SetVolume(mVolume);
++      }
+     }
+   }
+   mPlayStartTime = TimeStamp::Now();
+@@ -984,8 +986,12 @@
+ 
+         VideoData* videoData = FindStartTime();
+         if (videoData) {
+-          MonitorAutoExit exitMon(mDecoder->GetMonitor());
+-          RenderVideoFrame(videoData);
++          nsIntSize display = mInfo.mDisplay;
++          float aspect = mInfo.mPixelAspectRatio;
++          {
++            MonitorAutoExit exitMon(mDecoder->GetMonitor());
++            RenderVideoFrame(videoData, display, aspect);
++          }
+         }
+ 
+         // Start the decode threads, so that we can pre buffer the streams.
+@@ -1009,14 +1015,13 @@
+         // setting the default framebuffer size for audioavailable events.  Also,
+         // if there is audio, let the MozAudioAvailable event manager know about
+         // the metadata.
+-        const nsVideoInfo& info = mReader->GetInfo();
+-        PRUint32 frameBufferLength = info.mAudioChannels * FRAMEBUFFER_LENGTH_PER_CHANNEL;
++        PRUint32 frameBufferLength = mInfo.mAudioChannels * FRAMEBUFFER_LENGTH_PER_CHANNEL;
+         nsCOMPtr<nsIRunnable> metadataLoadedEvent =
+-          new nsAudioMetadataEventRunner(mDecoder, info.mAudioChannels,
+-                                         info.mAudioRate, frameBufferLength);
++          new nsAudioMetadataEventRunner(mDecoder, mInfo.mAudioChannels,
++                                         mInfo.mAudioRate, frameBufferLength);
+         NS_DispatchToMainThread(metadataLoadedEvent, NS_DISPATCH_NORMAL);
+         if (HasAudio()) {
+-          mEventManager.Init(info.mAudioChannels, info.mAudioRate);
++          mEventManager.Init(mInfo.mAudioChannels, mInfo.mAudioRate);
+           mDecoder->RequestFrameBufferLength(frameBufferLength);
+         }
+ 
+@@ -1107,7 +1112,12 @@
+               if (video) {
+                 NS_ASSERTION(video->mTime <= seekTime && seekTime <= video->mEndTime,
+                              "Seek target should lie inside the first frame after seek");
+-                RenderVideoFrame(video);
++                nsIntSize display = mInfo.mDisplay;
++                float aspect = mInfo.mPixelAspectRatio;
++                {
++                  MonitorAutoExit exitMon(mDecoder->GetMonitor());
++                  RenderVideoFrame(video, display, aspect);
++                }
+                 mReader->mVideoQueue.PopFront();
+                 nsCOMPtr<nsIRunnable> event =
+                   NS_NewRunnableMethod(mDecoder, &nsBuiltinDecoder::Invalidate);
+@@ -1270,9 +1280,12 @@
+   return NS_OK;
+ }
+ 
+-void nsBuiltinDecoderStateMachine::RenderVideoFrame(VideoData* aData)
++void nsBuiltinDecoderStateMachine::RenderVideoFrame(VideoData* aData,
++                                                    nsIntSize aDisplaySize,
++                                                    float aAspectRatio)
+ {
+   NS_ASSERTION(IsCurrentThread(mDecoder->mStateMachineThread), "Should be on state machine thread.");
++  mDecoder->GetMonitor().AssertNotCurrentThreadIn();
+ 
+   if (aData->mDuplicate) {
+     return;
+@@ -1280,8 +1293,8 @@
+ 
+   nsRefPtr<Image> image = aData->mImage;
+   if (image) {
+-    const nsVideoInfo& info = mReader->GetInfo();
+-    mDecoder->SetVideoData(gfxIntSize(info.mDisplay.width, info.mDisplay.height), info.mPixelAspectRatio, image);
++    mDecoder->SetVideoData(gfxIntSize(aDisplaySize.width, aDisplaySize.height),
++                           aAspectRatio, image);
+   }
+ }
+ 
+@@ -1364,10 +1377,15 @@
+       // Decode one frame and display it
+       NS_ASSERTION(currentFrame->mTime >= mStartTime, "Should have positive frame time");
+       {
+-        MonitorAutoExit exitMon(mDecoder->GetMonitor());
+-        // If we have video, we want to increment the clock in steps of the frame
+-        // duration.
+-        RenderVideoFrame(currentFrame);
++        nsIntSize display = mInfo.mDisplay;
++        float aspect = mInfo.mPixelAspectRatio;
++
++        {
++          MonitorAutoExit exitMon(mDecoder->GetMonitor());
++          // If we have video, we want to increment the clock in steps of the frame
++          // duration.
++          RenderVideoFrame(currentFrame, display, aspect);
++        }
+       }
+       PRInt64 now = (TimeStamp::Now() - mPlayStartTime + mPlayDuration).ToMilliseconds();
+       remainingTime = currentFrame->mEndTime - mStartTime - now;
+@@ -1440,9 +1458,10 @@
+   PRInt64 startTime = 0;
+   mStartTime = 0;
+   VideoData* v = nsnull;
++  PRInt64 dataOffset = mInfo.mDataOffset;
+   {
+     MonitorAutoExit exitMon(mDecoder->GetMonitor());
+-    v = mReader->FindStartTime(mReader->GetInfo().mDataOffset, startTime);
++    v = mReader->FindStartTime(dataOffset, startTime);
+   }
+   if (startTime != 0) {
+     mStartTime = startTime;
+@@ -1516,11 +1535,13 @@
+ 
+   LOG(PR_LOG_DEBUG, ("Loading Media Headers"));
+   nsresult res;
++  nsVideoInfo info;
+   {
+     MonitorAutoExit exitMon(mDecoder->GetMonitor());
+     res = mReader->ReadMetadata();
++    mReader->GetInfo(&info);
+   }
+-  const nsVideoInfo& info = mReader->GetInfo();
++  mInfo = info;
+ 
+   if (NS_FAILED(res) || (!info.mHasVideo && !info.mHasAudio)) {
+     mState = DECODER_STATE_SHUTDOWN;      
+diff --git a/content/media/nsBuiltinDecoderStateMachine.h b/content/media/nsBuiltinDecoderStateMachine.h
+--- a/content/media/nsBuiltinDecoderStateMachine.h
++++ b/content/media/nsBuiltinDecoderStateMachine.h
+@@ -184,14 +184,14 @@
+   // The decoder monitor must be obtained before calling this.
+   PRBool HasAudio() const {
+     mDecoder->GetMonitor().AssertCurrentThreadIn();
+-    return mReader->GetInfo().mHasAudio;
++    return mInfo.mHasAudio;
+   }
+ 
+   // This is called on the state machine thread and audio thread.
+   // The decoder monitor must be obtained before calling this.
+   PRBool HasVideo() const {
+     mDecoder->GetMonitor().AssertCurrentThreadIn();
+-    return mReader->GetInfo().mHasVideo;
++    return mInfo.mHasVideo;
+   }
+ 
+   // Should be called by main thread.
+@@ -307,8 +307,9 @@
+   void UpdatePlaybackPositionInternal(PRInt64 aTime);
+ 
+   // Performs YCbCr to RGB conversion, and pushes the image down the
+-  // rendering pipeline. Called on the state machine thread.
+-  void RenderVideoFrame(VideoData* aData);
++  // rendering pipeline. Called on the state machine thread. The decoder
++  // monitor must not be held when calling this.
++  void RenderVideoFrame(VideoData* aData, nsIntSize aDisplaySize, float aAspectRatio);
+ 
+   // If we have video, display a video frame if it's time for display has
+   // arrived, otherwise sleep until it's time for the next sample. Update
+@@ -510,6 +511,10 @@
+   // event manager is accessed from the state machine and audio threads,
+   // and takes care of synchronizing access to its internal queue.
+   nsAudioAvailableEventManager mEventManager;
++
++  // Stores presentation info required for playback. The decoder monitor
++  // must be held when accessing this.
++  nsVideoInfo mInfo;
+ };
+ 
+ #endif
+diff --git a/content/media/ogg/nsOggReader.cpp b/content/media/ogg/nsOggReader.cpp
+--- a/content/media/ogg/nsOggReader.cpp
++++ b/content/media/ogg/nsOggReader.cpp
+@@ -560,6 +560,10 @@
+       b.mPlanes[i].mWidth = buffer[i].width;
+       b.mPlanes[i].mStride = buffer[i].stride;
+     }
++
++    // Need the monitor to be held to be able to use mInfo. This
++    // is held by our caller.
++    mMonitor.AssertCurrentThreadIn();
+     VideoData *v = VideoData::Create(mInfo,
+                                      mDecoder->GetImageContainer(),
+                                      mPageOffset,
+diff --git a/content/media/ogg/nsOggReader.h b/content/media/ogg/nsOggReader.h
+--- a/content/media/ogg/nsOggReader.h
++++ b/content/media/ogg/nsOggReader.h
+@@ -159,7 +159,8 @@
+   nsresult DecodeVorbis(nsTArray<nsAutoPtr<SoundData> >& aChunks,
+                         ogg_packet* aPacket);
+ 
+-  // May return NS_ERROR_OUT_OF_MEMORY.
++  // May return NS_ERROR_OUT_OF_MEMORY. Caller must have obtained the
++  // reader's monitor.
+   nsresult DecodeTheora(nsTArray<nsAutoPtr<VideoData> >& aFrames,
+                         ogg_packet* aPacket);
+ 
+
+
+# --- Patch attachment: patch.txt (id=519532) ---
+# HG changeset patch
+# User Chris Double <chris.double@double.co.nz>
+# Date 1300228598 -46800
+# Node ID 1ae99782995610a011c44b900d6f0ce57b80760c
+# Parent  5f7f9a0d61621f77c974ddaa1da8bcef058f6d31
+Bug 639721 - Fix data race on nsBuiltinDecoderReader::mInfo - r=???
+Author: Chris Double <chris.double@double.co.nz>
+Date:   Wed Mar 9 13:42:57 2011 +1300
+
+    wip
+
+diff --git a/content/media/nsBuiltinDecoderReader.h b/content/media/nsBuiltinDecoderReader.h
+--- a/content/media/nsBuiltinDecoderReader.h
++++ b/content/media/nsBuiltinDecoderReader.h
+@@ -447,6 +447,7 @@
+ class nsBuiltinDecoderReader : public nsRunnable {
+ public:
+   typedef mozilla::Monitor Monitor;
++  typedef mozilla::MonitorAutoEnter MonitorAutoEnter;
+ 
+   nsBuiltinDecoderReader(nsBuiltinDecoder* aDecoder);
+   ~nsBuiltinDecoderReader();
+@@ -476,7 +477,7 @@
+   // Read header data for all bitstreams in the file. Fills mInfo with
+   // the data required to present the media. Returns NS_OK on success,
+   // or NS_ERROR_FAILURE on failure.
+-  virtual nsresult ReadMetadata() = 0;
++  virtual nsresult ReadMetadata(nsVideoInfo* aInfo) = 0;
+ 
+   // Stores the presentation time of the first frame/sample we'd be
+   // able to play if we started playback at aOffset, and returns the
+@@ -496,11 +497,6 @@
+                         PRInt64 aEndTime,
+                         PRInt64 aCurrentTime) = 0;
+ 
+-  // Gets presentation info required for playback.
+-  const nsVideoInfo& GetInfo() {
+-    return mInfo;
+-  }
+-
+   // Queue of audio samples. This queue is threadsafe.
+   MediaQueue<SoundData> mAudioQueue;
+ 
+@@ -573,7 +569,8 @@
+   // Used to seek to media start time.
+   PRInt64 mDataOffset;
+ 
+-  // Stores presentation info required for playback.
++  // Stores presentation info required for playback. The reader's monitor
++  // must be held when accessing this.
+   nsVideoInfo mInfo;
+ };
+ 
+diff --git a/content/media/nsBuiltinDecoderStateMachine.cpp b/content/media/nsBuiltinDecoderStateMachine.cpp
+--- a/content/media/nsBuiltinDecoderStateMachine.cpp
++++ b/content/media/nsBuiltinDecoderStateMachine.cpp
+@@ -385,8 +385,8 @@
+     MonitorAutoEnter mon(mDecoder->GetMonitor());
+     mAudioCompleted = PR_FALSE;
+     audioStartTime = mAudioStartTime;
+-    channels = mReader->GetInfo().mAudioChannels;
+-    rate = mReader->GetInfo().mAudioRate;
++    channels = mInfo.mAudioChannels;
++    rate = mInfo.mAudioRate;
+     NS_ASSERTION(audioStartTime != -1, "Should have audio start time by now");
+   }
+   while (1) {
+@@ -680,20 +680,22 @@
+   LOG(PR_LOG_DEBUG, ("%p StartPlayback", mDecoder));
+   mDecoder->mPlaybackStatistics.Start(TimeStamp::Now());
+   if (HasAudio()) {
+-    MonitorAutoExit exitMon(mDecoder->GetMonitor());
+-    MonitorAutoEnter audioMon(mAudioMonitor);
+-    if (mAudioStream) {
+-      // We have an audiostream, so it must have been paused the last time
+-      // StopPlayback() was called.
+-      mAudioStream->Resume();
+-    } else {
+-      // No audiostream, create one.
+-      const nsVideoInfo& info = mReader->GetInfo();
+-      mAudioStream = nsAudioStream::AllocateStream();
+-      mAudioStream->Init(info.mAudioChannels,
+-                         info.mAudioRate,
+-                         MOZ_SOUND_DATA_FORMAT);
+-      mAudioStream->SetVolume(mVolume);
++    PRInt32 rate = mInfo.mAudioRate;
++    PRInt32 channels = mInfo.mAudioChannels;
++
++    {
++      MonitorAutoExit exitMon(mDecoder->GetMonitor());
++      MonitorAutoEnter audioMon(mAudioMonitor);
++      if (mAudioStream) {
++        // We have an audiostream, so it must have been paused the last time
++        // StopPlayback() was called.
++        mAudioStream->Resume();
++      } else {
++        // No audiostream, create one.
++        mAudioStream = nsAudioStream::AllocateStream();
++        mAudioStream->Init(channels, rate, MOZ_SOUND_DATA_FORMAT);
++        mAudioStream->SetVolume(mVolume);
++      }
+     }
+   }
+   mPlayStartTime = TimeStamp::Now();
+@@ -984,8 +986,12 @@
+ 
+         VideoData* videoData = FindStartTime();
+         if (videoData) {
+-          MonitorAutoExit exitMon(mDecoder->GetMonitor());
+-          RenderVideoFrame(videoData);
++          nsIntSize display = mInfo.mDisplay;
++          float aspect = mInfo.mPixelAspectRatio;
++          {
++            MonitorAutoExit exitMon(mDecoder->GetMonitor());
++            RenderVideoFrame(videoData, display, aspect);
++          }
+         }
+ 
+         // Start the decode threads, so that we can pre buffer the streams.
+@@ -1009,14 +1015,13 @@
+         // setting the default framebuffer size for audioavailable events.  Also,
+         // if there is audio, let the MozAudioAvailable event manager know about
+         // the metadata.
+-        const nsVideoInfo& info = mReader->GetInfo();
+-        PRUint32 frameBufferLength = info.mAudioChannels * FRAMEBUFFER_LENGTH_PER_CHANNEL;
++        PRUint32 frameBufferLength = mInfo.mAudioChannels * FRAMEBUFFER_LENGTH_PER_CHANNEL;
+         nsCOMPtr<nsIRunnable> metadataLoadedEvent =
+-          new nsAudioMetadataEventRunner(mDecoder, info.mAudioChannels,
+-                                         info.mAudioRate, frameBufferLength);
++          new nsAudioMetadataEventRunner(mDecoder, mInfo.mAudioChannels,
++                                         mInfo.mAudioRate, frameBufferLength);
+         NS_DispatchToMainThread(metadataLoadedEvent, NS_DISPATCH_NORMAL);
+         if (HasAudio()) {
+-          mEventManager.Init(info.mAudioChannels, info.mAudioRate);
++          mEventManager.Init(mInfo.mAudioChannels, mInfo.mAudioRate);
+           mDecoder->RequestFrameBufferLength(frameBufferLength);
+         }
+ 
+@@ -1107,7 +1112,12 @@
+               if (video) {
+                 NS_ASSERTION(video->mTime <= seekTime && seekTime <= video->mEndTime,
+                              "Seek target should lie inside the first frame after seek");
+-                RenderVideoFrame(video);
++                nsIntSize display = mInfo.mDisplay;
++                float aspect = mInfo.mPixelAspectRatio;
++                {
++                  MonitorAutoExit exitMon(mDecoder->GetMonitor());
++                  RenderVideoFrame(video, display, aspect);
++                }
+                 mReader->mVideoQueue.PopFront();
+                 nsCOMPtr<nsIRunnable> event =
+                   NS_NewRunnableMethod(mDecoder, &nsBuiltinDecoder::Invalidate);
+@@ -1270,9 +1280,12 @@
+   return NS_OK;
+ }
+ 
+-void nsBuiltinDecoderStateMachine::RenderVideoFrame(VideoData* aData)
++void nsBuiltinDecoderStateMachine::RenderVideoFrame(VideoData* aData,
++                                                    nsIntSize aDisplaySize,
++                                                    float aAspectRatio)
+ {
+   NS_ASSERTION(IsCurrentThread(mDecoder->mStateMachineThread), "Should be on state machine thread.");
++  mDecoder->GetMonitor().AssertNotCurrentThreadIn();
+ 
+   if (aData->mDuplicate) {
+     return;
+@@ -1280,8 +1293,8 @@
+ 
+   nsRefPtr<Image> image = aData->mImage;
+   if (image) {
+-    const nsVideoInfo& info = mReader->GetInfo();
+-    mDecoder->SetVideoData(gfxIntSize(info.mDisplay.width, info.mDisplay.height), info.mPixelAspectRatio, image);
++    mDecoder->SetVideoData(gfxIntSize(aDisplaySize.width, aDisplaySize.height),
++                           aAspectRatio, image);
+   }
+ }
+ 
+@@ -1364,10 +1377,15 @@
+       // Decode one frame and display it
+       NS_ASSERTION(currentFrame->mTime >= mStartTime, "Should have positive frame time");
+       {
+-        MonitorAutoExit exitMon(mDecoder->GetMonitor());
+-        // If we have video, we want to increment the clock in steps of the frame
+-        // duration.
+-        RenderVideoFrame(currentFrame);
++        nsIntSize display = mInfo.mDisplay;
++        float aspect = mInfo.mPixelAspectRatio;
++
++        {
++          MonitorAutoExit exitMon(mDecoder->GetMonitor());
++          // If we have video, we want to increment the clock in steps of the frame
++          // duration.
++          RenderVideoFrame(currentFrame, display, aspect);
++        }
+       }
+       PRInt64 now = (TimeStamp::Now() - mPlayStartTime + mPlayDuration).ToMilliseconds();
+       remainingTime = currentFrame->mEndTime - mStartTime - now;
+@@ -1440,9 +1458,10 @@
+   PRInt64 startTime = 0;
+   mStartTime = 0;
+   VideoData* v = nsnull;
++  PRInt64 dataOffset = mInfo.mDataOffset;
+   {
+     MonitorAutoExit exitMon(mDecoder->GetMonitor());
+-    v = mReader->FindStartTime(mReader->GetInfo().mDataOffset, startTime);
++    v = mReader->FindStartTime(dataOffset, startTime);
+   }
+   if (startTime != 0) {
+     mStartTime = startTime;
+@@ -1516,11 +1535,12 @@
+ 
+   LOG(PR_LOG_DEBUG, ("Loading Media Headers"));
+   nsresult res;
++  nsVideoInfo info;
+   {
+     MonitorAutoExit exitMon(mDecoder->GetMonitor());
+-    res = mReader->ReadMetadata();
++    res = mReader->ReadMetadata(&info);
+   }
+-  const nsVideoInfo& info = mReader->GetInfo();
++  mInfo = info;
+ 
+   if (NS_FAILED(res) || (!info.mHasVideo && !info.mHasAudio)) {
+     mState = DECODER_STATE_SHUTDOWN;      
+diff --git a/content/media/nsBuiltinDecoderStateMachine.h b/content/media/nsBuiltinDecoderStateMachine.h
+--- a/content/media/nsBuiltinDecoderStateMachine.h
++++ b/content/media/nsBuiltinDecoderStateMachine.h
+@@ -184,14 +184,14 @@
+   // The decoder monitor must be obtained before calling this.
+   PRBool HasAudio() const {
+     mDecoder->GetMonitor().AssertCurrentThreadIn();
+-    return mReader->GetInfo().mHasAudio;
++    return mInfo.mHasAudio;
+   }
+ 
+   // This is called on the state machine thread and audio thread.
+   // The decoder monitor must be obtained before calling this.
+   PRBool HasVideo() const {
+     mDecoder->GetMonitor().AssertCurrentThreadIn();
+-    return mReader->GetInfo().mHasVideo;
++    return mInfo.mHasVideo;
+   }
+ 
+   // Should be called by main thread.
+@@ -307,8 +307,9 @@
+   void UpdatePlaybackPositionInternal(PRInt64 aTime);
+ 
+   // Performs YCbCr to RGB conversion, and pushes the image down the
+-  // rendering pipeline. Called on the state machine thread.
+-  void RenderVideoFrame(VideoData* aData);
++  // rendering pipeline. Called on the state machine thread. The decoder
++  // monitor must not be held when calling this.
++  void RenderVideoFrame(VideoData* aData, nsIntSize aDisplaySize, float aAspectRatio);
+ 
+   // If we have video, display a video frame if it's time for display has
+   // arrived, otherwise sleep until it's time for the next sample. Update
+@@ -510,6 +511,10 @@
+   // event manager is accessed from the state machine and audio threads,
+   // and takes care of synchronizing access to its internal queue.
+   nsAudioAvailableEventManager mEventManager;
++
++  // Stores presentation info required for playback. The decoder monitor
++  // must be held when accessing this.
++  nsVideoInfo mInfo;
+ };
+ 
+ #endif
+diff --git a/content/media/ogg/nsOggReader.cpp b/content/media/ogg/nsOggReader.cpp
+--- a/content/media/ogg/nsOggReader.cpp
++++ b/content/media/ogg/nsOggReader.cpp
+@@ -168,7 +168,7 @@
+   return PR_TRUE;
+ }
+ 
+-nsresult nsOggReader::ReadMetadata()
++nsresult nsOggReader::ReadMetadata(nsVideoInfo* aInfo)
+ {
+   NS_ASSERTION(mDecoder->OnStateMachineThread(), "Should be on play state machine thread.");
+   MonitorAutoEnter mon(mMonitor);
+@@ -352,6 +352,8 @@
+     mTheoraSerial = mTheoraState->mSerial;
+   }
+ 
++  *aInfo = mInfo;
++
+   LOG(PR_LOG_DEBUG, ("Done loading headers, data offset %lld", mDataOffset));
+ 
+   return NS_OK;
+@@ -560,6 +562,10 @@
+       b.mPlanes[i].mWidth = buffer[i].width;
+       b.mPlanes[i].mStride = buffer[i].stride;
+     }
++
++    // Need the monitor to be held to be able to use mInfo. This
++    // is held by our caller.
++    mMonitor.AssertCurrentThreadIn();
+     VideoData *v = VideoData::Create(mInfo,
+                                      mDecoder->GetImageContainer(),
+                                      mPageOffset,
+diff --git a/content/media/ogg/nsOggReader.h b/content/media/ogg/nsOggReader.h
+--- a/content/media/ogg/nsOggReader.h
++++ b/content/media/ogg/nsOggReader.h
+@@ -90,7 +90,7 @@
+     return mTheoraState != 0 && mTheoraState->mActive;
+   }
+ 
+-  virtual nsresult ReadMetadata();
++  virtual nsresult ReadMetadata(nsVideoInfo* aInfo);
+   virtual nsresult Seek(PRInt64 aTime, PRInt64 aStartTime, PRInt64 aEndTime, PRInt64 aCurrentTime);
+   virtual nsresult GetBuffered(nsTimeRanges* aBuffered, PRInt64 aStartTime);
+ 
+@@ -159,7 +159,8 @@
+   nsresult DecodeVorbis(nsTArray<nsAutoPtr<SoundData> >& aChunks,
+                         ogg_packet* aPacket);
+ 
+-  // May return NS_ERROR_OUT_OF_MEMORY.
++  // May return NS_ERROR_OUT_OF_MEMORY. Caller must have obtained the
++  // reader's monitor.
+   nsresult DecodeTheora(nsTArray<nsAutoPtr<VideoData> >& aFrames,
+                         ogg_packet* aPacket);
+ 
+diff --git a/content/media/raw/nsRawReader.cpp b/content/media/raw/nsRawReader.cpp
+--- a/content/media/raw/nsRawReader.cpp
++++ b/content/media/raw/nsRawReader.cpp
+@@ -68,7 +68,7 @@
+   return nsBuiltinDecoderReader::ResetDecode();
+ }
+ 
+-nsresult nsRawReader::ReadMetadata()
++nsresult nsRawReader::ReadMetadata(nsVideoInfo* aInfo)
+ {
+   NS_ASSERTION(mDecoder->OnStateMachineThread(),
+                "Should be on state machine thread.");
+@@ -134,6 +134,8 @@
+                                            (mFrameSize * mFrameRate));
+   }
+ 
++  *aInfo = mInfo;
++
+   return NS_OK;
+ }
+ 
+diff --git a/content/media/raw/nsRawReader.h b/content/media/raw/nsRawReader.h
+--- a/content/media/raw/nsRawReader.h
++++ b/content/media/raw/nsRawReader.h
+@@ -110,7 +110,7 @@
+     return PR_TRUE;
+   }
+ 
+-  virtual nsresult ReadMetadata();
++  virtual nsresult ReadMetadata(nsVideoInfo* aInfo);
+   virtual nsresult Seek(PRInt64 aTime, PRInt64 aStartTime, PRInt64 aEndTime, PRInt64 aCurrentTime);
+   virtual PRInt64 FindEndTime(PRInt64 aEndOffset);
+   virtual nsresult GetBuffered(nsTimeRanges* aBuffered, PRInt64 aStartTime);
+diff --git a/content/media/webm/nsWebMReader.cpp b/content/media/webm/nsWebMReader.cpp
+--- a/content/media/webm/nsWebMReader.cpp
++++ b/content/media/webm/nsWebMReader.cpp
+@@ -209,7 +209,7 @@
+   }
+ }
+ 
+-nsresult nsWebMReader::ReadMetadata()
++nsresult nsWebMReader::ReadMetadata(nsVideoInfo* aInfo)
+ {
+   NS_ASSERTION(mDecoder->OnStateMachineThread(), "Should be on state machine thread.");
+   MonitorAutoEnter mon(mMonitor);
+@@ -396,6 +396,8 @@
+     }
+   }
+ 
++  *aInfo = mInfo;
++
+   return NS_OK;
+ }
+ 
+diff --git a/content/media/webm/nsWebMReader.h b/content/media/webm/nsWebMReader.h
+--- a/content/media/webm/nsWebMReader.h
++++ b/content/media/webm/nsWebMReader.h
+@@ -153,7 +153,7 @@
+     return mHasVideo;
+   }
+ 
+-  virtual nsresult ReadMetadata();
++  virtual nsresult ReadMetadata(nsVideoInfo* aInfo);
+   virtual nsresult Seek(PRInt64 aTime, PRInt64 aStartTime, PRInt64 aEndTime, PRInt64 aCurrentTime);
+   virtual nsresult GetBuffered(nsTimeRanges* aBuffered, PRInt64 aStartTime);
+   virtual void NotifyDataArrived(const char* aBuffer, PRUint32 aLength, PRUint32 aOffset);
+
+
+# --- Patch attachment: patch.txt (id=521399) ---
+# HG changeset patch
+# User Chris Double <chris.double@double.co.nz>
+# Date 1300938783 -46800
+# Node ID 51171cd8b0c68bc8906c6f00925a4fab86af1caf
+# Parent  69435ce23788f0facf4898f2946842077961743c
+Bug 639721 - Fix data race on nsBuiltinDecoderReader::mInfo - r=kinetik
+
+diff --git a/content/media/nsBuiltinDecoderReader.h b/content/media/nsBuiltinDecoderReader.h
+--- a/content/media/nsBuiltinDecoderReader.h
++++ b/content/media/nsBuiltinDecoderReader.h
+@@ -414,6 +414,7 @@
+ class nsBuiltinDecoderReader : public nsRunnable {
+ public:
+   typedef mozilla::Monitor Monitor;
++  typedef mozilla::MonitorAutoEnter MonitorAutoEnter;
+ 
+   nsBuiltinDecoderReader(nsBuiltinDecoder* aDecoder);
+   ~nsBuiltinDecoderReader();
+@@ -443,7 +444,7 @@
+   // Read header data for all bitstreams in the file. Fills mInfo with
+   // the data required to present the media. Returns NS_OK on success,
+   // or NS_ERROR_FAILURE on failure.
+-  virtual nsresult ReadMetadata() = 0;
++  virtual nsresult ReadMetadata(nsVideoInfo* aInfo) = 0;
+ 
+   // Stores the presentation time of the first frame/sample we'd be
+   // able to play if we started playback at aOffset, and returns the
+@@ -463,11 +464,6 @@
+                         PRInt64 aEndTime,
+                         PRInt64 aCurrentTime) = 0;
+ 
+-  // Gets presentation info required for playback.
+-  const nsVideoInfo& GetInfo() {
+-    return mInfo;
+-  }
+-
+   // Queue of audio samples. This queue is threadsafe.
+   MediaQueue<SoundData> mAudioQueue;
+ 
+@@ -520,7 +516,8 @@
+   // Used to seek to media start time.
+   PRInt64 mDataOffset;
+ 
+-  // Stores presentation info required for playback.
++  // Stores presentation info required for playback. The reader's monitor
++  // must be held when accessing this.
+   nsVideoInfo mInfo;
+ };
+ 
+diff --git a/content/media/nsBuiltinDecoderStateMachine.cpp b/content/media/nsBuiltinDecoderStateMachine.cpp
+--- a/content/media/nsBuiltinDecoderStateMachine.cpp
++++ b/content/media/nsBuiltinDecoderStateMachine.cpp
+@@ -417,8 +417,8 @@
+     MonitorAutoEnter mon(mDecoder->GetMonitor());
+     mAudioCompleted = PR_FALSE;
+     audioStartTime = mAudioStartTime;
+-    channels = mReader->GetInfo().mAudioChannels;
+-    rate = mReader->GetInfo().mAudioRate;
++    channels = mInfo.mAudioChannels;
++    rate = mInfo.mAudioRate;
+     NS_ASSERTION(audioStartTime != -1, "Should have audio start time by now");
+   }
+   while (1) {
+@@ -712,20 +712,22 @@
+   LOG(PR_LOG_DEBUG, ("%p StartPlayback", mDecoder));
+   mDecoder->mPlaybackStatistics.Start(TimeStamp::Now());
+   if (HasAudio()) {
+-    MonitorAutoExit exitMon(mDecoder->GetMonitor());
+-    MonitorAutoEnter audioMon(mAudioMonitor);
+-    if (mAudioStream) {
+-      // We have an audiostream, so it must have been paused the last time
+-      // StopPlayback() was called.
+-      mAudioStream->Resume();
+-    } else {
+-      // No audiostream, create one.
+-      const nsVideoInfo& info = mReader->GetInfo();
+-      mAudioStream = nsAudioStream::AllocateStream();
+-      mAudioStream->Init(info.mAudioChannels,
+-                         info.mAudioRate,
+-                         MOZ_SOUND_DATA_FORMAT);
+-      mAudioStream->SetVolume(mVolume);
++    PRInt32 rate = mInfo.mAudioRate;
++    PRInt32 channels = mInfo.mAudioChannels;
++
++    {
++      MonitorAutoExit exitMon(mDecoder->GetMonitor());
++      MonitorAutoEnter audioMon(mAudioMonitor);
++      if (mAudioStream) {
++        // We have an audiostream, so it must have been paused the last time
++        // StopPlayback() was called.
++        mAudioStream->Resume();
++      } else {
++        // No audiostream, create one.
++        mAudioStream = nsAudioStream::AllocateStream();
++        mAudioStream->Init(channels, rate, MOZ_SOUND_DATA_FORMAT);
++        mAudioStream->SetVolume(mVolume);
++      }
+     }
+   }
+   mPlayStartTime = TimeStamp::Now();
+@@ -1057,8 +1059,12 @@
+ 
+         VideoData* videoData = FindStartTime();
+         if (videoData) {
+-          MonitorAutoExit exitMon(mDecoder->GetMonitor());
+-          RenderVideoFrame(videoData, TimeStamp::Now());
++          nsIntSize display = mInfo.mDisplay;
++          float aspect = mInfo.mPixelAspectRatio;
++          {
++            MonitorAutoExit exitMon(mDecoder->GetMonitor());
++            RenderVideoFrame(videoData, TimeStamp::Now(), display, aspect);
++          }
+         }
+ 
+         // Start the decode threads, so that we can pre buffer the streams.
+@@ -1082,14 +1088,13 @@
+         // setting the default framebuffer size for audioavailable events.  Also,
+         // if there is audio, let the MozAudioAvailable event manager know about
+         // the metadata.
+-        const nsVideoInfo& info = mReader->GetInfo();
+-        PRUint32 frameBufferLength = info.mAudioChannels * FRAMEBUFFER_LENGTH_PER_CHANNEL;
++        PRUint32 frameBufferLength = mInfo.mAudioChannels * FRAMEBUFFER_LENGTH_PER_CHANNEL;
+         nsCOMPtr<nsIRunnable> metadataLoadedEvent =
+-          new nsAudioMetadataEventRunner(mDecoder, info.mAudioChannels,
+-                                         info.mAudioRate, frameBufferLength);
++          new nsAudioMetadataEventRunner(mDecoder, mInfo.mAudioChannels,
++                                         mInfo.mAudioRate, frameBufferLength);
+         NS_DispatchToMainThread(metadataLoadedEvent, NS_DISPATCH_NORMAL);
+         if (HasAudio()) {
+-          mEventManager.Init(info.mAudioChannels, info.mAudioRate);
++          mEventManager.Init(mInfo.mAudioChannels, mInfo.mAudioRate);
+           mDecoder->RequestFrameBufferLength(frameBufferLength);
+         }
+ 
+@@ -1180,7 +1185,12 @@
+               if (video) {
+                 NS_ASSERTION(video->mTime <= seekTime && seekTime <= video->mEndTime,
+                              "Seek target should lie inside the first frame after seek");
+-                RenderVideoFrame(video, TimeStamp::Now());
++                nsIntSize display = mInfo.mDisplay;
++                float aspect = mInfo.mPixelAspectRatio;
++                {
++                  MonitorAutoExit exitMon(mDecoder->GetMonitor());
++                  RenderVideoFrame(video, TimeStamp::Now(), display, aspect);
++                }
+                 mReader->mVideoQueue.PopFront();
+                 nsCOMPtr<nsIRunnable> event =
+                   NS_NewRunnableMethod(mDecoder, &nsBuiltinDecoder::Invalidate);
+@@ -1336,9 +1346,12 @@
+ }
+ 
+ void nsBuiltinDecoderStateMachine::RenderVideoFrame(VideoData* aData,
+-                                                    TimeStamp aTarget)
++                                                    TimeStamp aTarget,
++                                                    nsIntSize aDisplaySize,
++                                                    float aAspectRatio)
+ {
+   NS_ASSERTION(IsCurrentThread(mDecoder->mStateMachineThread), "Should be on state machine thread.");
++  mDecoder->GetMonitor().AssertNotCurrentThreadIn();
+ 
+   if (aData->mDuplicate) {
+     return;
+@@ -1346,11 +1359,8 @@
+ 
+   nsRefPtr<Image> image = aData->mImage;
+   if (image) {
+-    const nsVideoInfo& info = mReader->GetInfo();
+-    mDecoder->SetVideoData(gfxIntSize(info.mDisplay.width, info.mDisplay.height),
+-                           info.mPixelAspectRatio,
+-                           image,
+-                           aTarget);
++    mDecoder->SetVideoData(gfxIntSize(aDisplaySize.width, aDisplaySize.height),
++                           aAspectRatio, image, aTarget);
+   }
+ }
+ 
+@@ -1460,10 +1470,14 @@
+                            MsToDuration(currentFrame->mTime - mStartTime);
+       NS_ASSERTION(currentFrame->mTime >= mStartTime, "Should have positive frame time");
+       {
+-        MonitorAutoExit exitMon(mDecoder->GetMonitor());
+-        // If we have video, we want to increment the clock in steps of the frame
+-        // duration.
+-        RenderVideoFrame(currentFrame, presTime);
++        nsIntSize display = mInfo.mDisplay;
++        float aspect = mInfo.mPixelAspectRatio;
++        {
++          MonitorAutoExit exitMon(mDecoder->GetMonitor());
++          // If we have video, we want to increment the clock in steps of the frame
++          // duration.
++          RenderVideoFrame(currentFrame, presTime, display, aspect);
++        }
+       }
+       mDecoder->GetFrameStatistics().NotifyPresentedFrame();
+       PRInt64 now = DurationToMs(TimeStamp::Now() - mPlayStartTime + mPlayDuration);
+@@ -1537,9 +1551,10 @@
+   PRInt64 startTime = 0;
+   mStartTime = 0;
+   VideoData* v = nsnull;
++  PRInt64 dataOffset = mInfo.mDataOffset;
+   {
+     MonitorAutoExit exitMon(mDecoder->GetMonitor());
+-    v = mReader->FindStartTime(mReader->GetInfo().mDataOffset, startTime);
++    v = mReader->FindStartTime(dataOffset, startTime);
+   }
+   if (startTime != 0) {
+     mStartTime = startTime;
+@@ -1613,11 +1628,12 @@
+ 
+   LOG(PR_LOG_DEBUG, ("Loading Media Headers"));
+   nsresult res;
++  nsVideoInfo info;
+   {
+     MonitorAutoExit exitMon(mDecoder->GetMonitor());
+-    res = mReader->ReadMetadata();
++    res = mReader->ReadMetadata(&info);
+   }
+-  const nsVideoInfo& info = mReader->GetInfo();
++  mInfo = info;
+ 
+   if (NS_FAILED(res) || (!info.mHasVideo && !info.mHasAudio)) {
+     mState = DECODER_STATE_SHUTDOWN;      
+diff --git a/content/media/nsBuiltinDecoderStateMachine.h b/content/media/nsBuiltinDecoderStateMachine.h
+--- a/content/media/nsBuiltinDecoderStateMachine.h
++++ b/content/media/nsBuiltinDecoderStateMachine.h
+@@ -184,14 +184,14 @@
+   // The decoder monitor must be obtained before calling this.
+   PRBool HasAudio() const {
+     mDecoder->GetMonitor().AssertCurrentThreadIn();
+-    return mReader->GetInfo().mHasAudio;
++    return mInfo.mHasAudio;
+   }
+ 
+   // This is called on the state machine thread and audio thread.
+   // The decoder monitor must be obtained before calling this.
+   PRBool HasVideo() const {
+     mDecoder->GetMonitor().AssertCurrentThreadIn();
+-    return mReader->GetInfo().mHasVideo;
++    return mInfo.mHasVideo;
+   }
+ 
+   // Should be called by main thread.
+@@ -311,10 +311,11 @@
+   void UpdatePlaybackPositionInternal(PRInt64 aTime);
+ 
+   // Performs YCbCr to RGB conversion, and pushes the image down the
+-  // rendering pipeline. Called on the state machine thread.
+-  void RenderVideoFrame(VideoData* aData,
+-                        TimeStamp aTarget);
+-
++  // rendering pipeline. Called on the state machine thread. The decoder
++  // monitor must not be held when calling this.
++  void RenderVideoFrame(VideoData* aData, TimeStamp aTarget, 
++                        nsIntSize aDisplaySize, float aAspectRatio);
++ 
+   // If we have video, display a video frame if it's time for display has
+   // arrived, otherwise sleep until it's time for the next sample. Update
+   // the current frame time as appropriate, and trigger ready state update.
+@@ -524,6 +525,10 @@
+   // event manager is accessed from the state machine and audio threads,
+   // and takes care of synchronizing access to its internal queue.
+   nsAudioAvailableEventManager mEventManager;
++
++  // Stores presentation info required for playback. The decoder monitor
++  // must be held when accessing this.
++  nsVideoInfo mInfo;
+ };
+ 
+ #endif
+diff --git a/content/media/ogg/nsOggReader.cpp b/content/media/ogg/nsOggReader.cpp
+--- a/content/media/ogg/nsOggReader.cpp
++++ b/content/media/ogg/nsOggReader.cpp
+@@ -169,7 +169,7 @@
+   return PR_TRUE;
+ }
+ 
+-nsresult nsOggReader::ReadMetadata()
++nsresult nsOggReader::ReadMetadata(nsVideoInfo* aInfo)
+ {
+   NS_ASSERTION(mDecoder->OnStateMachineThread(), "Should be on play state machine thread.");
+   MonitorAutoEnter mon(mMonitor);
+@@ -353,6 +353,8 @@
+     mTheoraSerial = mTheoraState->mSerial;
+   }
+ 
++  *aInfo = mInfo;
++
+   LOG(PR_LOG_DEBUG, ("Done loading headers, data offset %lld", mDataOffset));
+ 
+   return NS_OK;
+@@ -561,6 +563,10 @@
+       b.mPlanes[i].mWidth = buffer[i].width;
+       b.mPlanes[i].mStride = buffer[i].stride;
+     }
++
++    // Need the monitor to be held to be able to use mInfo. This
++    // is held by our caller.
++    mMonitor.AssertCurrentThreadIn();
+     VideoData *v = VideoData::Create(mInfo,
+                                      mDecoder->GetImageContainer(),
+                                      mPageOffset,
+diff --git a/content/media/ogg/nsOggReader.h b/content/media/ogg/nsOggReader.h
+--- a/content/media/ogg/nsOggReader.h
++++ b/content/media/ogg/nsOggReader.h
+@@ -90,7 +90,7 @@
+     return mTheoraState != 0 && mTheoraState->mActive;
+   }
+ 
+-  virtual nsresult ReadMetadata();
++  virtual nsresult ReadMetadata(nsVideoInfo* aInfo);
+   virtual nsresult Seek(PRInt64 aTime, PRInt64 aStartTime, PRInt64 aEndTime, PRInt64 aCurrentTime);
+   virtual nsresult GetBuffered(nsTimeRanges* aBuffered, PRInt64 aStartTime);
+ 
+@@ -194,7 +194,8 @@
+   nsresult DecodeVorbis(nsTArray<nsAutoPtr<SoundData> >& aChunks,
+                         ogg_packet* aPacket);
+ 
+-  // May return NS_ERROR_OUT_OF_MEMORY.
++  // May return NS_ERROR_OUT_OF_MEMORY. Caller must have obtained the
++  // reader's monitor.
+   nsresult DecodeTheora(nsTArray<nsAutoPtr<VideoData> >& aFrames,
+                         ogg_packet* aPacket);
+ 
+diff --git a/content/media/raw/nsRawReader.cpp b/content/media/raw/nsRawReader.cpp
+--- a/content/media/raw/nsRawReader.cpp
++++ b/content/media/raw/nsRawReader.cpp
+@@ -68,7 +68,7 @@
+   return nsBuiltinDecoderReader::ResetDecode();
+ }
+ 
+-nsresult nsRawReader::ReadMetadata()
++nsresult nsRawReader::ReadMetadata(nsVideoInfo* aInfo)
+ {
+   NS_ASSERTION(mDecoder->OnStateMachineThread(),
+                "Should be on state machine thread.");
+@@ -134,6 +134,8 @@
+                                            (mFrameSize * mFrameRate));
+   }
+ 
++  *aInfo = mInfo;
++
+   return NS_OK;
+ }
+ 
+diff --git a/content/media/raw/nsRawReader.h b/content/media/raw/nsRawReader.h
+--- a/content/media/raw/nsRawReader.h
++++ b/content/media/raw/nsRawReader.h
+@@ -110,7 +110,7 @@
+     return PR_TRUE;
+   }
+ 
+-  virtual nsresult ReadMetadata();
++  virtual nsresult ReadMetadata(nsVideoInfo* aInfo);
+   virtual nsresult Seek(PRInt64 aTime, PRInt64 aStartTime, PRInt64 aEndTime, PRInt64 aCurrentTime);
+   virtual PRInt64 FindEndTime(PRInt64 aEndOffset);
+   virtual nsresult GetBuffered(nsTimeRanges* aBuffered, PRInt64 aStartTime);
+diff --git a/content/media/webm/nsWebMReader.cpp b/content/media/webm/nsWebMReader.cpp
+--- a/content/media/webm/nsWebMReader.cpp
++++ b/content/media/webm/nsWebMReader.cpp
+@@ -209,7 +209,7 @@
+   }
+ }
+ 
+-nsresult nsWebMReader::ReadMetadata()
++nsresult nsWebMReader::ReadMetadata(nsVideoInfo* aInfo)
+ {
+   NS_ASSERTION(mDecoder->OnStateMachineThread(), "Should be on state machine thread.");
+   MonitorAutoEnter mon(mMonitor);
+@@ -396,6 +396,8 @@
+     }
+   }
+ 
++  *aInfo = mInfo;
++
+   return NS_OK;
+ }
+ 
+diff --git a/content/media/webm/nsWebMReader.h b/content/media/webm/nsWebMReader.h
+--- a/content/media/webm/nsWebMReader.h
++++ b/content/media/webm/nsWebMReader.h
+@@ -153,7 +153,7 @@
+     return mHasVideo;
+   }
+ 
+-  virtual nsresult ReadMetadata();
++  virtual nsresult ReadMetadata(nsVideoInfo* aInfo);
+   virtual nsresult Seek(PRInt64 aTime, PRInt64 aStartTime, PRInt64 aEndTime, PRInt64 aCurrentTime);
+   virtual nsresult GetBuffered(nsTimeRanges* aBuffered, PRInt64 aStartTime);
+   virtual void NotifyDataArrived(const char* aBuffer, PRUint32 aLength, PRUint32 aOffset);

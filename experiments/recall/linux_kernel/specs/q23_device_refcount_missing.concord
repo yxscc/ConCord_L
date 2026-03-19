@@ -1,0 +1,204 @@
+// =============================================================================
+// Q23: Device Reference Count Missing UAF
+// =============================================================================
+// 覆盖漏洞:
+//   - SYZBOT-d0e94b65ac259c29: macsec_get_iflink UAF (real_dev 引用缺失)
+//
+// 问题模式:
+//   - 虚拟网络设备（macsec, macvlan, ipvlan, veth 等）持有下层设备指针
+//   - 但未调用 dev_hold() 增加引用计数
+//   - 下层设备可能被提前释放，导致虚拟设备访问悬垂指针
+//
+// 修复:
+//   - macsec_dev_init 中调用 dev_hold_track(real_dev, ...)
+//   - macsec_free_netdev 中调用 dev_put_track(macsec->real_dev, ...)
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Pattern 1: macsec real_dev 引用缺失
+// -----------------------------------------------------------------------------
+// 覆盖漏洞: SYZBOT-d0e94b65ac259c29
+
+pattern MacsecRealDevRefMissing {
+    use_topology: LinuxKernel;
+
+    // macsec 设备初始化
+    event MacsecInit matches call("macsec_dev_init", _)
+                     or matches call("macsec_newlink", _, _, _, _)
+                     or matches call("macsec_add_dev", _, _, _);
+
+    // 访问 real_dev（含 linkwatch 异步触发路径）
+    event AccessRealDev matches call("macsec_get_iflink", _)
+                        or matches call("dev_get_iflink", _)
+                        or matches call("macsec_dev_open", _)
+                        or matches call("macsec_dev_stop", _)
+                        or matches call("linkwatch_do_dev", _)
+                        or matches call("rfc2863_policy", _);
+
+    // real_dev 释放路径
+    event RealDevFree matches call("unregister_netdevice", _)
+                      or matches call("free_netdev", _)
+                      or matches call("netdev_run_todo");
+
+    // 引用计数保护
+    event DevHoldTrack matches call("dev_hold_track", _, _, _)
+                       or matches call("dev_hold", _)
+                       or matches call("netdev_hold", _, _, _);
+
+    // 检查: 访问与释放之间存在风险时序
+    check {
+        happens_before(AccessRealDev, RealDevFree)
+    }
+
+    // Guard: 调用 dev_hold_track 则安全
+    guard DevHoldProtection protects AccessRealDev when DevHoldTrack;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 2: linkwatch 访问时设备可能已释放
+// -----------------------------------------------------------------------------
+// linkwatch 工作队列异步运行，可能在设备释放后访问
+
+pattern LinkwatchAccessReleasedDev {
+    use_topology: LinuxKernel;
+
+    // linkwatch 相关访问
+    event LinkwatchAccess matches call("linkwatch_do_dev", _)
+                          or matches call("rfc2863_policy", _)
+                          or matches call("default_operstate", _);
+
+    // 获取 iflink（访问下层设备）
+    event GetIflink matches call("dev_get_iflink", _)
+                    or matches call("macsec_get_iflink", _)
+                    or matches call("macvlan_get_iflink", _)
+                    or matches call("ipvlan_get_iflink", _);
+
+    // 设备注销
+    event DevUnregister matches call("unregister_netdevice", _)
+                        or matches call("unregister_netdevice_queue", _, _)
+                        or matches call("netdev_run_todo");
+
+    // linkwatch 同步
+    event LinkwatchSync matches call("linkwatch_forget_dev", _)
+                        or matches call("linkwatch_sync_dev", _);
+
+    // 检查: linkwatch 访问与设备注销可能并发
+    check {
+        is_concurrent(LinkwatchAccess, DevUnregister)
+    }
+
+    // Guard: 调用 linkwatch_forget_dev 则安全
+    guard LinkwatchSyncProtection protects LinkwatchAccess when LinkwatchSync;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3: stacked 设备引用缺失
+// -----------------------------------------------------------------------------
+// macvlan/ipvlan 等 stacked 设备持有下层设备指针
+
+pattern StackedDevRefMissing {
+    use_topology: LinuxKernel;
+
+    // stacked 设备创建
+    event StackedDevCreate matches call("macvlan_common_newlink", _, _, _, _)
+                           or matches call("ipvlan_link_new", _, _, _, _)
+                           or matches call("vxlan_newlink", _, _, _, _);
+
+    // 访问下层设备
+    event AccessLowerDev matches call("macvlan_port_get_rcu", _)
+                         or matches call("ipvlan_addr_lookup", _, _, _)
+                         or matches call("macvlan_hash_lookup", _, _);
+
+    // 下层设备注销
+    event LowerDevFree matches call("unregister_netdevice", _)
+                       or matches call("dev_change_net_namespace", _, _, _);
+
+    // 引用计数
+    event DevHold matches call("dev_hold", _)
+                  or matches call("netdev_hold", _, _, _);
+
+    // 检查: 访问与释放可能并发
+    check {
+        is_concurrent(AccessLowerDev, LowerDevFree)
+    }
+
+    // Guard: 持有引用则安全
+    guard DevHoldProtection protects AccessLowerDev when DevHold;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 4: netdev upper/lower 链表遍历时设备释放
+// -----------------------------------------------------------------------------
+// 遍历设备的 upper/lower 链表时，链表中的设备可能被释放
+
+pattern NetdevListTraversalUAF {
+    use_topology: LinuxKernel;
+
+    // 遍历 lower 设备
+    event TraverseLower matches call("netdev_lower_get_next", _, _)
+                        or matches call("netdev_lower_get_first_private_rcu", _)
+                        or matches call("netdev_walk_all_lower_dev", _, _, _);
+    
+    // 遍历 upper 设备
+    event TraverseUpper matches call("netdev_master_upper_dev_get_rcu", _)
+                        or matches call("netdev_upper_get_next_dev_rcu", _, _)
+                        or matches call("netdev_walk_all_upper_dev_rcu", _, _, _);
+
+    // 设备注销
+    event DevUnregister matches call("unregister_netdevice", _)
+                        or matches call("netdev_upper_dev_unlink", _, _)
+                        or matches call("netdev_lower_dev_unlink", _, _);
+
+    // RCU 保护
+    event RCUReadLock matches call("rcu_read_lock");
+
+    // RTNL 保护
+    event RTNLLock matches call("rtnl_lock");
+
+    // 检查: 遍历与注销可能并发
+    check {
+        is_concurrent(TraverseLower, DevUnregister)
+    }
+
+    // Guard: 持有 RCU 读锁或 RTNL 锁则安全
+    guard RCUProtection protects TraverseLower when RCUReadLock;
+    guard RTNLProtection protects TraverseLower when RTNLLock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 5: 虚拟设备访问下层设备时缺少引用
+// -----------------------------------------------------------------------------
+// 通用模式：虚拟设备访问下层设备指针
+
+pattern VirtualDevAccessLowerDev {
+    use_topology: LinuxKernel;
+
+    // 访问下层设备的回调
+    event AccessLowerDev matches call("dev_get_iflink", _)
+                         or matches call("veth_get_iflink", _)
+                         or matches call("macsec_get_iflink", _)
+                         or matches call("macvlan_get_iflink", _);
+
+    // 下层设备注销/释放
+    event LowerDevUnregister matches call("unregister_netdevice", _)
+                             or matches call("unregister_netdevice_many", _)
+                             or matches call("free_netdev", _);
+
+    // 引用计数保护
+    event DevHold matches call("dev_hold", _)
+                  or matches call("dev_hold_track", _, _, _)
+                  or matches call("netdev_hold", _, _, _);
+
+    // RTNL 锁保护
+    event RTNLLock matches call("rtnl_lock")
+                   or matches call("rtnl_trylock");
+
+    // 检查: 访问下层设备与注销可能并发
+    check {
+        is_concurrent(AccessLowerDev, LowerDevUnregister)
+    }
+
+    // Guard: 持有引用计数或 RTNL 锁则安全
+    guard DevHoldProtection protects AccessLowerDev when DevHold;
+    guard RTNLProtection protects AccessLowerDev when RTNLLock;
+}

@@ -1,0 +1,573 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "mysql-test/suite/rpl/r/rpl_stress_flush_rotate_relay_log.result",
+          "changed_lines": [
+            "+==== Configure ====",
+            "+==== Initialize ====",
+            "+include/master-slave.inc",
+            "+Warnings:",
+            "+Note\t1756\tSending passwords in plain text without SSL/TLS is extremely insecure.",
+            "+Note\t1757\tStoring MySQL user name or password information in the master.info repository is not secure and is therefore not recommended. Please see the MySQL Manual for more about this issue and possible alternatives.",
+            "+[connection master]",
+            "+CREATE TABLE t1 (a VARCHAR(600)) ENGINE = InnoDB;",
+            "+CREATE TABLE t2 (a INT) ENGINE = InnoDB;",
+            "+SET @@GLOBAL.DEBUG='d,rotate_slave_debug_group';",
+            "+include/stop_slave.inc",
+            "+==== Generate load on master ====",
+            "+==== Process load and execute FLUSH RELAY LOGS on slave ====",
+            "+include/stop_slave.inc",
+            "+include/start_slave.inc",
+            "+==== Sanity check ====",
+            "+include/diff_tables.inc [master:t1, slave:t1]",
+            "+==== Clean up ====",
+            "+DROP TABLE t1, t2;",
+            "+include/rpl_end.inc"
+          ],
+          "hunks": [
+            {
+              "old_start": 0,
+              "new_start": 1
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "mysql-test/suite/rpl/t/rpl_stress_flush_rotate_relay_log.test",
+          "changed_lines": [
+            "+# ==== Purpose ====",
+            "+#",
+            "+# Check that FLUSH RELAY LOGS can run in parallel with the IO thread",
+            "+# while the IO thread rotates the relay log.",
+            "+#",
+            "+# There used to be several races in this area, causing the server to",
+            "+# crash.  We check this by creating high concurrency between FLUSH",
+            "+# RELAY LOGS and rotation, by making the slave rotate after every",
+            "+# event and at the same time throwing many FLUSH RELAY LOGS on it.",
+            "+#",
+            "+# ==== Implementation ====",
+            "+#",
+            "+# 1. Stop the slave.",
+            "+# 2. Create a table on the master.",
+            "+# 3. Insert many rows in the table.",
+            "+# 4. Start the slave.",
+            "+# 5. Until the slave has caught up with the master, repeatedly execute",
+            "+#    FLUSH RELAY LOGS in five concurrent connections.",
+            "+#",
+            "+# ==== References ====",
+            "+#",
+            "+# BUG#13779291: Race condition around rotate relay logs & flush logs",
+            "+",
+            "+--source include/have_innodb.inc",
+            "+--source include/have_debug.inc",
+            "+",
+            "+--echo ==== Configure ====",
+            "+",
+            "+# The master will repeatedly insert one row in the table, for at most",
+            "+# $max_seconds and at most $max_iterations iterations.",
+            "+",
+            "+# The slave will run FLUSH RELAY LOGS in $n_concurrent_flush_logs",
+            "+# concurrent connections, for at most $max_seconds and at most",
+            "+# $max_iterations iterations.",
+            "+",
+            "+--let $max_iterations= 1000",
+            "+--let $max_seconds= 60",
+            "+--let $n_concurrent_flush_logs= 5",
+            "+",
+            "+--echo ==== Initialize ====",
+            "+",
+            "+--let $rpl_extra_connections_per_server= $n_concurrent_flush_logs",
+            "+--source include/master-slave.inc",
+            "+",
+            "+CREATE TABLE t1 (a VARCHAR(600)) ENGINE = InnoDB;",
+            "+CREATE TABLE t2 (a INT) ENGINE = InnoDB;",
+            "+",
+            "+# Make the slave rotate the relay log when it is longer than 500",
+            "+# bytes, i.e., after every event.",
+            "+--sync_slave_with_master",
+            "+--let $old_debug= `SELECT @@GLOBAL.DEBUG`",
+            "+SET @@GLOBAL.DEBUG='d,rotate_slave_debug_group';",
+            "+--source include/stop_slave.inc",
+            "+",
+            "+--echo ==== Generate load on master ====",
+            "+",
+            "+--disable_query_log",
+            "+",
+            "+# Create a load on the master.",
+            "+--connection master",
+            "+--let $long_text= `SELECT REPEAT('a', 500)`",
+            "+--let $iteration= 1",
+            "+--let $start_time= `SELECT UNIX_TIMESTAMP()`",
+            "+--let $done= 0",
+            "+while (!$done)",
+            "+{",
+            "+  # Insert one row.",
+            "+  eval INSERT INTO t1 VALUES ('$iteration-$long_text');",
+            "+",
+            "+  # Check if this is the last iteration.",
+            "+  --inc $iteration",
+            "+  --let $elapsed_time= `SELECT UNIX_TIMESTAMP() - $start_time`",
+            "+  if ($iteration > $max_iterations)",
+            "+  {",
+            "+    --let $done= 1",
+            "+  }",
+            "+  if ($elapsed_time > $max_seconds)",
+            "+  {",
+            "+    --let $done= 1",
+            "+  }",
+            "+}",
+            "+INSERT INTO t2 VALUES (1);",
+            "+--save_master_pos",
+            "+",
+            "+--echo ==== Process load and execute FLUSH RELAY LOGS on slave ====",
+            "+",
+            "+--connection slave",
+            "+START SLAVE;",
+            "+",
+            "+--let $done= 0",
+            "+--let $start_time= `SELECT UNIX_TIMESTAMP()`",
+            "+--let $iteration= 1",
+            "+while (!$done)",
+            "+{",
+            "+  # Check if this is the last iteration.",
+            "+  --let $elapsed_time= `SELECT UNIX_TIMESTAMP() - $start_time`",
+            "+  if ($elapsed_time > $max_seconds)",
+            "+  {",
+            "+    --let $done= 1",
+            "+  }"
+          ],
+          "hunks": [
+            {
+              "old_start": 0,
+              "new_start": 1
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "sql/binlog.cc",
+          "changed_lines": [
+            "+#include \"rpl_mi.h\"",
+            "-bool MYSQL_BIN_LOG::append_event(Log_event* ev)",
+            "+#ifdef HAVE_REPLICATION",
+            "+/**",
+            "+  Called after an event has been written to the relay log by the IO",
+            "+  thread.  This flushes and possibly syncs the file (according to the",
+            "+  sync options), rotates the file if it has grown over the limit, and",
+            "+  finally calls signal_update().",
+            "+",
+            "+  @note The caller must hold LOCK_log before invoking this function.",
+            "+",
+            "+  @param mi Master_info for the IO thread.",
+            "+  @param need_data_lock If true, mi->data_lock will be acquired if a",
+            "+  rotation is needed.  Otherwise, mi->data_lock must be held by the",
+            "+  caller.",
+            "+",
+            "+  @retval false success",
+            "+  @retval true error",
+            "+*/",
+            "+bool MYSQL_BIN_LOG::after_append_to_relay_log(Master_info *mi)",
+            "+{",
+            "+  DBUG_ENTER(\"MYSQL_BIN_LOG::after_append_to_relay_log\");",
+            "+  DBUG_PRINT(\"info\",(\"max_size: %lu\",max_size));",
+            "+",
+            "+  // Check pre-conditions",
+            "+  mysql_mutex_assert_owner(&LOCK_log);",
+            "+  mysql_mutex_assert_owner(&mi->data_lock);",
+            "+  DBUG_ASSERT(is_relay_log);",
+            "+  DBUG_ASSERT(current_thd->system_thread == SYSTEM_THREAD_SLAVE_IO);",
+            "+",
+            "+  // Flush and sync",
+            "+  bool error= false;",
+            "+  if (flush_and_sync(0) == 0)",
+            "+  {",
+            "+    // If relay log is too big, rotate",
+            "+    if ((uint) my_b_append_tell(&log_file) >",
+            "+        DBUG_EVALUATE_IF(\"rotate_slave_debug_group\", 500, max_size))",
+            "+    {",
+            "+      error= new_file_without_locking(mi->get_mi_description_event());",
+            "+    }",
+            "+  }",
+            "+",
+            "+  signal_update();",
+            "+",
+            "+  DBUG_RETURN(error);",
+            "+}",
+            "+",
+            "+",
+            "+bool MYSQL_BIN_LOG::append_event(Log_event* ev, Master_info *mi)",
+            "-  bool error = 0;",
+            "-  mysql_mutex_lock(&LOCK_log);",
+            "+  // check preconditions",
+            "-  /*",
+            "-    Log_event::write() is smart enough to use my_b_write() or",
+            "-    my_b_append() depending on the kind of cache we have.",
+            "-  */",
+            "-  if (ev->write(&log_file))",
+            "+  // acquire locks",
+            "+  mysql_mutex_lock(&LOCK_log);",
+            "+",
+            "+  // write data",
+            "+  bool error = false;",
+            "+  if (ev->write(&log_file) == 0)",
+            "-    error=1;",
+            "-    goto err;",
+            "+    bytes_written+= ev->data_written;",
+            "+    error= after_append_to_relay_log(mi);",
+            "-  bytes_written+= ev->data_written;",
+            "-  DBUG_PRINT(\"info\",(\"max_size: %lu\",max_size));",
+            "-  if (flush_and_sync(0))",
+            "-    goto err;",
+            "-  if ((uint) my_b_append_tell(&log_file) >",
+            "-      DBUG_EVALUATE_IF(\"rotate_slave_debug_group\", 500, max_size))",
+            "-    error= new_file_without_locking(active_mi->get_mi_description_event());",
+            "-err:",
+            "+  else",
+            "+    error= true;",
+            "+",
+            "-  signal_update();\t\t\t\t// Safe as we don't call close",
+            "-bool MYSQL_BIN_LOG::append_buffer(const char* buf, uint len)",
+            "+bool MYSQL_BIN_LOG::append_buffer(const char* buf, uint len, Master_info *mi)",
+            "-  bool error= 0;",
+            "+  // check preconditions",
+            "-",
+            "-  if (my_b_append(&log_file,(uchar*) buf,len))",
+            "+",
+            "+  // write data",
+            "+  bool error= false;",
+            "+  if (my_b_append(&log_file,(uchar*) buf,len) == 0)",
+            "-    error= 1;",
+            "-    goto err;",
+            "+    bytes_written += len;",
+            "+    error= after_append_to_relay_log(mi);",
+            "-  bytes_written += len;",
+            "+  else",
+            "+    error= true;",
+            "-  DBUG_PRINT(\"info\",(\"max_size: %lu\",max_size));",
+            "-  if (flush_and_sync(0))",
+            "-    goto err;",
+            "-  if ((uint) my_b_append_tell(&log_file) >"
+          ],
+          "hunks": [
+            {
+              "old_start": 26,
+              "new_start": 26
+            },
+            {
+              "old_start": 4043,
+              "new_start": 4044
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "sql/binlog.h",
+          "changed_lines": [
+            "+class Master_info;",
+            "-  bool append_buffer(const char* buf, uint len);",
+            "-  bool append_event(Log_event* ev);",
+            "+#ifdef HAVE_REPLICATION",
+            "+  bool append_buffer(const char* buf, uint len, Master_info *mi);",
+            "+  bool append_event(Log_event* ev, Master_info *mi);",
+            "+private:",
+            "+  bool after_append_to_relay_log(Master_info *mi);",
+            "+#endif // ifdef HAVE_REPLICATION",
+            "+public:"
+          ],
+          "hunks": [
+            {
+              "old_start": 21,
+              "new_start": 21
+            },
+            {
+              "old_start": 282,
+              "new_start": 283
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "sql/rpl_mi.h",
+          "changed_lines": [
+            "+    mysql_mutex_assert_owner(&data_lock);",
+            "+    mysql_mutex_assert_owner(&data_lock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 347,
+              "new_start": 347
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "sql/rpl_slave.cc",
+          "changed_lines": [
+            "+  mysql_mutex_lock(&mi->data_lock);",
+            "+    mysql_mutex_unlock(&mi->data_lock);",
+            "+",
+            "+  mysql_mutex_unlock(&mi->data_lock);",
+            "+",
+            "-  ",
+            "+",
+            "+  The caller must hold mi->data_lock before invoking this function.",
+            "+",
+            "+  mysql_mutex_assert_owner(&mi->data_lock);",
+            "-      if (unlikely(rli->relay_log.append_event(ev)))",
+            "+      if (unlikely(rli->relay_log.append_event(ev, mi) != 0))",
+            "+  int binlog_version;",
+            "-  if (mi->get_mi_description_event()->binlog_version > 1)",
+            "+  mysql_mutex_lock(&mi->data_lock);",
+            "+  binlog_version= mi->get_mi_description_event()->binlog_version;",
+            "+  mysql_mutex_unlock(&mi->data_lock);",
+            "+",
+            "+  if (binlog_version > 1)",
+            "+  mysql_mutex_lock(&mi->data_lock);",
+            "+  mysql_mutex_unlock(&mi->data_lock);",
+            "+  mysql_mutex_lock(&mi->data_lock);",
+            "+  mysql_mutex_unlock(&mi->data_lock);",
+            "+",
+            "+  mysql_mutex_assert_owner(&mi->data_lock);",
+            "+",
+            "-        if (unlikely(mi->rli->relay_log.append_event(&xev)))",
+            "+        if (unlikely(mi->rli->relay_log.append_event(&xev, mi) != 0))",
+            "-        if (unlikely(mi->rli->relay_log.append_event(cev)))",
+            "+        if (unlikely(mi->rli->relay_log.append_event(cev, mi) != 0))",
+            "-        if (unlikely(mi->rli->relay_log.append_event(&aev)))",
+            "+        if (unlikely(mi->rli->relay_log.append_event(&aev, mi) != 0))",
+            "-/*",
+            "-  Start using a new binary log on the master",
+            "-",
+            "-  SYNOPSIS",
+            "-    process_io_rotate()",
+            "-    mi                  master_info for the slave",
+            "-    rev                 The rotate log event read from the binary log",
+            "+/**",
+            "+  Used by the slave IO thread when it receives a rotate event from the",
+            "+  master.",
+            "-  DESCRIPTION",
+            "-    Updates the master info with the place in the next binary",
+            "-    log where we should start reading.",
+            "-    Rotate the relay log to avoid mixed-format relay logs.",
+            "+  Updates the master info with the place in the next binary log where",
+            "+  we should start reading.  Rotate the relay log to avoid mixed-format",
+            "+  relay logs.",
+            "-  NOTES",
+            "-    We assume we already locked mi->data_lock",
+            "+  @param mi master_info for the slave",
+            "+  @param rev The rotate log event read from the master",
+            "-  RETURN VALUES",
+            "-    0           ok",
+            "-    1           Log event is illegal",
+            "+  @note The caller must hold mi->data_lock before invoking this function.",
+            "+  @retval 0 ok",
+            "+  @retval 1 error",
+            "-",
+            "-  DBUG_RETURN(rotate_relay_log(mi) /* will take the right mutexes */);",
+            "+  int ret= rotate_relay_log(mi);",
+            "+  DBUG_RETURN(ret);",
+            "-/*",
+            "+/**",
+            "+",
+            "+  @note The caller must hold mi->data_lock before invoking this function.",
+            "-                           ulong event_len)",
+            "+                                    ulong event_len)",
+            "+  mysql_mutex_assert_owner(&mi->data_lock);",
+            "+",
+            "-  mysql_mutex_lock(&mi->data_lock);",
+            "-      mysql_mutex_unlock(&mi->data_lock);",
+            "-    mysql_mutex_unlock(&mi->data_lock);",
+            "-    if (unlikely(rli->relay_log.append_event(ev)))",
+            "+    if (unlikely(rli->relay_log.append_event(ev, mi) != 0))",
+            "-      mysql_mutex_unlock(&mi->data_lock);",
+            "-  mysql_mutex_unlock(&mi->data_lock);",
+            "-/*",
+            "+/**",
+            "+",
+            "+  @note The caller must hold mi->data_lock before invoking this function.",
+            "-                           ulong event_len)",
+            "+                                    ulong event_len)",
+            "+  mysql_mutex_assert_owner(&mi->data_lock);",
+            "+",
+            "-  mysql_mutex_lock(&mi->data_lock);",
+            "-      mysql_mutex_unlock(&mi->data_lock);",
+            "-  if (unlikely(rli->relay_log.append_event(ev)))",
+            "+  if (unlikely(rli->relay_log.append_event(ev, mi) != 0))",
+            "-    mysql_mutex_unlock(&mi->data_lock);",
+            "-  mysql_mutex_unlock(&mi->data_lock);",
+            "+  mysql_mutex_assert_owner(&mi->data_lock);",
+            "+",
+            "-  ulong inc_pos;",
+            "+  ulong inc_pos= 0;",
+            "+    mysql_mutex_lock(&mi->data_lock);",
+            "+    mysql_mutex_unlock(&mi->data_lock);",
+            "-  LINT_INIT(inc_pos);",
+            "+  mysql_mutex_lock(&mi->data_lock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 1536,
+              "new_start": 1536
+            },
+            {
+              "old_start": 1594,
+              "new_start": 1595
+            },
+            {
+              "old_start": 1642,
+              "new_start": 1644
+            },
+            {
+              "old_start": 2115,
+              "new_start": 2120
+            },
+            {
+              "old_start": 2129,
+              "new_start": 2136
+            },
+            {
+              "old_start": 2145,
+              "new_start": 2153
+            },
+            {
+              "old_start": 3663,
+              "new_start": 3671
+            },
+            {
+              "old_start": 3792,
+              "new_start": 3801
+            },
+            {
+              "old_start": 4011,
+              "new_start": 4024
+            },
+            {
+              "old_start": 4020,
+              "new_start": 4035
+            },
+            {
+              "old_start": 5321,
+              "new_start": 5339
+            },
+            {
+              "old_start": 5371,
+              "new_start": 5391
+            },
+            {
+              "old_start": 5385,
+              "new_start": 5405
+            },
+            {
+              "old_start": 5400,
+              "new_start": 5420
+            },
+            {
+              "old_start": 5417,
+              "new_start": 5437
+            },
+            {
+              "old_start": 5483,
+              "new_start": 5497
+            },
+            {
+              "old_start": 5500,
+              "new_start": 5517
+            },
+            {
+              "old_start": 5542,
+              "new_start": 5561
+            },
+            {
+              "old_start": 5553,
+              "new_start": 5571
+            },
+            {
+              "old_start": 5574,
+              "new_start": 5591
+            },
+            {
+              "old_start": 5590,
+              "new_start": 5606
+            },
+            {
+              "old_start": 5601,
+              "new_start": 5616
+            },
+            {
+              "old_start": 5618,
+              "new_start": 5634
+            },
+            {
+              "old_start": 5630,
+              "new_start": 5648
+            },
+            {
+              "old_start": 5638,
+              "new_start": 5655
+            },
+            {
+              "old_start": 5648,
+              "new_start": 5664
+            },
+            {
+              "old_start": 5659,
+              "new_start": 5674
+            },
+            {
+              "old_start": 5680,
+              "new_start": 5694
+            },
+            {
+              "old_start": 5707,
+              "new_start": 5723
+            },
+            {
+              "old_start": 5744,
+              "new_start": 5760
+            },
+            {
+              "old_start": 5776,
+              "new_start": 5794
+            },
+            {
+              "old_start": 6093,
+              "new_start": 6112
+            },
+            {
+              "old_start": 7012,
+              "new_start": 7031
+            },
+            {
+              "old_start": 7028,
+              "new_start": 7049
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "sql/sql_reload.cc",
+          "changed_lines": [
+            "+#include \"rpl_mi.h\"",
+            "+    mysql_mutex_lock(&active_mi->data_lock);",
+            "+    mysql_mutex_unlock(&active_mi->data_lock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 26,
+              "new_start": 26
+            },
+            {
+              "old_start": 158,
+              "new_start": 159
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] BUG#13779291: RACE CONDITION AROUND ROTATE RELAY LOGS & FLUSH\n LOGS This is part 4 of the patch. It fixes the actual bug. Problem:\n Master_info::mi_description_event was accessed by concurrent threads without\n a lock. This caused random crashes. Fix: Protect\n Master_info::mi_description_event by Master_info::data_lock. (Why this lock\n and not any other? 1. Master_info::data_lock is, in general, the correct lock\n to use for data that belongs to Master_info. 2. the lock is already held in\n all time-critical places where mi_description_event is used, so this should\n not degrade performance.) The fix has two parts:  1. Add assertion in\n Master_info::[set|get]_mi_description_event     to ensure the lock is held. \n 2. Acquire the lock in all places that need it.\n\n---\n .../rpl_stress_flush_rotate_relay_log.result  |  20 +++\n .../t/rpl_stress_flush_rotate_relay_log.test  | 148 ++++++++++++++++++\n sql/binlog.cc                                 | 106 ++++++++-----\n sql/binlog.h                                  |  10 +-\n sql/rpl_mi.h                                  |   2 +\n sql/rpl_slave.cc                              | 120 ++++++++------\n sql/sql_reload.cc                             |   3 +\n 7 files changed, 323 insertions(+), 86 deletions(-)\n create mode 100644 mysql-test/suite/rpl/r/rpl_stress_flush_rotate_relay_log.result\n create mode 100644 mysql-test/suite/rpl/t/rpl_stress_flush_rotate_relay_log.test",
+      "source_url": "https://github.com/mysql/mysql-server/commit/b9c90381f5c182f4a2a94a74a68e03bdb407de98"
+    }
+  ]
+}

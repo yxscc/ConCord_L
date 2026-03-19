@@ -10,7 +10,6 @@
 import sys
 import argparse
 from concord.parser import GremlinLoader
-from concord.ccpg import CCPGBuilder
 
 
 def test_gremlin_connection(host: str = "211.71.15.48", port: int = 8182):
@@ -88,39 +87,10 @@ def test_gremlin_connection(host: str = "211.71.15.48", port: int = 8182):
         traceback.print_exc()
         return False
     
-    # 测试 CCPG 构建
-    print("\n5. 构建 CCPG...")
-    try:
-        builder = CCPGBuilder(cpg)
-        ccpg = builder.build()
-        
-        print(f"✓ CCPG 构建成功")
-        size = ccpg.size()
-        print(f"  - 节点数: {size[0]}")
-        print(f"  - 边数: {size[1]}")
-        print(f"  - 线程创建点: {size[2]}")
-        print(f"  - 共享变量数: {size[3]}")
-        print(f"  - 同步原语数: {size[4]}")
-        
-        # 显示线程创建点
-        thread_creations = ccpg.get_thread_creations()
-        if thread_creations:
-            print(f"\n  发现线程创建点 ({len(thread_creations)}):")
-            for i, node in enumerate(list(thread_creations)[:5]):
-                print(f"    - {node.get_signature()[:60]}")
-        
-        # 显示同步原语
-        mutexes = ccpg.get_mutexes()
-        if mutexes:
-            print(f"\n  发现互斥锁 ({len(mutexes)}):")
-            for i, node in enumerate(list(mutexes)[:5]):
-                print(f"    - {node.get_signature()[:60]}")
-        
-    except Exception as e:
-        print(f"✗ CCPG 构建失败: {e}")
-        import traceback
-        traceback.print_exc()
-        return False
+    # 说明：旧版 CCPG 构建管线已归档/移除（仓库不再提供 `concord/ccpg`）。
+    # 当前 v2 token DSL 的分析入口在 `concord/main.py`，自检脚本保持最小化：
+    # - 只验证 Gremlin 可连通
+    # - 只验证 CPG 可加载且有节点/边
     
     print(f"\n{'='*60}")
     print("✓ 所有测试通过！")

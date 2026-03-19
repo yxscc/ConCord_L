@@ -1,0 +1,119 @@
+# --- Patch attachment: proxy (id=688006) ---
+# HG changeset patch
+# User Randell Jesup <rjesup@jesup.org>
+# Date 1354577239 18000
+# Node ID 12edc35bd300b430138c5bcb21b3e2b36512d46c
+# Parent  93f45a98874c33a2249ea4e33d3ef0509b468e22
+Bug 817841: Proxy deletion of nsDOMMediaStreams with NS_ProxyRelease()
+
+diff --git a/dom/media/MediaManager.h b/dom/media/MediaManager.h
+--- a/dom/media/MediaManager.h
++++ b/dom/media/MediaManager.h
+@@ -63,17 +63,16 @@ class GetUserMediaNotificationEvent: pub
+ 
+   protected:
+     GetUserMediaStatus mStatus;
+ };
+ 
+ typedef enum {
+   MEDIA_START,
+   MEDIA_STOP,
+-  MEDIA_RELEASE
+ } MediaOperation;
+ 
+ // Generic class for running long media operations off the main thread, and
+ // then (because nsDOMMediaStreams aren't threadsafe), re-sends itseld to
+ // MainThread to release mStream.  This is part of the reason we use an
+ // operation type - we can change it to repost the runnable to MainThread
+ // to do operations with the nsDOMMediaStreams, while we can't assign or
+ // copy a nsRefPtr to a nsDOMMediaStream
+@@ -96,22 +95,31 @@ public:
+     MediaEngineSource* aVideoSource)
+     : mType(aType)
+     , mAudioSource(aAudioSource)
+     , mVideoSource(aVideoSource)
+     , mStream(nullptr)
+     , mSourceStream(aStream)
+     {}
+ 
++  ~MediaOperationRunnable()
++  {
++    // nsDOMMediaStreams are cycle-collected and thus main-thread-only for
++    // refcounting and releasing
++    if (mStream) {
++      nsCOMPtr<nsIThread> mainThread = do_GetMainThread();
++      NS_ProxyRelease(mainThread,mStream,false);
++    }
++  }
++
+   NS_IMETHOD
+   Run()
+   {
+-    // No locking between these is required as all the callbacks (other
+-    // than MEDIA_RELEASE) for the same MediaStream will occur on the same
+-    // thread.
++    // No locking between these is required as all the callbacks for the
++    // same MediaStream will occur on the same thread.
+     if (mStream) {
+       mSourceStream = mStream->GetStream()->AsSourceStream();
+     }
+     switch (mType) {
+       case MEDIA_START:
+         {
+           NS_ASSERTION(!NS_IsMainThread(), "Never call on main thread");
+           nsresult rv;
+@@ -130,16 +138,17 @@ public:
+               MM_LOG(("Starting video failed, rv=%d",rv));
+             }
+           }
+ 
+           MM_LOG(("started all sources"));
+           nsRefPtr<GetUserMediaNotificationEvent> event =
+             new GetUserMediaNotificationEvent(GetUserMediaNotificationEvent::STARTING);
+ 
++
+           NS_DispatchToMainThread(event, NS_DISPATCH_NORMAL);
+         }
+         break;
+ 
+       case MEDIA_STOP:
+         {
+           NS_ASSERTION(!NS_IsMainThread(), "Never call on main thread");
+           if (mAudioSource) {
+@@ -154,33 +163,25 @@ public:
+           mSourceStream->Finish();
+ 
+           nsRefPtr<GetUserMediaNotificationEvent> event =
+             new GetUserMediaNotificationEvent(GetUserMediaNotificationEvent::STOPPING);
+ 
+           NS_DispatchToMainThread(event, NS_DISPATCH_NORMAL);
+         }
+         break;
+-      case MEDIA_RELEASE:
+-        // We go to MainThread to die
+-        break;
+-    }
+-    if (mType != MEDIA_RELEASE) {
+-      // nsDOMMediaStreams aren't thread-safe... sigh.
+-      mType = MEDIA_RELEASE;
+-      NS_DispatchToMainThread(this);
+     }
+     return NS_OK;
+   }
+ 
+ private:
+   MediaOperation mType;
+-  nsRefPtr<MediaEngineSource> mAudioSource;
+-  nsRefPtr<MediaEngineSource> mVideoSource;
+-  nsRefPtr<nsDOMMediaStream> mStream;
++  nsRefPtr<MediaEngineSource> mAudioSource; // threadsafe
++  nsRefPtr<MediaEngineSource> mVideoSource; // threadsafe
++  nsRefPtr<nsDOMMediaStream> mStream;       // not threadsafe
+   SourceMediaStream *mSourceStream;
+ };
+ 
+ /**
+  * This class is an implementation of MediaStreamListener. This is used
+  * to Start() and Stop() the underlying MediaEngineSource when MediaStreams
+  * are assigned and deassigned in content.
+  */

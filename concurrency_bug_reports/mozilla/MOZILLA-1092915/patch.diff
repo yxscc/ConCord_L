@@ -1,0 +1,397 @@
+# --- Patch attachment: shutdown-decoder (id=8549337) ---
+# HG changeset patch
+# User Matt Woodrow <mwoodrow@mozilla.com>
+# Date 1421291039 -46800
+#      Thu Jan 15 16:03:59 2015 +1300
+# Node ID 92fae3efd879cc118095e944c0caac844c3b3af9
+# Parent  7ec62c8c09150ef59c1a9d5e884965c685844d31
+[mq]: shutdown-decoder
+
+diff --git a/dom/media/mediasource/TrackBuffer.cpp b/dom/media/mediasource/TrackBuffer.cpp
+--- a/dom/media/mediasource/TrackBuffer.cpp
++++ b/dom/media/mediasource/TrackBuffer.cpp
+@@ -50,33 +50,16 @@ TrackBuffer::TrackBuffer(MediaSourceDeco
+   MSE_DEBUG("TrackBuffer(%p) created for parent decoder %p", this, aParentDecoder);
+ }
+ 
+ TrackBuffer::~TrackBuffer()
+ {
+   MOZ_COUNT_DTOR(TrackBuffer);
+ }
+ 
+-class ReleaseDecoderTask : public nsRunnable {
+-public:
+-  explicit ReleaseDecoderTask(SourceBufferDecoder* aDecoder)
+-    : mDecoder(aDecoder)
+-  {
+-  }
+-
+-  NS_IMETHOD Run() MOZ_OVERRIDE MOZ_FINAL {
+-    mDecoder->GetReader()->BreakCycles();
+-    mDecoder = nullptr;
+-    return NS_OK;
+-  }
+-
+-private:
+-  nsRefPtr<SourceBufferDecoder> mDecoder;
+-};
+-
+ class MOZ_STACK_CLASS DecodersToInitialize MOZ_FINAL {
+ public:
+   explicit DecodersToInitialize(TrackBuffer* aOwner)
+     : mOwner(aOwner)
+   {
+   }
+ 
+   ~DecodersToInitialize()
+@@ -610,50 +593,78 @@ TrackBuffer::Dump(const char* aPath)
+     PR_snprintf(buf, sizeof(buf), "%s/reader-%p", path, mDecoders[i]->GetReader());
+     PR_MkDir(buf, 0700);
+ 
+     mDecoders[i]->GetResource()->Dump(buf);
+   }
+ }
+ #endif
+ 
++class ReleaseDecoderTask : public nsRunnable {
++public:
++  ReleaseDecoderTask(SourceBufferDecoder* aDecoder, TrackBuffer* aTrackBuffer)
++    : mDecoder(aDecoder)
++    , mTrackBuffer(aTrackBuffer)
++  {
++  }
++
++  NS_IMETHOD Run() MOZ_OVERRIDE MOZ_FINAL {
++    // TODO: This can result in a change of buffered
++    // regions outside of update/updateend events.
++    // Ideally we'd avoid starting to initialize decoders until
++    // we know we have sufficient data for ReadMetadata to be called,
++    // and then delay updateend until we succeed, or get
++    // to here.
++    mTrackBuffer->mDecoders.RemoveElement(mDecoder);
++
++    if (mTrackBuffer->mCurrentDecoder == mDecoder) {
++      mTrackBuffer->DiscardDecoder();
++    }
++
++    mDecoder->GetReader()->BreakCycles();
++    mDecoder = nullptr;
++    return NS_OK;
++  }
++
++private:
++  nsRefPtr<SourceBufferDecoder> mDecoder;
++  nsRefPtr<TrackBuffer> mTrackBuffer;
++};
++
+ class DelayedDispatchToMainThread : public nsRunnable {
+ public:
+-  explicit DelayedDispatchToMainThread(SourceBufferDecoder* aDecoder)
++  DelayedDispatchToMainThread(SourceBufferDecoder* aDecoder, TrackBuffer* aTrackBuffer)
+     : mDecoder(aDecoder)
++    , mTrackBuffer(aTrackBuffer)
+   {
+   }
+ 
+   NS_IMETHOD Run() MOZ_OVERRIDE MOZ_FINAL {
+     // Shutdown the reader, and remove its reference to the decoder
+     // so that it can't accidentally read it after the decoder
+     // is destroyed.
+     mDecoder->GetReader()->Shutdown();
+     mDecoder->GetReader()->ClearDecoder();
+-    RefPtr<nsIRunnable> task = new ReleaseDecoderTask(mDecoder);
++    RefPtr<nsIRunnable> task = new ReleaseDecoderTask(mDecoder, mTrackBuffer);
+     mDecoder = nullptr;
+     // task now holds the only ref to the decoder.
+     NS_DispatchToMainThread(task);
+     return NS_OK;
+   }
+ 
+ private:
+-  RefPtr<SourceBufferDecoder> mDecoder;
++  nsRefPtr<SourceBufferDecoder> mDecoder;
++  nsRefPtr<TrackBuffer> mTrackBuffer;
+ };
+ 
+ void
+ TrackBuffer::RemoveDecoder(SourceBufferDecoder* aDecoder)
+ {
+-  RefPtr<nsIRunnable> task = new DelayedDispatchToMainThread(aDecoder);
+-
++  MSE_DEBUG("TrackBuffer(%p)::RemoveDecoder(%p, %p)", this, aDecoder, aDecoder->GetReader());
++  RefPtr<nsIRunnable> task = new DelayedDispatchToMainThread(aDecoder, this);
+   {
+     ReentrantMonitorAutoEnter mon(mParentDecoder->GetReentrantMonitor());
+     mInitializedDecoders.RemoveElement(aDecoder);
+-    mDecoders.RemoveElement(aDecoder);
+-
+-    if (mCurrentDecoder == aDecoder) {
+-      DiscardDecoder();
+-    }
+   }
+   aDecoder->GetReader()->GetTaskQueue()->Dispatch(task);
+ }
+ 
+ } // namespace mozilla
+diff --git a/dom/media/mediasource/TrackBuffer.h b/dom/media/mediasource/TrackBuffer.h
+--- a/dom/media/mediasource/TrackBuffer.h
++++ b/dom/media/mediasource/TrackBuffer.h
+@@ -80,16 +80,17 @@ public:
+ #endif
+ 
+ #if defined(DEBUG)
+   void Dump(const char* aPath);
+ #endif
+ 
+ private:
+   friend class DecodersToInitialize;
++  friend class ReleaseDecoderTask;
+   ~TrackBuffer();
+ 
+   // Create a new decoder, set mCurrentDecoder to the new decoder and
+   // returns it. The new decoder must be queued using QueueInitializeDecoder
+   // for initialization.
+   // The decoder is not considered initialized until it is added to
+   // mInitializedDecoders.
+   already_AddRefed<SourceBufferDecoder> NewDecoder(int64_t aTimestampOffset /* microseconds */);
+
+
+# --- Patch attachment: shutdown-decoder (id=8552136) ---
+# HG changeset patch
+# User Matt Woodrow <mwoodrow@mozilla.com>
+# Date 1421804803 -46800
+#      Wed Jan 21 14:46:43 2015 +1300
+# Node ID bfcd5c3ff26fa9a5dd0e242ca210a5e1c341c89a
+# Parent  7ec62c8c09150ef59c1a9d5e884965c685844d31
+[mq]: shutdown-decoder
+
+diff --git a/dom/media/mediasource/TrackBuffer.cpp b/dom/media/mediasource/TrackBuffer.cpp
+--- a/dom/media/mediasource/TrackBuffer.cpp
++++ b/dom/media/mediasource/TrackBuffer.cpp
+@@ -50,33 +50,16 @@ TrackBuffer::TrackBuffer(MediaSourceDeco
+   MSE_DEBUG("TrackBuffer(%p) created for parent decoder %p", this, aParentDecoder);
+ }
+ 
+ TrackBuffer::~TrackBuffer()
+ {
+   MOZ_COUNT_DTOR(TrackBuffer);
+ }
+ 
+-class ReleaseDecoderTask : public nsRunnable {
+-public:
+-  explicit ReleaseDecoderTask(SourceBufferDecoder* aDecoder)
+-    : mDecoder(aDecoder)
+-  {
+-  }
+-
+-  NS_IMETHOD Run() MOZ_OVERRIDE MOZ_FINAL {
+-    mDecoder->GetReader()->BreakCycles();
+-    mDecoder = nullptr;
+-    return NS_OK;
+-  }
+-
+-private:
+-  nsRefPtr<SourceBufferDecoder> mDecoder;
+-};
+-
+ class MOZ_STACK_CLASS DecodersToInitialize MOZ_FINAL {
+ public:
+   explicit DecodersToInitialize(TrackBuffer* aOwner)
+     : mOwner(aOwner)
+   {
+   }
+ 
+   ~DecodersToInitialize()
+@@ -610,50 +593,71 @@ TrackBuffer::Dump(const char* aPath)
+     PR_snprintf(buf, sizeof(buf), "%s/reader-%p", path, mDecoders[i]->GetReader());
+     PR_MkDir(buf, 0700);
+ 
+     mDecoders[i]->GetResource()->Dump(buf);
+   }
+ }
+ #endif
+ 
++class ReleaseDecoderTask : public nsRunnable {
++public:
++  ReleaseDecoderTask(SourceBufferDecoder* aDecoder, TrackBuffer* aTrackBuffer)
++    : mDecoder(aDecoder)
++    , mTrackBuffer(aTrackBuffer)
++  {
++  }
++
++  NS_IMETHOD Run() MOZ_OVERRIDE MOZ_FINAL {
++    if (mTrackBuffer->mCurrentDecoder == mDecoder) {
++      mTrackBuffer->DiscardDecoder();
++    }
++
++    mDecoder->GetReader()->BreakCycles();
++    mDecoder = nullptr;
++    return NS_OK;
++  }
++
++private:
++  nsRefPtr<SourceBufferDecoder> mDecoder;
++  nsRefPtr<TrackBuffer> mTrackBuffer;
++};
++
+ class DelayedDispatchToMainThread : public nsRunnable {
+ public:
+-  explicit DelayedDispatchToMainThread(SourceBufferDecoder* aDecoder)
++  DelayedDispatchToMainThread(SourceBufferDecoder* aDecoder, TrackBuffer* aTrackBuffer)
+     : mDecoder(aDecoder)
++    , mTrackBuffer(aTrackBuffer)
+   {
+   }
+ 
+   NS_IMETHOD Run() MOZ_OVERRIDE MOZ_FINAL {
+     // Shutdown the reader, and remove its reference to the decoder
+     // so that it can't accidentally read it after the decoder
+     // is destroyed.
+     mDecoder->GetReader()->Shutdown();
+     mDecoder->GetReader()->ClearDecoder();
+-    RefPtr<nsIRunnable> task = new ReleaseDecoderTask(mDecoder);
++    RefPtr<nsIRunnable> task = new ReleaseDecoderTask(mDecoder, mTrackBuffer);
+     mDecoder = nullptr;
+     // task now holds the only ref to the decoder.
+     NS_DispatchToMainThread(task);
+     return NS_OK;
+   }
+ 
+ private:
+-  RefPtr<SourceBufferDecoder> mDecoder;
++  nsRefPtr<SourceBufferDecoder> mDecoder;
++  nsRefPtr<TrackBuffer> mTrackBuffer;
+ };
+ 
+ void
+ TrackBuffer::RemoveDecoder(SourceBufferDecoder* aDecoder)
+ {
+-  RefPtr<nsIRunnable> task = new DelayedDispatchToMainThread(aDecoder);
+-
++  MSE_DEBUG("TrackBuffer(%p)::RemoveDecoder(%p, %p)", this, aDecoder, aDecoder->GetReader());
++  RefPtr<nsIRunnable> task = new DelayedDispatchToMainThread(aDecoder, this);
+   {
+     ReentrantMonitorAutoEnter mon(mParentDecoder->GetReentrantMonitor());
+     mInitializedDecoders.RemoveElement(aDecoder);
+     mDecoders.RemoveElement(aDecoder);
+-
+-    if (mCurrentDecoder == aDecoder) {
+-      DiscardDecoder();
+-    }
+   }
+   aDecoder->GetReader()->GetTaskQueue()->Dispatch(task);
+ }
+ 
+ } // namespace mozilla
+diff --git a/dom/media/mediasource/TrackBuffer.h b/dom/media/mediasource/TrackBuffer.h
+--- a/dom/media/mediasource/TrackBuffer.h
++++ b/dom/media/mediasource/TrackBuffer.h
+@@ -80,16 +80,17 @@ public:
+ #endif
+ 
+ #if defined(DEBUG)
+   void Dump(const char* aPath);
+ #endif
+ 
+ private:
+   friend class DecodersToInitialize;
++  friend class ReleaseDecoderTask;
+   ~TrackBuffer();
+ 
+   // Create a new decoder, set mCurrentDecoder to the new decoder and
+   // returns it. The new decoder must be queued using QueueInitializeDecoder
+   // for initialization.
+   // The decoder is not considered initialized until it is added to
+   // mInitializedDecoders.
+   already_AddRefed<SourceBufferDecoder> NewDecoder(int64_t aTimestampOffset /* microseconds */);
+
+
+# --- Patch attachment: tip (id=8562362) ---
+# HG changeset patch
+# User Karl Tomlinson <karlt+@karlt.net>
+# Date 1423607439 -46800
+#      Wed Feb 11 11:30:39 2015 +1300
+# Node ID 9b8f32e0b025cf840a20cae92502aad8e56add89
+# Parent  e183dd309ad391119967804a2e388b4a1e91df79
+bug 1092915 document that mCurrentDecoder is modified on main thread only r?mattwoodrow
+
+diff --git a/dom/media/mediasource/TrackBuffer.cpp b/dom/media/mediasource/TrackBuffer.cpp
+--- a/dom/media/mediasource/TrackBuffer.cpp
++++ b/dom/media/mediasource/TrackBuffer.cpp
+@@ -131,17 +131,17 @@ TrackBuffer::ContinueShutdown()
+     mDecoders[0]->GetReader()->Shutdown()
+                 ->Then(mParentDecoder->GetReader()->GetTaskQueue(), __func__, this,
+                        &TrackBuffer::ContinueShutdown, &TrackBuffer::ContinueShutdown);
+     mShutdownDecoders.AppendElement(mDecoders[0]);
+     mDecoders.RemoveElementAt(0);
+     return;
+   }
+ 
+-  mCurrentDecoder = nullptr;
++  MOZ_ASSERT(!mCurrentDecoder, "Detach() should have been called");
+   mInitializedDecoders.Clear();
+   mParentDecoder = nullptr;
+ 
+   mShutdownPromise.Resolve(true, __func__);
+ }
+ 
+ nsRefPtr<TrackBufferAppendPromise>
+ TrackBuffer::AppendData(LargeDataBuffer* aData, int64_t aTimestampOffset)
+@@ -666,16 +666,17 @@ TrackBuffer::RegisterDecoder(SourceBuffe
+   mInitializedDecoders.AppendElement(aDecoder);
+   mParentDecoder->NotifyTimeRangesChanged();
+   return true;
+ }
+ 
+ void
+ TrackBuffer::DiscardCurrentDecoder()
+ {
++  MOZ_ASSERT(NS_IsMainThread());
+   ReentrantMonitorAutoEnter mon(mParentDecoder->GetReentrantMonitor());
+   EndCurrentDecoder();
+   mCurrentDecoder = nullptr;
+ }
+ 
+ void
+ TrackBuffer::EndCurrentDecoder()
+ {
+diff --git a/dom/media/mediasource/TrackBuffer.h b/dom/media/mediasource/TrackBuffer.h
+--- a/dom/media/mediasource/TrackBuffer.h
++++ b/dom/media/mediasource/TrackBuffer.h
+@@ -56,17 +56,17 @@ public:
+   void EvictBefore(double aTime);
+ 
+   // Returns the highest end time of all of the buffered ranges in the
+   // decoders managed by this TrackBuffer, and returns the union of the
+   // decoders buffered ranges in aRanges. This may be called on any thread.
+   double Buffered(dom::TimeRanges* aRanges);
+ 
+   // Mark the current decoder's resource as ended, clear mCurrentDecoder and
+-  // reset mLast{Start,End}Timestamp.
++  // reset mLast{Start,End}Timestamp.  Main thread only.
+   void DiscardCurrentDecoder();
+   // Mark the current decoder's resource as ended.
+   void EndCurrentDecoder();
+ 
+   void Detach();
+ 
+   // Returns true if an init segment has been appended.
+   bool HasInitSegment();
+@@ -177,16 +177,17 @@ private:
+   // Access protected by mParentDecoder's monitor.
+   nsTArray<nsRefPtr<SourceBufferDecoder>> mInitializedDecoders;
+ 
+   // Decoders which are waiting on a Content Decryption Module to be able to
+   // finish ReadMetadata.
+   nsTArray<nsRefPtr<SourceBufferDecoder>> mWaitingDecoders;
+ 
+   // The decoder that the owning SourceBuffer is currently appending data to.
++  // Modified on the main thread only.
+   nsRefPtr<SourceBufferDecoder> mCurrentDecoder;
+ 
+   nsRefPtr<MediaSourceDecoder> mParentDecoder;
+   const nsCString mType;
+ 
+   // The last start and end timestamps added to the TrackBuffer via
+   // AppendData.  Accessed on the main thread only.
+   int64_t mLastStartTimestamp;

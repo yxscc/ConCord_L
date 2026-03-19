@@ -1,0 +1,112 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "kernel/acct.c",
+          "changed_lines": [
+            "-\tpin_kill(old);",
+            "+\tpin_kill(old);"
+          ],
+          "hunks": [
+            {
+              "old_start": 251,
+              "new_start": 251
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] kernel/acct.c: fix locking order when switching acct files\n\nThis looks like an old bug, pre-dating the \"Fixes\" commit, but the\n\"Fixes\" commit did not handle it properly.\n\nThe bug recently surfaced as a lockdep possible deadlock warning\nwith commit d1d04ef8572b (\"ovl: stack file ops\").\n\nWhen acct_on() replaces one acct file with another, it takes sb_writers\nlock on new file sb and calls acct_pin_kill(old) before releasing the\nsb_writers lock.\n\nIf new file is on the same fs as old file, acct_pin_kill(old) fail to\nfile_start_write_trylock() and skip writing the old file, because\nsb_writers (of new) is already taken by acct_on().\n\nIf new file is not on same fs as old file, this ordering violation\ncreates an unneeded dependency between new sb_writers and old sb_writers,\nwhich may later be reported as possible deadlock.\n\nThis could result in an actual deadlock if acct file is replaced from\nan old file in overlayfs over \"real fs\" to a new file in \"real fs\".\nacct_on() takes freeze protection on \"real fs\" and tries to write to\noverlayfs file. overlayfs is not freeze protected so do_acct_process()\ncan carry on with __kernel_write() to overlayfs file, which would\ntry to take freeze protection on \"real fs\" and deadlock.\n\nReproducer of lockdep possible deadlock warning:\n\n  ./run --ov -s # unionmount-testsuite\n  touch /mnt/x /upper/y\n  accton /mnt/x\n  accton /upper/y\n\n ======================================================\n WARNING: possible circular locking dependency detected\n 4.19.0-rc1-xfstests #3424 Not tainted\n ------------------------------------------------------\n accton/1390 is trying to acquire lock:\n 00000000e0585aa5 (&acct->lock#2){+.+.}, at: acct_pin_kill+0x1b/0x76\n\n but task is already holding lock:\n 000000003692505a (sb_writers#6){.+.+}, at: mnt_want_write+0x1d/0x42\n\nReported-by: syzbot+695726bc473f9c36a4b6@syzkaller.appspotmail.com\nFixes: 59eda0e07f43 (\"new fs_pin killing logics\")\nSigned-off-by: Amir Goldstein <amir73il@gmail.com>\n---\n kernel/acct.c | 2 +-",
+      "source_url": "https://github.com/amir73il/linux/commit/6c66f635b875e562eea9707645c3af9e84bec222"
+    },
+    {
+      "files": [
+        {
+          "path": "fs/internal.h",
+          "changed_lines": [
+            "-extern int __mnt_want_write(struct vfsmount *);",
+            "-extern void __mnt_drop_write(struct vfsmount *);"
+          ],
+          "hunks": [
+            {
+              "old_start": 89,
+              "new_start": 89
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "include/linux/mount.h",
+          "changed_lines": [
+            "+extern int __mnt_want_write(struct vfsmount *);",
+            "+extern void __mnt_drop_write(struct vfsmount *);"
+          ],
+          "hunks": [
+            {
+              "old_start": 87,
+              "new_start": 87
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "kernel/acct.c",
+          "changed_lines": [
+            "-\terr = mnt_want_write(internal);",
+            "+\terr = __mnt_want_write(internal);",
+            "-\tmnt_drop_write(mnt);",
+            "+\t__mnt_drop_write(mnt);"
+          ],
+          "hunks": [
+            {
+              "old_start": 227,
+              "new_start": 227
+            },
+            {
+              "old_start": 252,
+              "new_start": 252
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] acct_on(): don't mess with freeze protection\n\nWhat happens there is that we are replacing file->path.mnt of\na file we'd just opened with a clone and we need the write\ncount contribution to be transferred from original mount to\nnew one.  That's it.  We do *NOT* want any kind of freeze\nprotection for the duration of switchover.\n\nIOW, we should just use __mnt_{want,drop}_write() for that\nswitchover; no need to bother with mnt_{want,drop}_write()\nthere.\n\nTested-by: Amir Goldstein <amir73il@gmail.com>\nReported-by: syzbot+2a73a6ea9507b7112141@syzkaller.appspotmail.com\nSigned-off-by: Al Viro <viro@zeniv.linux.org.uk>\n---\n fs/internal.h         | 2 --\n include/linux/mount.h | 2 ++\n kernel/acct.c         | 4 ++--\n 3 files changed, 4 insertions(+), 4 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=9419a3191dcb27f24478d288abaab697228d28e6"
+    },
+    {
+      "files": [
+        {
+          "path": "fs/inode.c",
+          "changed_lines": [
+            "+\tbool creating = inode->i_state & I_CREATING;",
+            "+\tif (!creating)",
+            "+\t\tinode_sb_list_add(inode);",
+            "-\t\tstruct inode *new = new_inode(sb);",
+            "+\t\tstruct inode *new = alloc_inode(sb);",
+            "+\t\t\tnew->i_state = 0;",
+            "-\t\t\t\tiput(new);",
+            "+\t\t\t\tdestroy_inode(new);"
+          ],
+          "hunks": [
+            {
+              "old_start": 1050,
+              "new_start": 1050
+            },
+            {
+              "old_start": 1083,
+              "new_start": 1084
+            },
+            {
+              "old_start": 1117,
+              "new_start": 1120
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] vfs: don't evict uninitialized inode\n\niput() ends up calling ->evict() on new inode, which is not yet initialized\nby owning fs.  So use destroy_inode() instead.\n\nAdd to sb->s_inodes list only if inode is not in I_CREATING state (meaning\nthat it wasn't allocated with new_inode(), which already does the\ninsertion).\n\nReported-by: Al Viro <viro@zeniv.linux.org.uk>\nSigned-off-by: Miklos Szeredi <mszeredi@redhat.com>\nFixes: 80ea09a002bf (\"vfs: factor out inode_insert5()\")\nSigned-off-by: Al Viro <viro@zeniv.linux.org.uk>\n---\n fs/inode.c | 8 ++++++--\n 1 file changed, 6 insertions(+), 2 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e950564b97fd0f541b02eb207685d0746f5ecf29"
+    }
+  ]
+}

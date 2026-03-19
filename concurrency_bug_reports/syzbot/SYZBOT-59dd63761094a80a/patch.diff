@@ -1,0 +1,571 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=4010a528219e01dd02e768b22168f7f0e78365ce ---
+
+From 2acf15b94d5b8ea8392c4b6753a6ffac3135cd78 Mon Sep 17 00:00:00 2001
+From: Yu Kuai <yukuai3@huawei.com>
+Date: Fri, 2 Jul 2021 12:07:43 +0800
+Subject: [PATCH 1/3] reiserfs: add check for root_inode in reiserfs_fill_super
+
+Our syzcaller report a NULL pointer dereference:
+
+BUG: kernel NULL pointer dereference, address: 0000000000000000
+PGD 116e95067 P4D 116e95067 PUD 1080b5067 PMD 0
+Oops: 0010 [#1] SMP KASAN
+CPU: 7 PID: 592 Comm: a.out Not tainted 5.13.0-next-20210629-dirty #67
+Hardware name: QEMU Standard PC (i440FX + PIIX, 1996), BIOS ?-20190727_073836-buildvm-p4
+RIP: 0010:0x0
+Code: Unable to access opcode bytes at RIP 0xffffffffffffffd6.
+RSP: 0018:ffff888114e779b8 EFLAGS: 00010246
+RAX: 0000000000000000 RBX: 1ffff110229cef39 RCX: ffffffffaa67e1aa
+RDX: 0000000000000000 RSI: ffff88810a58ee00 RDI: ffff8881233180b0
+RBP: ffffffffac38e9c0 R08: ffffffffaa67e17e R09: 0000000000000001
+R10: ffffffffb91c5557 R11: fffffbfff7238aaa R12: ffff88810a58ee00
+R13: ffff888114e77aa0 R14: 0000000000000000 R15: ffff8881233180b0
+FS:  00007f946163c480(0000) GS:ffff88839f1c0000(0000) knlGS:0000000000000000
+CS:  0010 DS: 0000 ES: 0000 CR0: 0000000080050033
+CR2: ffffffffffffffd6 CR3: 00000001099c1000 CR4: 00000000000006e0
+DR0: 0000000000000000 DR1: 0000000000000000 DR2: 0000000000000000
+DR3: 0000000000000000 DR6: 00000000fffe0ff0 DR7: 0000000000000400
+Call Trace:
+ __lookup_slow+0x116/0x2d0
+ ? page_put_link+0x120/0x120
+ ? __d_lookup+0xfc/0x320
+ ? d_lookup+0x49/0x90
+ lookup_one_len+0x13c/0x170
+ ? __lookup_slow+0x2d0/0x2d0
+ ? reiserfs_schedule_old_flush+0x31/0x130
+ reiserfs_lookup_privroot+0x64/0x150
+ reiserfs_fill_super+0x158c/0x1b90
+ ? finish_unfinished+0xb10/0xb10
+ ? bprintf+0xe0/0xe0
+ ? __mutex_lock_slowpath+0x30/0x30
+ ? __kasan_check_write+0x20/0x30
+ ? up_write+0x51/0xb0
+ ? set_blocksize+0x9f/0x1f0
+ mount_bdev+0x27c/0x2d0
+ ? finish_unfinished+0xb10/0xb10
+ ? reiserfs_kill_sb+0x120/0x120
+ get_super_block+0x19/0x30
+ legacy_get_tree+0x76/0xf0
+ vfs_get_tree+0x49/0x160
+ ? capable+0x1d/0x30
+ path_mount+0xacc/0x1380
+ ? putname+0x97/0xd0
+ ? finish_automount+0x450/0x450
+ ? kmem_cache_free+0xf8/0x5a0
+ ? putname+0x97/0xd0
+ do_mount+0xe2/0x110
+ ? path_mount+0x1380/0x1380
+ ? copy_mount_options+0x69/0x140
+ __x64_sys_mount+0xf0/0x190
+ do_syscall_64+0x35/0x80
+ entry_SYSCALL_64_after_hwframe+0x44/0xae
+
+This is because 'root_inode' is initialized with wrong mode, and
+it's i_op is set to 'reiserfs_special_inode_operations'. Thus add
+check for 'root_inode' to fix the problem.
+
+Link: https://lore.kernel.org/r/20210702040743.1918552-1-yukuai3@huawei.com
+Signed-off-by: Yu Kuai <yukuai3@huawei.com>
+Signed-off-by: Jan Kara <jack@suse.cz>
+---
+ fs/reiserfs/super.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/fs/reiserfs/super.c b/fs/reiserfs/super.c
+index 3ffafc73acf028..58481f8d63d5b2 100644
+--- a/fs/reiserfs/super.c
++++ b/fs/reiserfs/super.c
+@@ -2082,6 +2082,14 @@ static int reiserfs_fill_super(struct super_block *s, void *data, int silent)
+ 		unlock_new_inode(root_inode);
+ 	}
+ 
++	if (!S_ISDIR(root_inode->i_mode) || !inode_get_bytes(root_inode) ||
++	    !root_inode->i_size) {
++		SWARN(silent, s, "", "corrupt root inode, run fsck");
++		iput(root_inode);
++		errval = -EUCLEAN;
++		goto error;
++	}
++
+ 	s->s_root = d_make_root(root_inode);
+ 	if (!s->s_root)
+ 		goto error;
+
+From 728d392f8a799f037812d0f2b254fb3b5e115fcf Mon Sep 17 00:00:00 2001
+From: Javier Pello <javier.pello@urjc.es>
+Date: Wed, 14 Jul 2021 18:54:48 +0200
+Subject: [PATCH 2/3] fs/ext2: Avoid page_address on pages returned by
+ ext2_get_page
+
+Commit 782b76d7abdf02b12c46ed6f1e9bf715569027f7 ("fs/ext2: Replace
+kmap() with kmap_local_page()") replaced the kmap/kunmap calls in
+ext2_get_page/ext2_put_page with kmap_local_page/kunmap_local for
+efficiency reasons. As a necessary side change, the commit also
+made ext2_get_page (and ext2_find_entry and ext2_dotdot) return
+the mapping address along with the page itself, as it is required
+for kunmap_local, and converted uses of page_address on such pages
+to use the newly returned address instead. However, uses of
+page_address on such pages were missed in ext2_check_page and
+ext2_delete_entry, which triggers oopses if kmap_local_page happens
+to return an address from high memory. Fix this now by converting
+the remaining uses of page_address to use the right address, as
+returned by kmap_local_page.
+
+Link: https://lore.kernel.org/r/20210714185448.8707ac239e9f12b3a7f5b9f9@urjc.es
+Reviewed-by: Ira Weiny <ira.weiny@intel.com>
+Signed-off-by: Javier Pello <javier.pello@urjc.es>
+Fixes: 782b76d7abdf ("fs/ext2: Replace kmap() with kmap_local_page()")
+Signed-off-by: Jan Kara <jack@suse.cz>
+---
+ fs/ext2/dir.c   | 12 ++++++------
+ fs/ext2/ext2.h  |  3 ++-
+ fs/ext2/namei.c |  4 ++--
+ 3 files changed, 10 insertions(+), 9 deletions(-)
+
+diff --git a/fs/ext2/dir.c b/fs/ext2/dir.c
+index 14292dba3a12d4..2c2f179b69779b 100644
+--- a/fs/ext2/dir.c
++++ b/fs/ext2/dir.c
+@@ -106,12 +106,11 @@ static int ext2_commit_chunk(struct page *page, loff_t pos, unsigned len)
+ 	return err;
+ }
+ 
+-static bool ext2_check_page(struct page *page, int quiet)
++static bool ext2_check_page(struct page *page, int quiet, char *kaddr)
+ {
+ 	struct inode *dir = page->mapping->host;
+ 	struct super_block *sb = dir->i_sb;
+ 	unsigned chunk_size = ext2_chunk_size(dir);
+-	char *kaddr = page_address(page);
+ 	u32 max_inumber = le32_to_cpu(EXT2_SB(sb)->s_es->s_inodes_count);
+ 	unsigned offs, rec_len;
+ 	unsigned limit = PAGE_SIZE;
+@@ -205,7 +204,8 @@ static struct page * ext2_get_page(struct inode *dir, unsigned long n,
+ 	if (!IS_ERR(page)) {
+ 		*page_addr = kmap_local_page(page);
+ 		if (unlikely(!PageChecked(page))) {
+-			if (PageError(page) || !ext2_check_page(page, quiet))
++			if (PageError(page) || !ext2_check_page(page, quiet,
++								*page_addr))
+ 				goto fail;
+ 		}
+ 	}
+@@ -584,10 +584,10 @@ int ext2_add_link (struct dentry *dentry, struct inode *inode)
+  * ext2_delete_entry deletes a directory entry by merging it with the
+  * previous entry. Page is up-to-date.
+  */
+-int ext2_delete_entry (struct ext2_dir_entry_2 * dir, struct page * page )
++int ext2_delete_entry (struct ext2_dir_entry_2 *dir, struct page *page,
++			char *kaddr)
+ {
+ 	struct inode *inode = page->mapping->host;
+-	char *kaddr = page_address(page);
+ 	unsigned from = ((char*)dir - kaddr) & ~(ext2_chunk_size(inode)-1);
+ 	unsigned to = ((char *)dir - kaddr) +
+ 				ext2_rec_len_from_disk(dir->rec_len);
+@@ -607,7 +607,7 @@ int ext2_delete_entry (struct ext2_dir_entry_2 * dir, struct page * page )
+ 		de = ext2_next_entry(de);
+ 	}
+ 	if (pde)
+-		from = (char*)pde - (char*)page_address(page);
++		from = (char *)pde - kaddr;
+ 	pos = page_offset(page) + from;
+ 	lock_page(page);
+ 	err = ext2_prepare_chunk(page, pos, to - from);
+diff --git a/fs/ext2/ext2.h b/fs/ext2/ext2.h
+index b0a694820cb7f3..e512630cb63eda 100644
+--- a/fs/ext2/ext2.h
++++ b/fs/ext2/ext2.h
+@@ -740,7 +740,8 @@ extern int ext2_inode_by_name(struct inode *dir,
+ extern int ext2_make_empty(struct inode *, struct inode *);
+ extern struct ext2_dir_entry_2 *ext2_find_entry(struct inode *, const struct qstr *,
+ 						struct page **, void **res_page_addr);
+-extern int ext2_delete_entry (struct ext2_dir_entry_2 *, struct page *);
++extern int ext2_delete_entry(struct ext2_dir_entry_2 *dir, struct page *page,
++			     char *kaddr);
+ extern int ext2_empty_dir (struct inode *);
+ extern struct ext2_dir_entry_2 *ext2_dotdot(struct inode *dir, struct page **p, void **pa);
+ extern void ext2_set_link(struct inode *, struct ext2_dir_entry_2 *, struct page *, void *,
+diff --git a/fs/ext2/namei.c b/fs/ext2/namei.c
+index 1f69b81655b661..5f6b7560eb3f3a 100644
+--- a/fs/ext2/namei.c
++++ b/fs/ext2/namei.c
+@@ -293,7 +293,7 @@ static int ext2_unlink(struct inode * dir, struct dentry *dentry)
+ 		goto out;
+ 	}
+ 
+-	err = ext2_delete_entry (de, page);
++	err = ext2_delete_entry (de, page, page_addr);
+ 	ext2_put_page(page, page_addr);
+ 	if (err)
+ 		goto out;
+@@ -397,7 +397,7 @@ static int ext2_rename (struct user_namespace * mnt_userns,
+ 	old_inode->i_ctime = current_time(old_inode);
+ 	mark_inode_dirty(old_inode);
+ 
+-	ext2_delete_entry(old_de, old_page);
++	ext2_delete_entry(old_de, old_page, old_page_addr);
+ 
+ 	if (dir_de) {
+ 		if (old_dir != new_dir)
+
+From 13d257503c0930010ef9eed78b689cec417ab741 Mon Sep 17 00:00:00 2001
+From: Shreyansh Chouhan <chouhan.shreyansh630@gmail.com>
+Date: Fri, 9 Jul 2021 20:59:29 +0530
+Subject: [PATCH 3/3] reiserfs: check directory items on read from disk
+
+While verifying the leaf item that we read from the disk, reiserfs
+doesn't check the directory items, this could cause a crash when we
+read a directory item from the disk that has an invalid deh_location.
+
+This patch adds a check to the directory items read from the disk that
+does a bounds check on deh_location for the directory entries. Any
+directory entry header with a directory entry offset greater than the
+item length is considered invalid.
+
+Link: https://lore.kernel.org/r/20210709152929.766363-1-chouhan.shreyansh630@gmail.com
+Reported-by: syzbot+c31a48e6702ccb3d64c9@syzkaller.appspotmail.com
+Signed-off-by: Shreyansh Chouhan <chouhan.shreyansh630@gmail.com>
+Signed-off-by: Jan Kara <jack@suse.cz>
+---
+ fs/reiserfs/stree.c | 31 ++++++++++++++++++++++++++-----
+ 1 file changed, 26 insertions(+), 5 deletions(-)
+
+diff --git a/fs/reiserfs/stree.c b/fs/reiserfs/stree.c
+index 476a7ff494822f..ef42729216d1ff 100644
+--- a/fs/reiserfs/stree.c
++++ b/fs/reiserfs/stree.c
+@@ -387,6 +387,24 @@ void pathrelse(struct treepath *search_path)
+ 	search_path->path_length = ILLEGAL_PATH_ELEMENT_OFFSET;
+ }
+ 
++static int has_valid_deh_location(struct buffer_head *bh, struct item_head *ih)
++{
++	struct reiserfs_de_head *deh;
++	int i;
++
++	deh = B_I_DEH(bh, ih);
++	for (i = 0; i < ih_entry_count(ih); i++) {
++		if (deh_location(&deh[i]) > ih_item_len(ih)) {
++			reiserfs_warning(NULL, "reiserfs-5094",
++					 "directory entry location seems wrong %h",
++					 &deh[i]);
++			return 0;
++		}
++	}
++
++	return 1;
++}
++
+ static int is_leaf(char *buf, int blocksize, struct buffer_head *bh)
+ {
+ 	struct block_head *blkh;
+@@ -454,11 +472,14 @@ static int is_leaf(char *buf, int blocksize, struct buffer_head *bh)
+ 					 "(second one): %h", ih);
+ 			return 0;
+ 		}
+-		if (is_direntry_le_ih(ih) && (ih_item_len(ih) < (ih_entry_count(ih) * IH_SIZE))) {
+-			reiserfs_warning(NULL, "reiserfs-5093",
+-					 "item entry count seems wrong %h",
+-					 ih);
+-			return 0;
++		if (is_direntry_le_ih(ih)) {
++			if (ih_item_len(ih) < (ih_entry_count(ih) * IH_SIZE)) {
++				reiserfs_warning(NULL, "reiserfs-5093",
++						 "item entry count seems wrong %h",
++						 ih);
++				return 0;
++			}
++			return has_valid_deh_location(bh, ih);
+ 		}
+ 		prev_location = ih_location(ih);
+ 	}
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=345daff2e994ee844d6a609c37f085695fbb4c4d ---
+
+From 345daff2e994ee844d6a609c37f085695fbb4c4d Mon Sep 17 00:00:00 2001
+From: Alexey Gladkov <legion@kernel.org>
+Date: Tue, 27 Jul 2021 17:24:18 +0200
+Subject: [PATCH] ucounts: Fix race condition between alloc_ucounts and
+ put_ucounts
+
+The race happens because put_ucounts() doesn't use spinlock and
+get_ucounts is not under spinlock:
+
+CPU0                    CPU1
+----                    ----
+alloc_ucounts()         put_ucounts()
+
+spin_lock_irq(&ucounts_lock);
+ucounts = find_ucounts(ns, uid, hashent);
+
+                        atomic_dec_and_test(&ucounts->count))
+
+spin_unlock_irq(&ucounts_lock);
+
+                        spin_lock_irqsave(&ucounts_lock, flags);
+                        hlist_del_init(&ucounts->node);
+                        spin_unlock_irqrestore(&ucounts_lock, flags);
+                        kfree(ucounts);
+
+ucounts = get_ucounts(ucounts);
+
+==================================================================
+BUG: KASAN: use-after-free in instrument_atomic_read_write include/linux/instrumented.h:101 [inline]
+BUG: KASAN: use-after-free in atomic_add_negative include/asm-generic/atomic-instrumented.h:556 [inline]
+BUG: KASAN: use-after-free in get_ucounts kernel/ucount.c:152 [inline]
+BUG: KASAN: use-after-free in get_ucounts kernel/ucount.c:150 [inline]
+BUG: KASAN: use-after-free in alloc_ucounts+0x19b/0x5b0 kernel/ucount.c:188
+Write of size 4 at addr ffff88802821e41c by task syz-executor.4/16785
+
+CPU: 1 PID: 16785 Comm: syz-executor.4 Not tainted 5.14.0-rc1-next-20210712-syzkaller #0
+Hardware name: Google Google Compute Engine/Google Compute Engine, BIOS Google 01/01/2011
+Call Trace:
+ __dump_stack lib/dump_stack.c:88 [inline]
+ dump_stack_lvl+0xcd/0x134 lib/dump_stack.c:105
+ print_address_description.constprop.0.cold+0x6c/0x309 mm/kasan/report.c:233
+ __kasan_report mm/kasan/report.c:419 [inline]
+ kasan_report.cold+0x83/0xdf mm/kasan/report.c:436
+ check_region_inline mm/kasan/generic.c:183 [inline]
+ kasan_check_range+0x13d/0x180 mm/kasan/generic.c:189
+ instrument_atomic_read_write include/linux/instrumented.h:101 [inline]
+ atomic_add_negative include/asm-generic/atomic-instrumented.h:556 [inline]
+ get_ucounts kernel/ucount.c:152 [inline]
+ get_ucounts kernel/ucount.c:150 [inline]
+ alloc_ucounts+0x19b/0x5b0 kernel/ucount.c:188
+ set_cred_ucounts+0x171/0x3a0 kernel/cred.c:684
+ __sys_setuid+0x285/0x400 kernel/sys.c:623
+ do_syscall_x64 arch/x86/entry/common.c:50 [inline]
+ do_syscall_64+0x35/0xb0 arch/x86/entry/common.c:80
+ entry_SYSCALL_64_after_hwframe+0x44/0xae
+RIP: 0033:0x4665d9
+Code: ff ff c3 66 2e 0f 1f 84 00 00 00 00 00 0f 1f 40 00 48 89 f8 48 89 f7 48 89 d6 48 89 ca 4d 89 c2 4d 89 c8 4c 8b 4c 24 08 0f 05 <48> 3d 01 f0 ff ff 73 01 c3 48 c7 c1 bc ff ff ff f7 d8 64 89 01 48
+RSP: 002b:00007fde54097188 EFLAGS: 00000246 ORIG_RAX: 0000000000000069
+RAX: ffffffffffffffda RBX: 000000000056bf80 RCX: 00000000004665d9
+RDX: 0000000000000000 RSI: 0000000000000000 RDI: 00000000000000ff
+RBP: 00000000004bfcb9 R08: 0000000000000000 R09: 0000000000000000
+R10: 0000000000000000 R11: 0000000000000246 R12: 000000000056bf80
+R13: 00007ffc8655740f R14: 00007fde54097300 R15: 0000000000022000
+
+Allocated by task 16784:
+ kasan_save_stack+0x1b/0x40 mm/kasan/common.c:38
+ kasan_set_track mm/kasan/common.c:46 [inline]
+ set_alloc_info mm/kasan/common.c:434 [inline]
+ ____kasan_kmalloc mm/kasan/common.c:513 [inline]
+ ____kasan_kmalloc mm/kasan/common.c:472 [inline]
+ __kasan_kmalloc+0x9b/0xd0 mm/kasan/common.c:522
+ kmalloc include/linux/slab.h:591 [inline]
+ kzalloc include/linux/slab.h:721 [inline]
+ alloc_ucounts+0x23d/0x5b0 kernel/ucount.c:169
+ set_cred_ucounts+0x171/0x3a0 kernel/cred.c:684
+ __sys_setuid+0x285/0x400 kernel/sys.c:623
+ do_syscall_x64 arch/x86/entry/common.c:50 [inline]
+ do_syscall_64+0x35/0xb0 arch/x86/entry/common.c:80
+ entry_SYSCALL_64_after_hwframe+0x44/0xae
+
+Freed by task 16785:
+ kasan_save_stack+0x1b/0x40 mm/kasan/common.c:38
+ kasan_set_track+0x1c/0x30 mm/kasan/common.c:46
+ kasan_set_free_info+0x20/0x30 mm/kasan/generic.c:360
+ ____kasan_slab_free mm/kasan/common.c:366 [inline]
+ ____kasan_slab_free mm/kasan/common.c:328 [inline]
+ __kasan_slab_free+0xfb/0x130 mm/kasan/common.c:374
+ kasan_slab_free include/linux/kasan.h:229 [inline]
+ slab_free_hook mm/slub.c:1650 [inline]
+ slab_free_freelist_hook+0xdf/0x240 mm/slub.c:1675
+ slab_free mm/slub.c:3235 [inline]
+ kfree+0xeb/0x650 mm/slub.c:4295
+ put_ucounts kernel/ucount.c:200 [inline]
+ put_ucounts+0x117/0x150 kernel/ucount.c:192
+ put_cred_rcu+0x27a/0x520 kernel/cred.c:124
+ rcu_do_batch kernel/rcu/tree.c:2550 [inline]
+ rcu_core+0x7ab/0x1380 kernel/rcu/tree.c:2785
+ __do_softirq+0x29b/0x9c2 kernel/softirq.c:558
+
+Last potentially related work creation:
+ kasan_save_stack+0x1b/0x40 mm/kasan/common.c:38
+ kasan_record_aux_stack+0xe5/0x110 mm/kasan/generic.c:348
+ insert_work+0x48/0x370 kernel/workqueue.c:1332
+ __queue_work+0x5c1/0xed0 kernel/workqueue.c:1498
+ queue_work_on+0xee/0x110 kernel/workqueue.c:1525
+ queue_work include/linux/workqueue.h:507 [inline]
+ call_usermodehelper_exec+0x1f0/0x4c0 kernel/umh.c:435
+ kobject_uevent_env+0xf8f/0x1650 lib/kobject_uevent.c:618
+ netdev_queue_add_kobject net/core/net-sysfs.c:1621 [inline]
+ netdev_queue_update_kobjects+0x374/0x450 net/core/net-sysfs.c:1655
+ register_queue_kobjects net/core/net-sysfs.c:1716 [inline]
+ netdev_register_kobject+0x35a/0x430 net/core/net-sysfs.c:1959
+ register_netdevice+0xd33/0x1500 net/core/dev.c:10331
+ nsim_init_netdevsim drivers/net/netdevsim/netdev.c:317 [inline]
+ nsim_create+0x381/0x4d0 drivers/net/netdevsim/netdev.c:364
+ __nsim_dev_port_add+0x32e/0x830 drivers/net/netdevsim/dev.c:1295
+ nsim_dev_port_add_all+0x53/0x150 drivers/net/netdevsim/dev.c:1355
+ nsim_dev_probe+0xcb5/0x1190 drivers/net/netdevsim/dev.c:1496
+ call_driver_probe drivers/base/dd.c:517 [inline]
+ really_probe+0x23c/0xcd0 drivers/base/dd.c:595
+ __driver_probe_device+0x338/0x4d0 drivers/base/dd.c:747
+ driver_probe_device+0x4c/0x1a0 drivers/base/dd.c:777
+ __device_attach_driver+0x20b/0x2f0 drivers/base/dd.c:894
+ bus_for_each_drv+0x15f/0x1e0 drivers/base/bus.c:427
+ __device_attach+0x228/0x4a0 drivers/base/dd.c:965
+ bus_probe_device+0x1e4/0x290 drivers/base/bus.c:487
+ device_add+0xc2f/0x2180 drivers/base/core.c:3356
+ nsim_bus_dev_new drivers/net/netdevsim/bus.c:431 [inline]
+ new_device_store+0x436/0x710 drivers/net/netdevsim/bus.c:298
+ bus_attr_store+0x72/0xa0 drivers/base/bus.c:122
+ sysfs_kf_write+0x110/0x160 fs/sysfs/file.c:139
+ kernfs_fop_write_iter+0x342/0x500 fs/kernfs/file.c:296
+ call_write_iter include/linux/fs.h:2152 [inline]
+ new_sync_write+0x426/0x650 fs/read_write.c:518
+ vfs_write+0x75a/0xa40 fs/read_write.c:605
+ ksys_write+0x12d/0x250 fs/read_write.c:658
+ do_syscall_x64 arch/x86/entry/common.c:50 [inline]
+ do_syscall_64+0x35/0xb0 arch/x86/entry/common.c:80
+ entry_SYSCALL_64_after_hwframe+0x44/0xae
+
+Second to last potentially related work creation:
+ kasan_save_stack+0x1b/0x40 mm/kasan/common.c:38
+ kasan_record_aux_stack+0xe5/0x110 mm/kasan/generic.c:348
+ insert_work+0x48/0x370 kernel/workqueue.c:1332
+ __queue_work+0x5c1/0xed0 kernel/workqueue.c:1498
+ queue_work_on+0xee/0x110 kernel/workqueue.c:1525
+ queue_work include/linux/workqueue.h:507 [inline]
+ call_usermodehelper_exec+0x1f0/0x4c0 kernel/umh.c:435
+ kobject_uevent_env+0xf8f/0x1650 lib/kobject_uevent.c:618
+ kobject_synth_uevent+0x701/0x850 lib/kobject_uevent.c:208
+ uevent_store+0x20/0x50 drivers/base/core.c:2371
+ dev_attr_store+0x50/0x80 drivers/base/core.c:2072
+ sysfs_kf_write+0x110/0x160 fs/sysfs/file.c:139
+ kernfs_fop_write_iter+0x342/0x500 fs/kernfs/file.c:296
+ call_write_iter include/linux/fs.h:2152 [inline]
+ new_sync_write+0x426/0x650 fs/read_write.c:518
+ vfs_write+0x75a/0xa40 fs/read_write.c:605
+ ksys_write+0x12d/0x250 fs/read_write.c:658
+ do_syscall_x64 arch/x86/entry/common.c:50 [inline]
+ do_syscall_64+0x35/0xb0 arch/x86/entry/common.c:80
+ entry_SYSCALL_64_after_hwframe+0x44/0xae
+
+The buggy address belongs to the object at ffff88802821e400
+ which belongs to the cache kmalloc-192 of size 192
+The buggy address is located 28 bytes inside of
+ 192-byte region [ffff88802821e400, ffff88802821e4c0)
+The buggy address belongs to the page:
+page:ffffea0000a08780 refcount:1 mapcount:0 mapping:0000000000000000 index:0x0 pfn:0x2821e
+flags: 0xfff00000000200(slab|node=0|zone=1|lastcpupid=0x7ff)
+raw: 00fff00000000200 dead000000000100 dead000000000122 ffff888010841a00
+raw: 0000000000000000 0000000080100010 00000001ffffffff 0000000000000000
+page dumped because: kasan: bad access detected
+page_owner tracks the page as allocated
+page last allocated via order 0, migratetype Unmovable, gfp_mask 0x12cc0(GFP_KERNEL|__GFP_NOWARN|__GFP_NORETRY), pid 1, ts 12874702440, free_ts 12637793385
+ prep_new_page mm/page_alloc.c:2433 [inline]
+ get_page_from_freelist+0xa72/0x2f80 mm/page_alloc.c:4166
+ __alloc_pages+0x1b2/0x500 mm/page_alloc.c:5374
+ alloc_page_interleave+0x1e/0x200 mm/mempolicy.c:2119
+ alloc_pages+0x238/0x2a0 mm/mempolicy.c:2242
+ alloc_slab_page mm/slub.c:1713 [inline]
+ allocate_slab+0x32b/0x4c0 mm/slub.c:1853
+ new_slab mm/slub.c:1916 [inline]
+ new_slab_objects mm/slub.c:2662 [inline]
+ ___slab_alloc+0x4ba/0x820 mm/slub.c:2825
+ __slab_alloc.constprop.0+0xa7/0xf0 mm/slub.c:2865
+ slab_alloc_node mm/slub.c:2947 [inline]
+ slab_alloc mm/slub.c:2989 [inline]
+ __kmalloc+0x312/0x330 mm/slub.c:4133
+ kmalloc include/linux/slab.h:596 [inline]
+ kzalloc include/linux/slab.h:721 [inline]
+ __register_sysctl_table+0x112/0x1090 fs/proc/proc_sysctl.c:1318
+ rds_tcp_init_net+0x1db/0x4f0 net/rds/tcp.c:551
+ ops_init+0xaf/0x470 net/core/net_namespace.c:140
+ __register_pernet_operations net/core/net_namespace.c:1137 [inline]
+ register_pernet_operations+0x35a/0x850 net/core/net_namespace.c:1214
+ register_pernet_device+0x26/0x70 net/core/net_namespace.c:1301
+ rds_tcp_init+0x77/0xe0 net/rds/tcp.c:717
+ do_one_initcall+0x103/0x650 init/main.c:1285
+ do_initcall_level init/main.c:1360 [inline]
+ do_initcalls init/main.c:1376 [inline]
+ do_basic_setup init/main.c:1396 [inline]
+ kernel_init_freeable+0x6b8/0x741 init/main.c:1598
+page last free stack trace:
+ reset_page_owner include/linux/page_owner.h:24 [inline]
+ free_pages_prepare mm/page_alloc.c:1343 [inline]
+ free_pcp_prepare+0x312/0x7d0 mm/page_alloc.c:1394
+ free_unref_page_prepare mm/page_alloc.c:3329 [inline]
+ free_unref_page+0x19/0x690 mm/page_alloc.c:3408
+ __vunmap+0x783/0xb70 mm/vmalloc.c:2587
+ free_work+0x58/0x70 mm/vmalloc.c:82
+ process_one_work+0x98d/0x1630 kernel/workqueue.c:2276
+ worker_thread+0x658/0x11f0 kernel/workqueue.c:2422
+ kthread+0x3e5/0x4d0 kernel/kthread.c:319
+ ret_from_fork+0x1f/0x30 arch/x86/entry/entry_64.S:295
+
+Memory state around the buggy address:
+ ffff88802821e300: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+ ffff88802821e380: 00 00 00 00 00 fc fc fc fc fc fc fc fc fc fc fc
+>ffff88802821e400: fa fb fb fb fb fb fb fb fb fb fb fb fb fb fb fb
+                            ^
+ ffff88802821e480: fb fb fb fb fb fb fb fb fc fc fc fc fc fc fc fc
+ ffff88802821e500: 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00
+==================================================================
+
+- The race fix has two parts.
+  * Changing the code to guarantee that ucounts->count is only decremented
+    when ucounts_lock is held.  This guarantees that find_ucounts
+    will never find a structure with a zero reference count.
+  * Changing alloc_ucounts to increment ucounts->count while
+    ucounts_lock is held.  This guarantees the reference count on the
+    found data structure will not be decremented to zero (and the data
+    structure freed) before the reference count is incremented.
+  -- Eric Biederman
+
+Reported-by: syzbot+01985d7909f9468f013c@syzkaller.appspotmail.com
+Reported-by: syzbot+59dd63761094a80ad06d@syzkaller.appspotmail.com
+Reported-by: syzbot+6cd79f45bb8fa1c9eeae@syzkaller.appspotmail.com
+Reported-by: syzbot+b6e65bd125a05f803d6b@syzkaller.appspotmail.com
+Fixes: b6c336528926 ("Use atomic_t for ucounts reference counting")
+Cc: Hillf Danton <hdanton@sina.com>
+Signed-off-by: Alexey Gladkov <legion@kernel.org>
+Link: https://lkml.kernel.org/r/7b2ace1759b281cdd2d66101d6b305deef722efb.1627397820.git.legion@kernel.org
+Signed-off-by: Eric W. Biederman <ebiederm@xmission.com>
+---
+ kernel/ucount.c | 10 +++++++---
+ 1 file changed, 7 insertions(+), 3 deletions(-)
+
+diff --git a/kernel/ucount.c b/kernel/ucount.c
+index 87799e2379bd4a..77be3bbe3cc4b4 100644
+--- a/kernel/ucount.c
++++ b/kernel/ucount.c
+@@ -160,6 +160,7 @@ struct ucounts *alloc_ucounts(struct user_namespace *ns, kuid_t uid)
+ {
+ 	struct hlist_head *hashent = ucounts_hashentry(ns, uid);
+ 	struct ucounts *ucounts, *new;
++	long overflow;
+ 
+ 	spin_lock_irq(&ucounts_lock);
+ 	ucounts = find_ucounts(ns, uid, hashent);
+@@ -184,8 +185,12 @@ struct ucounts *alloc_ucounts(struct user_namespace *ns, kuid_t uid)
+ 			return new;
+ 		}
+ 	}
++	overflow = atomic_add_negative(1, &ucounts->count);
+ 	spin_unlock_irq(&ucounts_lock);
+-	ucounts = get_ucounts(ucounts);
++	if (overflow) {
++		put_ucounts(ucounts);
++		return NULL;
++	}
+ 	return ucounts;
+ }
+ 
+@@ -193,8 +198,7 @@ void put_ucounts(struct ucounts *ucounts)
+ {
+ 	unsigned long flags;
+ 
+-	if (atomic_dec_and_test(&ucounts->count)) {
+-		spin_lock_irqsave(&ucounts_lock, flags);
++	if (atomic_dec_and_lock_irqsave(&ucounts->count, &ucounts_lock, flags)) {
+ 		hlist_del_init(&ucounts->node);
+ 		spin_unlock_irqrestore(&ucounts_lock, flags);
+ 		kfree(ucounts);

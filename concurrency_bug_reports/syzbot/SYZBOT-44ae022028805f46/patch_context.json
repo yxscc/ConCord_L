@@ -1,0 +1,679 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "drivers/net/dsa/sja1105/sja1105_main.c",
+          "changed_lines": [
+            "+\ts64 port_transmit_rate_kbps;",
+            "-\t/* User space is in kbits/sec, hardware in bytes/sec */",
+            "-\tcbs->idle_slope = offload->idleslope * BYTES_PER_KBIT;",
+            "-\tcbs->send_slope = abs(offload->sendslope * BYTES_PER_KBIT);",
+            "+\t/* User space is in kbits/sec, while the hardware in bytes/sec times",
+            "+\t * link speed. Since the given offload->sendslope is good only for the",
+            "+\t * current link speed anyway, and user space is likely to reprogram it",
+            "+\t * when that changes, don't even bother to track the port's link speed,",
+            "+\t * but deduce the port transmit rate from idleslope - sendslope.",
+            "+\t */",
+            "+\tport_transmit_rate_kbps = offload->idleslope - offload->sendslope;",
+            "+\tcbs->idle_slope = div_s64(offload->idleslope * BYTES_PER_KBIT,",
+            "+\t\t\t\t  port_transmit_rate_kbps);",
+            "+\tcbs->send_slope = div_s64(abs(offload->sendslope * BYTES_PER_KBIT),",
+            "+\t\t\t\t  port_transmit_rate_kbps);"
+          ],
+          "hunks": [
+            {
+              "old_start": 2150,
+              "new_start": 2150
+            },
+            {
+              "old_start": 2167,
+              "new_start": 2168
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/dsa/sja1105/sja1105_main.c",
+          "changed_lines": [
+            "+static int sja1105_find_cbs_shaper(struct sja1105_private *priv,",
+            "+\t\t\t\t   int port, int prio)",
+            "+{",
+            "+\tint i;",
+            "+",
+            "+\tfor (i = 0; i < priv->info->num_cbs_shapers; i++)",
+            "+\t\tif (priv->cbs[i].port == port && priv->cbs[i].prio == prio)",
+            "+\t\t\treturn i;",
+            "+",
+            "+\treturn -1;",
+            "+}",
+            "+",
+            "-\tindex = sja1105_find_unused_cbs_shaper(priv);",
+            "-\tif (index < 0)",
+            "-\t\treturn -ENOSPC;",
+            "+\t/* The user may be replacing an existing shaper */",
+            "+\tindex = sja1105_find_cbs_shaper(priv, port, offload->queue);",
+            "+\tif (index < 0) {",
+            "+\t\t/* That isn't the case - see if we can allocate a new one */",
+            "+\t\tindex = sja1105_find_unused_cbs_shaper(priv);",
+            "+\t\tif (index < 0)",
+            "+\t\t\treturn -ENOSPC;",
+            "+\t}"
+          ],
+          "hunks": [
+            {
+              "old_start": 2116,
+              "new_start": 2116
+            },
+            {
+              "old_start": 2156,
+              "new_start": 2168
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/dsa/sja1105/sja1105.h",
+          "changed_lines": [
+            "+\t/* Every {port, TXQ} has its own CBS shaper */",
+            "+\tbool fixed_cbs_mapping;"
+          ],
+          "hunks": [
+            {
+              "old_start": 132,
+              "new_start": 132
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/dsa/sja1105/sja1105_main.c",
+          "changed_lines": [
+            "+/* Port 0 (the uC port) does not have CBS shapers */",
+            "+#define SJA1110_FIXED_CBS(port, prio) ((((port) - 1) * SJA1105_NUM_TC) + (prio))",
+            "+\tif (priv->info->fixed_cbs_mapping) {",
+            "+\t\ti = SJA1110_FIXED_CBS(port, prio);",
+            "+\t\tif (i >= 0 && i < priv->info->num_cbs_shapers)",
+            "+\t\t\treturn i;",
+            "+",
+            "+\t\treturn -1;",
+            "+\t}",
+            "+",
+            "+\tif (priv->info->fixed_cbs_mapping)",
+            "+\t\treturn -1;",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 2115,
+              "new_start": 2115
+            },
+            {
+              "old_start": 2132,
+              "new_start": 2142
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/dsa/sja1105/sja1105_spi.c",
+          "changed_lines": [
+            "+\t.fixed_cbs_mapping\t= true,",
+            "+\t.fixed_cbs_mapping\t= true,",
+            "+\t.fixed_cbs_mapping\t= true,",
+            "+\t.fixed_cbs_mapping\t= true,"
+          ],
+          "hunks": [
+            {
+              "old_start": 781,
+              "new_start": 781
+            },
+            {
+              "old_start": 831,
+              "new_start": 832
+            },
+            {
+              "old_start": 881,
+              "new_start": 883
+            },
+            {
+              "old_start": 931,
+              "new_start": 934
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH 1/3] net: dsa: sja1105: fix bandwidth discrepancy between\n tc-cbs software and offload\n\nMore careful measurement of the tc-cbs bandwidth shows that the stream\nbandwidth (effectively idleslope) increases, there is a larger and\nlarger discrepancy between the rate limit obtained by the software\nQdisc, and the rate limit obtained by its offloaded counterpart.\n\nThe discrepancy becomes so large, that e.g. at an idleslope of 40000\n(40Mbps), the offloaded cbs does not actually rate limit anything, and\ntraffic will pass at line rate through a 100 Mbps port.\n\nThe reason for the discrepancy is that the hardware documentation I've\nbeen following is incorrect. UM11040.pdf (for SJA1105P/Q/R/S) states\nabout IDLE_SLOPE that it is \"the rate (in unit of bytes/sec) at which\nthe credit counter is increased\".\n\nCross-checking with UM10944.pdf (for SJA1105E/T) and UM11107.pdf\n(for SJA1110), the wording is different: \"This field specifies the\nvalue, in bytes per second times link speed, by which the credit counter\nis increased\".\n\nSo there's an extra scaling for link speed that the driver is currently\nnot accounting for, and apparently (empirically), that link speed is\nexpressed in Kbps.\n\nI've pondered whether to pollute the sja1105_mac_link_up()\nimplementation with CBS shaper reprogramming, but I don't think it is\nworth it. IMO, the UAPI exposed by tc-cbs requires user space to\nrecalculate the sendslope anyway, since the formula for that depends on\nport_transmit_rate (see man tc-cbs), which is not an invariant from tc's\nperspective.\n\nSo we use the offload->sendslope and offload->idleslope to deduce the\noriginal port_transmit_rate from the CBS formula, and use that value to\nscale the offload->sendslope and offload->idleslope to values that the\nhardware understands.\n\nSome numerical data points:\n\n 40Mbps stream, max interfering frame size 1500, port speed 100M\n ---------------------------------------------------------------\n\n tc-cbs parameters:\n idleslope 40000 sendslope -60000 locredi",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/netdev/net.git/commit/?id=f8fdd54ee6a135dbe3bb482d817ecf1ab65c53db"
+    },
+    {
+      "files": [
+        {
+          "path": "drivers/net/team/team.c",
+          "changed_lines": [
+            "-\tstruct team_port *port;",
+            "+\tstruct team_port *port;",
+            "-\terr = team_port_enter(team, port);",
+            "+\terr = dev_open(port_dev, extack);",
+            "-\t\tnetdev_err(dev, \"Device %s failed to enter team mode\\n\",",
+            "+\t\tnetdev_dbg(dev, \"Device %s opening failed\\n\",",
+            "-\t\tgoto err_port_enter;",
+            "+\t\tgoto err_dev_open;",
+            "-\terr = dev_open(port_dev, extack);",
+            "+\terr = team_upper_dev_link(team, port, extack);",
+            "-\t\tnetdev_dbg(dev, \"Device %s opening failed\\n\",",
+            "+\t\tnetdev_err(dev, \"Device %s failed to set upper link\\n\",",
+            "-\t\tgoto err_dev_open;",
+            "+\t\tgoto err_set_upper_link;",
+            "+\t}",
+            "+",
+            "+\t/* lockdep subclass variable(dev->nested_level) was updated by",
+            "+\t * team_upper_dev_link().",
+            "+\t */",
+            "+\tteam_unlock(team);",
+            "+\tteam_lock(team);",
+            "+",
+            "+\terr = team_port_enter(team, port);",
+            "+\tif (err) {",
+            "+\t\tnetdev_err(dev, \"Device %s failed to enter team mode\\n\",",
+            "+\t\t\t   portname);",
+            "+\t\tgoto err_port_enter;",
+            "-\terr = team_upper_dev_link(team, port, extack);",
+            "-\tif (err) {",
+            "-\t\tnetdev_err(dev, \"Device %s failed to set upper link\\n\",",
+            "-\t\t\t   portname);",
+            "-\t\tgoto err_set_upper_link;",
+            "-\t}",
+            "-",
+            "-\tteam_upper_dev_unlink(team, port);",
+            "-",
+            "-err_set_upper_link:",
+            "+\tteam_port_leave(team, port);",
+            "+",
+            "+err_port_enter:",
+            "+\tteam_upper_dev_unlink(team, port);",
+            "+",
+            "+err_set_upper_link:",
+            "-\tteam_port_leave(team, port);",
+            "-",
+            "-err_port_enter:",
+            "+\tmutex_init(&team->lock);",
+            "-\tlockdep_register_key(&team->team_lock_key);",
+            "-\t__mutex_init(&team->lock, \"team->team_lock_key\", &team->team_lock_key);",
+            "-\tmutex_lock(&team->lock);",
+            "+\tteam_lock(team);",
+            "-\tmutex_unlock(&team->lock);",
+            "+\tteam_unlock(team);",
+            "-\tlockdep_unregister_key(&team->team_lock_key);",
+            "-\tstruct sockaddr *addr = p;",
+            "+\tstruct sockaddr *addr = p;",
+            "-\tmutex_lock(&team->lock);",
+            "+\tteam_lock(team);",
+            "-\tmutex_unlock(&team->lock);",
+            "+\tteam_unlock(team);",
+            "-\tmutex_lock(&team->lock);",
+            "+\tteam_lock(team);",
+            "-\tmutex_unlock(&team->lock);",
+            "+\tteam_unlock(team);",
+            "-\tmutex_unlock(&team->lock);",
+            "+\tteam_unlock(team);",
+            "-\tmutex_lock(&team->lock);",
+            "+\tteam_lock(team);",
+            "-\tmutex_unlock(&team->lock);",
+            "+\tteam_unlock(team);",
+            "-\tmutex_unlock(&team->lock);",
+            "+\tteam_unlock(team);",
+            "-\tmutex_lock(&team->lock);",
+            "+\tteam_lock(team);",
+            "-\tmutex_unlock(&team->lock);",
+            "+\tteam_unlock(team);",
+            "-\tmutex_lock(&team->lock);",
+            "+\tteam_lock(team);",
+            "-\tmutex_unlock(&team->lock);",
+            "+\tteam_unlock(team);",
+            "-\tmutex_lock(&team->lock);",
+            "+\tteam_lock(team);",
+            "-\tmutex_unlock(&team->lock);",
+            "+\tteam_unlock(team);",
+            "-\tmutex_lock(&team->lock);",
+            "+\tteam_lock(team);",
+            "-\tmutex_unlock(&team->lock);",
+            "+\tteam_unlock(team);",
+            "-\tmutex_lock(&team->lock);",
+            "+\tteam_lock(team);",
+            "-\tmutex_unlock(&team->lock);",
+            "-",
+            "-\tif (err)",
+            "-\t\treturn err;",
+            "+\tteam_unlock(team);",
+            "-\tif (netif_is_team_master(port_dev)) {",
+            "-\t\tlockdep_unregister_key(&team->team_lock_key);",
+            "-\t\tlockdep_register_key(&team->team_lock_key);",
+            "-\t\tlockdep_set_class(&team->lock, &team->team_lock_key);",
+            "-\t}"
+          ],
+          "hunks": [
+            {
+              "old_start": 1135,
+              "new_start": 1135
+            },
+            {
+              "old_start": 1203,
+              "new_start": 1203
+            },
+            {
+              "old_start": 1242,
+              "new_start": 1255
+            },
+            {
+              "old_start": 1295,
+              "new_start": 1301
+            },
+            {
+              "old_start": 1307,
+              "new_start": 1310
+            },
+            {
+              "old_start": 1616,
+              "new_start": 1622
+            },
+            {
+              "old_start": 1643,
+              "new_start": 1650
+            },
+            {
+              "old_start": 1665,
+              "new_start": 1670
+            },
+            {
+              "old_start": 1674,
+              "new_start": 1679
+            },
+            {
+              "old_start": 1790,
+              "new_start": 1794
+            },
+            {
+              "old_start": 1815,
+              "new_start": 1819
+            },
+            {
+              "old_start": 1826,
+              "new_start": 1830
+            },
+            {
+              "old_start": 1836,
+              "new_start": 1840
+            },
+            {
+              "old_start": 1890,
+              "new_start": 1894
+            },
+            {
+              "old_start": 1913,
+              "new_start": 1917
+            },
+            {
+              "old_start": 1938,
+              "new_start": 1942
+            },
+            {
+              "old_start": 1950,
+              "new_start": 1954
+            },
+            {
+              "old_start": 1958,
+              "new_start": 1962
+            },
+            {
+              "old_start": 1969,
+              "new_start": 1973
+            },
+            {
+              "old_start": 1984,
+              "new_start": 1988
+            },
+            {
+              "old_start": 2316,
+              "new_start": 2313
+            },
+            {
+              "old_start": 2984,
+              "new_start": 2981
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/team/team_mode_loadbalance.c",
+          "changed_lines": [
+            "-\tif (!mutex_trylock(&team->lock)) {",
+            "+\tif (!team_trylock(team)) {",
+            "-\tmutex_unlock(&team->lock);",
+            "+\tteam_unlock(team);"
+          ],
+          "hunks": [
+            {
+              "old_start": 478,
+              "new_start": 478
+            },
+            {
+              "old_start": 515,
+              "new_start": 515
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "include/linux/if_team.h",
+          "changed_lines": [
+            "-\tstruct lock_class_key team_lock_key;",
+            "+static inline void __team_lock(struct team *team)",
+            "+{",
+            "+\tmutex_lock(&team->lock);",
+            "+}",
+            "+",
+            "+static inline int team_trylock(struct team *team)",
+            "+{",
+            "+\treturn mutex_trylock(&team->lock);",
+            "+}",
+            "+",
+            "+#ifdef CONFIG_LOCKDEP",
+            "+static inline void team_lock(struct team *team)",
+            "+{",
+            "+\tASSERT_RTNL();",
+            "+\tmutex_lock_nested(&team->lock, team->dev->nested_level);",
+            "+}",
+            "+",
+            "+#else",
+            "+static inline void team_lock(struct team *team)",
+            "+{",
+            "+\t__team_lock(team);",
+            "+}",
+            "+#endif",
+            "+",
+            "+static inline void team_unlock(struct team *team)",
+            "+{",
+            "+\tmutex_unlock(&team->lock);",
+            "+}",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 221,
+              "new_start": 221
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] net: team: do not use dynamic lockdep key\n\nteam interface has used a dynamic lockdep key to avoid false-positive\nlockdep deadlock detection. Virtual interfaces such as team usually\nhave their own lock for protecting private data.\nThese interfaces can be nested.\nteam0\n  |\nteam1\n\nEach interface's lock is actually different(team0->lock and team1->lock).\nSo,\nmutex_lock(&team0->lock);\nmutex_lock(&team1->lock);\nmutex_unlock(&team1->lock);\nmutex_unlock(&team0->lock);\nThe above case is absolutely safe. But lockdep warns about deadlock.\nBecause the lockdep understands these two locks are same. This is a\nfalse-positive lockdep warning.\n\nSo, in order to avoid this problem, the team interfaces started to use\ndynamic lockdep key. The false-positive problem was fixed, but it\nintroduced a new problem.\n\nWhen the new team virtual interface is created, it registers a dynamic\nlockdep key(creates dynamic lockdep key) and uses it. But there is the\nlimitation of the number of lockdep keys.\nSo, If so many team interfaces are created, it consumes all lockdep keys.\nThen, the lockdep stops to work and warns about it.\n\nIn order to fix this problem, team interfaces use the subclass instead\nof the dynamic key. So, when a new team interface is created, it doesn't\nregister(create) a new lockdep, but uses existed subclass key instead.\nIt is already used by the bonding interface for a similar case.\n\nAs the bonding interface does, the subclass variable is the same as\nthe 'dev->nested_level'. This variable indicates the depth in the stacked\ninterface graph.\n\nThe 'dev->nested_level' is protected by RTNL and RCU.\nSo, 'mutex_lock_nested()' for 'team->lock' requires RTNL or RCU.\nIn the current code, 'team->lock' is usually acquired under RTNL, there is\nno problem with using 'dev->nested_level'.\n\nThe 'team_nl_team_get()' and The 'lb_stats_refresh()' functions acquire\n'team->lock' without RTNL.\nBut these don't iterate their own ports nested so they don't need nested\nlock.\n\nReproducer:\n   for i in {",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/davem/net.git/commit/?id=39285e124edbc752331e98ace37cc141a6a3747a"
+    },
+    {
+      "files": [
+        {
+          "path": "drivers/net/team/team.c",
+          "changed_lines": [
+            "-\tchar *portname = port_dev->name;",
+            "+\tchar *portname = port_dev->name;",
+            "-\terr = dev_open(port_dev, extack);",
+            "-\tif (err) {",
+            "-\t\tnetdev_dbg(dev, \"Device %s opening failed\\n\",",
+            "-\t\t\t   portname);",
+            "-\t\tgoto err_dev_open;",
+            "-\t}",
+            "-",
+            "-\terr = team_upper_dev_link(team, port, extack);",
+            "+\terr = team_port_enter(team, port);",
+            "-\t\tnetdev_err(dev, \"Device %s failed to set upper link\\n\",",
+            "+\t\tnetdev_err(dev, \"Device %s failed to enter team mode\\n\",",
+            "-\t\tgoto err_set_upper_link;",
+            "+\t\tgoto err_port_enter;",
+            "-\t/* lockdep subclass variable(dev->nested_level) was updated by",
+            "-\t * team_upper_dev_link().",
+            "-\t */",
+            "-\tteam_unlock(team);",
+            "-\tteam_lock(team);",
+            "-",
+            "-\terr = team_port_enter(team, port);",
+            "+\terr = dev_open(port_dev, extack);",
+            "-\t\tnetdev_err(dev, \"Device %s failed to enter team mode\\n\",",
+            "+\t\tnetdev_dbg(dev, \"Device %s opening failed\\n\",",
+            "-\t\tgoto err_port_enter;",
+            "+\t\tgoto err_dev_open;",
+            "+\terr = team_upper_dev_link(team, port, extack);",
+            "+\tif (err) {",
+            "+\t\tnetdev_err(dev, \"Device %s failed to set upper link\\n\",",
+            "+\t\t\t   portname);",
+            "+\t\tgoto err_set_upper_link;",
+            "+\t}",
+            "+",
+            "+\tteam_upper_dev_unlink(team, port);",
+            "+",
+            "+err_set_upper_link:",
+            "-\tteam_port_leave(team, port);",
+            "-",
+            "-err_port_enter:",
+            "-\tteam_upper_dev_unlink(team, port);",
+            "-",
+            "-err_set_upper_link:",
+            "+\tteam_port_leave(team, port);",
+            "+",
+            "+err_port_enter:",
+            "-\tmutex_init(&team->lock);",
+            "+\tlockdep_register_key(&team->team_lock_key);",
+            "+\t__mutex_init(&team->lock, \"team->team_lock_key\", &team->team_lock_key);",
+            "-\tteam_lock(team);",
+            "+\tmutex_lock(&team->lock);",
+            "-\tteam_unlock(team);",
+            "+\tmutex_unlock(&team->lock);",
+            "+\tlockdep_unregister_key(&team->team_lock_key);",
+            "-\tstruct team *team = netdev_priv(dev);",
+            "+\tstruct team *team = netdev_priv(dev);",
+            "-\tteam_lock(team);",
+            "+\tmutex_lock(&team->lock);",
+            "-\tteam_unlock(team);",
+            "+\tmutex_unlock(&team->lock);",
+            "-\tteam_lock(team);",
+            "+\tmutex_lock(&team->lock);",
+            "-\tteam_unlock(team);",
+            "+\tmutex_unlock(&team->lock);",
+            "-\tteam_unlock(team);",
+            "+\tmutex_unlock(&team->lock);",
+            "-\tteam_lock(team);",
+            "+\tmutex_lock(&team->lock);",
+            "-\tteam_unlock(team);",
+            "+\tmutex_unlock(&team->lock);",
+            "-\tteam_unlock(team);",
+            "+\tmutex_unlock(&team->lock);",
+            "-\tteam_lock(team);",
+            "+\tmutex_lock(&team->lock);",
+            "-\tteam_unlock(team);",
+            "+\tmutex_unlock(&team->lock);",
+            "-\tteam_lock(team);",
+            "+\tmutex_lock(&team->lock);",
+            "-\tteam_unlock(team);",
+            "+\tmutex_unlock(&team->lock);",
+            "-\tteam_lock(team);",
+            "+\tmutex_lock(&team->lock);",
+            "-\tteam_unlock(team);",
+            "+\tmutex_unlock(&team->lock);",
+            "-\tteam_lock(team);",
+            "+\tmutex_lock(&team->lock);",
+            "-\tteam_unlock(team);",
+            "+\tmutex_unlock(&team->lock);",
+            "-\tteam_lock(team);",
+            "+\tmutex_lock(&team->lock);",
+            "-\tteam_unlock(team);",
+            "+\tmutex_unlock(&team->lock);",
+            "-\tif (!err)",
+            "-\t\tnetdev_change_features(dev);",
+            "+\tif (err)",
+            "+\t\treturn err;",
+            "+",
+            "+\tif (netif_is_team_master(port_dev)) {",
+            "+\t\tlockdep_unregister_key(&team->team_lock_key);",
+            "+\t\tlockdep_register_key(&team->team_lock_key);"
+          ],
+          "hunks": [
+            {
+              "old_start": 1135,
+              "new_start": 1135
+            },
+            {
+              "old_start": 1203,
+              "new_start": 1203
+            },
+            {
+              "old_start": 1255,
+              "new_start": 1242
+            },
+            {
+              "old_start": 1301,
+              "new_start": 1295
+            },
+            {
+              "old_start": 1310,
+              "new_start": 1307
+            },
+            {
+              "old_start": 1622,
+              "new_start": 1616
+            },
+            {
+              "old_start": 1650,
+              "new_start": 1643
+            },
+            {
+              "old_start": 1670,
+              "new_start": 1665
+            },
+            {
+              "old_start": 1679,
+              "new_start": 1674
+            },
+            {
+              "old_start": 1794,
+              "new_start": 1790
+            },
+            {
+              "old_start": 1819,
+              "new_start": 1815
+            },
+            {
+              "old_start": 1830,
+              "new_start": 1826
+            },
+            {
+              "old_start": 1840,
+              "new_start": 1836
+            },
+            {
+              "old_start": 1894,
+              "new_start": 1890
+            },
+            {
+              "old_start": 1917,
+              "new_start": 1913
+            },
+            {
+              "old_start": 1942,
+              "new_start": 1938
+            },
+            {
+              "old_start": 1954,
+              "new_start": 1950
+            },
+            {
+              "old_start": 1962,
+              "new_start": 1958
+            },
+            {
+              "old_start": 1973,
+              "new_start": 1969
+            },
+            {
+              "old_start": 1988,
+              "new_start": 1984
+            },
+            {
+              "old_start": 2313,
+              "new_start": 2316
+            },
+            {
+              "old_start": 2981,
+              "new_start": 2984
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "drivers/net/team/team_mode_loadbalance.c",
+          "changed_lines": [
+            "-\tif (!team_trylock(team)) {",
+            "+\tif (!mutex_trylock(&team->lock)) {",
+            "-\tteam_unlock(team);",
+            "+\tmutex_unlock(&team->lock);"
+          ],
+          "hunks": [
+            {
+              "old_start": 478,
+              "new_start": 478
+            },
+            {
+              "old_start": 515,
+              "new_start": 515
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "include/linux/if_team.h",
+          "changed_lines": [
+            "+\tstruct lock_class_key team_lock_key;",
+            "-static inline void __team_lock(struct team *team)",
+            "-{",
+            "-\tmutex_lock(&team->lock);",
+            "-}",
+            "-",
+            "-static inline int team_trylock(struct team *team)",
+            "-{",
+            "-\treturn mutex_trylock(&team->lock);",
+            "-}",
+            "-",
+            "-#ifdef CONFIG_LOCKDEP",
+            "-static inline void team_lock(struct team *team)",
+            "-{",
+            "-\tASSERT_RTNL();",
+            "-\tmutex_lock_nested(&team->lock, team->dev->nested_level);",
+            "-}",
+            "-",
+            "-#else",
+            "-static inline void team_lock(struct team *team)",
+            "-{",
+            "-\t__team_lock(team);",
+            "-}",
+            "-#endif",
+            "-",
+            "-static inline void team_unlock(struct team *team)",
+            "-{",
+            "-\tmutex_unlock(&team->lock);",
+            "-}",
+            "-"
+          ],
+          "hunks": [
+            {
+              "old_start": 221,
+              "new_start": 221
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] Revert \"net: team: do not use dynamic lockdep key\"\n\nThis reverts commit 39285e124edbc752331e98ace37cc141a6a3747a.\n\nLooks like the change has unintended consequences in exposing\nobjects before they are initialized. Let's drop this patch\nand try again in net-next.\n\nReported-by: syzbot+44ae022028805f4600fc@syzkaller.appspotmail.com\nFixes: 39285e124edb (\"net: team: do not use dynamic lockdep key\")\nLink: https://lore.kernel.org/all/20230907103124.6adb7256@kernel.org/\nSigned-off-by: Jakub Kicinski <kuba@kernel.org>\n---\n drivers/net/team/team.c                  | 111 ++++++++++++-----------\n drivers/net/team/team_mode_loadbalance.c |   4 +-\n include/linux/if_team.h                  |  30 +-----\n 3 files changed, 60 insertions(+), 85 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=6afcf0fb92701487421aa73c692855aa70fbc796"
+    }
+  ]
+}

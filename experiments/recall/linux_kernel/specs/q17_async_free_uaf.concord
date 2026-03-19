@@ -1,0 +1,327 @@
+// =============================================================================
+// Q17: Async Free UAF (Missing Wait/Drain)
+// =============================================================================
+// 覆盖漏洞:
+//   - SYZBOT-80620e2d0d0a33b0: fput() 异步释放，abort 路径立即 kfree 导致 UAF
+//   - SYZBOT-2cb5a6c573e98db5: bpf_link 释放未等待 RCU grace period
+//   - 类似: 异步释放机制与同步释放混用导致的 UAF
+//
+// 问题模式:
+//   - 使用异步释放（fput/call_rcu/workqueue）但未等待完成
+//   - 在异步释放回调执行前，同步路径已经 kfree 了对象
+//   - 异步回调访问已释放的内存 -> UAF
+//
+// 修复:
+//   - 使用 __fput_sync() 替代 fput() 确保同步释放
+//   - 或在 kfree 前等待 RCU grace period
+//   - 或使用引用计数确保对象生命周期
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Pattern 1: fput 后立即 kfree
+// -----------------------------------------------------------------------------
+pattern FputThenKfree {
+    use_topology: LinuxKernel;
+
+    event Fput matches call("fput", $file);
+    event Kfree matches call("kfree", $obj)
+                or matches call("kvfree", $obj)
+                or matches call("vfree", $obj);
+
+    event FputSync matches call("__fput_sync", $file)
+                   or matches call("fput_sync", $file);
+
+    check {
+        happens_before(Fput, Kfree)
+    }
+
+    guard SyncFputProtection protects Kfree when FputSync;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 2: call_rcu 后立即 kfree
+// -----------------------------------------------------------------------------
+pattern CallRcuThenKfree {
+    use_topology: LinuxKernel;
+
+    event CallRcu matches call("call_rcu", $head, _)
+                  or matches call("call_rcu_tasks", $head, _)
+                  or matches call("call_rcu_tasks_trace", $head, _);
+
+    // kfree_rcu 本身就是“延迟到 RCU 回调后释放”的安全释放语义，
+    // 不应与 call_rcu 组合直接判定为风险。
+    event Kfree matches call("kfree", $obj);
+
+    event RcuSync matches call("synchronize_rcu")
+                  or matches call("rcu_barrier")
+                  or matches call("synchronize_rcu_tasks");
+
+    check {
+        happens_before(CallRcu, Kfree)
+    }
+
+    guard RcuSyncProtection protects Kfree when RcuSync;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3: 工作队列提交后释放
+// -----------------------------------------------------------------------------
+pattern WorkQueueThenFree {
+    use_topology: LinuxKernel;
+
+    event QueueWork matches call("queue_work", _, $work)
+                    or matches call("queue_delayed_work", _, $work, _)
+                    or matches call("schedule_work", $work)
+                    or matches call("schedule_delayed_work", $work, _);
+
+    event FreeContainer matches call("kfree", $container)
+                        or matches call("kvfree", $container);
+
+    // 安全模式：worker 从 work 反推 container 后在 worker 内释放
+    event ContainerFromWork matches call("container_of", $work, _, _);
+
+    event FlushWork matches call("cancel_work_sync", $work)
+                    or matches call("cancel_delayed_work_sync", $work)
+                    or matches call("flush_work", $work)
+                    or matches call("flush_workqueue", _);
+
+    check {
+        happens_before(QueueWork, FreeContainer)
+        is_concurrent(QueueWork, FreeContainer)
+    }
+
+    guard FlushProtection protects FreeContainer when FlushWork;
+    guard WorkerContainerProtection protects FreeContainer when ContainerFromWork;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 4: Timer 启动后释放
+// -----------------------------------------------------------------------------
+pattern TimerThenFree {
+    use_topology: LinuxKernel;
+
+    event TimerStart matches call("mod_timer", $timer, _)
+                     or matches call("add_timer", $timer)
+                     or matches call("timer_setup", $timer, _, _);
+
+    event FreeContainer matches call("kfree", $container);
+
+    event TimerCancel matches call("del_timer_sync", $timer)
+                      or matches call("timer_delete_sync", $timer)
+                      or matches call("del_timer", $timer);
+
+    check {
+        happens_before(TimerStart, FreeContainer)
+    }
+
+    guard TimerCancelProtection protects FreeContainer when TimerCancel;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 5: 引用计数归零后异步访问
+// -----------------------------------------------------------------------------
+pattern RefcountZeroAsyncAccess {
+    use_topology: LinuxKernel;
+
+    event RefcountZero matches call("refcount_dec_and_test", $ref)
+                       or matches call("kref_put", $ref, _)
+                       or matches call("atomic_dec_and_test", $ref);
+
+    event FreeObj matches call("kfree", $obj);
+
+    event AsyncCallback matches call("call_rcu", _, _)
+                        or matches call("queue_work", _, _);
+
+    check {
+        happens_before(RefcountZero, FreeObj)
+        is_concurrent(FreeObj, AsyncCallback)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 6: 网络设备引用计数释放后的异步访问
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-1ec2f6a450f0b54a: __linkwatch_run_queue UAF
+//   - linkwatch_do_dev 调用 __dev_put 后设备可能被释放
+//
+// 问题模式:
+//   - __dev_put 释放 linkwatch 引用后，引用计数可能降为 1
+//   - netdev_run_todo 等待引用计数变为 1 后释放设备
+//   - 后续访问已释放的设备 -> UAF
+
+pattern NetdevRefDropAsyncAccess {
+    use_topology: LinuxKernel;
+
+    // 设备引用释放
+    event RefDrop matches call("__dev_put", $dev)
+                  or matches call("dev_put", $dev)
+                  or matches call("netdev_put", $dev, _);
+
+    // 释放后可能的访问
+    event AsyncAccess matches call("linkwatch_do_dev", $dev)
+                      or matches call("netdev_unlock_ops", $dev)
+                      or matches call("netdev_lock_ops", $dev)
+                      or matches call("kobject_put", _)
+                      or matches call("dev_get_flags", $dev);
+
+    // 设备释放路径
+    event DeviceFree matches call("netdev_run_todo")
+                     or matches call("free_netdev", $dev);
+
+    // 引用持有作为保护
+    event RefHold matches call("dev_hold", $dev)
+                  or matches call("netdev_hold", $dev, _, _)
+                  or matches call("__dev_hold", $dev);
+
+    check {
+        happens_before(RefDrop, AsyncAccess)
+        is_concurrent(AsyncAccess, DeviceFree)
+    }
+
+    guard RefHoldProtection protects AsyncAccess when RefHold;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 7: linkwatch 引用释放时序问题
+// -----------------------------------------------------------------------------
+// 精确覆盖 linkwatch_do_dev 中 __dev_put 位置不当的问题
+
+pattern LinkwatchRefDropTiming {
+    use_topology: LinuxKernel;
+
+    // linkwatch 处理函数
+    event LinkwatchProcess matches call("linkwatch_do_dev", $dev)
+                          or matches call("__linkwatch_run_queue");
+
+    // 引用释放
+    event RefDrop matches call("__dev_put", $dev);
+
+    // 后续设备访问（应在引用释放前完成）
+    event DeviceAccess matches call("netdev_unlock_ops", $dev)
+                       or matches call("rfc2863_policy", $dev)
+                       or matches call("linkwatch_fire_event", $dev);
+
+    check {
+        happens_before(RefDrop, DeviceAccess)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 8: RCU 回调与同步释放竞争
+// -----------------------------------------------------------------------------
+// 覆盖: call_rcu 注册回调后，同步路径提前释放对象
+
+pattern RcuCallbackSyncFreeRace {
+    use_topology: LinuxKernel;
+
+    // RCU 回调注册
+    event RcuCallback matches call("call_rcu", $head, $func)
+                      or matches call("call_srcu", _, $head, $func);
+
+    // 同步释放路径
+    event SyncFree matches call("kfree", $obj)
+                   or matches call("kvfree", $obj)
+                   or matches call("vfree", $obj);
+
+    // RCU 同步等待
+    event RcuWait matches call("synchronize_rcu")
+                  or matches call("rcu_barrier")
+                  or matches call("synchronize_srcu", _);
+
+    check {
+        happens_before(RcuCallback, SyncFree)
+        is_concurrent(RcuCallback, SyncFree)
+    }
+
+    guard RcuWaitProtection protects SyncFree when RcuWait;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 6: 网络设备引用计数释放后的异步访问
+// -----------------------------------------------------------------------------
+// 覆盖 SYZBOT-1ec2f6a450f0b54a: linkwatch 路径的 UAF
+// 问题: __dev_put 释放引用后，linkwatch 回调仍在访问设备
+
+pattern NetdevRefDropAsyncAccess {
+    use_topology: LinuxKernel;
+
+    // 设备引用计数释放
+    event RefDrop matches call("__dev_put", $dev)
+                  or matches call("dev_put", $dev)
+                  or matches call("netdev_put", $dev, _);
+
+    // 异步访问设备（linkwatch、kobject 等路径）
+    event AsyncAccess matches call("linkwatch_do_dev", $dev)
+                      or matches call("netdev_unlock_ops", $dev)
+                      or matches call("__linkwatch_run_queue")
+                      or matches call("kobject_put", _)
+                      or matches call("rfc2863_policy", $dev);
+
+    // 设备引用保持
+    event RefHold matches call("dev_hold", $dev)
+                  or matches call("__dev_hold", $dev)
+                  or matches call("netdev_hold", $dev, _, _);
+
+    check {
+        happens_before(RefDrop, AsyncAccess)
+    }
+
+    guard RefHoldProtection protects AsyncAccess when RefHold;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 7: netdev_run_todo 与 linkwatch 并发
+// -----------------------------------------------------------------------------
+// 检测: netdev_run_todo 释放设备时，linkwatch 仍在处理
+
+pattern NetdevTodoLinkwatchRace {
+    use_topology: LinuxKernel;
+
+    // 设备释放路径
+    event TodoFree matches call("netdev_run_todo")
+                   or matches call("netdev_wait_allrefs_any", _);
+
+    // linkwatch 处理路径
+    event LinkwatchProcess matches call("linkwatch_do_dev", $dev)
+                          or matches call("__linkwatch_run_queue");
+
+    // linkwatch 同步（确保 linkwatch 完成）
+    event LinkwatchSync matches call("linkwatch_sync_dev", $dev)
+                        or matches call("linkwatch_forget_dev", $dev);
+
+    check {
+        is_concurrent(TodoFree, LinkwatchProcess)
+    }
+
+    guard LinkwatchSyncProtection protects LinkwatchProcess when LinkwatchSync;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 8: 异步释放与同步访问的竞争
+// -----------------------------------------------------------------------------
+// 通用模式：异步释放机制（RCU/workqueue）与同步访问路径的竞争
+
+pattern AsyncFreeVsSyncAccess {
+    use_topology: LinuxKernel;
+
+    // 异步释放触发
+    event AsyncFree matches call("call_rcu", _, $callback)
+                    or matches call("kfree_rcu", $obj, _)
+                    or matches call("queue_work", _, $work);
+
+    // 同步访问（在异步释放完成前）
+    event SyncAccess matches call("rcu_dereference", $ptr)
+                     or matches call("rcu_dereference_protected", $ptr, _)
+                     or matches call("list_for_each_entry_rcu", _, _, _);
+
+    // RCU 读锁保护
+    event RCUReadLock matches call("rcu_read_lock");
+    event RCUReadUnlock matches call("rcu_read_unlock");
+
+    check {
+        is_concurrent(AsyncFree, SyncAccess)
+    }
+
+    guard RCUReadProtection protects SyncAccess when RCUReadLock;
+}

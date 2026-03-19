@@ -1,0 +1,196 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "net/sched/sch_sfb.c",
+          "changed_lines": [
+            "-\tstruct Qdisc *child;",
+            "+\tstruct Qdisc *child, *old;",
+            "-\tqdisc_tree_flush_backlog(q->qdisc);",
+            "-\tqdisc_put(q->qdisc);",
+            "+\tqdisc_purge_queue(q->qdisc);",
+            "+\told = q->qdisc;",
+            "+\tqdisc_put(old);"
+          ],
+          "hunks": [
+            {
+              "old_start": 488,
+              "new_start": 488
+            },
+            {
+              "old_start": 518,
+              "new_start": 518
+            },
+            {
+              "old_start": 542,
+              "new_start": 542
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] net: sched: sch_sfb: don't call qdisc_put() while holding\n tree lock\n\nRecent changes that removed rtnl dependency from rules update path of tc\nalso made tcf_block_put() function sleeping. This function is called from\nops->destroy() of several Qdisc implementations, which in turn is called by\nqdisc_put(). Some Qdiscs call qdisc_put() while holding sch tree spinlock,\nwhich results sleeping-while-atomic BUG.\n\nSteps to reproduce for sfb:\n\ntc qdisc add dev ens1f0 handle 1: root sfb\ntc qdisc add dev ens1f0 parent 1:10 handle 50: sfq perturb 10\ntc qdisc change dev ens1f0 root handle 1: sfb\n\nResulting dmesg:\n\n[ 7265.938717] BUG: sleeping function called from invalid context at kernel/locking/mutex.c:909\n[ 7265.940152] in_atomic(): 1, irqs_disabled(): 0, pid: 28579, name: tc\n[ 7265.941455] INFO: lockdep is turned off.\n[ 7265.942744] CPU: 11 PID: 28579 Comm: tc Tainted: G        W         5.3.0-rc8+ #721\n[ 7265.944065] Hardware name: Supermicro SYS-2028TP-DECR/X10DRT-P, BIOS 2.0b 03/30/2017\n[ 7265.945396] Call Trace:\n[ 7265.946709]  dump_stack+0x85/0xc0\n[ 7265.947994]  ___might_sleep.cold+0xac/0xbc\n[ 7265.949282]  __mutex_lock+0x5b/0x960\n[ 7265.950543]  ? tcf_chain0_head_change_cb_del.isra.0+0x1b/0xf0\n[ 7265.951803]  ? tcf_chain0_head_change_cb_del.isra.0+0x1b/0xf0\n[ 7265.953022]  tcf_chain0_head_change_cb_del.isra.0+0x1b/0xf0\n[ 7265.954248]  tcf_block_put_ext.part.0+0x21/0x50\n[ 7265.955478]  tcf_block_put+0x50/0x70\n[ 7265.956694]  sfq_destroy+0x15/0x50 [sch_sfq]\n[ 7265.957898]  qdisc_destroy+0x5f/0x160\n[ 7265.959099]  sfb_change+0x175/0x330 [sch_sfb]\n[ 7265.960304]  tc_modify_qdisc+0x324/0x840\n[ 7265.961503]  rtnetlink_rcv_msg+0x170/0x4b0\n[ 7265.962692]  ? netlink_deliver_tap+0x95/0x400\n[ 7265.963876]  ? rtnl_dellink+0x2d0/0x2d0\n[ 7265.965064]  netlink_rcv_skb+0x49/0x110\n[ 7265.966251]  netlink_unicast+0x171/0x200\n[ 7265.967427]  netlink_sendmsg+0x224/0x3f0\n[ 7265.968595]  sock_sendmsg+0x5e/0x60\n[ 7265.969753]  ___sys_sendmsg+0x2ae/0x330\n[ 7265.970916]  ? ___sys_recv",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e3ae1f96accd21405715fe9c56b4d83bc7d96d44"
+    },
+    {
+      "files": [
+        {
+          "path": "include/net/sch_generic.h",
+          "changed_lines": [
+            "+#include <linux/mutex.h>",
+            "+\t/* Lock protects tcf_block and lifetime-management data of chains",
+            "+\t * attached to the block (refcnt, action_refcnt, explicitly_created).",
+            "+\t */",
+            "+\tstruct mutex lock;"
+          ],
+          "hunks": [
+            {
+              "old_start": 12,
+              "new_start": 12
+            },
+            {
+              "old_start": 352,
+              "new_start": 353
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/sched/cls_api.c",
+          "changed_lines": [
+            "+#define ASSERT_BLOCK_LOCKED(block)\t\t\t\t\t\\",
+            "+\tlockdep_assert_held(&(block)->lock)",
+            "+",
+            "+\tASSERT_BLOCK_LOCKED(block);",
+            "+",
+            "-static void tcf_chain_destroy(struct tcf_chain *chain)",
+            "+/* Returns true if block can be safely freed. */",
+            "+",
+            "+static bool tcf_chain_detach(struct tcf_chain *chain)",
+            "+\tASSERT_BLOCK_LOCKED(block);",
+            "+",
+            "+",
+            "+\tif (list_empty(&block->chain_list) &&",
+            "+\t    refcount_read(&block->refcnt) == 0)",
+            "+\t\treturn true;",
+            "+",
+            "+\treturn false;",
+            "+}",
+            "+",
+            "+static void tcf_block_destroy(struct tcf_block *block)",
+            "+{",
+            "+\tmutex_destroy(&block->lock);",
+            "+\tkfree_rcu(block, rcu);",
+            "+}",
+            "+",
+            "+static void tcf_chain_destroy(struct tcf_chain *chain, bool free_block)",
+            "+{",
+            "+\tstruct tcf_block *block = chain->block;",
+            "+",
+            "-\tif (list_empty(&block->chain_list) && !refcount_read(&block->refcnt))",
+            "-\t\tkfree_rcu(block, rcu);",
+            "+\tif (free_block)",
+            "+\t\ttcf_block_destroy(block);",
+            "+\tASSERT_BLOCK_LOCKED(chain->block);",
+            "+",
+            "+\tASSERT_BLOCK_LOCKED(chain->block);",
+            "+",
+            "+\tASSERT_BLOCK_LOCKED(block);",
+            "+",
+            "-\tstruct tcf_chain *chain = tcf_chain_lookup(block, chain_index);",
+            "+\tstruct tcf_chain *chain = NULL;",
+            "+\tbool is_first_reference;",
+            "+\tmutex_lock(&block->lock);",
+            "+\tchain = tcf_chain_lookup(block, chain_index);",
+            "-\t\t\treturn NULL;",
+            "+\t\t\tgoto errout;",
+            "-\t\t\treturn NULL;",
+            "+\t\t\tgoto errout;",
+            "+\tis_first_reference = chain->refcnt - chain->action_refcnt == 1;",
+            "+\tmutex_unlock(&block->lock);",
+            "-\tif (chain->refcnt - chain->action_refcnt == 1 && !by_act)",
+            "+\tif (is_first_reference && !by_act)",
+            "+",
+            "+errout:",
+            "+\tmutex_unlock(&block->lock);",
+            "+\treturn chain;",
+            "+\tstruct tcf_block *block = chain->block;",
+            "+\tbool is_last, free_block = false;",
+            "+\tunsigned int refcnt;",
+            "+",
+            "+\tmutex_lock(&block->lock);",
+            "-\tchain->refcnt--;",
+            "+",
+            "+\t/* tc_chain_notify_delete can't be called while holding block lock.",
+            "+\t * However, when block is unlocked chain can be changed concurrently, so",
+            "+\t * save these to temporary variables.",
+            "+\t */",
+            "+\trefcnt = --chain->refcnt;",
+            "+\tis_last = refcnt - chain->action_refcnt == 0;",
+            "+\tif (refcnt == 0)",
+            "+\t\tfree_block = tcf_chain_detach(chain);",
+            "+\tmutex_unlock(&block->lock);",
+            "-\tif (chain->refcnt - chain->action_refcnt == 0 && !by_act)",
+            "+\tif (is_last && !by_act)",
+            "-\tif (chain->refcnt == 0) {",
+            "+\tif (refcnt == 0) {",
+            "-\t\ttcf_chain_destroy(chain);",
+            "+\t\ttcf_chain_destroy(chain, free_block);",
+            "+\tmutex_init(&block->lock);",
+            "-\tif (refcount_dec_and_test(&block->refcnt)) {",
+            "+\tif (refcount_dec_and_mutex_lock(&block->refcnt, &block->lock)) {",
+            "+\t\tmutex_unlock(&block->lock);",
+            "-\t\t\tkfree_rcu(block, rcu);",
+            "+\t\t\ttcf_block_destroy(block);"
+          ],
+          "hunks": [
+            {
+              "old_start": 201,
+              "new_start": 201
+            },
+            {
+              "old_start": 212,
+              "new_start": 215
+            },
+            {
+              "old_start": 243,
+              "new_start": 248
+            },
+            {
+              "old_start": 273,
+              "new_start": 304
+            },
+            {
+              "old_start": 287,
+              "new_start": 320
+            },
+            {
+              "old_start": 330,
+              "new_start": 372
+            },
+            {
+              "old_start": 772,
+              "new_start": 828
+            },
+            {
+              "old_start": 835,
+              "new_start": 892
+            },
+            {
+              "old_start": 844,
+              "new_start": 901
+            },
+            {
+              "old_start": 853,
+              "new_start": 911
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] net: sched: protect block state with mutex\n\nCurrently, tcf_block doesn't use any synchronization mechanisms to protect\ncritical sections that manage lifetime of its chains. block->chain_list and\nmultiple variables in tcf_chain that control its lifetime assume external\nsynchronization provided by global rtnl lock. Converting chain reference\ncounting to atomic reference counters is not possible because cls API uses\nmultiple counters and flags to control chain lifetime, so all of them must\nbe synchronized in chain get/put code.\n\nUse single per-block lock to protect block data and manage lifetime of all\nchains on the block. Always take block->lock when accessing chain_list.\nChain get and put modify chain lifetime-management data and parent block's\nchain_list, so take the lock in these functions. Verify block->lock state\nwith assertions in functions that expect to be called with the lock taken\nand are called from multiple places. Take block->lock when accessing\nfilter_chain_list.\n\nIn order to allow parallel update of rules on single block, move all calls\nto classifiers outside of critical sections protected by new block->lock.\nRearrange chain get and put functions code to only access protected chain\ndata while holding block lock:\n- Rearrange code to only access chain reference counter and chain action\n  reference counter while holding block lock.\n- Extract code that requires block->lock from tcf_chain_destroy() into\n  standalone tcf_chain_destroy() function that is called by\n  __tcf_chain_put() in same critical section that changes chain reference\n  counters.\n\nSigned-off-by: Vlad Buslov <vladbu@mellanox.com>\nAcked-by: Jiri Pirko <jiri@mellanox.com>\nSigned-off-by: David S. Miller <davem@davemloft.net>\n---\n include/net/sch_generic.h |  5 +++\n net/sched/cls_api.c       | 84 +++++++++++++++++++++++++++++++++------\n 2 files changed, 76 insertions(+), 13 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=c266f64dbfa2a970a13b0574246c0ddfec492365"
+    }
+  ]
+}

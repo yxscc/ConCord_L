@@ -1,0 +1,51 @@
+bug_id: SYZBOT-ac54455281db908c
+concurrent_entities:
+- 'Thread A: tc qdisc change (sfb_change) holding sch tree spinlock'
+- 'Thread B: concurrent tc filter/chain operations accessing block state'
+fix_detail: Moved qdisc_put() call outside the sch tree spinlock critical section
+  by saving the old qdisc pointer and deferring its release. Additionally introduced
+  a block->lock mutex to protect block/chain lifecycle state that was previously protected
+  by rtnl_lock, enabling safe concurrent access without holding spinlocks.
+fix_strategy: Refactor
+fix_year: '2019'
+interleaving_scenario: '# Thread A: sfb_change() called during tc qdisc change
+
+  #   Thread A: acquires sch tree spinlock (spin_lock_bh)
+
+  #   Thread A: calls qdisc_put(old_child) while holding spinlock
+
+  #   Thread A: qdisc_put -> qdisc_destroy -> sfq_destroy -> tcf_block_put
+
+  #   Thread A: tcf_block_put -> tcf_chain0_head_change_cb_del -> mutex_lock (SLEEPS
+  IN ATOMIC!)
+
+  #   BUG: sleeping function called from invalid context (in_atomic()==1)
+
+  # Fix: defer qdisc_put(old) until after spinlock is released, and add block->lock
+  mutex
+
+  #   for proper synchronization of block/chain state.'
+label_confidence: high
+primitive_category: Explicit_Lock
+publish_year: '2019'
+severity:
+  cvss_base_score: Unknown
+  cvss_severity: Unknown
+shared_resource: struct tcf_block and associated chain lifecycle state (refcnt, action_refcnt,
+  chain_list)
+source: syzbot
+sync_error: Inadequate_Lock
+sync_error_detail: qdisc_put() was called while holding the sch tree spinlock, but
+  qdisc_put() now calls tcf_block_put() which acquires a mutex (sleeping lock), causing
+  a sleeping-in-atomic-context bug. The spinlock scope was too broad, encompassing
+  a call that became sleeping after tcf_block gained a mutex.
+sync_primitives_involved:
+- mutex_lock
+- mutex_unlock
+- mutex_init
+- mutex_destroy
+- spin_lock
+- refcount_dec_and_mutex_lock
+system: Linux
+violation_form: Deadlock
+vulnerability_type: Incorrect-Synchronization

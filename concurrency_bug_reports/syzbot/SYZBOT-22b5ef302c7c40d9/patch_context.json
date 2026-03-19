@@ -1,0 +1,91 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "net/sunrpc/clnt.c",
+          "changed_lines": [
+            "+\txprt_put(rcu_dereference_raw(clnt->cl_xprt));",
+            "-\txprt_put(rcu_dereference_raw(clnt->cl_xprt));"
+          ],
+          "hunks": [
+            {
+              "old_start": 890,
+              "new_start": 890
+            },
+            {
+              "old_start": 907,
+              "new_start": 908
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] SUNRPC: fix use-after-free in rpc_free_client_work()\n\nParts of rpc_free_client() were recently moved to\na separate rpc_free_clent_work().  This introduced\na use-after-free as rpc_clnt_remove_pipedir() calls\nrpc_net_ns(), and that uses clnt->cl_xprt which has already\nbeen freed.\nSo move the call to xprt_put() after the call to\nrpc_clnt_remove_pipedir().\n\nReported-by: syzbot+22b5ef302c7c40d94ea8@syzkaller.appspotmail.com\nFixes: 7c4310ff5642 (\"SUNRPC: defer slow parts of rpc_free_client() to a workqueue.\")\nSigned-off-by: NeilBrown <neilb@suse.de>\nSigned-off-by: Trond Myklebust <trond.myklebust@hammerspace.com>\n---\n net/sunrpc/clnt.c | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=31e9a7f353526bbe53165a292f8ea9695ead3168"
+    },
+    {
+      "files": [
+        {
+          "path": "include/linux/sunrpc/clnt.h",
+          "changed_lines": [
+            "-\tstruct rpc_xprt_iter\tcl_xpi;",
+            "+\t/* cl_work is only needed after cl_xpi is no longer used,",
+            "+\t * and that are of similar size",
+            "+\t */",
+            "+\tunion {",
+            "+\t\tstruct rpc_xprt_iter\tcl_xpi;",
+            "+\t\tstruct work_struct\tcl_work;",
+            "+\t};"
+          ],
+          "hunks": [
+            {
+              "old_start": 71,
+              "new_start": 71
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/sunrpc/clnt.c",
+          "changed_lines": [
+            "+static void rpc_free_client_work(struct work_struct *work)",
+            "+{",
+            "+\tstruct rpc_clnt *clnt = container_of(work, struct rpc_clnt, cl_work);",
+            "+",
+            "+\t/* These might block on processes that might allocate memory,",
+            "+\t * so they cannot be called in rpciod, so they are handled separately",
+            "+\t * here.",
+            "+\t */",
+            "+\trpc_clnt_debugfs_unregister(clnt);",
+            "+\trpc_clnt_remove_pipedir(clnt);",
+            "+",
+            "+\tkfree(clnt);",
+            "+\trpciod_down();",
+            "+}",
+            "-\trpc_clnt_debugfs_unregister(clnt);",
+            "-\trpc_clnt_remove_pipedir(clnt);",
+            "-\trpciod_down();",
+            "-\tkfree(clnt);",
+            "+",
+            "+\tINIT_WORK(&clnt->cl_work, rpc_free_client_work);",
+            "+\tschedule_work(&clnt->cl_work);"
+          ],
+          "hunks": [
+            {
+              "old_start": 880,
+              "new_start": 880
+            },
+            {
+              "old_start": 890,
+              "new_start": 904
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] SUNRPC: defer slow parts of rpc_free_client() to a workqueue.\n\nThe rpciod workqueue is on the write-out path for freeing dirty memory,\nso it is important that it never block waiting for memory to be\nallocated - this can lead to a deadlock.\n\nrpc_execute() - which is often called by an rpciod work item - calls\nrcp_task_release_client() which can lead to rpc_free_client().\n\nrpc_free_client() makes two calls which could potentially block wating\nfor memory allocation.\n\nrpc_clnt_debugfs_unregister() calls into debugfs and will block while\nany of the debugfs files are being accessed.  In particular it can block\nwhile any of the 'open' methods are being called and all of these use\nmalloc for one thing or another.  So this can deadlock if the memory\nallocation waits for NFS to complete some writes via rpciod.\n\nrpc_clnt_remove_pipedir() can take the inode_lock() and while it isn't\nobvious that memory allocations can happen while the lock it held, it is\nsafer to assume they might and to not let rpciod call\nrpc_clnt_remove_pipedir().\n\nSo this patch moves these two calls (together with the final kfree() and\nrpciod_down()) into a work-item to be run from the system work-queue.\nrpciod can continue its important work, and the final stages of the free\ncan happen whenever they happen.\n\nI have seen this deadlock on a 4.12 based kernel where debugfs used\nsynchronize_srcu() when removing objects.  synchronize_srcu() requires a\nworkqueue and there were no free workther threads and none could be\nallocated.  While debugsfs no longer uses SRCU, I believe the deadlock\nis still possible.\n\nSigned-off-by: NeilBrown <neilb@suse.de>\nSigned-off-by: Trond Myklebust <trond.myklebust@hammerspace.com>\n---\n include/linux/sunrpc/clnt.h |  8 +++++++-\n net/sunrpc/clnt.c           | 21 +++++++++++++++++----\n 2 files changed, 24 insertions(+), 5 deletions(-)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=7c4310ff56422ea43418305d22bbc5fe19150ec4"
+    }
+  ]
+}

@@ -9,7 +9,7 @@ C2Graph 的 CPG 是语句级别的简化 CPG，包含：
 from typing import Dict, Set, Optional, List
 from collections import defaultdict
 from .node import Node
-from .edge import Edge
+from .edge import Edge, EdgeType
 
 
 class CPG:
@@ -52,7 +52,19 @@ class CPG:
         
         if from_node and to_node:
             edge.connect_nodes(from_node, to_node)
-    
+
+    def add_edge_by_nodes(self, from_node: Node, to_node: Node, edge_type: EdgeType, properties: dict = None):
+        """通过节点对象直接添加边"""
+        edge_id = f"{from_node.id}-{to_node.id}-{edge_type.name}"
+        edge = Edge(
+            id=edge_id,
+            from_node_id=from_node.id,
+            to_node_id=to_node.id,
+            edge_type=edge_type, # 直接存储枚举成员
+            properties=properties or {}
+        )
+        self.add_edge(edge)
+
     def find_node(self, node_id: str) -> Optional[Node]:
         """根据 ID 查找节点"""
         return self.nodes.get(node_id)

@@ -1,0 +1,192 @@
+# --- Patch attachment: bug1000633.patch (id=8412757) ---
+# HG changeset patch
+# User Botond Ballo <botond@mozilla.com>
+# Date 1398447489 14400
+#      Fri Apr 25 13:38:09 2014 -0400
+# Node ID bd1b6c9e3c9db70702488800db33e7f3bc141d5f
+# Parent  5b54fce4139abc20203f579465d7c351963b3846
+Bug 1000633 - Avoid APZ data race in accessing mAnimation. r=kats
+
+diff --git a/gfx/layers/apz/src/AsyncPanZoomController.cpp b/gfx/layers/apz/src/AsyncPanZoomController.cpp
+--- a/gfx/layers/apz/src/AsyncPanZoomController.cpp
++++ b/gfx/layers/apz/src/AsyncPanZoomController.cpp
+@@ -1597,36 +1597,44 @@ bool AsyncPanZoomController::SampleConte
+                                                             ViewTransform* aNewTransform,
+                                                             ScreenPoint& aScrollOffset) {
+   // The eventual return value of this function. The compositor needs to know
+   // whether or not to advance by a frame as soon as it can. For example, if a
+   // fling is happening, it has to keep compositing so that the animation is
+   // smooth. If an animation frame is requested, it is the compositor's
+   // responsibility to schedule a composite.
+   bool requestAnimationFrame = false;
++  Vector<Task*> deferredTasks;
+ 
+   {
+     ReentrantMonitorAutoEnter lock(mMonitor);
+ 
+     requestAnimationFrame = UpdateAnimation(aSampleTime);
+ 
+     aScrollOffset = mFrameMetrics.GetScrollOffset() * mFrameMetrics.GetZoom();
+     *aNewTransform = GetCurrentAsyncTransform();
+ 
+     LogRendertraceRect(GetGuid(), "viewport", "red",
+       CSSRect(mFrameMetrics.GetScrollOffset(),
+               ParentLayerSize(mFrameMetrics.mCompositionBounds.Size()) / mFrameMetrics.GetZoomToParent()));
+ 
+     mCurrentAsyncScrollOffset = mFrameMetrics.GetScrollOffset();
++
++    // Get any deferred tasks queued up by mAnimation's Sample() (called by
++    // UpdateAnimation()). This needs to be done here since mAnimation can
++    // be destroyed by another thread when we release the monitor, but
++    // the tasks need to be executed after we release the monitor since they
++    // are allowed to call APZCTreeManager methods which can grab the tree lock. 
++    if (mAnimation) {
++      deferredTasks = mAnimation->GetDeferredTasks();
++    }
+   }
+ 
+-  // Execute tasks queued up by mAnimation's Sample() (called by
+-  // UpdateAnimation()) for execution after mMonitor has been released.
+-  if (mAnimation) {
+-    mAnimation->ExecuteDeferredTasks();
++  for (uint32_t i = 0; i < deferredTasks.length(); ++i) {
++    deferredTasks[i]->Run();
+   }
+ 
+   // Cancel the mAsyncScrollTimeoutTask because we will fire a
+   // mozbrowserasyncscroll event or renew the mAsyncScrollTimeoutTask again.
+   if (mAsyncScrollTimeoutTask) {
+     mAsyncScrollTimeoutTask->Cancel();
+     mAsyncScrollTimeoutTask = nullptr;
+   }
+diff --git a/gfx/layers/apz/src/AsyncPanZoomController.h b/gfx/layers/apz/src/AsyncPanZoomController.h
+--- a/gfx/layers/apz/src/AsyncPanZoomController.h
++++ b/gfx/layers/apz/src/AsyncPanZoomController.h
+@@ -938,24 +938,24 @@ public:
+                         TimeDuration::Forever())
+     : mRepaintInterval(aRepaintInterval)
+   { }
+ 
+   virtual bool Sample(FrameMetrics& aFrameMetrics,
+                       const TimeDuration& aDelta) = 0;
+ 
+   /**
+-   * Execute the tasks in |mDeferredTasks| in order. See |mDeferredTasks|
++   * Get the deferred tasks in |mDeferredTasks|. See |mDeferredTasks|
+    * for more information.
++   * Clears |mDeferredTasks|.
+    */
+-  void ExecuteDeferredTasks() {
+-    for (uint32_t i = 0; i < mDeferredTasks.length(); ++i) {
+-      mDeferredTasks[i]->Run();
+-    }
+-    mDeferredTasks.clear();
++  Vector<Task*> GetDeferredTasks() {
++    Vector<Task*> result;
++    mDeferredTasks.swap(result);
++    return result;
+   }
+ 
+   /**
+    * Specifies how frequently (at most) we want to do repaints during the
+    * animation sequence. TimeDuration::Forever() will cause it to only repaint
+    * at the end of the animation.
+    */
+   TimeDuration mRepaintInterval;
+
+
+# --- Patch attachment: bug1000633.patch (id=8412791) ---
+# HG changeset patch
+# User Botond Ballo <botond@mozilla.com>
+# Date 1398447489 14400
+#      Fri Apr 25 13:38:09 2014 -0400
+# Node ID fc39d2dbe051f38f43194195befb32b9eefd2156
+# Parent  5b54fce4139abc20203f579465d7c351963b3846
+Bug 1000633 - Avoid APZ data race in accessing mAnimation. r=kats
+
+diff --git a/gfx/layers/apz/src/AsyncPanZoomController.cpp b/gfx/layers/apz/src/AsyncPanZoomController.cpp
+--- a/gfx/layers/apz/src/AsyncPanZoomController.cpp
++++ b/gfx/layers/apz/src/AsyncPanZoomController.cpp
+@@ -1597,36 +1597,44 @@ bool AsyncPanZoomController::SampleConte
+                                                             ViewTransform* aNewTransform,
+                                                             ScreenPoint& aScrollOffset) {
+   // The eventual return value of this function. The compositor needs to know
+   // whether or not to advance by a frame as soon as it can. For example, if a
+   // fling is happening, it has to keep compositing so that the animation is
+   // smooth. If an animation frame is requested, it is the compositor's
+   // responsibility to schedule a composite.
+   bool requestAnimationFrame = false;
++  Vector<Task*> deferredTasks;
+ 
+   {
+     ReentrantMonitorAutoEnter lock(mMonitor);
+ 
+     requestAnimationFrame = UpdateAnimation(aSampleTime);
+ 
+     aScrollOffset = mFrameMetrics.GetScrollOffset() * mFrameMetrics.GetZoom();
+     *aNewTransform = GetCurrentAsyncTransform();
+ 
+     LogRendertraceRect(GetGuid(), "viewport", "red",
+       CSSRect(mFrameMetrics.GetScrollOffset(),
+               ParentLayerSize(mFrameMetrics.mCompositionBounds.Size()) / mFrameMetrics.GetZoomToParent()));
+ 
+     mCurrentAsyncScrollOffset = mFrameMetrics.GetScrollOffset();
++
++    // Get any deferred tasks queued up by mAnimation's Sample() (called by
++    // UpdateAnimation()). This needs to be done here since mAnimation can
++    // be destroyed by another thread when we release the monitor, but
++    // the tasks need to be executed after we release the monitor since they
++    // are allowed to call APZCTreeManager methods which can grab the tree lock. 
++    if (mAnimation) {
++      deferredTasks = mAnimation->TakeDeferredTasks();
++    }
+   }
+ 
+-  // Execute tasks queued up by mAnimation's Sample() (called by
+-  // UpdateAnimation()) for execution after mMonitor has been released.
+-  if (mAnimation) {
+-    mAnimation->ExecuteDeferredTasks();
++  for (uint32_t i = 0; i < deferredTasks.length(); ++i) {
++    deferredTasks[i]->Run();
+   }
+ 
+   // Cancel the mAsyncScrollTimeoutTask because we will fire a
+   // mozbrowserasyncscroll event or renew the mAsyncScrollTimeoutTask again.
+   if (mAsyncScrollTimeoutTask) {
+     mAsyncScrollTimeoutTask->Cancel();
+     mAsyncScrollTimeoutTask = nullptr;
+   }
+diff --git a/gfx/layers/apz/src/AsyncPanZoomController.h b/gfx/layers/apz/src/AsyncPanZoomController.h
+--- a/gfx/layers/apz/src/AsyncPanZoomController.h
++++ b/gfx/layers/apz/src/AsyncPanZoomController.h
+@@ -938,24 +938,24 @@ public:
+                         TimeDuration::Forever())
+     : mRepaintInterval(aRepaintInterval)
+   { }
+ 
+   virtual bool Sample(FrameMetrics& aFrameMetrics,
+                       const TimeDuration& aDelta) = 0;
+ 
+   /**
+-   * Execute the tasks in |mDeferredTasks| in order. See |mDeferredTasks|
++   * Get the deferred tasks in |mDeferredTasks|. See |mDeferredTasks|
+    * for more information.
++   * Clears |mDeferredTasks|.
+    */
+-  void ExecuteDeferredTasks() {
+-    for (uint32_t i = 0; i < mDeferredTasks.length(); ++i) {
+-      mDeferredTasks[i]->Run();
+-    }
+-    mDeferredTasks.clear();
++  Vector<Task*> TakeDeferredTasks() {
++    Vector<Task*> result;
++    mDeferredTasks.swap(result);
++    return result;
+   }
+ 
+   /**
+    * Specifies how frequently (at most) we want to do repaints during the
+    * animation sequence. TimeDuration::Forever() will cause it to only repaint
+    * at the end of the animation.
+    */
+   TimeDuration mRepaintInterval;

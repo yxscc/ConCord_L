@@ -1,0 +1,332 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/905cf2e5949b6acb3febbc3b419252034f2ec469 ---
+
+From 905cf2e5949b6acb3febbc3b419252034f2ec469 Mon Sep 17 00:00:00 2001
+From: Jan Kneschke <jan.kneschke@oracle.com>
+Date: Tue, 22 Nov 2022 08:49:17 +0100
+Subject: [PATCH] Bug#34824642 data-race on disconnect
+
+TSAN returns a data-race between disconnect() and socket-close().
+
+disconnect() may be called from another thread, while socket-close() is
+called from the io-thread the sockets io-ctx is owned by.
+
+Change
+------
+
+- net::dispatch the socket-cancel to be executed in the io-ctx of the socket.
+- wrap the connections in a shared-pointer to ensure that
+  connection-object stays alive until net::dispatch() is finished even if
+  the connection itself closed in the meantime.
+- moved disconnect() into the .cc file.
+
+Change-Id: I2133475d8e33839824ced150f9f7cf366e5144b6
+---
+ .../unreachable_destinations_quarantine.cc    | 10 +++--
+ router/src/routing/src/classic_connection.cc  | 18 ++++++++
+ router/src/routing/src/classic_connection.h   | 38 ++++++++++++-----
+ .../src/routing/src/connection_container.cc   |  8 ++--
+ router/src/routing/src/connection_container.h |  4 +-
+ router/src/routing/src/mysql_routing.cc       |  4 +-
+ router/src/routing/src/x_connection.cc        | 17 ++++++++
+ router/src/routing/src/x_connection.h         | 42 ++++++++++++-------
+ 8 files changed, 105 insertions(+), 36 deletions(-)
+
+diff --git a/router/src/destination_status/src/unreachable_destinations_quarantine.cc b/router/src/destination_status/src/unreachable_destinations_quarantine.cc
+index f17a32238624..142e7852641c 100644
+--- a/router/src/destination_status/src/unreachable_destinations_quarantine.cc
++++ b/router/src/destination_status/src/unreachable_destinations_quarantine.cc
+@@ -171,8 +171,12 @@ void UnreachableDestinationsQuarantine::stop_quarantine() {
+     std::for_each(std::begin(quarantined_destination_candidates_),
+                   std::end(quarantined_destination_candidates_),
+                   [](auto &dest) {
+-                    dest->server_sock_.cancel();
+-                    dest->timer_.cancel();
++                    auto &io_ctx = dest->server_sock_.get_executor().context();
++
++                    net::dispatch(io_ctx, [dest]() {
++                      dest->server_sock_.cancel();
++                      dest->timer_.cancel();
++                    });
+                   });
+     quarantined_destination_candidates_.clear();
+   }
+@@ -497,4 +501,4 @@ stdx::expected<void, std::error_code> UnreachableDestinationsQuarantine::
+   }
+ 
+   return {};
+-}
+\ No newline at end of file
++}
+diff --git a/router/src/routing/src/classic_connection.cc b/router/src/routing/src/classic_connection.cc
+index d3453ea49bc4..b7d539471235 100644
+--- a/router/src/routing/src/classic_connection.cc
++++ b/router/src/routing/src/classic_connection.cc
+@@ -367,6 +367,24 @@ void MysqlRoutingClassicConnection::async_wait_send_server(Function next) {
+   });
+ }
+ 
++void MysqlRoutingClassicConnection::disconnect() {
++  disconnect_request([this](auto &req) {
++    auto &io_ctx = socket_splicer()->client_conn().connection()->io_ctx();
++
++    if (io_ctx.stopped()) abort();
++
++    req = true;
++
++    // if disconnect is called from another thread,
++    //
++    // queue the cancel in the connections io-ctx to make it thread-safe.
++    net::dispatch(io_ctx, [this, self = shared_from_this()]() {
++      (void)socket_splicer()->client_conn().cancel();
++      (void)socket_splicer()->server_conn().cancel();
++    });
++  });
++}
++
+ // the client didn't send a Greeting before closing the connection.
+ //
+ // Generate a Greeting to be sent to the server, to ensure the router's IP
+diff --git a/router/src/routing/src/classic_connection.h b/router/src/routing/src/classic_connection.h
+index e2797b8c3f38..46e4fd8e0431 100644
+--- a/router/src/routing/src/classic_connection.h
++++ b/router/src/routing/src/classic_connection.h
+@@ -33,6 +33,7 @@
+ 
+ #include "channel.h"
+ #include "connection.h"  // MySQLRoutingConnectionBase
++#include "mysql/harness/net_ts/executor.h"
+ #include "mysql/harness/net_ts/timer.h"
+ #include "mysqlrouter/classic_protocol_message.h"
+ #include "mysqlrouter/classic_protocol_session_track.h"
+@@ -178,8 +179,13 @@ class ClassicProtocolState : public ProtocolStateBase {
+   std::string auth_method_data_;
+ };
+ 
+-class MysqlRoutingClassicConnection : public MySQLRoutingConnectionBase {
+- public:
++class MysqlRoutingClassicConnection
++    : public MySQLRoutingConnectionBase,
++      public std::enable_shared_from_this<MysqlRoutingClassicConnection> {
++ private:
++  // constructor
++  //
++  // use ::create() instead.
+   MysqlRoutingClassicConnection(
+       MySQLRoutingContext &context, RouteDestination *route_destination,
+       std::unique_ptr<ConnectionBase> client_connection,
+@@ -201,6 +207,25 @@ class MysqlRoutingClassicConnection : public MySQLRoutingConnectionBase {
+         connect_timer_{socket_splicer()->client_conn().connection()->io_ctx()} {
+   }
+ 
++ public:
++  // create a new shared_ptr<ThisClass>
++  //
++  template <typename... Args>
++  [[nodiscard]] static std::shared_ptr<MysqlRoutingClassicConnection> create(
++      // clang-format off
++      Args &&... args) {
++    // clang-format on
++
++    // can't use make_unique<> here as the constructor is private.
++    return std::shared_ptr<MysqlRoutingClassicConnection>(
++        new MysqlRoutingClassicConnection(std::forward<Args>(args)...));
++  }
++
++  // get a shared-ptr that refers the same 'this'
++  std::shared_ptr<MysqlRoutingClassicConnection> getptr() {
++    return shared_from_this();
++  }
++
+   static stdx::expected<size_t, std::error_code> encode_error_packet(
+       std::vector<uint8_t> &error_frame, const uint8_t seq_id,
+       const classic_protocol::capabilities::value_type caps,
+@@ -226,14 +251,7 @@ class MysqlRoutingClassicConnection : public MySQLRoutingConnectionBase {
+     return socket_splicer()->server_conn().endpoint();
+   }
+ 
+-  void disconnect() override {
+-    disconnect_request([this](auto &req) {
+-      (void)socket_splicer()->client_conn().cancel();
+-      (void)socket_splicer()->server_conn().cancel();
+-
+-      req = true;
+-    });
+-  }
++  void disconnect() override;
+ 
+   void async_run();
+ 
+diff --git a/router/src/routing/src/connection_container.cc b/router/src/routing/src/connection_container.cc
+index fd59fd6e29c8..a8cc6a67cf0e 100644
+--- a/router/src/routing/src/connection_container.cc
++++ b/router/src/routing/src/connection_container.cc
+@@ -28,7 +28,7 @@
+ IMPORT_LOG_FUNCTIONS()
+ 
+ void ConnectionContainer::add_connection(
+-    std::unique_ptr<MySQLRoutingConnectionBase> connection) {
++    std::shared_ptr<MySQLRoutingConnectionBase> connection) {
+   connections_.put(connection.get(), std::move(connection));
+ }
+ 
+@@ -36,9 +36,7 @@ unsigned ConnectionContainer::disconnect(const AllowedNodes &nodes) {
+   unsigned number_of_disconnected_connections = 0;
+ 
+   auto mark_to_diconnect_if_not_allowed =
+-      [&nodes, &number_of_disconnected_connections](
+-          std::pair<MySQLRoutingConnectionBase *const,
+-                    std::unique_ptr<MySQLRoutingConnectionBase>> &connection) {
++      [&nodes, &number_of_disconnected_connections](auto &connection) {
+         if (std::find_if(nodes.begin(), nodes.end(),
+                          [&connection](const auto &node) {
+                            return node.address.str() ==
+@@ -61,7 +59,7 @@ unsigned ConnectionContainer::disconnect(const AllowedNodes &nodes) {
+ 
+ void ConnectionContainer::disconnect_all() {
+   connections_.for_each(
+-      [](auto &connection) { connection.first->disconnect(); });
++      [](const auto &connection) { connection.first->disconnect(); });
+ }
+ 
+ void ConnectionContainer::remove_connection(
+diff --git a/router/src/routing/src/connection_container.h b/router/src/routing/src/connection_container.h
+index 84c71e2865cc..76775fec8ce4 100644
+--- a/router/src/routing/src/connection_container.h
++++ b/router/src/routing/src/connection_container.h
+@@ -165,7 +165,7 @@ class concurrent_map {
+  */
+ class ConnectionContainer {
+   concurrent_map<MySQLRoutingConnectionBase *,
+-                 std::unique_ptr<MySQLRoutingConnectionBase>>
++                 std::shared_ptr<MySQLRoutingConnectionBase>>
+       connections_;
+ 
+  public:
+@@ -197,7 +197,7 @@ class ConnectionContainer {
+    *
+    * @param connection The connection to MySQL server
+    */
+-  void add_connection(std::unique_ptr<MySQLRoutingConnectionBase> connection);
++  void add_connection(std::shared_ptr<MySQLRoutingConnectionBase> connection);
+ 
+   /**
+    * @brief Disconnects all connections to servers that are not allowed any
+diff --git a/router/src/routing/src/mysql_routing.cc b/router/src/routing/src/mysql_routing.cc
+index a4f9a5621ef1..d391dcc8f5bc 100644
+--- a/router/src/routing/src/mysql_routing.cc
++++ b/router/src/routing/src/mysql_routing.cc
+@@ -786,7 +786,7 @@ void MySQLRouting::create_connection(
+ 
+   switch (context_.get_protocol()) {
+     case BaseProtocol::Type::kClassicProtocol: {
+-      auto new_connection = std::make_unique<MysqlRoutingClassicConnection>(
++      auto new_connection = MysqlRoutingClassicConnection::create(
+           context_, destinations(),
+           std::make_unique<BasicConnection<ClientProtocol>>(
+               std::move(client_socket), client_endpoint),
+@@ -800,7 +800,7 @@ void MySQLRouting::create_connection(
+       net::defer(io_ctx, [new_conn_ptr]() { new_conn_ptr->async_run(); });
+     } break;
+     case BaseProtocol::Type::kXProtocol: {
+-      auto new_connection = std::make_unique<MysqlRoutingXConnection>(
++      auto new_connection = MysqlRoutingXConnection::create(
+           context_, destinations(),
+           std::make_unique<BasicConnection<ClientProtocol>>(
+               std::move(client_socket), client_endpoint),
+diff --git a/router/src/routing/src/x_connection.cc b/router/src/routing/src/x_connection.cc
+index dd18eb50c01f..b3b59babaf8f 100644
+--- a/router/src/routing/src/x_connection.cc
++++ b/router/src/routing/src/x_connection.cc
+@@ -241,6 +241,23 @@ static void discard_current_msg(Channel *src_channel,
+   src_protocol->current_msg_type().reset();
+ }
+ 
++void MysqlRoutingXConnection::disconnect() {
++  disconnect_request([this](auto &req) {
++    auto &io_ctx = socket_splicer()->client_conn().connection()->io_ctx();
++
++    if (io_ctx.stopped()) abort();
++
++    req = true;
++
++    net::dispatch(io_ctx, [this, self = shared_from_this()]() {
++      (void)socket_splicer()->client_conn().cancel();
++      (void)socket_splicer()->server_conn().cancel();
++
++      connector().socket().cancel();
++    });
++  });
++}
++
+ /**
+  * encode a message into a xproto frame.
+  *
+diff --git a/router/src/routing/src/x_connection.h b/router/src/routing/src/x_connection.h
+index c1c651372819..5cc64d80aa1b 100644
+--- a/router/src/routing/src/x_connection.h
++++ b/router/src/routing/src/x_connection.h
+@@ -56,10 +56,13 @@ class XProtocolState : public ProtocolStateBase {
+   std::unique_ptr<Mysqlx::Connection::Capabilities> caps_;
+ };
+ 
+-class MysqlRoutingXConnection : public MySQLRoutingConnectionBase {
+- public:
+-  using connector_type = Connector<std::unique_ptr<ConnectionBase>>;
+-
++class MysqlRoutingXConnection
++    : public MySQLRoutingConnectionBase,
++      public std::enable_shared_from_this<MysqlRoutingXConnection> {
++ private:
++  // constructor
++  //
++  // use ::create() instead.
+   MysqlRoutingXConnection(
+       MySQLRoutingContext &context, RouteDestination *route_destination,
+       std::unique_ptr<ConnectionBase> client_connection,
+@@ -78,6 +81,26 @@ class MysqlRoutingXConnection : public MySQLRoutingConnectionBase {
+             TlsSwitchableConnection{nullptr, nullptr, context.dest_ssl_mode(),
+                                     std::make_unique<XProtocolState>()})} {}
+ 
++ public:
++  using connector_type = Connector<std::unique_ptr<ConnectionBase>>;
++
++  // create a shared_ptr<ThisClass>
++  template <typename... Args>
++  [[nodiscard]] static std::shared_ptr<MysqlRoutingXConnection> create(
++      // clang-format off
++      Args &&... args) {
++    // clang-format on
++
++    // can't use make_unique<> here as the constructor is private.
++    return std::shared_ptr<MysqlRoutingXConnection>(
++        new MysqlRoutingXConnection(std::forward<Args>(args)...));
++  }
++
++  // get a shared-ptr that refers the same 'this'
++  std::shared_ptr<MysqlRoutingXConnection> getptr() {
++    return shared_from_this();
++  }
++
+   static stdx::expected<size_t, std::error_code> encode_error_packet(
+       std::vector<uint8_t> &error_frame, uint16_t error_code,
+       const std::string &msg, const std::string &sql_state = "HY000",
+@@ -99,16 +122,7 @@ class MysqlRoutingXConnection : public MySQLRoutingConnectionBase {
+     return socket_splicer()->server_conn().endpoint();
+   }
+ 
+-  void disconnect() override {
+-    disconnect_request([this](auto &req) {
+-      (void)socket_splicer()->client_conn().cancel();
+-      (void)socket_splicer()->server_conn().cancel();
+-
+-      connector().socket().cancel();
+-
+-      req = true;
+-    });
+-  }
++  void disconnect() override;
+ 
+   enum class Function {
+     kClientRecvCmd,

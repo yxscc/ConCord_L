@@ -1,0 +1,74 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/e58e2c14809ebb7ed380037b7cab352a9b0338c3 ---
+
+From e58e2c14809ebb7ed380037b7cab352a9b0338c3 Mon Sep 17 00:00:00 2001
+From: Jan Kneschke <jan.kneschke@oracle.com>
+Date: Wed, 9 Dec 2020 11:44:35 +0100
+Subject: [PATCH] Bug#32252395 data race in instance_name()
+
+Problem
+=======
+
+ThreadSanitizier reported a data race on "MetadataCacheAPI::inst_name_"
+
+Change
+======
+
+- protect access to inst_name with a Monitor
+
+RB: 25622
+---
+ .../metadata_cache/include/mysqlrouter/metadata_cache.h  | 8 ++++++--
+ router/src/metadata_cache/src/cache_api.cc               | 9 +++++++--
+ 2 files changed, 13 insertions(+), 4 deletions(-)
+
+diff --git a/router/src/metadata_cache/include/mysqlrouter/metadata_cache.h b/router/src/metadata_cache/include/mysqlrouter/metadata_cache.h
+index aba04a79ac0d..b8982f54408c 100644
+--- a/router/src/metadata_cache/include/mysqlrouter/metadata_cache.h
++++ b/router/src/metadata_cache/include/mysqlrouter/metadata_cache.h
+@@ -37,6 +37,7 @@
+ 
+ #include <rapidjson/document.h>
+ 
++#include "mysql/harness/stdx/monitor.h"
+ #include "mysql_router_thread.h"
+ #include "mysqlrouter/cluster_metadata.h"
+ #include "mysqlrouter/datatypes.h"
+@@ -504,10 +505,13 @@ class METADATA_API MetadataCacheAPI : public MetadataCacheAPIBase {
+   void check_auth_metadata_timers() const override;
+ 
+  private:
+-  std::string inst_name_;
++  struct InstData {
++    std::string name;
++  };
++  Monitor<InstData> inst_{{}};
+ 
+   std::atomic<bool> is_initialized_{false};
+-  MetadataCacheAPI() {}
++  MetadataCacheAPI() = default;
+   MetadataCacheAPI(const MetadataCacheAPI &) = delete;
+   MetadataCacheAPI &operator=(const MetadataCacheAPI &) = delete;
+ };
+diff --git a/router/src/metadata_cache/src/cache_api.cc b/router/src/metadata_cache/src/cache_api.cc
+index 5157ac4bfa88..912e59c3395f 100644
+--- a/router/src/metadata_cache/src/cache_api.cc
++++ b/router/src/metadata_cache/src/cache_api.cc
+@@ -138,9 +138,14 @@ void MetadataCacheAPI::cache_init(
+   is_initialized_ = true;
+ }
+ 
+-std::string MetadataCacheAPI::instance_name() const { return inst_name_; }
++std::string MetadataCacheAPI::instance_name() const {
++  // read by rest_api
++  return inst_([](auto &inst) { return inst.name; });
++}
++
+ void MetadataCacheAPI::instance_name(const std::string &inst_name) {
+-  inst_name_ = inst_name;
++  // set by metadata_cache_plugin's start()
++  return inst_([&inst_name](auto &inst) { inst.name = inst_name; });
+ }
+ 
+ std::string MetadataCacheAPI::cluster_type_specific_id() const {

@@ -1,0 +1,46 @@
+bug_id: SYZBOT-b26935466701e56c
+concurrent_entities:
+- 'Workqueue: nf_tables_trans_destroy_work (chain/rule destruction)'
+- 'Softirq: RCU callback context (nft_release_basechain_rcu)'
+- 'Dataplane: ruleset dump readers'
+fix_detail: Replaced call_rcu-based deferred destruction with synchronize_rcu followed
+  by synchronous __nft_release_basechain_now(), ensuring destruction runs in a sleepable
+  context with proper serialization under the transaction mutex. Added lockdep assertions
+  to enforce mutex is held during deactivation.
+fix_strategy: Add_Wait_Drain
+fix_year: '2024'
+interleaving_scenario: '# Thread A (net_device removal path): removes base chain from
+  list, calls call_rcu(nft_release_basechain_rcu)
+
+  # RCU callback (softirq context): nft_release_basechain_rcu fires, calls __nft_release_basechain_now
+
+  #   -> calls nft_rule_expr_deactivate which modifies ->use counters of other chains/sets
+  WITHOUT transaction mutex
+
+  #   -> calls nf_tables_chain_destroy which may sleep (e.g., static_key_slow_dec)
+  — BUG: sleeping in softirq
+
+  # Thread B (concurrent transaction): holds transaction mutex, also modifying ->use
+  counters
+
+  # Result: sleeping in atomic context warning, and unserialized use counter modifications
+  leading to corruption'
+label_confidence: high
+primitive_category: Implicit_API
+publish_year: '2024'
+severity:
+  cvss_base_score: Unknown
+  cvss_severity: Unknown
+shared_resource: nft_chain and nft_set use counters, and associated rule/chain objects
+source: syzbot
+sync_error: Missing_Wait_Drain
+sync_error_detail: Chain/rule destruction was deferred via call_rcu which runs in
+  softirq context where sleeping is forbidden, and the deactivation callbacks modified
+  shared use counters without holding the transaction mutex. synchronize_rcu was needed
+  before synchronous destruction to ensure proper ordering and context.
+sync_primitives_involved:
+- synchronize_rcu
+- lockdep_commit_lock_is_held
+system: Linux
+violation_form: OrderViolation
+vulnerability_type: Incorrect-Synchronization

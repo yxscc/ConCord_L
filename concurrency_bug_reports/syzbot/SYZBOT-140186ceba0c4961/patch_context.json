@@ -1,0 +1,472 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "net/core/sock_map.c",
+          "changed_lines": [
+            "-\tsk_psock_stop(psock, true);",
+            "+\tsk_psock_stop(psock, false);"
+          ],
+          "hunks": [
+            {
+              "old_start": 1578,
+              "new_start": 1578
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] bpf: Fix sockmap calling sleepable function in teardown path\n\nsyzbot reproduced the bug ...\n\n BUG: sleeping function called from invalid context at kernel/workqueue.c:3010\n\n... with the following stack trace fragment ...\n\n start_flush_work kernel/workqueue.c:3010 [inline]\n __flush_work+0x109/0xb10 kernel/workqueue.c:3074\n __cancel_work_timer+0x3f9/0x570 kernel/workqueue.c:3162\n sk_psock_stop+0x4cb/0x630 net/core/skmsg.c:802\n sock_map_destroy+0x333/0x760 net/core/sock_map.c:1581\n inet_csk_destroy_sock+0x196/0x440 net/ipv4/inet_connection_sock.c:1130\n __tcp_close+0xd5b/0x12b0 net/ipv4/tcp.c:2897\n tcp_close+0x29/0xc0 net/ipv4/tcp.c:2909\n\n... introduced by d8616ee2affc. Do a quick trace of the code path and the\nbug is obvious:\n\n   inet_csk_destroy_sock(sk)\n     sk_prot->destroy(sk);      <--- sock_map_destroy\n        sk_psock_stop(, true);   <--- true so cancel workqueue\n          cancel_work_sync()     <--- splat, because *_bh_disable()\n\nWe can not call cancel_work_sync() from inside destroy path. So mark\nthe sk_psock_stop call to skip this cancel_work_sync(). This will avoid\nthe BUG, but means we may run sk_psock_backlog after or during the\ndestroy op. We zapped the ingress_skb queue in sk_psock_stop (safe to\ndo with local_bh_disable) so its empty and the sk_psock_backlog work\nitem will not find any pkts to process here. However, because we are\nnot going to wait for it or clear its ->state its possible it kicks off\nor is already running. This should be 'safe' up until psock drops its\nrefcnt to psock->sk. The sock_put() that drops this reference is only\ndone at psock destroy time from sk_psock_destroy(). This is done through\nworkqueue when sk_psock_drop() is called on psock refnt reaches 0.\nAnd importantly sk_psock_destroy() does a cancel_work_sync(). So trivial\nfix works.\n\nI've had hit or miss luck reproducing this caught it once or twice with\nthe provided reproducer when running with many runners. However, syzkaller\nis very good at reproducing so relying on s",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=697fb80a53642be624f5121b6ca9d66769c180e0"
+    },
+    {
+      "files": [
+        {
+          "path": "include/linux/bpf.h",
+          "changed_lines": [
+            "+void sock_map_destroy(struct sock *sk);"
+          ],
+          "hunks": [
+            {
+              "old_start": 2104,
+              "new_start": 2104
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "include/linux/skmsg.h",
+          "changed_lines": [
+            "+\tvoid (*saved_destroy)(struct sock *sk);"
+          ],
+          "hunks": [
+            {
+              "old_start": 95,
+              "new_start": 95
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/core/skmsg.c",
+          "changed_lines": [
+            "+\tpsock->saved_destroy = prot->destroy;"
+          ],
+          "hunks": [
+            {
+              "old_start": 715,
+              "new_start": 715
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/core/sock_map.c",
+          "changed_lines": [
+            "+void sock_map_destroy(struct sock *sk)",
+            "+{",
+            "+\tvoid (*saved_destroy)(struct sock *sk);",
+            "+\tstruct sk_psock *psock;",
+            "+",
+            "+\trcu_read_lock();",
+            "+\tpsock = sk_psock_get(sk);",
+            "+\tif (unlikely(!psock)) {",
+            "+\t\trcu_read_unlock();",
+            "+\t\tif (sk->sk_prot->destroy)",
+            "+\t\t\tsk->sk_prot->destroy(sk);",
+            "+\t\treturn;",
+            "+\t}",
+            "+",
+            "+\tsaved_destroy = psock->saved_destroy;",
+            "+\tsock_map_remove_links(sk, psock);",
+            "+\trcu_read_unlock();",
+            "+\tsk_psock_stop(psock, true);",
+            "+\tsk_psock_put(sk, psock);",
+            "+\tsaved_destroy(sk);",
+            "+}",
+            "+EXPORT_SYMBOL_GPL(sock_map_destroy);",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 1561,
+              "new_start": 1561
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "net/ipv4/tcp_bpf.c",
+          "changed_lines": [
+            "+\tprot[TCP_BPF_BASE].destroy\t\t= sock_map_destroy;"
+          ],
+          "hunks": [
+            {
+              "old_start": 540,
+              "new_start": 540
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] bpf, sockmap: Fix sk->sk_forward_alloc warn_on in\n sk_stream_kill_queues\n\nDuring TCP sockmap redirect pressure test, the following warning is triggered:\n\nWARNING: CPU: 3 PID: 2145 at net/core/stream.c:205 sk_stream_kill_queues+0xbc/0xd0\nCPU: 3 PID: 2145 Comm: iperf Kdump: loaded Tainted: G        W         5.10.0+ #9\nCall Trace:\n inet_csk_destroy_sock+0x55/0x110\n inet_csk_listen_stop+0xbb/0x380\n tcp_close+0x41b/0x480\n inet_release+0x42/0x80\n __sock_release+0x3d/0xa0\n sock_close+0x11/0x20\n __fput+0x9d/0x240\n task_work_run+0x62/0x90\n exit_to_user_mode_prepare+0x110/0x120\n syscall_exit_to_user_mode+0x27/0x190\n entry_SYSCALL_64_after_hwframe+0x44/0xa9\n\nThe reason we observed is that:\n\nWhen the listener is closing, a connection may have completed the three-way\nhandshake but not accepted, and the client has sent some packets. The child\nsks in accept queue release by inet_child_forget()->inet_csk_destroy_sock(),\nbut psocks of child sks have not released.\n\nTo fix, add sock_map_destroy to release psocks.\n\nSigned-off-by: Wang Yufen <wangyufen@huawei.com>\nSigned-off-by: Daniel Borkmann <daniel@iogearbox.net>\nSigned-off-by: Andrii Nakryiko <andrii@kernel.org>\nAcked-by: Jakub Sitnicki <jakub@cloudflare.com>\nAcked-by: John Fastabend <john.fastabend@gmail.com>\nLink: https://lore.kernel.org/bpf/20220524075311.649153-1-wangyufen@huawei.com\n---\n include/linux/bpf.h   |  1 +\n include/linux/skmsg.h |  1 +\n net/core/skmsg.c      |  1 +\n net/core/sock_map.c   | 23 +++++++++++++++++++++++\n net/ipv4/tcp_bpf.c    |  1 +\n 5 files changed, 27 insertions(+)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/commit/?id=d8616ee2affcff37c5d315310da557a694a3303d"
+    },
+    {
+      "files": [
+        {
+          "path": "Next/SHA1s",
+          "changed_lines": [
+            "+Name\t\tSHA1",
+            "+----\t\t----",
+            "+origin\t\t6bfb56e93bcef41859c2d5ab234ffd80b691be35",
+            "+fixes\t\td06c942efea40e1701ade200477a7449008d9f24",
+            "+mm-hotfixes\t4798f2befab95d579807a56bbb6f99effbdc94bf",
+            "+kbuild-current\tc531e24c7011c68cf04bf46e997dbb632cc2e7ca",
+            "+arc-current\tf978e8023f33d15fa17ea178021f4a0ab175ab4c",
+            "+arm-current\t3cfb3019979666bdf33a1010147363cf05e0f17b",
+            "+arm64-fixes\tf539316fe8106b4f4b4e95c1e70a31b545523b03",
+            "+arm-soc-fixes\t609a097f5f0687539490625523ec3075b7d404b8",
+            "+drivers-memory-fixes\t1332661e09304b7b8e84e5edc11811ba08d12abe",
+            "+tee-fixes\t98268f2a2a9f1dddf20984f79fdc7b655d0e35fe",
+            "+m68k-current\t30b5e6ef4a32ea4985b99200e06d6660a69f9246",
+            "+powerpc-fixes\t3e8635fb2e072672cbc650989ffedf8300ad67fb",
+            "+s390-fixes\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+sparc\t\t05a59d79793d482f628a31753c671f2e92178a21",
+            "+fscrypt-current\t80f6e3080bfcf865062a926817b3ca6c4a137a57",
+            "+net\t\ta6958951ebe7db60e84b2437ee53aa4843028726",
+            "+bpf\t\t7c217aca85dd31dd2c8f45f6a7520767c9fae766",
+            "+ipsec\t\tf85daf0e725358be78dfd208dea5fd665d8cb901",
+            "+netfilter\t7fb0269720d7d5359bc8349eef908a1c96866b65",
+            "+ipvs\t\t05ae2fba821c4d122ab4ba3e52144e21586c4010",
+            "+wireless\t58f9d52ff689a262bec7f5713c07f5a79e115168",
+            "+rdma-fixes\t118f767413ada4eef7825fbd4af7c0866f883441",
+            "+sound-current\t5f3d696eea916693b2d4ed7e62794653fcdd6ec0",
+            "+sound-asoc-fixes\td1d66d35fb70bc84f324d09d03cd28407b2e92c5",
+            "+regmap-fixes\tcc993887f34785da663cf9f5a165410173b4eeac",
+            "+regulator-fixes\t122e951eb8045338089b086c8bd9b0b9afb04a92",
+            "+spi-fixes\t6aa27071e4354c351d98e345fc888b70f335f185",
+            "+pci-current\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+driver-core.current\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+tty.current\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+usb.current\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+usb-gadget-fixes\te49d033bddf5b565044e2abe4241353959bc9120",
+            "+usb-serial-fixes\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+phy\t\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+staging.current\t96f0a54e8e65a765b3a4ad4b53751581f23279f3",
+            "+iio-fixes\tdee61a0ffff512c81a11c0082ccb076c168d784d",
+            "+counter-fixes\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+char-misc.current\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+soundwire-fixes\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+thunderbolt-fixes\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+input-current\t6ab2e51898cd4343bbdf8587af8ce8fbabddbcb5",
+            "+crypto-current\te4e62bbc6aba49a5edb3156ec65f6698ff37d228",
+            "+vfio-fixes\t1ef3342a934e235aca72b4bcc0d6854d80a65077",
+            "+kselftest-fixes\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+modules-fixes\t7390b94a3c2d93272d6da4945b81a9cf78055b7b",
+            "+dmaengine-fixes\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+backlight-fixes\ta38fd8748464831584a19438cbb3082b5a2dab15",
+            "+mtd-fixes\tba7542eb2dd5dfc75c457198b88986642e602065",
+            "+mfd-fixes\ta61f4661fba404418a7c77e86586dc52a58a93c6",
+            "+v4l-dvb-fixes\td4cb77112c7b654d9e95c45b1871b18fe1a62f31",
+            "+reset-fixes\t03cb66463b5547b289099a95ac4ea591cca88ca9",
+            "+mips-fixes\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+at91-fixes\t0c640d9544d0109da3889d71ae77301e556db977",
+            "+omap-fixes\t46ff3df87215ff42c0cd2c4bdb7d74540384a69c",
+            "+kvm-fixes\t6cd88243c7e03845a450795e134b488fc2afb736",
+            "+kvms390-fixes\t242c04f01377122b137e13313190303a27773f70",
+            "+hwmon-fixes\tac6888ac5a11c0a47d1f1da4b7809c0c595fdc5d",
+            "+nvdimm-fixes\td28820419ca332f856cdf8bef0cafed79c29ed05",
+            "+cxl-fixes\tfae8817ae804a682c6823ad1672438f39fc46c28",
+            "+btrfs-fixes\t5f414c4e30de9e89fd544364568fe21c117d0e7e",
+            "+vfs-fixes\tfb4554c2232e44d595920f4d5c66cf8f7d13f9bc",
+            "+dma-mapping-fixes\t18a3c5f7abfdf97f88536d35338ebbee119c355c",
+            "+i3c-fixes\tfe07bfda2fb9cdef8a4d4008a409bb02f35f1bd8",
+            "+drivers-x86-fixes\t44acfc22c7d055d9c4f8f0974ee28422405b971a",
+            "+samsung-krzk-fixes\tc4c79525042a4a7df96b73477feaf232fe44ae81",
+            "+pinctrl-samsung-fixes\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+devicetree-fixes\t927c63e07810fe41cc0428d767ea4b59db193b80",
+            "+scsi-fixes\tec1e8adcbdf661c57c395bca342945f4f815add7",
+            "+drm-fixes\t4b0986a3613c92f4ec1bdc7f60ec66fea135991f",
+            "+amdgpu-fixes\t2c409ba81be25516afe05ae27a4a15da01740b01",
+            "+drm-intel-fixes\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+mmc-fixes\tf616ec25d0bff70bab5d5c9e2515b8ad81a9171a",
+            "+rtc-fixes\tbd33335aa93d615cac77d991c448b986761e7a8d",
+            "+gnss-fixes\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+hyperv-fixes\tf5f93d7f5a5cbfef02609dead21e7056e83f4fab",
+            "+soc-fsl-fixes\t4b0986a3613c92f4ec1bdc7f60ec66fea135991f",
+            "+risc-v-fixes\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+risc-v-mc-fixes\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+pidfd-fixes\t03ba0fe4d09f2eb0a91888caaa057ed67462ae2d",
+            "+fpga-fixes\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+spdx\t\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+gpio-brgl-fixes\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+gpio-intel-fixes\tb93a8b2c5161696e732185311d309e0aaf0575be",
+            "+pinctrl-intel-fixes\tba79c5e45eecb9e009eca7f5da224f6e42bd4fcb",
+            "+erofs-fixes\t8b1ac84dcf2cf0fc86f29e92e5c63c4862de6e55",
+            "+integrity-fixes\t8433856947217ebb5697a8ff9c4c9cad4639a2cf",
+            "+kunit-fixes\tf2906aa863381afb0015a9eb7fefad885d4e5a56",
+            "+ubifs-fixes\tc3c07fc25f37c157fde041b3a0c3dfcb1590cbce",
+            "+memblock-fixes\tc94afc46cae7ad41b2ad6a99368147879f4b0e56",
+            "+cel-fixes\tda9e94fe000e11f21d3d6f66012fe5c6379bd93c",
+            "+irqchip-fixes\t544808f7e21cb9ccdb8f3aa7de594c05b1419061",
+            "+renesas-fixes\t432b52eea3dcf48083bafa4b2b6ef5b054ead609",
+            "+perf-current\teaea45fc0e7b6ae439526b4a41d91230c8517336",
+            "+efi-fixes\t9feaf8b387ee0ece9c1d7add308776b502a35d0c",
+            "+zstd-fixes\t88a309465b3f05a100c3b81966982c0f9f5d23a6",
+            "+drm-misc-fixes\te54a4424925a27ed94dff046db3ce5caf4b1e748",
+            "+kbuild\t\t44688ffd111af31984237f0cba05f2e201eac530",
+            "+clang-format\t781121a7f6d11d7cae44982f174ea82adeec7db0"
+          ],
+          "hunks": [
+            {
+              "old_start": 0,
+              "new_start": 1
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "Next/Trees",
+          "changed_lines": [
+            "+Trees included into this release:",
+            "+",
+            "+Name\t\tType\tURL",
+            "+----\t\t----\t---",
+            "+origin\t\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git#master",
+            "+fixes\t\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/sfr/next-fixes.git#fixes",
+            "+mm-hotfixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/akpm/mm#mm-hotfixes-unstable",
+            "+kbuild-current\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/masahiroy/linux-kbuild.git#fixes",
+            "+arc-current\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/vgupta/arc.git#for-curr",
+            "+arm-current\tgit\tgit://git.armlinux.org.uk/~rmk/linux-arm.git#fixes",
+            "+arm64-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux#for-next/fixes",
+            "+arm-soc-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/soc/soc.git#arm/fixes",
+            "+drivers-memory-fixes\tgit\thttps://git.kernel.org/pub/scm/linux/kernel/git/krzk/linux-mem-ctrl.git#fixes",
+            "+tee-fixes\tgit\thttps://git.linaro.org/people/jens.wiklander/linux-tee.git#fixes",
+            "+m68k-current\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/geert/linux-m68k.git#for-linus",
+            "+powerpc-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/powerpc/linux.git#fixes",
+            "+s390-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/s390/linux.git#fixes",
+            "+sparc\t\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/davem/sparc.git#master",
+            "+fscrypt-current\tgit\tgit://git.kernel.org/pub/scm/fs/fscrypt/fscrypt.git#for-stable",
+            "+net\t\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/netdev/net.git#master",
+            "+bpf\t\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git#master",
+            "+ipsec\t\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/klassert/ipsec.git#master",
+            "+netfilter\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/pablo/nf.git#master",
+            "+ipvs\t\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/horms/ipvs.git#master",
+            "+wireless\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/wireless/wireless.git#for-next",
+            "+rdma-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/rdma/rdma.git#for-rc",
+            "+sound-current\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/tiwai/sound.git#for-linus",
+            "+sound-asoc-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/broonie/sound.git#for-linus",
+            "+regmap-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/broonie/regmap.git#for-linus",
+            "+regulator-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/broonie/regulator.git#for-linus",
+            "+spi-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/broonie/spi.git#for-linus",
+            "+pci-current\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/helgaas/pci.git#for-linus",
+            "+driver-core.current\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/gregkh/driver-core.git#driver-core-linus",
+            "+tty.current\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/gregkh/tty.git#tty-linus",
+            "+usb.current\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/gregkh/usb.git#usb-linus",
+            "+usb-gadget-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/balbi/usb.git#fixes",
+            "+usb-serial-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/johan/usb-serial.git#usb-linus",
+            "+phy\t\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/phy/linux-phy.git#fixes",
+            "+staging.current\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/gregkh/staging.git#staging-linus",
+            "+iio-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/jic23/iio.git#fixes-togreg",
+            "+counter-fixes\tgit\thttps://gitlab.com/vilhelmgray/counter.git#fixes-togreg",
+            "+char-misc.current\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/gregkh/char-misc.git#char-misc-linus",
+            "+soundwire-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/vkoul/soundwire.git#fixes",
+            "+thunderbolt-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/westeri/thunderbolt.git#fixes",
+            "+input-current\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/dtor/input.git#for-linus",
+            "+crypto-current\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/herbert/crypto-2.6.git#master",
+            "+vfio-fixes\tgit\tgit://github.com/awilliam/linux-vfio.git#for-linus",
+            "+kselftest-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/shuah/linux-kselftest.git#fixes",
+            "+modules-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/mcgrof/linux.git#modules-linus",
+            "+dmaengine-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/vkoul/dmaengine.git#fixes",
+            "+backlight-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/lee/backlight.git#for-backlight-fixes",
+            "+mtd-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/mtd/linux.git#mtd/fixes",
+            "+mfd-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/lee/mfd.git#for-mfd-fixes",
+            "+v4l-dvb-fixes\tgit\tgit://linuxtv.org/mchehab/media-next.git#fixes",
+            "+reset-fixes\tgit\thttps://git.pengutronix.de/git/pza/linux#reset/fixes",
+            "+mips-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/mips/linux.git#mips-fixes",
+            "+at91-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/at91/linux.git#at91-fixes",
+            "+omap-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/tmlind/linux-omap.git#fixes",
+            "+kvm-fixes\tgit\tgit://git.kernel.org/pub/scm/virt/kvm/kvm.git#master",
+            "+kvms390-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/kvms390/linux.git#master",
+            "+hwmon-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/groeck/linux-staging.git#hwmon",
+            "+nvdimm-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/nvdimm/nvdimm.git#libnvdimm-fixes",
+            "+cxl-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/cxl/cxl.git#fixes",
+            "+btrfs-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/kdave/linux.git#next-fixes",
+            "+vfs-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/viro/vfs.git#fixes",
+            "+dma-mapping-fixes\tgit\tgit://git.infradead.org/users/hch/dma-mapping.git#for-linus",
+            "+i3c-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/i3c/linux.git#i3c/fixes",
+            "+drivers-x86-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/pdx86/platform-drivers-x86.git#fixes",
+            "+samsung-krzk-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/krzk/linux.git#fixes",
+            "+pinctrl-samsung-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/pinctrl/samsung.git#fixes",
+            "+devicetree-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/robh/linux.git#dt/linus",
+            "+scsi-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/mkp/scsi.git#fixes",
+            "+drm-fixes\tgit\tgit://git.freedesktop.org/git/drm/drm.git#drm-fixes",
+            "+amdgpu-fixes\tgit\tgit://people.freedesktop.org/~agd5f/linux#drm-fixes",
+            "+drm-intel-fixes\tgit\tgit://anongit.freedesktop.org/drm-intel#for-linux-next-fixes",
+            "+mmc-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/ulfh/mmc.git#fixes",
+            "+rtc-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/abelloni/linux.git#rtc-fixes",
+            "+gnss-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/johan/gnss.git#gnss-linus",
+            "+hyperv-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/hyperv/linux.git#hyperv-fixes",
+            "+soc-fsl-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/leo/linux.git#fix",
+            "+risc-v-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git#fixes",
+            "+risc-v-mc-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/conor/linux.git#dt-fixes",
+            "+pidfd-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/brauner/linux.git#fixes",
+            "+fpga-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/fpga/linux-fpga.git#fixes",
+            "+spdx\t\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/gregkh/spdx.git#spdx-linus",
+            "+gpio-brgl-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/brgl/linux.git#gpio/for-current",
+            "+gpio-intel-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/andy/linux-gpio-intel.git#fixes",
+            "+pinctrl-intel-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/pinctrl/intel.git#fixes",
+            "+erofs-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/xiang/erofs.git#fixes",
+            "+integrity-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/zohar/linux-integrity#fixes",
+            "+kunit-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/shuah/linux-kselftest.git#kunit-fixes",
+            "+ubifs-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/rw/ubifs.git#fixes",
+            "+memblock-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/rppt/memblock.git#fixes",
+            "+cel-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/cel/linux#for-rc",
+            "+irqchip-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/maz/arm-platforms.git#irq/irqchip-fixes",
+            "+renesas-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/geert/renesas-devel.git#fixes",
+            "+perf-current\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/acme/linux.git#perf/urgent",
+            "+efi-fixes\tgit\tgit://git.kernel.org/pub/scm/linux/kernel/git/efi/efi.git#urgent",
+            "+zstd-fixes\tgit\thttps://github.com/terrelln/linux.git#zstd-linus",
+            "+drm-misc-fixes\tgit\tgit://anongit.freedesktop.org/drm/drm-misc#for-linux-next-fixes"
+          ],
+          "hunks": [
+            {
+              "old_start": 0,
+              "new_start": 1
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "Next/merge.log",
+          "changed_lines": [
+            "+$ date -R",
+            "+Thu, 09 Jun 2022 08:37:05 +1000",
+            "+$ git checkout master",
+            "+Already on 'master'",
+            "+$ git reset --hard stable",
+            "+HEAD is now at 9886142c7a22 Merge tag 'input-for-v5.19-rc1' of git://git.kernel.org/pub/scm/linux/kernel/git/dtor/input",
+            "+Merging origin/master (6bfb56e93bce cert host tools: Stop complaining about deprecated OpenSSL functions)",
+            "+$ git merge -m Merge branch 'master' of git://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git origin/master",
+            "+Updating 9886142c7a22..6bfb56e93bce",
+            "+Fast-forward (no commit created; -m option ignored)",
+            "+ arch/x86/include/asm/kvm_host.h                   |  3 ++",
+            "+ arch/x86/include/asm/uaccess.h                    |  2 +-",
+            "+ arch/x86/kvm/mmu/mmu.c                            |  2 +-",
+            "+ arch/x86/kvm/mmu/tdp_iter.c                       |  9 +++++",
+            "+ arch/x86/kvm/mmu/tdp_iter.h                       |  1 +",
+            "+ arch/x86/kvm/mmu/tdp_mmu.c                        | 38 +++++++++++++++---",
+            "+ arch/x86/kvm/svm/nested.c                         |  4 +-",
+            "+ arch/x86/kvm/svm/svm.c                            | 34 ++++++++++------",
+            "+ arch/x86/kvm/svm/svm.h                            |  2 +-",
+            "+ arch/x86/kvm/vmx/vmx.c                            |  1 +",
+            "+ arch/x86/kvm/x86.c                                | 48 +++++++++++++++++------",
+            "+ arch/x86/kvm/xen.h                                |  6 ++-",
+            "+ certs/extract-cert.c                              |  7 ++++",
+            "+ kernel/entry/kvm.c                                |  6 ---",
+            "+ scripts/sign-file.c                               |  7 ++++",
+            "+ security/keys/trusted-keys/trusted_tpm2.c         |  4 +-",
+            "+ tools/testing/selftests/kvm/x86_64/hyperv_clock.c | 10 +++--",
+            "+ virt/kvm/kvm_main.c                               |  5 ++-",
+            "+ 18 files changed, 140 insertions(+), 49 deletions(-)",
+            "+Merging fixes/fixes (d06c942efea4 Merge tag 'for_linus' of git://git.kernel.org/pub/scm/linux/kernel/git/mst/vhost)",
+            "+$ git merge -m Merge branch 'fixes' of git://git.kernel.org/pub/scm/linux/kernel/git/sfr/next-fixes.git fixes/fixes",
+            "+Already up to date.",
+            "+Merging mm-hotfixes/mm-hotfixes-unstable (4798f2befab9 MAINTAINERS: add Miaohe Lin as a memory-failure reviewer)",
+            "+$ git merge -m Merge branch 'mm-hotfixes-unstable' of git://git.kernel.org/pub/scm/linux/kernel/git/akpm/mm mm-hotfixes/mm-hotfixes-unstable",
+            "+Merge made by the 'ort' strategy.",
+            "+ .mailmap            |  1 +",
+            "+ MAINTAINERS         |  1 +",
+            "+ kernel/kthread.c    | 14 +++++++-------",
+            "+ mm/damon/reclaim.c  |  8 ++++++++",
+            "+ mm/memory-failure.c |  8 ++++++++",
+            "+ mm/page_isolation.c |  2 ++",
+            "+ mm/swap.c           |  2 +-",
+            "+ mm/userfaultfd.c    |  2 +-",
+            "+ 8 files changed, 29 insertions(+), 9 deletions(-)",
+            "+Merging kbuild-current/fixes (c531e24c7011 scripts/check-local-export: avoid 'wait $!' for process substitution)",
+            "+$ git merge -m Merge branch 'fixes' of git://git.kernel.org/pub/scm/linux/kernel/git/masahiroy/linux-kbuild.git kbuild-current/fixes",
+            "+Merge made by the 'ort' strategy.",
+            "+ Documentation/process/changes.rst | 12 ++++++++++++",
+            "+ scripts/Makefile.build            |  4 ++--",
+            "+ scripts/check-local-export        | 36 +++++++++++++++++++++---------------",
+            "+ scripts/nsdeps                    |  5 ++---",
+            "+ 4 files changed, 37 insertions(+), 20 deletions(-)",
+            "+Merging arc-current/for-curr (f978e8023f33 ARC: bitops: Change __fls to return unsigned long)",
+            "+$ git merge -m Merge branch 'for-curr' of git://git.kernel.org/pub/scm/linux/kernel/git/vgupta/arc.git arc-current/for-curr",
+            "+Merge made by the 'ort' strategy.",
+            "+ arch/arc/include/asm/bitops.h | 4 ++--",
+            "+ arch/arc/kernel/smp.c         | 2 +-",
+            "+ arch/arc/mm/cache.c           | 4 ++--",
+            "+ 3 files changed, 5 insertions(+), 5 deletions(-)",
+            "+Merging arm-current/fixes (3cfb30199796 ARM: 9197/1: spectre-bhb: fix loop8 sequence for Thumb2)",
+            "+$ git merge -m Merge branch 'fixes' of git://git.armlinux.org.uk/~rmk/linux-arm.git arm-current/fixes",
+            "+Already up to date.",
+            "+Merging arm64-fixes/for-next/fixes (f539316fe810 arm64/sme: Fix SVE/SME typo in ABI documentation)",
+            "+$ git merge -m Merge branch 'for-next/fixes' of git://git.kernel.org/pub/scm/linux/kernel/git/arm64/linux arm64-fixes/for-next/fixes",
+            "+Merge made by the 'ort' strategy.",
+            "+ Documentation/arm64/sme.rst     | 2 +-",
+            "+ arch/arm64/include/asm/sysreg.h | 4 ++--",
+            "+ 2 files changed, 3 insertions(+), 3 deletions(-)",
+            "+Merging arm-soc-fixes/arm/fixes (609a097f5f06 Merge tag 'v5.18-rockchip-dtsfixes1' of git://git.kernel.org/pub/scm/linux/kernel/git/mmind/linux-rockchip into arm/fixes)",
+            "+$ git merge -m Merge branch 'arm/fixes' of git://git.kernel.org/pub/scm/linux/kernel/git/soc/soc.git arm-soc-fixes/arm/fixes",
+            "+Already up to date.",
+            "+Merging drivers-memory-fixes/fixes (1332661e0930 memory: samsung: exynos5422-dmc: Fix refcount leak in of_get_dram_timings)",
+            "+$ git merge -m Merge branch 'fixes' of https://git.kernel.org/pub/scm/linux/kernel/git/krzk/linux-mem-ctrl.git drivers-memory-fixes/fixes",
+            "+Merge made by the 'ort' strategy.",
+            "+ drivers/memory/Kconfig                  |  1 +",
+            "+ drivers/memory/mtk-smi.c                |  5 ++++-",
+            "+ drivers/memory/samsung/exynos5422-dmc.c | 29 ++++++++++++++++++-----------",
+            "+ 3 files changed, 23 insertions(+), 12 deletions(-)",
+            "+Merging tee-fixes/fixes (98268f2a2a9f Merge branch 'optee_ffa_probe_fix_for_v5.18' into fixes)",
+            "+$ git merge -m Merge branch 'fixes' of https://git.linaro.org/people/jens.wiklander/linux-tee.git tee-fixes/fixes",
+            "+Merge made by the 'ort' strategy.",
+            "+Merging m68k-current/for-linus (30b5e6ef4a32 m68k: atari: Make Atari ROM port I/O write macros return void)",
+            "+$ git merge -m Merge branch 'for-linus' of git://git.kernel.org/pub/scm/linux/kernel/git/geert/linux-m68k.git m68k-current/for-linus",
+            "+Already up to date.",
+            "+Merging powerpc-fixes/fixes (3e8635fb2e07 powerpc/kasan: Force thread size increase with KASAN)",
+            "+$ git merge -m Merge branch 'fixes' of git://git.kernel.org/pub/scm/linux/kernel/git/powerpc/linux.git powerpc-fixes/fixes",
+            "+Auto-merging arch/powerpc/Kconfig",
+            "+Auto-merging arch/powerpc/kernel/process.c",
+            "+Merge made by the 'ort' strategy.",
+            "+ arch/powerpc/Kconfig                      |  2 --",
+            "+ arch/powerpc/include/asm/thread_info.h    | 10 ++++++++--",
+            "+ arch/powerpc/kernel/Makefile              |  2 ++",
+            "+ arch/powerpc/kernel/process.c             |  4 ++--",
+            "+ arch/powerpc/kernel/rtas.c                |  4 ++--",
+            "+ arch/powerpc/kexec/crash.c                |  2 +-",
+            "+ arch/powerpc/platforms/powernv/Makefile   |  1 +",
+            "+ arch/powerpc/platforms/pseries/papr_scm.c |  3 +++",
+            "+ 8 files changed, 19 insertions(+), 9 deletions(-)",
+            "+Merging s390-fixes/fixes (f2906aa86338 Linux 5.19-rc1)",
+            "+$ git merge -m Merge branch 'fixes' of git://git.kernel.org/pub/scm/linux/kernel/git/s390/linux.git s390-fixes/fixes"
+          ],
+          "hunks": [
+            {
+              "old_start": 0,
+              "new_start": 1
+            }
+          ],
+          "functions": []
+        },
+        {
+          "path": "localversion-next",
+          "changed_lines": [
+            "+-next-20220609"
+          ],
+          "hunks": [
+            {
+              "old_start": 0,
+              "new_start": 1
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] Add linux-next specific files for 20220609\n\nSigned-off-by: Stephen Rothwell <sfr@canb.auug.org.au>\n---\n Next/SHA1s        |  353 ++++\n Next/Trees        |  355 ++++\n Next/merge.log    | 4026 +++++++++++++++++++++++++++++++++++++++++++++\n localversion-next |    1 +\n 4 files changed, 4735 insertions(+)\n create mode 100644 Next/SHA1s\n create mode 100644 Next/Trees\n create mode 100644 Next/merge.log\n create mode 100644 localversion-next",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/commit/?id=ff539ac73ea559a8c146d99ab14bfcaddd30547a"
+    }
+  ]
+}

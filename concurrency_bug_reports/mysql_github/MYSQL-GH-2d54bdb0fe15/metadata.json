@@ -1,0 +1,38 @@
+{
+  "id": "MYSQL-GH-2d54bdb0fe15",
+  "source": "mysql_github",
+  "github_sha": "2d54bdb0fe155662e96639cb6f2053422059fe57",
+  "mysql_bug_id": "37486661",
+  "cve": {
+    "id": "MYSQL-GH-2d54bdb0fe15",
+    "published": "2025-02-04T20:05:26.000Z",
+    "descriptions": [
+      {
+        "lang": "en",
+        "value": "Bug#37486661 ndb_metadata thread can deadlock with truncate table\n\nSummary:\n\nPrevent errors through lock corruption during TRUNCATE by not closing\nand reopening the NDB shared table handler while the table is\nrecreated.\n\nProblem:\n\nWhen running continuous TRUNCATE SQL commands, while concurrently\nperforming a NDB Backup, the MySQL Server could hang or ultimately\ncrash. The hang and crash occurred around the same code point, at\nthr_lock(..), respectively with `wait_for_lock` and `has_old_lock`.\n\nAnalysis:\n\nThe order of operations of the TRUNCATE command, at the NDB plugin\nlayer, can be narrowed to three main operations:\n\n1. CLOSE table (ha_ndbcluster::close)\n2. CREATE TABLE (TRUNCATE <=> DROP AND CREATE with ha_ndbcluster::create)\n3. OPEN table (ha_ndbcluster::open)\n\nBy observing the patterns, it is seen that if the Table undergoing\nTRUNCATE is still under BACKUP then the DROP fails and thus step (2)\nreturns early. This causes the NDB_SHARE, a similar table handle as\nTABLE_SHARE, to continue to exist. On a success case, DROP would cause\nNDB_SHARE to be marked as dropped (ref count = 0) and CREATE would\ncreate a new NDB_SHARE. On a failed DROP case, the original NDB_SHARE\nis not marked as dropped.\n\nAt this point, the OPEN step (3) is run and one of the operations is\nto initialize the thr_lock data for the handler, linking it with the\nNDB_SHARE thr_lock, and setting it into TL_UNLOCK. But, the NDB_SHARE\nand the handler's thr_lock data was LOCK'ed (specifically\nTL_WRITE_ALLOW_WRITE) therefore the aforementioned operation (set to\nTL_UNLOCK) effectively tramples the current lock data.\n\nThe result is a badly cleaned and \"unlocked\" lock. The subsequent\noperations on that Table that require SQL locks might find the two\nproblematic scenarios:\n\n1. Found old lock with an owner and will wait thus, but that owner has\nalready exited and trampled the lock\n\n2. Will find old lock with some bad data and will SIGSEGV when reading\nthe owner.\n\nSolution:\n\nGoing back the call trace for the "
+      }
+    ],
+    "references": [
+      {
+        "url": "https://github.com/mysql/mysql-server/commit/2d54bdb0fe155662e96639cb6f2053422059fe57",
+        "tags": [
+          "patch"
+        ]
+      },
+      {
+        "url": "https://bugs.mysql.com/bug.php?id=37486661",
+        "tags": [
+          "issue-tracking"
+        ]
+      }
+    ]
+  },
+  "github_data": {
+    "sha": "2d54bdb0fe155662e96639cb6f2053422059fe57",
+    "repo": "mysql/mysql-server",
+    "author": "Duarte Patricio",
+    "date": "2025-02-04T20:05:26.000Z",
+    "message": "Bug#37486661 ndb_metadata thread can deadlock with truncate table\n\nSummary:\n\nPrevent errors through lock corruption during TRUNCATE by not closing\nand reopening the NDB shared table handler while the table is\nrecreated.\n\nProblem:\n\nWhen running continuous TRUNCATE SQL commands, while concurrently\nperforming a NDB Backup, the MySQL Server could hang or ultimately\ncrash. The hang and crash occurred around the same code point, at\nthr_lock(..), respectively with `wait_for_lock` and `has_old_lock`.\n\nAnalysis:\n\nThe order of operations of the TRUNCATE command, at the NDB plugin\nlayer, can be narrowed to three main operations:\n\n1. CLOSE table (ha_ndbcluster::close)\n2. CREATE TABLE (TRUNCATE <=> DROP AND CREATE with ha_ndbcluster::create)\n3. OPEN table (ha_ndbcluster::open)\n\nBy observing the patterns, it is seen that if the Table undergoing\nTRUNCATE is still under BACKUP then the DROP fails and thus step (2)\nreturns early. This causes the NDB_SHARE, a similar table handle as\nTABLE_SHARE, to continue to exist. On a success case, DROP would cause\nNDB_SHARE to be marked as dropped (ref count = 0) and CREATE would\ncreate a new NDB_SHARE. On a failed DROP case, the original NDB_SHARE\nis not marked as dropped.\n\nAt this point, the OPEN step (3) is run and one of the operations is\nto initialize the thr_lock data for the handler, linking it with the\nNDB_SHARE thr_lock, and setting it into TL_UNLOCK. But, the NDB_SHARE\nand the handler's thr_lock data was LOCK'ed (specifically\nTL_WRITE_ALLOW_WRITE) therefore the aforementioned operation (set to\nTL_UNLOCK) effectively tramples the current lock data.\n\nThe result is a badly cleaned and \"unlocked\" lock. The subsequent\noperations on that Table that require SQL locks might find the two\nproblematic scenarios:\n\n1. Found old lock with an owner and will wait thus, but that owner has\nalready exited and trampled the lock\n\n2. Will find old lock with some bad data and will SIGSEGV when reading\nthe owner.\n\nSolution:\n\nGoing back the call trace for the TRUNCATE command, the following list\nis an approximate order of operations:\n\n- OPEN table (SQL code)\n- LOCK table (1) (SQL code)\n- CLOSE table (NDB code)\n- TRUNCATE table, i.e., DROP/CREATE (2) (NDB code)\n- OPEN table (3) (NDB code)\n- UNLOCK table (4) (SQL code)\n- CLOSE TABLE (SQL code)\n\nThe Table is already opened before TRUNCATE of SE is\ncalled. Therefore, if CLOSE and OPEN around\nTRUNCATE (ha_ndbcluster::create) can be ignored, then the LOCK\nstructure remains untouched. The Table is already CLOSED when\nUNLOCKED, so it is expected that the resources the HANDLER has\nestablished when OPEN (buffers, etc) are to be freed.\n\nMore specifically:\n\nOn success:\n- DROP will mark the existing (locked) NDB_SHARE as Dropped (not yet physically released as the session has a reference to it)\n- OPEN will create a new NDB_SHARE (2 shares will exist)\n- UNLOCK will remove locks from old NDB_SHARE\n- CLOSE will reduce ref count on old NDB_SHARE decrementing to\nzero + freeing it (1 share exists)\n\nOn failure:\n- DROP will do nothing\n- UNLOCK will remove locks from old NDB_SHARE\n- CLOSE will reduce ref count on old NDB_SHARE, but it will be\nretained (1 share exists)\n\nChange-Id: Ib2cbb3cf49ceac6ad2717e000b5b89beb026e4e4",
+    "search_query": "deadlock"
+  }
+}

@@ -1,0 +1,1710 @@
+# --- Patch attachment: geoaccess (id=664773) ---
+# HG changeset patch
+# User Josh Matthews <josh@joshmatthews.net>
+# Date 1348630024 14400
+# Node ID 7666b6b3492f4bf4e440b88dadb84842997974d7
+# Parent  acd23e460291f32a881c994ec6d0374df3e00cb0
+Bug 769285 - Use separate access tokens for private and public geolocation requests. r=dougt
+
+diff --git a/browser/components/privatebrowsing/src/nsPrivateBrowsingService.js b/browser/components/privatebrowsing/src/nsPrivateBrowsingService.js
+--- a/browser/components/privatebrowsing/src/nsPrivateBrowsingService.js
++++ b/browser/components/privatebrowsing/src/nsPrivateBrowsingService.js
+@@ -458,20 +458,16 @@ PrivateBrowsingService.prototype = {
+                   getService(Ci.nsISecretDecoderRing);
+         sdr.logoutAndTeardown();
+     
+         // clear plain HTTP auth sessions
+         let authMgr = Cc['@mozilla.org/network/http-auth-manager;1'].
+                       getService(Ci.nsIHttpAuthManager);
+         authMgr.clearAll();
+ 
+-        try {
+-          this._prefs.deleteBranch("geo.wifi.access_token.");
+-        } catch (ex) {}
+-
+         if (!this._inPrivateBrowsing) {
+           // Clear the error console
+           let consoleService = Cc["@mozilla.org/consoleservice;1"].
+                                getService(Ci.nsIConsoleService);
+           consoleService.logStringMessage(null); // trigger the listeners
+           consoleService.reset();
+         }
+         break;
+diff --git a/dom/src/geolocation/nsGeolocation.cpp b/dom/src/geolocation/nsGeolocation.cpp
+--- a/dom/src/geolocation/nsGeolocation.cpp
++++ b/dom/src/geolocation/nsGeolocation.cpp
+@@ -326,18 +326,24 @@ nsGeolocationRequest::Cancel()
+   return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsGeolocationRequest::Allow()
+ {
+   nsRefPtr<nsGeolocationService> geoService = nsGeolocationService::GetInstance();
+ 
++  nsCOMPtr<nsIDOMWindow> window;
++  GetWindow(getter_AddRefs(window));
++  nsCOMPtr<nsIWebNavigation> webNav = do_GetInterface(window);
++  nsCOMPtr<nsILoadContext> loadContext = do_QueryInterface(webNav);
++  bool isPrivate = loadContext && loadContext->UsePrivateBrowsing();
++
+   // Kick off the geo device, if it isn't already running
+-  nsresult rv = geoService->StartDevice();
++  nsresult rv = geoService->StartDevice(isPrivate);
+   
+   if (NS_FAILED(rv)) {
+     // Location provider error
+     NotifyError(nsIDOMGeoPositionError::POSITION_UNAVAILABLE);
+     return NS_OK;
+   }
+   
+   nsCOMPtr<nsIDOMGeoPosition> lastPosition = geoService->GetCachedPosition();
+@@ -532,16 +538,17 @@ nsresult nsGeolocationService::Init()
+   // geolocation service can be enabled -> now register observer
+   nsCOMPtr<nsIObserverService> obs = mozilla::services::GetObserverService();
+   if (!obs) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   obs->AddObserver(this, "quit-application", false);
+   obs->AddObserver(this, "mozsettings-changed", false);
++  obs->AddObserver(this, "last-pb-context-exited", false);
+ 
+   nsCOMPtr<nsISimpleEnumerator> geoproviders;
+   catMan->EnumerateCategory("geolocation-provider", getter_AddRefs(geoproviders));
+   if (geoproviders) {
+ 
+     bool hasMore;
+     while (NS_SUCCEEDED(geoproviders->HasMoreElements(&hasMore)) && hasMore) {
+       nsCOMPtr<nsISupports> elem;
+@@ -685,16 +692,21 @@ nsGeolocationService::Observe(nsISupport
+       }
+     
+     // okay to close up.
+     StopDevice();
+     Update(nullptr);
+     return NS_OK;
+   }
+ 
++  if (!strcmp("last-pb-context-exited", aTopic)) {
++    nsCOMPtr<nsIPrefBranch> prefs(do_GetService(NS_PREFSERVICE_CONTRACTID));
++    prefs->DeleteBranch("geo.wifi.access_token.");
++  }
++
+   return NS_ERROR_FAILURE;
+ }
+ 
+ NS_IMETHODIMP
+ nsGeolocationService::Update(nsIDOMGeoPosition *aSomewhere)
+ {
+   SetCachedPosition(aSomewhere);
+ 
+@@ -712,17 +724,17 @@ nsGeolocationService::SetCachedPosition(
+ 
+ nsIDOMGeoPosition*
+ nsGeolocationService::GetCachedPosition()
+ {
+   return mLastPosition;
+ }
+ 
+ nsresult
+-nsGeolocationService::StartDevice()
++nsGeolocationService::StartDevice(bool aRequestPrivate)
+ {
+   if (!sGeoEnabled) {
+     return NS_ERROR_NOT_AVAILABLE;
+   }
+ 
+   // we do not want to keep the geolocation devices online
+   // indefinitely.  Close them down after a reasonable period of
+   // inactivivity
+@@ -737,17 +749,17 @@ nsGeolocationService::StartDevice()
+   // Start them up!
+   nsCOMPtr<nsIObserverService> obs = mozilla::services::GetObserverService();
+   if (!obs) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   for (int32_t i = 0; i < mProviders.Count(); i++) {
+     mProviders[i]->Startup();
+-    mProviders[i]->Watch(this);
++    mProviders[i]->Watch(this, aRequestPrivate);
+     obs->NotifyObservers(mProviders[i],
+                          "geolocation-device-events",
+                          NS_LITERAL_STRING("starting").get());
+   }
+ 
+   return NS_OK;
+ }
+ 
+diff --git a/dom/src/geolocation/nsGeolocation.h b/dom/src/geolocation/nsGeolocation.h
+--- a/dom/src/geolocation/nsGeolocation.h
++++ b/dom/src/geolocation/nsGeolocation.h
+@@ -112,17 +112,17 @@ public:
+   // Management of the nsGeolocation objects
+   void AddLocator(nsGeolocation* locator);
+   void RemoveLocator(nsGeolocation* locator);
+ 
+   void SetCachedPosition(nsIDOMGeoPosition* aPosition);
+   nsIDOMGeoPosition* GetCachedPosition();
+ 
+   // Find and startup a geolocation device (gps, nmea, etc.)
+-  nsresult StartDevice();
++  nsresult StartDevice(bool aRequestPrivate);
+ 
+   // Stop the started geolocation device (gps, nmea, etc.)
+   void     StopDevice();
+   
+   // create, or reinitalize the callback timer
+   void     SetDisconnectTimer();
+ 
+   // request higher accuracy, if possible
+diff --git a/dom/system/GPSDGeolocationProvider.js b/dom/system/GPSDGeolocationProvider.js
+--- a/dom/system/GPSDGeolocationProvider.js
++++ b/dom/system/GPSDGeolocationProvider.js
+@@ -116,17 +116,17 @@ GPSDProvider.prototype = {
+   
+   shutdown: function() {
+     LOG("shutdown called\n"); 
+     this.outputStream.close();
+     this.inputStream.close();
+     this.transport.close(Components.results.NS_OK);
+   },
+   
+-  watch: function(c) {
++  watch: function(c, isPrivate) {
+     LOG("watch called\n");    
+     try {
+         // Go into "watcher" mode
+         var mode = '?WATCH={"enable":true,"json":true}';
+         this.outputStream.write(mode, mode.length);
+     } catch (e) { return; }
+ 
+     var dataListener = {
+diff --git a/dom/system/NetworkGeolocationProvider.js b/dom/system/NetworkGeolocationProvider.js
+--- a/dom/system/NetworkGeolocationProvider.js
++++ b/dom/system/NetworkGeolocationProvider.js
+@@ -66,16 +66,17 @@ function WifiGeoPositionProvider() {
+   try {
+     gTestingEnabled = Services.prefs.getBoolPref("geo.wifi.testing");
+   } catch (e) {}
+ 
+   this.wifiService = null;
+   this.timer = null;
+   this.hasSeenWiFi = false;
+   this.started = false;
++  this.lastRequestPrivate = false;
+ }
+ 
+ WifiGeoPositionProvider.prototype = {
+   classID:          Components.ID("{77DA64D3-7458-4920-9491-86CC9914F904}"),
+   QueryInterface:   XPCOMUtils.generateQI([Ci.nsIGeolocationProvider,
+                                            Ci.nsIWifiListener,
+                                            Ci.nsITimerCallback]),
+   startup:  function() {
+@@ -91,26 +92,28 @@ WifiGeoPositionProvider.prototype = {
+     // always sending data.  It doesn't matter if we have an access point or not.
+     this.timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+     if (!gTestingEnabled)
+       this.timer.initWithCallback(this, 5000, this.timer.TYPE_ONE_SHOT);
+     else
+       this.timer.initWithCallback(this, 200, this.timer.TYPE_REPEATING_SLACK);
+   },
+ 
+-  watch: function(c) {
++  watch: function(c, requestPrivate) {
+     LOG("watch called");
+     if (!this.wifiService) {
+       this.wifiService = Cc["@mozilla.org/wifi/monitor;1"].getService(Components.interfaces.nsIWifiMonitor);
+       this.wifiService.startWatching(this);
++      this.lastRequestPrivate = requestPrivate;
+     }
+     if (this.hasSeenWiFi) {
+       this.hasSeenWiFi = false;
+       this.wifiService.stopWatching(this);
+       this.wifiService.startWatching(this);
++      this.lastRequestPrivate = requestPrivate;
+     }
+   },
+ 
+   shutdown: function() { 
+     LOG("shutdown called");
+     if(this.wifiService) {
+       this.wifiService.stopWatching(this);
+       this.wifiService = null;
+@@ -134,16 +137,18 @@ WifiGeoPositionProvider.prototype = {
+   },
+ 
+   getAccessTokenForURL: function(url)
+   {
+     // check to see if we have an access token:
+     let accessToken = "";
+     try {
+       let accessTokenPrefName = "geo.wifi.access_token." + url;
++      if (this.lastRequestPrivate)
++        accessTokenPrefName += ".private";
+       accessToken = Services.prefs.getCharPref(accessTokenPrefName);
+ 
+       // check to see if it has expired
+       let accessTokenDate = Services.prefs.getIntPref(accessTokenPrefName + ".time");
+       
+       let accessTokenInterval = 1209600;  // seconds in 2 weeks
+       try {
+         accessTokenInterval = Services.prefs.getIntPref("geo.wifi.access_token.recycle_interval");
+@@ -247,16 +252,18 @@ WifiGeoPositionProvider.prototype = {
+         }
+ 
+         // Check to see if we have a new access token
+         let newAccessToken = response.access_token;
+         if (newAccessToken !== undefined)
+         {
+           let accessToken = "";
+           let accessTokenPrefName = "geo.wifi.access_token." + providerUrlBase;
++          if (this.lastRequestPrivate)
++            accessTokenPrefName += ".private";
+           try { accessToken = Services.prefs.getCharPref(accessTokenPrefName); } catch (e) {}
+ 
+           if (accessToken != newAccessToken) {
+             // no match, lets cache
+               LOG("New Access Token: " + newAccessToken + "\n" + accessTokenPrefName);
+               try {
+                 Services.prefs.setIntPref(accessTokenPrefName + ".time", nowInSeconds());
+                 Services.prefs.setCharPref(accessTokenPrefName, newAccessToken);
+diff --git a/dom/system/gonk/GonkGPSGeolocationProvider.cpp b/dom/system/gonk/GonkGPSGeolocationProvider.cpp
+--- a/dom/system/gonk/GonkGPSGeolocationProvider.cpp
++++ b/dom/system/gonk/GonkGPSGeolocationProvider.cpp
+@@ -495,17 +495,17 @@ GonkGPSGeolocationProvider::Startup()
+   mInitThread->Dispatch(NS_NewRunnableMethod(this, &GonkGPSGeolocationProvider::Init),
+                         NS_DISPATCH_NORMAL);
+ 
+   mStarted = true;
+   return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+-GonkGPSGeolocationProvider::Watch(nsIGeolocationUpdate* aCallback)
++GonkGPSGeolocationProvider::Watch(nsIGeolocationUpdate* aCallback, const bool& aPrivate)
+ {
+   mLocationCallback = aCallback;
+   return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ GonkGPSGeolocationProvider::Shutdown()
+ {
+diff --git a/xpcom/system/nsIGeolocationProvider.idl b/xpcom/system/nsIGeolocationProvider.idl
+--- a/xpcom/system/nsIGeolocationProvider.idl
++++ b/xpcom/system/nsIGeolocationProvider.idl
+@@ -41,19 +41,22 @@ interface nsIGeolocationProvider : nsISu
+   /**
+    * Start up the provider.  This is called before any other
+    * method.  may be called multiple times.
+    */
+   void startup();
+ 
+   /**
+    * watch
+-   * When a location change is observed, notify the callback
++   * When a location change is observed, notify the callback. The privacy
++   * argument informs the provider whether the initiating request came from
++   * a private context; it is up to the provider to use that information
++   * in a sensible manner.
+    */
+-  void watch(in nsIGeolocationUpdate callback);
++  void watch(in nsIGeolocationUpdate callback, in boolean requestPrivate);
+ 
+   /**
+    * shutdown
+    * Shuts down the location device.
+    */
+   void shutdown();
+ 
+   /**
+
+
+# --- Patch attachment: geoaccess (id=684787) ---
+# HG changeset patch
+# User Josh Matthews <josh@joshmatthews.net>
+# Date 1353705215 18000
+# Node ID f155fe9538c5558cd9f7984bb96340e7a49a38d5
+# Parent  655d21ae7382967b0ccdd34ae25120132f484284
+Bug 769285 - Use separate access tokens for private and public geolocation requests. r=dougt
+
+diff --git a/browser/components/privatebrowsing/src/nsPrivateBrowsingService.js b/browser/components/privatebrowsing/src/nsPrivateBrowsingService.js
+--- a/browser/components/privatebrowsing/src/nsPrivateBrowsingService.js
++++ b/browser/components/privatebrowsing/src/nsPrivateBrowsingService.js
+@@ -439,20 +439,16 @@ PrivateBrowsingService.prototype = {
+         this._unload();
+         break;
+       case "private-browsing":
+         // clear all auth tokens
+         let sdr = Cc["@mozilla.org/security/sdr;1"].
+                   getService(Ci.nsISecretDecoderRing);
+         sdr.logoutAndTeardown();
+     
+-        try {
+-          this._prefs.deleteBranch("geo.wifi.access_token.");
+-        } catch (ex) {}
+-
+         if (!this._inPrivateBrowsing) {
+           // Clear the error console
+           let consoleService = Cc["@mozilla.org/consoleservice;1"].
+                                getService(Ci.nsIConsoleService);
+           consoleService.logStringMessage(null); // trigger the listeners
+           consoleService.reset();
+         }
+         break;
+diff --git a/dom/src/geolocation/nsGeolocation.cpp b/dom/src/geolocation/nsGeolocation.cpp
+--- a/dom/src/geolocation/nsGeolocation.cpp
++++ b/dom/src/geolocation/nsGeolocation.cpp
+@@ -387,20 +387,25 @@ nsGeolocationRequest::Cancel()
+ 
+   NotifyError(nsIDOMGeoPositionError::PERMISSION_DENIED);
+   return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsGeolocationRequest::Allow()
+ {
+-  nsRefPtr<nsGeolocationService> gs = nsGeolocationService::GetGeolocationService();
++  nsCOMPtr<nsIDOMWindow> window;
++  GetWindow(getter_AddRefs(window));
++  nsCOMPtr<nsIWebNavigation> webNav = do_GetInterface(window);
++  nsCOMPtr<nsILoadContext> loadContext = do_QueryInterface(webNav);
++  bool isPrivate = loadContext && loadContext->UsePrivateBrowsing();
+ 
+   // Kick off the geo device, if it isn't already running
+-  nsresult rv = gs->StartDevice();
++  nsRefPtr<nsGeolocationService> gs = nsGeolocationService::GetGeolocationService();
++  nsresult rv = gs->StartDevice(isPrivate);
+ 
+   if (NS_FAILED(rv)) {
+     // Location provider error
+     NotifyError(nsIDOMGeoPositionError::POSITION_UNAVAILABLE);
+     return NS_OK;
+   }
+ 
+   nsCOMPtr<nsIDOMGeoPosition> lastPosition = gs->GetCachedPosition();
+@@ -914,17 +919,17 @@ nsGeolocationService::SetCachedPosition(
+ 
+ nsIDOMGeoPosition*
+ nsGeolocationService::GetCachedPosition()
+ {
+   return mLastPosition;
+ }
+ 
+ nsresult
+-nsGeolocationService::StartDevice()
++nsGeolocationService::StartDevice(bool aRequestPrivate)
+ {
+   if (!sGeoEnabled || sGeoInitPending) {
+     return NS_ERROR_NOT_AVAILABLE;
+   }
+ 
+   // we do not want to keep the geolocation devices online
+   // indefinitely.  Close them down after a reasonable period of
+   // inactivivity
+@@ -939,17 +944,17 @@ nsGeolocationService::StartDevice()
+   // Start them up!
+   nsCOMPtr<nsIObserverService> obs = mozilla::services::GetObserverService();
+   if (!obs) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   for (int32_t i = 0; i < mProviders.Count(); i++) {
+     mProviders[i]->Startup();
+-    mProviders[i]->Watch(this);
++    mProviders[i]->Watch(this, aRequestPrivate);
+     obs->NotifyObservers(mProviders[i],
+                          "geolocation-device-events",
+                          NS_LITERAL_STRING("starting").get());
+   }
+ 
+   return NS_OK;
+ }
+ 
+diff --git a/dom/src/geolocation/nsGeolocation.h b/dom/src/geolocation/nsGeolocation.h
+--- a/dom/src/geolocation/nsGeolocation.h
++++ b/dom/src/geolocation/nsGeolocation.h
+@@ -120,17 +120,17 @@ public:
+   void AddLocator(nsGeolocation* locator);
+   void RemoveLocator(nsGeolocation* locator);
+ 
+   void SetCachedPosition(nsIDOMGeoPosition* aPosition);
+   nsIDOMGeoPosition* GetCachedPosition();
+   PRBool IsBetterPosition(nsIDOMGeoPosition *aSomewhere);
+ 
+   // Find and startup a geolocation device (gps, nmea, etc.)
+-  nsresult StartDevice();
++  nsresult StartDevice(bool aRequestPrivate);
+ 
+   // Stop the started geolocation device (gps, nmea, etc.)
+   void     StopDevice();
+ 
+   // create, or reinitalize the callback timer
+   void     SetDisconnectTimer();
+ 
+   // request higher accuracy, if possible
+diff --git a/dom/system/GPSDGeolocationProvider.js b/dom/system/GPSDGeolocationProvider.js
+--- a/dom/system/GPSDGeolocationProvider.js
++++ b/dom/system/GPSDGeolocationProvider.js
+@@ -116,17 +116,17 @@ GPSDProvider.prototype = {
+   
+   shutdown: function() {
+     LOG("shutdown called\n"); 
+     this.outputStream.close();
+     this.inputStream.close();
+     this.transport.close(Components.results.NS_OK);
+   },
+   
+-  watch: function(c) {
++  watch: function(c, isPrivate) {
+     LOG("watch called\n");    
+     try {
+         // Go into "watcher" mode
+         var mode = '?WATCH={"enable":true,"json":true}';
+         this.outputStream.write(mode, mode.length);
+     } catch (e) { return; }
+ 
+     var dataListener = {
+diff --git a/dom/system/NetworkGeolocationProvider.js b/dom/system/NetworkGeolocationProvider.js
+--- a/dom/system/NetworkGeolocationProvider.js
++++ b/dom/system/NetworkGeolocationProvider.js
+@@ -11,16 +11,19 @@ Components.utils.import("resource://gre/
+ Components.utils.import("resource://gre/modules/Services.jsm");
+ 
+ const Ci = Components.interfaces;
+ const Cc = Components.classes;
+ 
+ let gLoggingEnabled = false;
+ let gTestingEnabled = false;
+ 
++let gPrivateAccessToken = '';
++let gPrivateAccessTime = 0;
++
+ function LOG(aMsg) {
+   if (gLoggingEnabled)
+   {
+     aMsg = "*** WIFI GEO: " + aMsg + "\n";
+     Cc["@mozilla.org/consoleservice;1"].getService(Ci.nsIConsoleService).logStringMessage(aMsg);
+     dump(aMsg);
+   }
+ }
+@@ -53,29 +56,39 @@ WifiGeoPositionObject.prototype = {
+   QueryInterface:   XPCOMUtils.generateQI([Ci.nsIDOMGeoPosition]),
+ 
+   // Class Info is required to be able to pass objects back into the DOM.
+   classInfo: XPCOMUtils.generateCI({interfaces: [Ci.nsIDOMGeoPosition],
+                                     flags: Ci.nsIClassInfo.DOM_OBJECT,
+                                     classDescription: "wifi geo location position object"}),
+ };
+ 
++function privateBrowsingObserver(aSubject, aTopic, aData) {
++  gPrivateAccessToken = '';
++  gPrivateAccessTime = 0;
++}
++
+ function WifiGeoPositionProvider() {
+   try {
+     gLoggingEnabled = Services.prefs.getBoolPref("geo.wifi.logging.enabled");
+   } catch (e) {}
+ 
+   try {
+     gTestingEnabled = Services.prefs.getBoolPref("geo.wifi.testing");
+   } catch (e) {}
+ 
+   this.wifiService = null;
+   this.timer = null;
+   this.hasSeenWiFi = false;
+   this.started = false;
++  this.lastRequestPrivate = false;
++
++  let obsSvc = Cc["@mozilla.org/observer/service;1"]
++                 .getService(Components.interfaces.nsIObserverService);
++  obsSvc.addObserver(privateBrowsingObserver, "last-pb-context-exited", false);
+ }
+ 
+ WifiGeoPositionProvider.prototype = {
+   classID:          Components.ID("{77DA64D3-7458-4920-9491-86CC9914F904}"),
+   QueryInterface:   XPCOMUtils.generateQI([Ci.nsIGeolocationProvider,
+                                            Ci.nsIWifiListener,
+                                            Ci.nsITimerCallback]),
+   startup:  function() {
+@@ -91,26 +104,28 @@ WifiGeoPositionProvider.prototype = {
+     // always sending data.  It doesn't matter if we have an access point or not.
+     this.timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+     if (!gTestingEnabled)
+       this.timer.initWithCallback(this, 5000, this.timer.TYPE_ONE_SHOT);
+     else
+       this.timer.initWithCallback(this, 200, this.timer.TYPE_REPEATING_SLACK);
+   },
+ 
+-  watch: function(c) {
++  watch: function(c, requestPrivate) {
+     LOG("watch called");
+     if (!this.wifiService) {
+       this.wifiService = Cc["@mozilla.org/wifi/monitor;1"].getService(Components.interfaces.nsIWifiMonitor);
+       this.wifiService.startWatching(this);
++      this.lastRequestPrivate = requestPrivate;
+     }
+     if (this.hasSeenWiFi) {
+       this.hasSeenWiFi = false;
+       this.wifiService.stopWatching(this);
+       this.wifiService.startWatching(this);
++      this.lastRequestPrivate = requestPrivate;
+     }
+   },
+ 
+   shutdown: function() { 
+     LOG("shutdown called");
+     if(this.wifiService) {
+       this.wifiService.stopWatching(this);
+       this.wifiService = null;
+@@ -133,21 +148,30 @@ WifiGeoPositionProvider.prototype = {
+   setHighAccuracy: function(enable) {
+   },
+ 
+   getAccessTokenForURL: function(url)
+   {
+     // check to see if we have an access token:
+     let accessToken = "";
+     try {
+-      let accessTokenPrefName = "geo.wifi.access_token." + url;
+-      accessToken = Services.prefs.getCharPref(accessTokenPrefName);
++      if (this.lastRequestPrivate) {
++        accessToken = gPrivateAccessToken;
++      } else {
++        let accessTokenPrefName = "geo.wifi.access_token." + url;
++        accessToken = Services.prefs.getCharPref(accessTokenPrefName);
++      }
+ 
+       // check to see if it has expired
+-      let accessTokenDate = Services.prefs.getIntPref(accessTokenPrefName + ".time");
++      let accessTokenDate;
++      if (this.lastRequestPrivate) {
++        accessTokenDate = gPrivateAccessTime;
++      } else {
++        Services.prefs.getIntPref(accessTokenPrefName + ".time");
++      }
+       
+       let accessTokenInterval = 1209600;  // seconds in 2 weeks
+       try {
+         accessTokenInterval = Services.prefs.getIntPref("geo.wifi.access_token.recycle_interval");
+       } catch (e) {}
+             
+       if ((Date.now() / 1000) - accessTokenDate > accessTokenInterval)
+         accessToken = "";
+@@ -247,27 +271,36 @@ WifiGeoPositionProvider.prototype = {
+         }
+ 
+         // Check to see if we have a new access token
+         let newAccessToken = response.access_token;
+         if (newAccessToken !== undefined)
+         {
+           let accessToken = "";
+           let accessTokenPrefName = "geo.wifi.access_token." + providerUrlBase;
+-          try { accessToken = Services.prefs.getCharPref(accessTokenPrefName); } catch (e) {}
++          if (this.lastRequestPrivate) {
++            accessTokenPrefName = gPrivateAccessToken;
++          } else {
++            try { accessToken = Services.prefs.getCharPref(accessTokenPrefName); } catch (e) {}
++          }
+ 
+           if (accessToken != newAccessToken) {
+             // no match, lets cache
+-              LOG("New Access Token: " + newAccessToken + "\n" + accessTokenPrefName);
++            LOG("New Access Token: " + newAccessToken + "\n" + accessTokenPrefName);
++            if (this.lastRequestPrivate) {
++              gPrivateAccessToken = newAccessToken;
++              gPrivateAccessTime = nowInSeconds();
++            } else {
+               try {
+                 Services.prefs.setIntPref(accessTokenPrefName + ".time", nowInSeconds());
+                 Services.prefs.setCharPref(accessTokenPrefName, newAccessToken);
+               } catch (x) {
+                   // XXX temporary hack for bug 575346 to allow geolocation to function
+               }
++            }
+           }
+         }
+     }, false);
+ 
+     LOG("************************************* ------>>>> sending.");
+     xhr.send(null);
+   },
+ 
+diff --git a/dom/system/gonk/GonkGPSGeolocationProvider.cpp b/dom/system/gonk/GonkGPSGeolocationProvider.cpp
+--- a/dom/system/gonk/GonkGPSGeolocationProvider.cpp
++++ b/dom/system/gonk/GonkGPSGeolocationProvider.cpp
+@@ -580,17 +580,17 @@ GonkGPSGeolocationProvider::Startup()
+   mInitThread->Dispatch(NS_NewRunnableMethod(this, &GonkGPSGeolocationProvider::Init),
+                         NS_DISPATCH_NORMAL);
+ 
+   mStarted = true;
+   return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+-GonkGPSGeolocationProvider::Watch(nsIGeolocationUpdate* aCallback)
++GonkGPSGeolocationProvider::Watch(nsIGeolocationUpdate* aCallback, bool aPrivate)
+ {
+   MOZ_ASSERT(NS_IsMainThread());
+ 
+   mLocationCallback = aCallback;
+   return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+diff --git a/xpcom/system/nsIGeolocationProvider.idl b/xpcom/system/nsIGeolocationProvider.idl
+--- a/xpcom/system/nsIGeolocationProvider.idl
++++ b/xpcom/system/nsIGeolocationProvider.idl
+@@ -30,30 +30,33 @@ interface nsIGeolocationUpdate : nsISupp
+ 
+ 
+ /**
+  * Interface provides location information to the nsGeolocator
+  * via the nsIDOMGeolocationCallback interface.  After
+  * startup is called, any geo location change should call
+  * callback.update().
+  */
+-[scriptable, uuid(483BE98B-F747-490A-8AF1-53146D2D5373)]
++[scriptable, uuid(d32b87b3-fe96-4f42-81ab-2f39f7ec43ff)]
+ interface nsIGeolocationProvider : nsISupports {
+ 
+   /**
+    * Start up the provider.  This is called before any other
+    * method.  may be called multiple times.
+    */
+   void startup();
+ 
+   /**
+    * watch
+-   * When a location change is observed, notify the callback
++   * When a location change is observed, notify the callback. The privacy
++   * argument informs the provider whether the initiating request came from
++   * a private context; it is up to the provider to use that information
++   * in a sensible manner.
+    */
+-  void watch(in nsIGeolocationUpdate callback);
++  void watch(in nsIGeolocationUpdate callback, in boolean requestPrivate);
+ 
+   /**
+    * shutdown
+    * Shuts down the location device.
+    */
+   void shutdown();
+ 
+   /**
+
+
+# --- Patch attachment: geoaccess (id=689290) ---
+# HG changeset patch
+# Parent c3fdfa6a9169b1a2bd0f7a77ca1a2b1565358b25
+# User Josh Matthews <josh@joshmatthews.net>
+Bug 769285 - Use separate access tokens for private and public geolocation requests. r=dougt
+
+diff --git a/browser/components/privatebrowsing/src/nsPrivateBrowsingService.js b/browser/components/privatebrowsing/src/nsPrivateBrowsingService.js
+--- a/browser/components/privatebrowsing/src/nsPrivateBrowsingService.js
++++ b/browser/components/privatebrowsing/src/nsPrivateBrowsingService.js
+@@ -439,20 +439,16 @@ PrivateBrowsingService.prototype = {
+         this._unload();
+         break;
+       case "private-browsing":
+         // clear all auth tokens
+         let sdr = Cc["@mozilla.org/security/sdr;1"].
+                   getService(Ci.nsISecretDecoderRing);
+         sdr.logoutAndTeardown();
+     
+-        try {
+-          this._prefs.deleteBranch("geo.wifi.access_token.");
+-        } catch (ex) {}
+-
+         if (!this._inPrivateBrowsing) {
+           // Clear the error console
+           let consoleService = Cc["@mozilla.org/consoleservice;1"].
+                                getService(Ci.nsIConsoleService);
+           consoleService.logStringMessage(null); // trigger the listeners
+           consoleService.reset();
+         }
+         break;
+diff --git a/dom/src/geolocation/nsGeolocation.cpp b/dom/src/geolocation/nsGeolocation.cpp
+--- a/dom/src/geolocation/nsGeolocation.cpp
++++ b/dom/src/geolocation/nsGeolocation.cpp
+@@ -387,20 +387,25 @@ nsGeolocationRequest::Cancel()
+ 
+   NotifyError(nsIDOMGeoPositionError::PERMISSION_DENIED);
+   return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+ nsGeolocationRequest::Allow()
+ {
+-  nsRefPtr<nsGeolocationService> gs = nsGeolocationService::GetGeolocationService();
++  nsCOMPtr<nsIDOMWindow> window;
++  GetWindow(getter_AddRefs(window));
++  nsCOMPtr<nsIWebNavigation> webNav = do_GetInterface(window);
++  nsCOMPtr<nsILoadContext> loadContext = do_QueryInterface(webNav);
++  bool isPrivate = loadContext && loadContext->UsePrivateBrowsing();
+ 
+   // Kick off the geo device, if it isn't already running
+-  nsresult rv = gs->StartDevice();
++  nsRefPtr<nsGeolocationService> gs = nsGeolocationService::GetGeolocationService();
++  nsresult rv = gs->StartDevice(isPrivate);
+ 
+   if (NS_FAILED(rv)) {
+     // Location provider error
+     NotifyError(nsIDOMGeoPositionError::POSITION_UNAVAILABLE);
+     return NS_OK;
+   }
+ 
+   nsCOMPtr<nsIDOMGeoPosition> lastPosition = gs->GetCachedPosition();
+@@ -914,17 +919,17 @@ nsGeolocationService::SetCachedPosition(
+ 
+ nsIDOMGeoPosition*
+ nsGeolocationService::GetCachedPosition()
+ {
+   return mLastPosition;
+ }
+ 
+ nsresult
+-nsGeolocationService::StartDevice()
++nsGeolocationService::StartDevice(bool aRequestPrivate)
+ {
+   if (!sGeoEnabled || sGeoInitPending) {
+     return NS_ERROR_NOT_AVAILABLE;
+   }
+ 
+   // we do not want to keep the geolocation devices online
+   // indefinitely.  Close them down after a reasonable period of
+   // inactivivity
+@@ -939,17 +944,17 @@ nsGeolocationService::StartDevice()
+   // Start them up!
+   nsCOMPtr<nsIObserverService> obs = mozilla::services::GetObserverService();
+   if (!obs) {
+     return NS_ERROR_FAILURE;
+   }
+ 
+   for (int32_t i = 0; i < mProviders.Count(); i++) {
+     mProviders[i]->Startup();
+-    mProviders[i]->Watch(this);
++    mProviders[i]->Watch(this, aRequestPrivate);
+     obs->NotifyObservers(mProviders[i],
+                          "geolocation-device-events",
+                          NS_LITERAL_STRING("starting").get());
+   }
+ 
+   return NS_OK;
+ }
+ 
+diff --git a/dom/src/geolocation/nsGeolocation.h b/dom/src/geolocation/nsGeolocation.h
+--- a/dom/src/geolocation/nsGeolocation.h
++++ b/dom/src/geolocation/nsGeolocation.h
+@@ -120,17 +120,17 @@ public:
+   void AddLocator(nsGeolocation* locator);
+   void RemoveLocator(nsGeolocation* locator);
+ 
+   void SetCachedPosition(nsIDOMGeoPosition* aPosition);
+   nsIDOMGeoPosition* GetCachedPosition();
+   PRBool IsBetterPosition(nsIDOMGeoPosition *aSomewhere);
+ 
+   // Find and startup a geolocation device (gps, nmea, etc.)
+-  nsresult StartDevice();
++  nsresult StartDevice(bool aRequestPrivate);
+ 
+   // Stop the started geolocation device (gps, nmea, etc.)
+   void     StopDevice();
+ 
+   // create, or reinitalize the callback timer
+   void     SetDisconnectTimer();
+ 
+   // request higher accuracy, if possible
+diff --git a/dom/system/GPSDGeolocationProvider.js b/dom/system/GPSDGeolocationProvider.js
+--- a/dom/system/GPSDGeolocationProvider.js
++++ b/dom/system/GPSDGeolocationProvider.js
+@@ -116,17 +116,17 @@ GPSDProvider.prototype = {
+   
+   shutdown: function() {
+     LOG("shutdown called\n"); 
+     this.outputStream.close();
+     this.inputStream.close();
+     this.transport.close(Components.results.NS_OK);
+   },
+   
+-  watch: function(c) {
++  watch: function(c, isPrivate) {
+     LOG("watch called\n");    
+     try {
+         // Go into "watcher" mode
+         var mode = '?WATCH={"enable":true,"json":true}';
+         this.outputStream.write(mode, mode.length);
+     } catch (e) { return; }
+ 
+     var dataListener = {
+diff --git a/dom/system/NetworkGeolocationProvider.js b/dom/system/NetworkGeolocationProvider.js
+--- a/dom/system/NetworkGeolocationProvider.js
++++ b/dom/system/NetworkGeolocationProvider.js
+@@ -11,16 +11,19 @@ Components.utils.import("resource://gre/
+ Components.utils.import("resource://gre/modules/Services.jsm");
+ 
+ const Ci = Components.interfaces;
+ const Cc = Components.classes;
+ 
+ let gLoggingEnabled = false;
+ let gTestingEnabled = false;
+ 
++let gPrivateAccessToken = '';
++let gPrivateAccessTime = 0;
++
+ function LOG(aMsg) {
+   if (gLoggingEnabled)
+   {
+     aMsg = "*** WIFI GEO: " + aMsg + "\n";
+     Cc["@mozilla.org/consoleservice;1"].getService(Ci.nsIConsoleService).logStringMessage(aMsg);
+     dump(aMsg);
+   }
+ }
+@@ -53,29 +56,37 @@ WifiGeoPositionObject.prototype = {
+   QueryInterface:   XPCOMUtils.generateQI([Ci.nsIDOMGeoPosition]),
+ 
+   // Class Info is required to be able to pass objects back into the DOM.
+   classInfo: XPCOMUtils.generateCI({interfaces: [Ci.nsIDOMGeoPosition],
+                                     flags: Ci.nsIClassInfo.DOM_OBJECT,
+                                     classDescription: "wifi geo location position object"}),
+ };
+ 
++function privateBrowsingObserver(aSubject, aTopic, aData) {
++  gPrivateAccessToken = '';
++  gPrivateAccessTime = 0;
++}
++
+ function WifiGeoPositionProvider() {
+   try {
+     gLoggingEnabled = Services.prefs.getBoolPref("geo.wifi.logging.enabled");
+   } catch (e) {}
+ 
+   try {
+     gTestingEnabled = Services.prefs.getBoolPref("geo.wifi.testing");
+   } catch (e) {}
+ 
+   this.wifiService = null;
+   this.timer = null;
+   this.hasSeenWiFi = false;
+   this.started = false;
++  this.lastRequestPrivate = false;
++
++  Services.obs.addObserver(privateBrowsingObserver, "last-pb-context-exited", false);
+ }
+ 
+ WifiGeoPositionProvider.prototype = {
+   classID:          Components.ID("{77DA64D3-7458-4920-9491-86CC9914F904}"),
+   QueryInterface:   XPCOMUtils.generateQI([Ci.nsIGeolocationProvider,
+                                            Ci.nsIWifiListener,
+                                            Ci.nsITimerCallback]),
+   startup:  function() {
+@@ -91,26 +102,28 @@ WifiGeoPositionProvider.prototype = {
+     // always sending data.  It doesn't matter if we have an access point or not.
+     this.timer = Cc["@mozilla.org/timer;1"].createInstance(Ci.nsITimer);
+     if (!gTestingEnabled)
+       this.timer.initWithCallback(this, 5000, this.timer.TYPE_ONE_SHOT);
+     else
+       this.timer.initWithCallback(this, 200, this.timer.TYPE_REPEATING_SLACK);
+   },
+ 
+-  watch: function(c) {
++  watch: function(c, requestPrivate) {
+     LOG("watch called");
+     if (!this.wifiService) {
+       this.wifiService = Cc["@mozilla.org/wifi/monitor;1"].getService(Components.interfaces.nsIWifiMonitor);
+       this.wifiService.startWatching(this);
++      this.lastRequestPrivate = requestPrivate;
+     }
+     if (this.hasSeenWiFi) {
+       this.hasSeenWiFi = false;
+       this.wifiService.stopWatching(this);
+       this.wifiService.startWatching(this);
++      this.lastRequestPrivate = requestPrivate;
+     }
+   },
+ 
+   shutdown: function() { 
+     LOG("shutdown called");
+     if(this.wifiService) {
+       this.wifiService.stopWatching(this);
+       this.wifiService = null;
+@@ -133,21 +146,30 @@ WifiGeoPositionProvider.prototype = {
+   setHighAccuracy: function(enable) {
+   },
+ 
+   getAccessTokenForURL: function(url)
+   {
+     // check to see if we have an access token:
+     let accessToken = "";
+     try {
+-      let accessTokenPrefName = "geo.wifi.access_token." + url;
+-      accessToken = Services.prefs.getCharPref(accessTokenPrefName);
++      if (this.lastRequestPrivate) {
++        accessToken = gPrivateAccessToken;
++      } else {
++        let accessTokenPrefName = "geo.wifi.access_token." + url;
++        accessToken = Services.prefs.getCharPref(accessTokenPrefName);
++      }
+ 
+       // check to see if it has expired
+-      let accessTokenDate = Services.prefs.getIntPref(accessTokenPrefName + ".time");
++      let accessTokenDate;
++      if (this.lastRequestPrivate) {
++        accessTokenDate = gPrivateAccessTime;
++      } else {
++        Services.prefs.getIntPref(accessTokenPrefName + ".time");
++      }
+       
+       let accessTokenInterval = 1209600;  // seconds in 2 weeks
+       try {
+         accessTokenInterval = Services.prefs.getIntPref("geo.wifi.access_token.recycle_interval");
+       } catch (e) {}
+             
+       if ((Date.now() / 1000) - accessTokenDate > accessTokenInterval)
+         accessToken = "";
+@@ -247,27 +269,36 @@ WifiGeoPositionProvider.prototype = {
+         }
+ 
+         // Check to see if we have a new access token
+         let newAccessToken = response.access_token;
+         if (newAccessToken !== undefined)
+         {
+           let accessToken = "";
+           let accessTokenPrefName = "geo.wifi.access_token." + providerUrlBase;
+-          try { accessToken = Services.prefs.getCharPref(accessTokenPrefName); } catch (e) {}
++          if (this.lastRequestPrivate) {
++            accessTokenPrefName = gPrivateAccessToken;
++          } else {
++            try { accessToken = Services.prefs.getCharPref(accessTokenPrefName); } catch (e) {}
++          }
+ 
+           if (accessToken != newAccessToken) {
+             // no match, lets cache
+-              LOG("New Access Token: " + newAccessToken + "\n" + accessTokenPrefName);
++            LOG("New Access Token: " + newAccessToken + "\n" + accessTokenPrefName);
++            if (this.lastRequestPrivate) {
++              gPrivateAccessToken = newAccessToken;
++              gPrivateAccessTime = nowInSeconds();
++            } else {
+               try {
+                 Services.prefs.setIntPref(accessTokenPrefName + ".time", nowInSeconds());
+                 Services.prefs.setCharPref(accessTokenPrefName, newAccessToken);
+               } catch (x) {
+                   // XXX temporary hack for bug 575346 to allow geolocation to function
+               }
++            }
+           }
+         }
+     }, false);
+ 
+     LOG("************************************* ------>>>> sending.");
+     xhr.send(null);
+   },
+ 
+diff --git a/dom/system/android/AndroidLocationProvider.cpp b/dom/system/android/AndroidLocationProvider.cpp
+--- a/dom/system/android/AndroidLocationProvider.cpp
++++ b/dom/system/android/AndroidLocationProvider.cpp
+@@ -28,17 +28,17 @@ AndroidLocationProvider::Startup()
+ {
+     if (!AndroidBridge::Bridge())
+         return NS_ERROR_NOT_IMPLEMENTED;
+     AndroidBridge::Bridge()->EnableLocation(true);
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+-AndroidLocationProvider::Watch(nsIGeolocationUpdate* aCallback)
++AndroidLocationProvider::Watch(nsIGeolocationUpdate* aCallback, bool aRequestPrivate)
+ {
+     NS_IF_RELEASE(gLocationCallback);
+     gLocationCallback = aCallback;
+     NS_IF_ADDREF(gLocationCallback);
+     return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+diff --git a/dom/system/gonk/GonkGPSGeolocationProvider.cpp b/dom/system/gonk/GonkGPSGeolocationProvider.cpp
+--- a/dom/system/gonk/GonkGPSGeolocationProvider.cpp
++++ b/dom/system/gonk/GonkGPSGeolocationProvider.cpp
+@@ -580,17 +580,17 @@ GonkGPSGeolocationProvider::Startup()
+   mInitThread->Dispatch(NS_NewRunnableMethod(this, &GonkGPSGeolocationProvider::Init),
+                         NS_DISPATCH_NORMAL);
+ 
+   mStarted = true;
+   return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+-GonkGPSGeolocationProvider::Watch(nsIGeolocationUpdate* aCallback)
++GonkGPSGeolocationProvider::Watch(nsIGeolocationUpdate* aCallback, bool aPrivate)
+ {
+   MOZ_ASSERT(NS_IsMainThread());
+ 
+   mLocationCallback = aCallback;
+   return NS_OK;
+ }
+ 
+ NS_IMETHODIMP
+diff --git a/dom/tests/browser/Makefile.in b/dom/tests/browser/Makefile.in
+--- a/dom/tests/browser/Makefile.in
++++ b/dom/tests/browser/Makefile.in
+@@ -16,16 +16,19 @@ MOCHITEST_BROWSER_FILES := \
+   browser_autofocus_background.js \
+   browser_ConsoleAPITests.js \
+   test-console-api.html \
+   browser_ConsoleStorageAPITests.js \
+   browser_ConsoleStoragePBTest.js \
+   browser_autofocus_preference.js \
+   browser_bug396843.js \
+   browser_xhr_sandbox.js \
++  browser_geolocation_privatebrowsing.js \
++  browser_geolocation_privatebrowsing_page.html \
++  network_geolocation.sjs \
+   $(NULL)
+ 
+ ifeq (Linux,$(OS_ARCH))
+ MOCHITEST_BROWSER_FILES += \
+   browser_webapps_permissions.js \
+   test-webapp.webapp \
+   test-webapp-reinstall.webapp \
+   test-webapp-original.webapp \
+diff --git a/dom/tests/browser/browser_geolocation_privatebrowsing.js b/dom/tests/browser/browser_geolocation_privatebrowsing.js
+new file mode 100644
+--- /dev/null
++++ b/dom/tests/browser/browser_geolocation_privatebrowsing.js
+@@ -0,0 +1,59 @@
++function sleep(delay)
++{
++    var start = Date.now();
++    while (Date.now() < start + delay);
++}
++
++function test() {
++  var prefs = Components.classes["@mozilla.org/preferences-service;1"].getService(Components.interfaces.nsIPrefBranch);
++  let baseProvider = "http://mochi.test:8888/browser/dom/tests/browser/network_geolocation.sjs";
++  prefs.setCharPref("geo.wifi.uri", baseProvider + "?desired_access_token=fff");
++  sleep(1000);
++
++  let pb = Cc["@mozilla.org/privatebrowsing;1"].
++           getService(Ci.nsIPrivateBrowsingService);
++
++  prefs.setBoolPref("geo.prompt.testing", true);
++  prefs.setBoolPref("geo.prompt.testing.allow", true);
++
++  prefs.setBoolPref("browser.privatebrowsing.keep_current_session", true);
++  
++  const testPageURL = "http://mochi.test:8888/browser/" +
++    "dom/tests/browser/browser_geolocation_privatebrowsing_page.html";
++  waitForExplicitFinish();
++  
++  gBrowser.selectedTab = gBrowser.addTab();
++  gBrowser.selectedBrowser.addEventListener("georesult", function load(ev) {
++    gBrowser.selectedBrowser.removeEventListener("georesult", load, false);
++    is(ev.detail, 200, "unexpected access token");
++    gBrowser.removeCurrentTab();
++
++    prefs.setCharPref("geo.wifi.uri", baseProvider + "?desired_access_token=ggg");
++  sleep(1000);
++
++    pb.privateBrowsingEnabled = true;
++    gBrowser.selectedTab = gBrowser.addTab();
++    gBrowser.selectedBrowser.addEventListener("georesult", function load2(ev) {
++      gBrowser.selectedBrowser.removeEventListener("georesult", load2, false);
++      is(ev.detail, 200, "unexpected access token");
++      gBrowser.removeCurrentTab();
++
++      prefs.setCharPref("geo.wifi.uri", baseProvider + "?expected_access_token=fff");
++  sleep(1000);
++      pb.privateBrowsingEnabled = false;
++      gBrowser.selectedTab = gBrowser.addTab();
++      gBrowser.selectedBrowser.addEventListener("georesult", function load3(ev) {
++        gBrowser.selectedBrowser.removeEventListener("georesult", load3, false);
++        is(ev.detail, 200, "unexpected access token");
++        gBrowser.removeCurrentTab();
++        prefs.setBoolPref("geo.prompt.testing", false);
++        prefs.setBoolPref("geo.prompt.testing.allow", false);
++        prefs.clearUserPref("browser.privatebrowsing.keep_current_session");
++        finish();
++      }, false, true);
++
++    }, false, true);
++    content.location = testPageURL;
++  }, false, true);
++  content.location = testPageURL;
++}
+\ No newline at end of file
+diff --git a/dom/tests/browser/browser_geolocation_privatebrowsing_page.html b/dom/tests/browser/browser_geolocation_privatebrowsing_page.html
+new file mode 100644
+--- /dev/null
++++ b/dom/tests/browser/browser_geolocation_privatebrowsing_page.html
+@@ -0,0 +1,14 @@
++<html>
++<body>
++<script>
++  navigator.geolocation.getCurrentPosition(function(pos) {
++console.log("dispatching");
++    var evt = document.createEvent('CustomEvent');
++    evt.initCustomEvent('georesult', true, false, pos.coords.latitude);
++    document.dispatchEvent(evt);
++console.log("dispatched");
++  });
++console.log("initiated");
++</script>
++</body>
++</html>
+diff --git a/toolkit/content/PrivateBrowsingUtils.jsm b/toolkit/content/PrivateBrowsingUtils.jsm
+--- a/toolkit/content/PrivateBrowsingUtils.jsm
++++ b/toolkit/content/PrivateBrowsingUtils.jsm
+@@ -16,19 +16,24 @@ const Cc = Components.classes;
+ const Ci = Components.interfaces;
+ 
+ this.PrivateBrowsingUtils = {
+   isWindowPrivate: function pbu_isWindowPrivate(aWindow) {
+     return this.privacyContextFromWindow(aWindow).usePrivateBrowsing;
+   },
+ 
+   privacyContextFromWindow: function pbu_privacyContextFromWindow(aWindow) {
++try {
+     return aWindow.QueryInterface(Ci.nsIInterfaceRequestor)
+                   .getInterface(Ci.nsIWebNavigation)
+                   .QueryInterface(Ci.nsILoadContext);
++} catch(x) {
++  debugger;
++return null;
++}
+   },
+ 
+   get permanentPrivateBrowsing() {
+ #ifdef MOZ_PER_WINDOW_PRIVATE_BROWSING
+     return gTemporaryAutoStartMode ||
+            Services.prefs.getBoolPref(kAutoStartPref, false);
+ #else
+     try {
+diff --git a/xpcom/system/nsIGeolocationProvider.idl b/xpcom/system/nsIGeolocationProvider.idl
+--- a/xpcom/system/nsIGeolocationProvider.idl
++++ b/xpcom/system/nsIGeolocationProvider.idl
+@@ -30,30 +30,33 @@ interface nsIGeolocationUpdate : nsISupp
+ 
+ 
+ /**
+  * Interface provides location information to the nsGeolocator
+  * via the nsIDOMGeolocationCallback interface.  After
+  * startup is called, any geo location change should call
+  * callback.update().
+  */
+-[scriptable, uuid(483BE98B-F747-490A-8AF1-53146D2D5373)]
++[scriptable, uuid(d32b87b3-fe96-4f42-81ab-2f39f7ec43ff)]
+ interface nsIGeolocationProvider : nsISupports {
+ 
+   /**
+    * Start up the provider.  This is called before any other
+    * method.  may be called multiple times.
+    */
+   void startup();
+ 
+   /**
+    * watch
+-   * When a location change is observed, notify the callback
++   * When a location change is observed, notify the callback. The privacy
++   * argument informs the provider whether the initiating request came from
++   * a private context; it is up to the provider to use that information
++   * in a sensible manner.
+    */
+-  void watch(in nsIGeolocationUpdate callback);
++  void watch(in nsIGeolocationUpdate callback, in boolean requestPrivate);
+ 
+   /**
+    * shutdown
+    * Shuts down the location device.
+    */
+   void shutdown();
+ 
+   /**
+
+
+# --- Patch attachment: x (id=689526) ---
+commit 47487d21decc698d7a6e59514cb2a9a6e9119bfd
+Author: Ehsan Akhgari <ehsan@mozilla.com>
+Date:   Thu Dec 6 21:13:15 2012 -0500
+
+    Josh's patch for bug 769285
+
+diff --git a/browser/components/privatebrowsing/src/nsPrivateBrowsingService.js b/browser/components/privatebrowsing/src/nsPrivateBrowsingService.js
+index 99ec9d5..47c2f6d 100644
+--- a/browser/components/privatebrowsing/src/nsPrivateBrowsingService.js
++++ b/browser/components/privatebrowsing/src/nsPrivateBrowsingService.js
+@@ -444,10 +444,6 @@ PrivateBrowsingService.prototype = {
+                   getService(Ci.nsISecretDecoderRing);
+         sdr.logoutAndTeardown();
+     
+-        try {
+-          this._prefs.deleteBranch("geo.wifi.access_token.");
+-        } catch (ex) {}
+-
+         if (!this._inPrivateBrowsing) {
+           // Clear the error console
+           let consoleService = Cc["@mozilla.org/consoleservice;1"].
+diff --git a/dom/src/geolocation/nsGeolocation.cpp b/dom/src/geolocation/nsGeolocation.cpp
+index 8330e61..b36d558 100644
+--- a/dom/src/geolocation/nsGeolocation.cpp
++++ b/dom/src/geolocation/nsGeolocation.cpp
+@@ -392,10 +392,15 @@ nsGeolocationRequest::Cancel()
+ NS_IMETHODIMP
+ nsGeolocationRequest::Allow()
+ {
+-  nsRefPtr<nsGeolocationService> gs = nsGeolocationService::GetGeolocationService();
++  nsCOMPtr<nsIDOMWindow> window;
++  GetWindow(getter_AddRefs(window));
++  nsCOMPtr<nsIWebNavigation> webNav = do_GetInterface(window);
++  nsCOMPtr<nsILoadContext> loadContext = do_QueryInterface(webNav);
++  bool isPrivate = loadContext && loadContext->UsePrivateBrowsing();
+ 
+   // Kick off the geo device, if it isn't already running
+-  nsresult rv = gs->StartDevice();
++  nsRefPtr<nsGeolocationService> gs = nsGeolocationService::GetGeolocationService();
++  nsresult rv = gs->StartDevice(isPrivate);
+ 
+   if (NS_FAILED(rv)) {
+     // Location provider error
+@@ -916,7 +921,7 @@ nsGeolocationService::GetCachedPosition()
+ }
+ 
+ nsresult
+-nsGeolocationService::StartDevice()
++nsGeolocationService::StartDevice(bool aRequestPrivate)
+ {
+   if (!sGeoEnabled || sGeoInitPending) {
+     return NS_ERROR_NOT_AVAILABLE;
+@@ -941,7 +946,7 @@ nsGeolocationService::StartDevice()
+ 
+   for (int32_t i = 0; i < mProviders.Count(); i++) {
+     mProviders[i]->Startup();
+-    mProviders[i]->Watch(this);
++    mProviders[i]->Watch(this, aRequestPrivate);
+     obs->NotifyObservers(mProviders[i],
+                          "geolocation-device-events",
+                          NS_LITERAL_STRING("starting").get());
+diff --git a/dom/src/geolocation/nsGeolocation.h b/dom/src/geolocation/nsGeolocation.h
+index 7cca983..dbd610e 100644
+--- a/dom/src/geolocation/nsGeolocation.h
++++ b/dom/src/geolocation/nsGeolocation.h
+@@ -125,7 +125,7 @@ public:
+   PRBool IsBetterPosition(nsIDOMGeoPosition *aSomewhere);
+ 
+   // Find and startup a geolocation device (gps, nmea, etc.)
+-  nsresult StartDevice();
++  nsresult StartDevice(bool aRequestPrivate);
+ 
+   // Stop the started geolocation device (gps, nmea, etc.)
+   void     StopDevice();
+diff --git a/dom/system/GPSDGeolocationProvider.js b/dom/system/GPSDGeolocationProvider.js
+index 09b3866..fc1a2e8b 100644
+--- a/dom/system/GPSDGeolocationProvider.js
++++ b/dom/system/GPSDGeolocationProvider.js
+@@ -121,7 +121,7 @@ GPSDProvider.prototype = {
+     this.transport.close(Components.results.NS_OK);
+   },
+   
+-  watch: function(c) {
++  watch: function(c, isPrivate) {
+     LOG("watch called\n");    
+     try {
+         // Go into "watcher" mode
+diff --git a/dom/system/NetworkGeolocationProvider.js b/dom/system/NetworkGeolocationProvider.js
+index 8d260c5..d004fee 100755
+--- a/dom/system/NetworkGeolocationProvider.js
++++ b/dom/system/NetworkGeolocationProvider.js
+@@ -16,6 +16,9 @@ const Cc = Components.classes;
+ let gLoggingEnabled = false;
+ let gTestingEnabled = false;
+ 
++let gPrivateAccessToken = '';
++let gPrivateAccessTime = 0;
++
+ function LOG(aMsg) {
+   if (gLoggingEnabled)
+   {
+@@ -58,6 +61,11 @@ WifiGeoPositionObject.prototype = {
+                                     classDescription: "wifi geo location position object"}),
+ };
+ 
++function privateBrowsingObserver(aSubject, aTopic, aData) {
++  gPrivateAccessToken = '';
++  gPrivateAccessTime = 0;
++}
++
+ function WifiGeoPositionProvider() {
+   try {
+     gLoggingEnabled = Services.prefs.getBoolPref("geo.wifi.logging.enabled");
+@@ -71,6 +79,9 @@ function WifiGeoPositionProvider() {
+   this.timer = null;
+   this.hasSeenWiFi = false;
+   this.started = false;
++  this.lastRequestPrivate = false;
++
++  Services.obs.addObserver(privateBrowsingObserver, "last-pb-context-exited", false);
+ }
+ 
+ WifiGeoPositionProvider.prototype = {
+@@ -96,16 +107,18 @@ WifiGeoPositionProvider.prototype = {
+       this.timer.initWithCallback(this, 200, this.timer.TYPE_REPEATING_SLACK);
+   },
+ 
+-  watch: function(c) {
++  watch: function(c, requestPrivate) {
+     LOG("watch called");
+     if (!this.wifiService) {
+       this.wifiService = Cc["@mozilla.org/wifi/monitor;1"].getService(Components.interfaces.nsIWifiMonitor);
+       this.wifiService.startWatching(this);
++      this.lastRequestPrivate = requestPrivate;
+     }
+     if (this.hasSeenWiFi) {
+       this.hasSeenWiFi = false;
+       this.wifiService.stopWatching(this);
+       this.wifiService.startWatching(this);
++      this.lastRequestPrivate = requestPrivate;
+     }
+   },
+ 
+@@ -138,11 +151,20 @@ WifiGeoPositionProvider.prototype = {
+     // check to see if we have an access token:
+     let accessToken = "";
+     try {
+-      let accessTokenPrefName = "geo.wifi.access_token." + url;
+-      accessToken = Services.prefs.getCharPref(accessTokenPrefName);
++      if (this.lastRequestPrivate) {
++        accessToken = gPrivateAccessToken;
++      } else {
++        let accessTokenPrefName = "geo.wifi.access_token." + url;
++        accessToken = Services.prefs.getCharPref(accessTokenPrefName);
++      }
+ 
+       // check to see if it has expired
+-      let accessTokenDate = Services.prefs.getIntPref(accessTokenPrefName + ".time");
++      let accessTokenDate;
++      if (this.lastRequestPrivate) {
++        accessTokenDate = gPrivateAccessTime;
++      } else {
++        Services.prefs.getIntPref(accessTokenPrefName + ".time");
++      }
+       
+       let accessTokenInterval = 1209600;  // seconds in 2 weeks
+       try {
+@@ -252,17 +274,26 @@ WifiGeoPositionProvider.prototype = {
+         {
+           let accessToken = "";
+           let accessTokenPrefName = "geo.wifi.access_token." + providerUrlBase;
+-          try { accessToken = Services.prefs.getCharPref(accessTokenPrefName); } catch (e) {}
++          if (this.lastRequestPrivate) {
++            accessTokenPrefName = gPrivateAccessToken;
++          } else {
++            try { accessToken = Services.prefs.getCharPref(accessTokenPrefName); } catch (e) {}
++          }
+ 
+           if (accessToken != newAccessToken) {
+             // no match, lets cache
+-              LOG("New Access Token: " + newAccessToken + "\n" + accessTokenPrefName);
++            LOG("New Access Token: " + newAccessToken + "\n" + accessTokenPrefName);
++            if (this.lastRequestPrivate) {
++              gPrivateAccessToken = newAccessToken;
++              gPrivateAccessTime = nowInSeconds();
++            } else {
+               try {
+                 Services.prefs.setIntPref(accessTokenPrefName + ".time", nowInSeconds());
+                 Services.prefs.setCharPref(accessTokenPrefName, newAccessToken);
+               } catch (x) {
+                   // XXX temporary hack for bug 575346 to allow geolocation to function
+               }
++            }
+           }
+         }
+     }, false);
+diff --git a/dom/system/android/AndroidLocationProvider.cpp b/dom/system/android/AndroidLocationProvider.cpp
+index a410557..abc3365 100644
+--- a/dom/system/android/AndroidLocationProvider.cpp
++++ b/dom/system/android/AndroidLocationProvider.cpp
+@@ -33,7 +33,7 @@ AndroidLocationProvider::Startup()
+ }
+ 
+ NS_IMETHODIMP
+-AndroidLocationProvider::Watch(nsIGeolocationUpdate* aCallback)
++AndroidLocationProvider::Watch(nsIGeolocationUpdate* aCallback, bool aRequestPrivate)
+ {
+     NS_IF_RELEASE(gLocationCallback);
+     gLocationCallback = aCallback;
+diff --git a/dom/system/gonk/GonkGPSGeolocationProvider.cpp b/dom/system/gonk/GonkGPSGeolocationProvider.cpp
+index 5a37541..f95d2f6 100644
+--- a/dom/system/gonk/GonkGPSGeolocationProvider.cpp
++++ b/dom/system/gonk/GonkGPSGeolocationProvider.cpp
+@@ -585,7 +585,7 @@ GonkGPSGeolocationProvider::Startup()
+ }
+ 
+ NS_IMETHODIMP
+-GonkGPSGeolocationProvider::Watch(nsIGeolocationUpdate* aCallback)
++GonkGPSGeolocationProvider::Watch(nsIGeolocationUpdate* aCallback, bool aPrivate)
+ {
+   MOZ_ASSERT(NS_IsMainThread());
+ 
+diff --git a/dom/tests/browser/Makefile.in b/dom/tests/browser/Makefile.in
+index 1d17cd1..cf10d13 100644
+--- a/dom/tests/browser/Makefile.in
++++ b/dom/tests/browser/Makefile.in
+@@ -20,6 +20,9 @@ MOCHITEST_BROWSER_FILES := \
+   browser_autofocus_preference.js \
+   browser_bug396843.js \
+   browser_xhr_sandbox.js \
++  browser_geolocation_privatebrowsing.js \
++  browser_geolocation_privatebrowsing_page.html \
++  network_geolocation.sjs \
+   $(NULL)
+ 
+ ifndef MOZ_PER_WINDOW_PRIVATE_BROWSING
+diff --git a/dom/tests/browser/browser_geolocation_privatebrowsing.js b/dom/tests/browser/browser_geolocation_privatebrowsing.js
+new file mode 100644
+index 0000000..b364245
+--- /dev/null
++++ b/dom/tests/browser/browser_geolocation_privatebrowsing.js
+@@ -0,0 +1,50 @@
++function test() {
++  var prefs = Components.classes["@mozilla.org/preferences-service;1"].getService(Components.interfaces.nsIPrefBranch);
++  let baseProvider = "http://mochi.test:8888/browser/dom/tests/browser/network_geolocation.sjs";
++  prefs.setCharPref("geo.wifi.uri", baseProvider + "?desired_access_token=fff");
++
++  let pb = Cc["@mozilla.org/privatebrowsing;1"].
++           getService(Ci.nsIPrivateBrowsingService);
++
++  prefs.setBoolPref("geo.prompt.testing", true);
++  prefs.setBoolPref("geo.prompt.testing.allow", true);
++
++  prefs.setBoolPref("browser.privatebrowsing.keep_current_session", true);
++
++  const testPageURL = "http://mochi.test:8888/browser/" +
++    "dom/tests/browser/browser_geolocation_privatebrowsing_page.html";
++  waitForExplicitFinish();
++
++  gBrowser.selectedTab = gBrowser.addTab();
++  gBrowser.selectedBrowser.addEventListener("georesult", function load(ev) {
++    gBrowser.selectedBrowser.removeEventListener("georesult", load, false);
++    is(ev.detail, 200, "unexpected access token");
++    gBrowser.removeCurrentTab();
++
++    prefs.setCharPref("geo.wifi.uri", baseProvider + "?desired_access_token=ggg");
++
++    pb.privateBrowsingEnabled = true;
++    gBrowser.selectedTab = gBrowser.addTab();
++    gBrowser.selectedBrowser.addEventListener("georesult", function load2(ev) {
++      gBrowser.selectedBrowser.removeEventListener("georesult", load2, false);
++      is(ev.detail, 200, "unexpected access token");
++      gBrowser.removeCurrentTab();
++
++      prefs.setCharPref("geo.wifi.uri", baseProvider + "?expected_access_token=fff");
++      pb.privateBrowsingEnabled = false;
++      gBrowser.selectedTab = gBrowser.addTab();
++      gBrowser.selectedBrowser.addEventListener("georesult", function load3(ev) {
++        gBrowser.selectedBrowser.removeEventListener("georesult", load3, false);
++        is(ev.detail, 200, "unexpected access token");
++        gBrowser.removeCurrentTab();
++        prefs.setBoolPref("geo.prompt.testing", false);
++        prefs.setBoolPref("geo.prompt.testing.allow", false);
++        prefs.clearUserPref("browser.privatebrowsing.keep_current_session");
++        finish();
++      }, false, true);
++      content.location = testPageURL;
++    }, false, true);
++    content.location = testPageURL;
++  }, false, true);
++  content.location = testPageURL;
++}
+diff --git a/dom/tests/browser/browser_geolocation_privatebrowsing_page.html b/dom/tests/browser/browser_geolocation_privatebrowsing_page.html
+new file mode 100644
+index 0000000..1b6e461
+--- /dev/null
++++ b/dom/tests/browser/browser_geolocation_privatebrowsing_page.html
+@@ -0,0 +1,11 @@
++<html>
++<body>
++<script>
++  navigator.geolocation.getCurrentPosition(function(pos) {
++    var evt = document.createEvent('CustomEvent');
++    evt.initCustomEvent('georesult', true, false, pos.coords.latitude);
++    document.dispatchEvent(evt);
++  });
++</script>
++</body>
++</html>
+diff --git a/dom/tests/browser/network_geolocation.sjs b/dom/tests/browser/network_geolocation.sjs
+new file mode 100644
+index 0000000..5a914c6
+--- /dev/null
++++ b/dom/tests/browser/network_geolocation.sjs
+@@ -0,0 +1,45 @@
++function parseQueryString(str)
++{
++  if (str == "")
++    return {};
++
++  var paramArray = str.split("&");
++  var regex = /^([^=]+)=(.*)$/;
++  var params = {};
++  for (var i = 0, sz = paramArray.length; i < sz; i++)
++  {
++    var match = regex.exec(paramArray[i]);
++    if (!match)
++      throw "Bad parameter in queryString!  '" + paramArray[i] + "'";
++    params[decodeURIComponent(match[1])] = decodeURIComponent(match[2]);
++  }
++
++  return params;
++}
++
++function getPosition(expectedAccessToken, providedAccessToken, desiredAccessToken)
++{  
++  var response = {
++    status: "OK",
++    location: {
++      lat: providedAccessToken ?
++             (expectedAccessToken == providedAccessToken ? 200 : 404) : 200,
++      lng: -122.08769,
++    },
++    accuracy: 100,
++    access_token: desiredAccessToken
++  };
++  
++  return JSON.stringify(response);
++}
++
++function handleRequest(request, response)
++{
++  var params = parseQueryString(request.queryString);
++
++  response.setStatusLine("1.0", 200, "OK");
++  response.setHeader("Cache-Control", "no-cache", false);
++  response.setHeader("Content-Type", "aplication/x-javascript", false);
++  response.write(getPosition(params.expected_access_token, params.access_token,
++                             params.desired_access_token));
++}
+diff --git a/xpcom/system/nsIGeolocationProvider.idl b/xpcom/system/nsIGeolocationProvider.idl
+index de4e58d..1233ddc 100644
+--- a/xpcom/system/nsIGeolocationProvider.idl
++++ b/xpcom/system/nsIGeolocationProvider.idl
+@@ -35,7 +35,7 @@ interface nsIGeolocationUpdate : nsISupports {
+  * startup is called, any geo location change should call
+  * callback.update().
+  */
+-[scriptable, uuid(483BE98B-F747-490A-8AF1-53146D2D5373)]
++[scriptable, uuid(d32b87b3-fe96-4f42-81ab-2f39f7ec43ff)]
+ interface nsIGeolocationProvider : nsISupports {
+ 
+   /**
+@@ -46,9 +46,12 @@ interface nsIGeolocationProvider : nsISupports {
+ 
+   /**
+    * watch
+-   * When a location change is observed, notify the callback
++   * When a location change is observed, notify the callback. The privacy
++   * argument informs the provider whether the initiating request came from
++   * a private context; it is up to the provider to use that information
++   * in a sensible manner.
+    */
+-  void watch(in nsIGeolocationUpdate callback);
++  void watch(in nsIGeolocationUpdate callback, in boolean requestPrivate);
+ 
+   /**
+    * shutdown
+
+
+# --- Patch attachment: x (id=689534) ---
+commit effc1e3fee7538255bac28750c8cc7bdf9515711
+Author: Ehsan Akhgari <ehsan@mozilla.com>
+Date:   Thu Dec 6 22:12:41 2012 -0500
+
+    Per-window PB test for bug 769285
+
+diff --git a/dom/tests/browser/Makefile.in b/dom/tests/browser/Makefile.in
+index cf10d13..bf68ad6 100644
+--- a/dom/tests/browser/Makefile.in
++++ b/dom/tests/browser/Makefile.in
+@@ -20,14 +20,18 @@ MOCHITEST_BROWSER_FILES := \
+   browser_autofocus_preference.js \
+   browser_bug396843.js \
+   browser_xhr_sandbox.js \
+-  browser_geolocation_privatebrowsing.js \
+   browser_geolocation_privatebrowsing_page.html \
+   network_geolocation.sjs \
+   $(NULL)
+ 
+-ifndef MOZ_PER_WINDOW_PRIVATE_BROWSING
++ifdef MOZ_PER_WINDOW_PRIVATE_BROWSING
++MOCHITEST_BROWSER_FILES += \
++  browser_geolocation_privatebrowsing_perwindowpb.js \
++  $(NULL)
++else
+ MOCHITEST_BROWSER_FILES += \
+   browser_ConsoleStoragePBTest.js \
++  browser_geolocation_privatebrowsing.js \
+   $(NULL)
+ endif
+ 
+diff --git a/dom/tests/browser/browser_geolocation_privatebrowsing_perwindowpb.js b/dom/tests/browser/browser_geolocation_privatebrowsing_perwindowpb.js
+new file mode 100644
+index 0000000..539f61e
+--- /dev/null
++++ b/dom/tests/browser/browser_geolocation_privatebrowsing_perwindowpb.js
+@@ -0,0 +1,54 @@
++function test() {
++  var prefs = Components.classes["@mozilla.org/preferences-service;1"].getService(Components.interfaces.nsIPrefBranch);
++  let baseProvider = "http://mochi.test:8888/browser/dom/tests/browser/network_geolocation.sjs";
++  prefs.setCharPref("geo.wifi.uri", baseProvider + "?desired_access_token=fff");
++
++  prefs.setBoolPref("geo.prompt.testing", true);
++  prefs.setBoolPref("geo.prompt.testing.allow", true);
++
++  const testPageURL = "http://mochi.test:8888/browser/" +
++    "dom/tests/browser/browser_geolocation_privatebrowsing_page.html";
++  waitForExplicitFinish();
++
++  function testOnWindow(aIsPrivate, aCallback) {
++    var win = OpenBrowserWindow({private: aIsPrivate});
++    waitForFocus(aCallback, win);
++  }
++
++  testOnWindow(false, function(aNormalWindow) {
++    aNormalWindow.gBrowser.selectedTab = aNormalWindow.gBrowser.addTab();
++    aNormalWindow.gBrowser.selectedBrowser.addEventListener("georesult", function load(ev) {
++      aNormalWindow.gBrowser.selectedBrowser.removeEventListener("georesult", load, false);
++      is(ev.detail, 200, "unexpected access token");
++
++      prefs.setCharPref("geo.wifi.uri", baseProvider + "?desired_access_token=ggg");
++      aNormalWindow.close();
++
++      testOnWindow(true, function(aPrivateWindow) {
++        aPrivateWindow.gBrowser.selectedTab = aPrivateWindow.gBrowser.addTab();
++        aPrivateWindow.gBrowser.selectedBrowser.addEventListener("georesult", function load2(ev) {
++          aPrivateWindow.gBrowser.selectedBrowser.removeEventListener("georesult", load2, false);
++          is(ev.detail, 200, "unexpected access token");
++
++          prefs.setCharPref("geo.wifi.uri", baseProvider + "?expected_access_token=fff");
++          aPrivateWindow.close();
++
++          testOnWindow(false, function(aNormalWindow) {
++            aNormalWindow.gBrowser.selectedTab = aNormalWindow.gBrowser.addTab();
++            aNormalWindow.gBrowser.selectedBrowser.addEventListener("georesult", function load3(ev) {
++              aNormalWindow.gBrowser.selectedBrowser.removeEventListener("georesult", load3, false);
++              is(ev.detail, 200, "unexpected access token");
++              prefs.setBoolPref("geo.prompt.testing", false);
++              prefs.setBoolPref("geo.prompt.testing.allow", false);
++              aNormalWindow.close();
++              finish();
++            }, false, true);
++            aNormalWindow.content.location = testPageURL;
++          });
++        }, false, true);
++        aPrivateWindow.content.location = testPageURL;
++      });
++    }, false, true);
++    aNormalWindow.content.location = testPageURL;
++  });
++}

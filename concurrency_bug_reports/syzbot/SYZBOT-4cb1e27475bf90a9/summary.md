@@ -1,0 +1,66 @@
+# SYZBOT-4cb1e27475bf90a9 - Syzbot Bug Report
+
+## Title
+KASAN: use-after-free Read in ext4_xattr_set_entry (4)
+
+- **Crash Type**: KASAN
+- **Subsystem**: 
+- **Reproducer**: 22
+- **Bisect**: C
+- **Crash Count**: error
+
+## References
+- Syzbot: https://syzkaller.appspot.com/bug?extid=4cb1e27475bf90a9b926
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=6e47a3cc68fc525428297a00524833361ebbb0e9 (ext4: get rid of super block and sbi from handle_mount_ops())
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=6e47a3cc68fc525428297a00524833361ebbb0e9 (ext4: get rid of super block and sbi from handle_mount_ops())
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/commit/?id=2e0046650f0f192a84a1793f0dc2f0991ed9a3e4 (linux-next)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f8ad8187c3b536ee2b10502a8340c014204a1af0 (upstream)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f8ad8187c3b536ee2b10502a8340c014204a1af0 (upstream)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f8ad8187c3b536ee2b10502a8340c014204a1af0 (upstream)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f8ad8187c3b536ee2b10502a8340c014204a1af0 (upstream)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f8ad8187c3b536ee2b10502a8340c014204a1af0 (upstream)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f8ad8187c3b536ee2b10502a8340c014204a1af0 (upstream)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f8ad8187c3b536ee2b10502a8340c014204a1af0 (upstream)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f8ad8187c3b536ee2b10502a8340c014204a1af0 (upstream)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f8ad8187c3b536ee2b10502a8340c014204a1af0 (upstream)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ext4/xattr.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n1586 (fs/ext4/xattr.c:1586)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/dump_stack.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n79 (lib/dump_stack.c:79)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/lib/dump_stack.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n120 (lib/dump_stack.c:120)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/report.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n230 (mm/kasan/report.c:230)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/report.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n396 (mm/kasan/report.c:396)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/mm/kasan/report.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n413 (mm/kasan/report.c:413)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ext4/xattr.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n1586 (fs/ext4/xattr.c:1586)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ext4/xattr.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n2224 (fs/ext4/xattr.c:2224)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ext4/xattr.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n2380 (fs/ext4/xattr.c:2380)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/ext4/xattr.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n2493 (fs/ext4/xattr.c:2493)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/xattr.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n177 (fs/xattr.c:177)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/xattr.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n208 (fs/xattr.c:208)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/xattr.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n266 (fs/xattr.c:266)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/xattr.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n291 (fs/xattr.c:291)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/xattr.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n553 (fs/xattr.c:553)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/xattr.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n572 (fs/xattr.c:572)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/xattr.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n587 (fs/xattr.c:587)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/xattr.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n583 (fs/xattr.c:583)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/fs/xattr.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n583 (fs/xattr.c:583)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/tree/arch/x86/entry/common.c?id=f8ad8187c3b536ee2b10502a8340c014204a1af0#n46 (arch/x86/entry/common.c:46)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/log/?id=f8ad8187c3b536ee2b10502a8340c014204a1af0 (f8ad8187c3b5)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/next/linux-next.git/log/?id=20f1b5f9c07ca3a49e869327d4705b4254258756 (20f1b5f9c07c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=64a19591a2938b170aa736443d5d3bf4c51e1388 (64a19591a293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=64a19591a2938b170aa736443d5d3bf4c51e1388 (64a19591a293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=64a19591a2938b170aa736443d5d3bf4c51e1388 (64a19591a293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=64a19591a2938b170aa736443d5d3bf4c51e1388 (64a19591a293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=64a19591a2938b170aa736443d5d3bf4c51e1388 (64a19591a293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=64a19591a2938b170aa736443d5d3bf4c51e1388 (64a19591a293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=64a19591a2938b170aa736443d5d3bf4c51e1388 (64a19591a293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=64a19591a2938b170aa736443d5d3bf4c51e1388 (64a19591a293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=64a19591a2938b170aa736443d5d3bf4c51e1388 (64a19591a293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=64a19591a2938b170aa736443d5d3bf4c51e1388 (64a19591a293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=64a19591a2938b170aa736443d5d3bf4c51e1388 (64a19591a293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=3ef6ca4f354c53abf263cbeb51e7272523c294d8 (3ef6ca4f354c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=64a19591a2938b170aa736443d5d3bf4c51e1388 (64a19591a293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=64a19591a2938b170aa736443d5d3bf4c51e1388 (64a19591a293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=64a19591a2938b170aa736443d5d3bf4c51e1388 (64a19591a293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=64a19591a2938b170aa736443d5d3bf4c51e1388 (64a19591a293)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=3ef6ca4f354c53abf263cbeb51e7272523c294d8 (3ef6ca4f354c)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=7d2a07b769330c34b4deabeed939325c77a7ec2f (7d2a07b76933)
+- Fix: https://git.kernel.org/pub/scm/linux/kernel/git/riscv/linux.git/log/?id=417166ddec020c4e969aea064e23822591ad54df (417166ddec02)

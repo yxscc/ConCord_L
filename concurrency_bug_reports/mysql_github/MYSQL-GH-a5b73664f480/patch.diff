@@ -1,0 +1,1066 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/a5b73664f48029bad478c21886e9246fe5e2865b ---
+
+From a5b73664f48029bad478c21886e9246fe5e2865b Mon Sep 17 00:00:00 2001
+From: "Steinar H. Gunderson" <steinar.gunderson@oracle.com>
+Date: Thu, 15 Sep 2016 12:18:15 +0200
+Subject: [PATCH] Bug #24672442: REPLACE ATOMIC_CLASS.H WITH C++11 ATOMICS
+
+Replace our own Atomic_* classes with C++11's std::atomic, which is portable
+and lets us do away with compiler-specific intrinsics.
+
+Longer-term, we should probably replace all of my_atomic.h with std::atomic
+use, but that's a bit further ahead.
+
+Change-Id: I420e30426b6b59a0cbc90673762b9c6db7d64add
+---
+ .../mysql_server/persistent_dynamic_loader.h  |   2 +-
+ sql/atomic_class.h                            | 117 ------------------
+ sql/binlog.cc                                 |  40 +++---
+ sql/binlog.h                                  |  12 +-
+ sql/log_event.cc                              |   2 +-
+ sql/log_event.h                               |   4 +-
+ sql/mysqld.cc                                 |   9 +-
+ sql/mysqld.h                                  |   3 +-
+ sql/rpl_channel_service_interface.cc          |   4 +-
+ sql/rpl_gtid.h                                |  87 ++++++-------
+ sql/rpl_gtid_persist.cc                       |   8 +-
+ sql/rpl_gtid_persist.h                        |  10 +-
+ sql/rpl_info.cc                               |   2 -
+ sql/rpl_info.h                                |   4 +-
+ sql/rpl_mi.cc                                 |   2 +-
+ sql/rpl_mi.h                                  |  14 +--
+ sql/rpl_rli.cc                                |   9 +-
+ sql/rpl_rli.h                                 |   3 +-
+ sql/rpl_rli_pdb.h                             |   6 +-
+ sql/rpl_slave.cc                              |  12 +-
+ sql/sql_base.cc                               |  23 ++--
+ 21 files changed, 127 insertions(+), 246 deletions(-)
+ delete mode 100644 sql/atomic_class.h
+
+diff --git a/components/mysql_server/persistent_dynamic_loader.h b/components/mysql_server/persistent_dynamic_loader.h
+index fc187efd290b..ed94c36ae5d0 100644
+--- a/components/mysql_server/persistent_dynamic_loader.h
++++ b/components/mysql_server/persistent_dynamic_loader.h
+@@ -130,4 +130,4 @@ class mysql_persistent_dynamic_loader_imp {
+   static bool is_initialized;
+ };
+ 
+-#endif /* MYSQL_SERVER_PERSISTENT_DYNAMIC_LOADER_H */
+\ No newline at end of file
++#endif /* MYSQL_SERVER_PERSISTENT_DYNAMIC_LOADER_H */
+diff --git a/sql/atomic_class.h b/sql/atomic_class.h
+deleted file mode 100644
+index 04d3492b19fb..000000000000
+--- a/sql/atomic_class.h
++++ /dev/null
+@@ -1,117 +0,0 @@
+-/* Copyright (c) 2015, Oracle and/or its affiliates. All rights reserved.
+-
+-   This program is free software; you can redistribute it and/or
+-   modify it under the terms of the GNU General Public License as
+-   published by the Free Software Foundation; version 2 of the
+-   License.
+-
+-   This program is distributed in the hope that it will be useful, but
+-   WITHOUT ANY WARRANTY; without even the implied warranty of
+-   MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU
+-   General Public License for more details.
+-
+-   You should have received a copy of the GNU General Public License
+-   along with this program; if not, write to the Free Software
+-   Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA
+-   02110-1301 USA */
+-
+-
+-#ifndef ATOMIC_CLASS_H_INCLUDED
+-#define ATOMIC_CLASS_H_INCLUDED
+-
+-#include "my_atomic.h"
+-
+-/**
+-  Wrapper class to use C++ syntax to access atomic integers.
+-*/
+-#define DEFINE_ATOMIC_CLASS(NAME, SUFFIX, TYPE)                         \
+-  class Atomic_##NAME                                                   \
+-  {                                                                     \
+-public:                                                                 \
+-    /* Create a new Atomic_* object. */                                 \
+-    Atomic_##NAME(TYPE n= 0)                                            \
+-    {                                                                   \
+-      my_atomic_store##SUFFIX(&value, n);                               \
+-    }                                                                   \
+-    /* Atomically read the value. */                                    \
+-    TYPE atomic_get()                                                   \
+-    {                                                                   \
+-      return my_atomic_load##SUFFIX(&value);                            \
+-    }                                                                   \
+-    /* Atomically set the value. */                                     \
+-    void atomic_set(TYPE n)                                             \
+-    {                                                                   \
+-      my_atomic_store##SUFFIX(&value, n);                               \
+-    }                                                                   \
+-    /* Atomically add to the value, and return the old value. */        \
+-    TYPE atomic_add(TYPE n)                                             \
+-    {                                                                   \
+-      return my_atomic_add##SUFFIX(&value, n);                          \
+-    }                                                                   \
+-    /* Atomically set the value and return the old value. */            \
+-    TYPE atomic_get_and_set(TYPE n)                                     \
+-    {                                                                   \
+-      return my_atomic_fas##SUFFIX(&value, n);                          \
+-    }                                                                   \
+-    /* If the old value is equal to *old, set the value to new and */   \
+-    /* return true. Otherwise, store the old value in '*old' and */     \
+-    /* return false. */                                                 \
+-    bool atomic_compare_and_swap(TYPE *old, TYPE n)                     \
+-    {                                                                   \
+-      return my_atomic_cas##SUFFIX(&value, old, n);                     \
+-    }                                                                   \
+-    /* Read the value *non-atomically*. */                              \
+-    TYPE non_atomic_get()                                               \
+-    {                                                                   \
+-      return value;                                                     \
+-    }                                                                   \
+-    /* Set the value *non-atomically*. */                               \
+-    void non_atomic_set(TYPE n)                                         \
+-    {                                                                   \
+-      value= n;                                                         \
+-    }                                                                   \
+-    /* Add to the value *non-atomically*. */                            \
+-    TYPE non_atomic_add(TYPE n)                                         \
+-    {                                                                   \
+-      TYPE ret= value;                                                  \
+-      value+= n;                                                        \
+-      return ret;                                                       \
+-    }                                                                   \
+-    /* Set the value to the greatest of (old, n). */                    \
+-                                                                        \
+-    /* The function will internally requires multiple atomic */         \
+-    /* operations.  If the old value is known (or guessed), and less */ \
+-    /* than n, it requires one atomic operation less. Therefore, */     \
+-    /* the caller should set *guess to whatever is the likely value */  \
+-    /* that the variable currently has, if such a guess is known. */    \
+-                                                                        \
+-    /* @return If the new value is changed to n, *guess is set to */    \
+-    /* the old value and the the function returns true.  Otherwise, */  \
+-    /* *guess is set to the current value (which is greater than or */  \
+-    /* equal to n), and the function returns false. */                  \
+-    bool atomic_set_to_max(TYPE n, TYPE *guess= NULL)                   \
+-    {                                                                   \
+-      TYPE _guess;                                                      \
+-      if (guess == NULL)                                                \
+-      {                                                                 \
+-        _guess= n - 1;                                                  \
+-        guess= &_guess;                                                 \
+-      }                                                                 \
+-      else                                                              \
+-        DBUG_ASSERT(*guess < n);                                        \
+-      bool ret;                                                         \
+-      do {                                                              \
+-        ret= atomic_compare_and_swap(guess, n);                         \
+-      } while (!ret && *guess < n);                                     \
+-      return ret;                                                       \
+-    }                                                                   \
+-                                                                        \
+-private:                                                                \
+-    TYPE value;                                                         \
+-  }
+-
+-DEFINE_ATOMIC_CLASS(int32, 32, int32);
+-DEFINE_ATOMIC_CLASS(int64, 64, int64);
+-//DEFINE_ATOMIC_CLASS(pointer, ptr, void *);
+-
+-#endif //ifndef ATOMIC_CLASS_H_INCLUDED
+diff --git a/sql/binlog.cc b/sql/binlog.cc
+index de327c012868..d2a648c1198c 100644
+--- a/sql/binlog.cc
++++ b/sql/binlog.cc
+@@ -3155,14 +3155,12 @@ MYSQL_BIN_LOG::MYSQL_BIN_LOG(uint *sync_period,
+    relay_log_checksum_alg(binary_log::BINLOG_CHECKSUM_ALG_UNDEF),
+    previous_gtid_set_relaylog(0)
+ {
+-  log_state.atomic_set(LOG_CLOSED);
+   /*
+     We don't want to initialize locks here as such initialization depends on
+     safe_mutex (when using safe_mutex) which depends on MY_INIT(), which is
+     called only in main(). Doing initialization here would make it happen
+     before main().
+   */
+-  m_prep_xids.atomic_set(0);
+   memset(&log_file, 0, sizeof(log_file));
+   index_file_name[0] = 0;
+   memset(&index_file, 0, sizeof(index_file));
+@@ -3497,7 +3495,7 @@ bool MYSQL_BIN_LOG::open(
+                     MYF(MY_WME | MY_NABP | MY_WAIT_IF_FULL)))
+     goto err;
+ 
+-  log_state.atomic_set(LOG_OPENED);
++  atomic_log_state = LOG_OPENED;
+   DBUG_RETURN(0);
+ 
+ err:
+@@ -3519,7 +3517,7 @@ bool MYSQL_BIN_LOG::open(
+   end_io_cache(&log_file);
+   my_free(name);
+   name= NULL;
+-  log_state.atomic_set(LOG_CLOSED);
++  atomic_log_state = LOG_CLOSED;
+   DBUG_RETURN(1);
+ }
+ 
+@@ -4940,7 +4938,7 @@ bool MYSQL_BIN_LOG::open_binlog(const char *log_name,
+ #endif
+   }
+ 
+-  log_state.atomic_set(LOG_OPENED);
++  atomic_log_state = LOG_OPENED;
+   /*
+     At every rotate memorize the last transaction counter state to use it as
+     offset at logging the transaction logical timestamps.
+@@ -4964,7 +4962,7 @@ bool MYSQL_BIN_LOG::open_binlog(const char *log_name,
+   end_io_cache(&index_file);
+   my_free(name);
+   name= NULL;
+-  log_state.atomic_set(LOG_CLOSED);
++  atomic_log_state = LOG_CLOSED;
+   if (binlog_error_action == ABORT_SERVER)
+   {
+     exec_binlog_error_action_abort("Either disk is full or file system is read "
+@@ -6496,10 +6494,10 @@ void MYSQL_BIN_LOG::inc_prep_xids(THD *thd)
+ {
+   DBUG_ENTER("MYSQL_BIN_LOG::inc_prep_xids");
+ #ifndef DBUG_OFF
+-  int result= m_prep_xids.atomic_add(1);
+-  DBUG_PRINT("debug", ("m_prep_xids: %d", result + 1));
++  int result= ++m_atomic_prep_xids;
++  DBUG_PRINT("debug", ("m_atomic_prep_xids: %d", result));
+ #else
+-  (void) m_prep_xids.atomic_add(1);
++  m_atomic_prep_xids++;
+ #endif
+   thd->get_transaction()->m_flags.xid_written= true;
+   DBUG_VOID_RETURN;
+@@ -6509,11 +6507,10 @@ void MYSQL_BIN_LOG::inc_prep_xids(THD *thd)
+ void MYSQL_BIN_LOG::dec_prep_xids(THD *thd)
+ {
+   DBUG_ENTER("MYSQL_BIN_LOG::dec_prep_xids");
+-  int32 result= m_prep_xids.atomic_add(-1);
+-  DBUG_PRINT("debug", ("m_prep_xids: %d", result - 1));
++  int32 result= --m_atomic_prep_xids;
++  DBUG_PRINT("debug", ("m_atomic_prep_xids: %d", result));
+   thd->get_transaction()->m_flags.xid_written= false;
+-  /* If the old value was 1, it is zero now. */
+-  if (result == 1)
++  if (result == 0)
+   {
+     mysql_mutex_lock(&LOCK_xids);
+     mysql_cond_signal(&m_prep_xids_cond);
+@@ -6588,8 +6585,8 @@ int MYSQL_BIN_LOG::new_file_impl(bool need_lock_log, Format_description_log_even
+   /*
+     We need to ensure that the number of prepared XIDs are 0.
+ 
+-    If m_prep_xids is not zero:
+-    - We wait for storage engine commit, hence decrease m_prep_xids
++    If m_atomic_prep_xids is not zero:
++    - We wait for storage engine commit, hence decrease m_atomic_prep_xids
+     - We keep the LOCK_log to block new transactions from being
+       written to the binary log.
+    */
+@@ -6684,7 +6681,8 @@ int MYSQL_BIN_LOG::new_file_impl(bool need_lock_log, Format_description_log_even
+     binlog_checksum_options= checksum_alg_reset;
+   }
+   /*
+-     Note that at this point, log_state != LOG_CLOSED (important for is_open()).
++     Note that at this point, atomic_log_state != LOG_CLOSED
++     (important for is_open()).
+   */
+ 
+   DEBUG_SYNC(current_thd, "before_rotate_binlog_file");
+@@ -7734,7 +7732,7 @@ void MYSQL_BIN_LOG::close(uint exiting)
+ {					// One can't set log_type here!
+   DBUG_ENTER("MYSQL_BIN_LOG::close");
+   DBUG_PRINT("enter",("exiting: %d", (int) exiting));
+-  if (log_state.atomic_get() == LOG_OPENED)
++  if (atomic_log_state == LOG_OPENED)
+   {
+ #ifdef HAVE_REPLICATION
+     if ((exiting & LOG_CLOSE_STOP_EVENT) != 0)
+@@ -7774,7 +7772,7 @@ void MYSQL_BIN_LOG::close(uint exiting)
+     }
+ 
+     /* this will cleanup IO_CACHE, sync and close the file */
+-    if (log_state.atomic_get() == LOG_OPENED)
++    if (atomic_log_state == LOG_OPENED)
+     {
+       end_io_cache(&log_file);
+ 
+@@ -7795,7 +7793,8 @@ void MYSQL_BIN_LOG::close(uint exiting)
+       }
+     }
+ 
+-    log_state.atomic_set((exiting & LOG_CLOSE_TO_BE_OPENED) ? LOG_TO_BE_OPENED : LOG_CLOSED);
++    atomic_log_state =
++      (exiting & LOG_CLOSE_TO_BE_OPENED) ? LOG_TO_BE_OPENED : LOG_CLOSED;
+     my_free(name);
+     name= NULL;
+   }
+@@ -7816,7 +7815,8 @@ void MYSQL_BIN_LOG::close(uint exiting)
+                       errno, my_strerror(errbuf, sizeof(errbuf), errno));
+     }
+   }
+-  log_state.atomic_set((exiting & LOG_CLOSE_TO_BE_OPENED) ? LOG_TO_BE_OPENED : LOG_CLOSED);
++  atomic_log_state =
++    (exiting & LOG_CLOSE_TO_BE_OPENED) ? LOG_TO_BE_OPENED : LOG_CLOSED;
+   my_free(name);
+   name= NULL;
+   DBUG_VOID_RETURN;
+diff --git a/sql/binlog.h b/sql/binlog.h
+index bcb90f09e93d..a1194c6895ea 100644
+--- a/sql/binlog.h
++++ b/sql/binlog.h
+@@ -23,9 +23,10 @@
+ #include "mysql_com.h"                 // Item_result
+ #include "binlog_event.h"              // enum_binlog_checksum_alg
+ #include "tc_log.h"                    // TC_LOG
+-#include "atomic_class.h"
+ #include "rpl_gtid.h"                  // Gtid_set, Sid_map
+ 
++#include <atomic>
++
+ class Relay_log_info;
+ class Master_info;
+ class Slave_worker;
+@@ -457,7 +458,7 @@ class MYSQL_BIN_LOG: public TC_LOG
+   uint sync_counter;
+ 
+   mysql_cond_t m_prep_xids_cond;
+-  Atomic_int32 m_prep_xids;
++  std::atomic<int32> m_atomic_prep_xids{0};
+ 
+   /**
+     Increment the prepared XID counter.
+@@ -472,8 +473,7 @@ class MYSQL_BIN_LOG: public TC_LOG
+   void dec_prep_xids(THD *thd);
+ 
+   int32 get_prep_xids() {
+-    int32 result= m_prep_xids.atomic_get();
+-    return result;
++    return m_atomic_prep_xids;
+   }
+ 
+   inline uint get_sync_period()
+@@ -505,7 +505,7 @@ class MYSQL_BIN_LOG: public TC_LOG
+ public:
+   const char *generate_name(const char *log_name, const char *suffix,
+                             char *buff);
+-  bool is_open() { return log_state.atomic_get() != LOG_CLOSED; }
++  bool is_open() { return atomic_log_state != LOG_CLOSED; }
+ 
+   /* This is relay log */
+   bool is_relay_log;
+@@ -692,7 +692,7 @@ class MYSQL_BIN_LOG: public TC_LOG
+   */
+   int gtid_end_transaction(THD *thd);
+ private:
+-  Atomic_int32 log_state; /* atomic enum_log_state */
++  std::atomic<enum_log_state> atomic_log_state{LOG_CLOSED};
+ 
+   /* The previous gtid set in relay log. */
+   Gtid_set* previous_gtid_set_relaylog;
+diff --git a/sql/log_event.cc b/sql/log_event.cc
+index db07e34b5133..7554f3746baf 100644
+--- a/sql/log_event.cc
++++ b/sql/log_event.cc
+@@ -3089,7 +3089,7 @@ Slave_worker *Log_event::get_slave_worker(Relay_log_info *rli)
+       This avoids inadvertent FD deletion in a race case where Coordinator
+       would install a next new FD before Worker has noticed the previous one.
+     */
+-    rli->get_rli_description_event()->usage_counter.atomic_add(1);
++    ++rli->get_rli_description_event()->atomic_usage_counter;
+     ptr_group->new_fd_event= rli->get_rli_description_event();
+     ret_worker->fd_change_notified= true;
+   }
+diff --git a/sql/log_event.h b/sql/log_event.h
+index 295fc021bee0..a6861c5e489e 100644
+--- a/sql/log_event.h
++++ b/sql/log_event.h
+@@ -35,7 +35,6 @@
+ #include "rpl_utility.h"             // Hash_slave_rows
+ #include "query_options.h"           // OPTION_AUTO_IS_NULL
+ #include "mysql_com.h"               // SERVER_VERSION_LENGTH
+-#include "atomic_class.h"            // Atomic_int32
+ #include "typelib.h"                 // TYPELIB
+ #include "rpl_gtid.h"                // enum_group_type
+ 
+@@ -51,6 +50,7 @@
+ #include "sql_list.h"                // I_List
+ #endif
+ 
++#include <atomic>
+ #include <list>
+ #include <map>
+ #include <set>
+@@ -1594,7 +1594,7 @@ class Format_description_log_event: public Format_description_event,
+     Notice the counter is processed even in the single-thread mode where
+     decrement and increment are done by the single SQL thread.
+   */
+-  Atomic_int32 usage_counter;
++  std::atomic<int32> atomic_usage_counter{0};
+   Format_description_log_event(uint8_t binlog_ver, const char* server_ver=0);
+   Format_description_log_event(const char* buf, uint event_len,
+                                const Format_description_event
+diff --git a/sql/mysqld.cc b/sql/mysqld.cc
+index 0752d2fc1981..38591bcf3d22 100644
+--- a/sql/mysqld.cc
++++ b/sql/mysqld.cc
+@@ -385,12 +385,13 @@
+ #include "nt_servc.h"
+ #endif
+ 
+-#include <vector>
+ #include <algorithm>
++#include <atomic>
+ #include <functional>
+ #include <list>
+ #include <set>
+ #include <string>
++#include <vector>
+ 
+ #include <fenv.h>
+ #include <signal.h>
+@@ -759,7 +760,7 @@ ulong table_def_size;
+ ulong tablespace_def_size;
+ ulong what_to_log;
+ ulong slow_launch_time;
+-Atomic_int32 slave_open_temp_tables;
++std::atomic<int32> atomic_slave_open_temp_tables{0};
+ ulong open_files_limit, max_binlog_size, max_relay_log_size;
+ ulong slave_trans_retries;
+ uint  slave_net_timeout;
+@@ -7307,7 +7308,7 @@ static int show_slave_open_temp_tables(THD *thd, SHOW_VAR *var, char *buf)
+ {
+   var->type= SHOW_INT;
+   var->value= buf;
+-  *((int *) buf)= slave_open_temp_tables.atomic_get();
++  *((int *) buf)= atomic_slave_open_temp_tables;
+   return 0;
+ }
+ 
+@@ -7637,7 +7638,7 @@ static int mysql_init_variables(void)
+   cleanup_done= 0;
+   server_id_supplied= false;
+   test_flags= select_errors= dropping_tables= ha_open_options=0;
+-  slave_open_temp_tables.atomic_set(0);
++  atomic_slave_open_temp_tables= 0;
+   opt_endinfo= using_udf_functions= 0;
+   opt_using_transactions= 0;
+   set_connection_events_loop_aborted(false);
+diff --git a/sql/mysqld.h b/sql/mysqld.h
+index 042737e5e428..bea35ef29e98 100644
+--- a/sql/mysqld.h
++++ b/sql/mysqld.h
+@@ -24,7 +24,6 @@
+ #include "my_thread.h"                     // my_thread_attr_t
+ #include "my_thread_local.h"               // my_get_thread_local
+ #include "sql_const.h"                     // UUID_LENGTH
+-#include "atomic_class.h"                  /* Atomic_int32 */
+ #include "mysql/psi/mysql_rwlock.h"        /* mysql_rwlock_t */
+ #include "mysql/psi/psi_statement.h"       /* PSI_statement_info */
+ 
+@@ -211,7 +210,7 @@ extern ulong binlog_stmt_cache_use, binlog_stmt_cache_disk_use;
+ extern ulong aborted_threads;
+ extern ulong delayed_insert_timeout;
+ extern ulong delayed_insert_limit, delayed_queue_size;
+-extern Atomic_int32 slave_open_temp_tables;
++extern std::atomic<int32> atomic_slave_open_temp_tables;
+ extern ulong query_cache_size, query_cache_min_res_unit;
+ extern ulong slow_launch_time;
+ extern ulong table_cache_size;
+diff --git a/sql/rpl_channel_service_interface.cc b/sql/rpl_channel_service_interface.cc
+index 68780c0edec0..5995c1ff3d8d 100644
+--- a/sql/rpl_channel_service_interface.cc
++++ b/sql/rpl_channel_service_interface.cc
+@@ -942,10 +942,10 @@ bool channel_is_stopping(const char* channel,
+     case CHANNEL_NO_THD:
+       break;
+     case CHANNEL_RECEIVER_THREAD:
+-      is_stopping= likely(mi->is_stopping.atomic_get());
++      is_stopping= likely(mi->atomic_is_stopping);
+       break;
+     case CHANNEL_APPLIER_THREAD:
+-      is_stopping= likely(mi->rli->is_stopping.atomic_get());
++      is_stopping= likely(mi->rli->atomic_is_stopping);
+       break;
+     default:
+       DBUG_ASSERT(0);
+diff --git a/sql/rpl_gtid.h b/sql/rpl_gtid.h
+index a31818add970..aebee0ffe284 100644
+--- a/sql/rpl_gtid.h
++++ b/sql/rpl_gtid.h
+@@ -25,11 +25,12 @@
+ #include "prealloced_array.h"   // Prealloced_array
+ #include "control_events.h"     // binary_log::Uuid
+ #include <list>
+-#include "atomic_class.h"
+ #include "typelib.h"
+ #include "mysql/psi/mysql_rwlock.h" // mysql_rwlock_t
+ #include "template_utils.h"
+ 
++#include <atomic>
++
+ struct TABLE_LIST;
+ 
+ /**
+@@ -2494,11 +2495,11 @@ class Gtid_state
+     sid_lock->assert_some_lock();
+     DBUG_ASSERT(get_gtid_mode(GTID_MODE_LOCK_SID) != GTID_MODE_ON);
+ #ifndef DBUG_OFF
+-    int32 old_value=
++    int32 new_value=
+ #endif
+-      anonymous_gtid_count.atomic_add(1);
+-    DBUG_PRINT("info", ("anonymous_gtid_count increased to %d", old_value + 1));
+-    DBUG_ASSERT(old_value >= 0);
++      ++atomic_anonymous_gtid_count;
++    DBUG_PRINT("info", ("atomic_anonymous_gtid_count increased to %d", new_value));
++    DBUG_ASSERT(new_value >= 1);
+     DBUG_VOID_RETURN;
+   }
+ 
+@@ -2509,18 +2510,18 @@ class Gtid_state
+     sid_lock->assert_some_lock();
+     DBUG_ASSERT(get_gtid_mode(GTID_MODE_LOCK_SID) != GTID_MODE_ON);
+ #ifndef DBUG_OFF
+-    int32 old_value=
++    int32 new_value=
+ #endif
+-      anonymous_gtid_count.atomic_add(-1);
+-    DBUG_PRINT("info", ("anonymous_gtid_count decreased to %d", old_value - 1));
+-    DBUG_ASSERT(old_value >= 1);
++      --atomic_anonymous_gtid_count;
++    DBUG_PRINT("info", ("atomic_anonymous_gtid_count decreased to %d", new_value));
++    DBUG_ASSERT(new_value >= 0);
+     DBUG_VOID_RETURN;
+   }
+ 
+   /// Return the number of clients that hold anonymous ownership.
+   int32 get_anonymous_ownership_count()
+   {
+-    return anonymous_gtid_count.atomic_get();
++    return atomic_anonymous_gtid_count;
+   }
+ 
+   /**
+@@ -2533,11 +2534,11 @@ class Gtid_state
+     DBUG_ASSERT(get_gtid_mode(GTID_MODE_LOCK_SID) <= GTID_MODE_OFF_PERMISSIVE);
+     DBUG_ASSERT(get_gtid_consistency_mode() != GTID_CONSISTENCY_MODE_ON);
+ #ifndef DBUG_OFF
+-    int32 old_value=
++    int32 new_value=
+ #endif
+-      automatic_gtid_violation_count.atomic_add(1);
+-    DBUG_PRINT("info", ("ongoing_automatic_gtid_violating_transaction_count increased to %d", old_value + 1));
+-    DBUG_ASSERT(old_value >= 0);
++      ++atomic_automatic_gtid_violation_count;
++    DBUG_PRINT("info", ("ongoing_automatic_gtid_violating_transaction_count increased to %d", new_value));
++    DBUG_ASSERT(new_value >= 1);
+     DBUG_VOID_RETURN;
+   }
+ 
+@@ -2553,11 +2554,11 @@ class Gtid_state
+     DBUG_ASSERT(get_gtid_mode(GTID_MODE_LOCK_SID) <= GTID_MODE_OFF_PERMISSIVE);
+     DBUG_ASSERT(get_gtid_consistency_mode() != GTID_CONSISTENCY_MODE_ON);
+     global_sid_lock->unlock();
+-    int32 old_value=
++    int32 new_value=
+ #endif
+-      automatic_gtid_violation_count.atomic_add(-1);
+-    DBUG_PRINT("info", ("ongoing_automatic_gtid_violating_transaction_count decreased to %d", old_value - 1));
+-    DBUG_ASSERT(old_value >= 1);
++      --atomic_automatic_gtid_violation_count;
++    DBUG_PRINT("info", ("ongoing_automatic_gtid_violating_transaction_count decreased to %d", new_value));
++    DBUG_ASSERT(new_value >= 0);
+     DBUG_VOID_RETURN;
+   }
+ 
+@@ -2567,7 +2568,7 @@ class Gtid_state
+   */
+   int32 get_automatic_gtid_violating_transaction_count()
+   {
+-    return automatic_gtid_violation_count.atomic_get();
++    return atomic_automatic_gtid_violation_count;
+   }
+ 
+   /**
+@@ -2580,11 +2581,11 @@ class Gtid_state
+     DBUG_ASSERT(get_gtid_mode(GTID_MODE_LOCK_SID) != GTID_MODE_ON);
+     DBUG_ASSERT(get_gtid_consistency_mode() != GTID_CONSISTENCY_MODE_ON);
+ #ifndef DBUG_OFF
+-    int32 old_value=
++    int32 new_value=
+ #endif
+-      anonymous_gtid_violation_count.atomic_add(1);
+-    DBUG_PRINT("info", ("ongoing_anonymous_gtid_violating_transaction_count increased to %d", old_value + 1));
+-    DBUG_ASSERT(old_value >= 0);
++      ++atomic_anonymous_gtid_violation_count;
++    DBUG_PRINT("info", ("atomic_anonymous_gtid_violation_count increased to %d", new_value));
++    DBUG_ASSERT(new_value >= 1);
+     DBUG_VOID_RETURN;
+   }
+ 
+@@ -2600,11 +2601,11 @@ class Gtid_state
+     DBUG_ASSERT(get_gtid_mode(GTID_MODE_LOCK_SID) != GTID_MODE_ON);
+     DBUG_ASSERT(get_gtid_consistency_mode() != GTID_CONSISTENCY_MODE_ON);
+     global_sid_lock->unlock();
+-    int32 old_value=
++    int32 new_value=
+ #endif
+-      anonymous_gtid_violation_count.atomic_add(-1);
+-    DBUG_PRINT("info", ("ongoing_anonymous_gtid_violating_transaction_count decreased to %d", old_value - 1));
+-    DBUG_ASSERT(old_value >= 1);
++      --atomic_anonymous_gtid_violation_count;
++    DBUG_PRINT("info", ("ongoing_anonymous_gtid_violating_transaction_count decreased to %d", new_value));
++    DBUG_ASSERT(new_value >= 0);
+     DBUG_VOID_RETURN;
+   }
+ 
+@@ -2616,7 +2617,7 @@ class Gtid_state
+   */
+   int32 get_anonymous_gtid_violating_transaction_count()
+   {
+-    return anonymous_gtid_violation_count.atomic_get();
++    return atomic_anonymous_gtid_violation_count;
+   }
+ 
+   /**
+@@ -2628,13 +2629,13 @@ class Gtid_state
+     DBUG_ENTER("Gtid_state::begin_gtid_wait");
+     DBUG_ASSERT(get_gtid_mode(gtid_mode_lock) != GTID_MODE_OFF);
+ #ifndef DBUG_OFF
+-    int32 old_value=
++    int32 new_value=
+ #endif
+-      gtid_wait_count.atomic_add(1);
++      ++atomic_gtid_wait_count;
+     DBUG_PRINT("info",
+-               ("gtid_wait_count changed from %d to %d",
+-                old_value, old_value + 1));
+-    DBUG_ASSERT(old_value >= 0);
++               ("atomic_gtid_wait_count changed from %d to %d",
++                new_value - 1, new_value));
++    DBUG_ASSERT(new_value >= 1);
+     DBUG_VOID_RETURN;
+   }
+ 
+@@ -2647,13 +2648,13 @@ class Gtid_state
+     DBUG_ENTER("Gtid_state::end_gtid_wait");
+     DBUG_ASSERT(get_gtid_mode(GTID_MODE_LOCK_NONE) != GTID_MODE_OFF);
+ #ifndef DBUG_OFF
+-    int32 old_value=
++    int32 new_value=
+ #endif
+-      gtid_wait_count.atomic_add(-1);
++      --atomic_gtid_wait_count;
+     DBUG_PRINT("info",
+-               ("gtid_wait_count changed from %d to %d",
+-                old_value, old_value - 1));
+-    DBUG_ASSERT(old_value >= 1);
++               ("atomic_gtid_wait_count changed from %d to %d",
++                new_value + 1, new_value));
++    DBUG_ASSERT(new_value >= 0);
+     DBUG_VOID_RETURN;
+   }
+ 
+@@ -2663,7 +2664,7 @@ class Gtid_state
+   */
+   int32 get_gtid_wait_count()
+   {
+-    return gtid_wait_count.atomic_get();
++    return atomic_gtid_wait_count;
+   }
+ 
+ #endif // ifndef MYSQL_CLIENT
+@@ -3021,14 +3022,14 @@ class Gtid_state
+   rpl_sidno server_sidno;
+ 
+   /// The number of anonymous transactions owned by any client.
+-  Atomic_int32 anonymous_gtid_count;
++  std::atomic<int32> atomic_anonymous_gtid_count{0};
+   /// The number of GTID-violating transactions that use GTID_NEXT=AUTOMATIC.
+-  Atomic_int32 automatic_gtid_violation_count;
++  std::atomic<int32> atomic_automatic_gtid_violation_count{0};
+   /// The number of GTID-violating transactions that use GTID_NEXT=AUTOMATIC.
+-  Atomic_int32 anonymous_gtid_violation_count;
++  std::atomic<int32> atomic_anonymous_gtid_violation_count{0};
+   /// The number of clients that are executing
+   /// WAIT_FOR_EXECUTED_GTID_SET or WAIT_UNTIL_SQL_THREAD_AFTER_GTIDS.
+-  Atomic_int32 gtid_wait_count;
++  std::atomic<int32> atomic_gtid_wait_count{0};
+ 
+   /// Used by unit tests that need to access private members.
+ #ifdef FRIEND_OF_GTID_STATE
+diff --git a/sql/rpl_gtid_persist.cc b/sql/rpl_gtid_persist.cc
+index f0e4ac1a759f..402693f5db28 100644
+--- a/sql/rpl_gtid_persist.cc
++++ b/sql/rpl_gtid_persist.cc
+@@ -1,4 +1,4 @@
+-/* Copyright (c) 2014, 2015, Oracle and/or its affiliates. All rights reserved.
++/* Copyright (c) 2014, 2016, Oracle and/or its affiliates. All rights reserved.
+ 
+    This program is free software; you can redistribute it and/or
+    modify it under the terms of the GNU General Public License as
+@@ -405,10 +405,10 @@ int Gtid_table_persistor::save(THD *thd, const Gtid *gtid)
+ end:
+   table_access_ctx.deinit(thd, table, 0 != error, false);
+ 
+-  /* Do not protect m_count for improving transactions' concurrency */
++  /* Do not protect m_atomic_count for improving transactions' concurrency */
+   if (error == 0 && gtid_executed_compression_period != 0)
+   {
+-    uint32 count= (uint32)m_count.atomic_add(1);
++    uint32 count= (uint32)m_atomic_count++;
+     if (count == gtid_executed_compression_period ||
+         DBUG_EVALUATE_IF("compress_gtid_table", 1, 0))
+     {
+@@ -546,7 +546,7 @@ int Gtid_table_persistor::compress(THD *thd)
+   while (!is_complete && !error)
+     error= compress_in_single_transaction(thd, is_complete);
+ 
+-  m_count.atomic_set(0);
++  m_atomic_count= 0;
+ 
+   DBUG_EXECUTE_IF("compress_gtid_table",
+                   {
+diff --git a/sql/rpl_gtid_persist.h b/sql/rpl_gtid_persist.h
+index 6b02d1495dbe..8e42e0a6b4cd 100644
+--- a/sql/rpl_gtid_persist.h
++++ b/sql/rpl_gtid_persist.h
+@@ -23,6 +23,7 @@
+ #include "rpl_table_access.h"        // System_table_access
+ #include "sql_class.h"               // Open_tables_backup
+ 
++#include <atomic>
+ #include <string>
+ 
+ 
+@@ -102,11 +103,8 @@ class Gtid_table_persistor
+ public:
+   static const uint number_fields= 3;
+ 
+-  Gtid_table_persistor()
+-  {
+-    m_count.atomic_set(0);
+-  };
+-  virtual ~Gtid_table_persistor() { };
++  Gtid_table_persistor() { }
++  virtual ~Gtid_table_persistor() { }
+ 
+   /**
+     Insert the gtid into table.
+@@ -222,7 +220,7 @@ class Gtid_table_persistor
+ 
+ private:
+   /* Count the append size of the table */
+-  Atomic_int64 m_count;
++  std::atomic<int64> m_atomic_count{0};
+   /**
+     Compress the gtid_executed table, read each row by the
+     PK(sid, gno_start) in increasing order, compress the first
+diff --git a/sql/rpl_info.cc b/sql/rpl_info.cc
+index 5a3bec63ab8b..c3e799d2e8c2 100644
+--- a/sql/rpl_info.cc
++++ b/sql/rpl_info.cc
+@@ -74,8 +74,6 @@ Rpl_info::Rpl_info(const char* type
+   else
+     /*create a default empty channel*/
+     strmake(channel, "", sizeof(channel) -1);
+-
+-  is_stopping.atomic_set(0);
+ }
+ 
+ Rpl_info::~Rpl_info()
+diff --git a/sql/rpl_info.h b/sql/rpl_info.h
+index cf7ae500d7f0..29d173d15271 100644
+--- a/sql/rpl_info.h
++++ b/sql/rpl_info.h
+@@ -20,8 +20,8 @@
+ #include "mysql_com.h"            // NAME_LEN
+ #include "rpl_info_handler.h"     // Rpl_info_handler
+ #include "rpl_reporting.h"        // Slave_reporting_capability
+-#include "atomic_class.h"         // Atomic_int32
+ 
++#include <atomic>
+ 
+ #define  CHANNEL_NAME_LENGTH NAME_LEN
+ 
+@@ -203,6 +203,6 @@ class Rpl_info : public Slave_reporting_capability
+ 
+ public:
+   /* True when the thread is still running, but started the stop procedure */
+-  Atomic_int32 is_stopping;
++  std::atomic<bool> atomic_is_stopping{false};
+ };
+ #endif /* RPL_INFO_H */
+diff --git a/sql/rpl_mi.cc b/sql/rpl_mi.cc
+index f68c7662cd14..2e14b48a24d2 100644
+--- a/sql/rpl_mi.cc
++++ b/sql/rpl_mi.cc
+@@ -621,7 +621,7 @@ void Master_info::wait_until_no_reference(THD *thd)
+   thd->enter_stage(&stage_waiting_for_no_channel_reference,
+                    old_stage, __func__, __FILE__, __LINE__);
+ 
+-  while (references.atomic_get() != 0)
++  while (atomic_references != 0)
+     my_sleep(10000);
+ 
+   THD_STAGE_INFO(thd, *old_stage);
+diff --git a/sql/rpl_mi.h b/sql/rpl_mi.h
+index 72a19c3c5693..53e10b331ee8 100644
+--- a/sql/rpl_mi.h
++++ b/sql/rpl_mi.h
+@@ -444,7 +444,7 @@ friend class Rpl_info_factory;
+   Checkable_rwlock *m_channel_lock;
+ 
+   /* References of the channel, the channel can only be deleted when it is 0. */
+-  Atomic_int32 references;
++  std::atomic<int32> atomic_references{0};
+ public:
+   /**
+     Acquire the channel read lock.
+@@ -475,17 +475,17 @@ friend class Rpl_info_factory;
+   { m_channel_lock->assert_some_wrlock(); }
+ 
+   /**
+-    Increase the references to prohibit deleting a channel. This function
+-    must be protected by channel_map.rdlock(). dec_reference have to be
+-    called with inc_reference() together.
++    Increase the reference count to prohibit deleting a channel. This function
++    must be protected by channel_map.rdlock(). dec_reference has to be
++    called in conjunction with inc_reference().
+   */
+-  void inc_reference() { references.atomic_add(1); }
++  void inc_reference() { ++atomic_references; }
+ 
+   /**
+-    Decrease the references. It doesn't need the protection of
++    Decrease the reference count. Doesn't need the protection of
+     channel_map.rdlock.
+   */
+-  void dec_reference() { references.atomic_add(-1); }
++  void dec_reference() { --atomic_references; }
+ 
+   /**
+     It mush be called before deleting a channel and protected by
+diff --git a/sql/rpl_rli.cc b/sql/rpl_rli.cc
+index 86ee6054552e..d830384d4c62 100644
+--- a/sql/rpl_rli.cc
++++ b/sql/rpl_rli.cc
+@@ -148,7 +148,6 @@ Relay_log_info::Relay_log_info(bool is_slave_recovery
+   memset(&cache_buf, 0, sizeof(cache_buf));
+   cached_charset_invalidate();
+   inited_hash_workers= FALSE;
+-  channel_open_temp_tables.atomic_set(0);
+   /*
+     For applier threads, currently_executing_gtid is set to automatic
+     when they are not executing any transaction.
+@@ -1154,8 +1153,8 @@ void Relay_log_info::close_temporary_tables()
+     num_closed_temp_tables++;
+   }
+   save_temporary_tables= 0;
+-  slave_open_temp_tables.atomic_add(-num_closed_temp_tables);
+-  channel_open_temp_tables.atomic_add(-num_closed_temp_tables);
++  atomic_slave_open_temp_tables -= num_closed_temp_tables;
++  atomic_channel_open_temp_tables -= num_closed_temp_tables;
+   DBUG_VOID_RETURN;
+ }
+ 
+@@ -2343,7 +2342,7 @@ void Relay_log_info::set_rli_description_event(Format_description_log_event *fe)
+     }
+   }
+   if (rli_description_event &&
+-      rli_description_event->usage_counter.atomic_add(-1) == 1)
++      --rli_description_event->atomic_usage_counter == 0)
+     delete rli_description_event;
+ #ifndef DBUG_OFF
+   else
+@@ -2352,7 +2351,7 @@ void Relay_log_info::set_rli_description_event(Format_description_log_event *fe)
+ #endif
+   rli_description_event= fe;
+   if (rli_description_event)
+-    rli_description_event->usage_counter.atomic_add(1);
++    ++rli_description_event->atomic_usage_counter;
+ 
+   DBUG_VOID_RETURN;
+ }
+diff --git a/sql/rpl_rli.h b/sql/rpl_rli.h
+index 7c033a22af6d..7c3d8f1247f2 100644
+--- a/sql/rpl_rli.h
++++ b/sql/rpl_rli.h
+@@ -28,6 +28,7 @@
+ #include "sql_class.h"         // THD
+ #include "rpl_slave_until_options.h"
+ 
++#include <atomic>
+ #include <string>
+ #include <vector>
+ 
+@@ -223,7 +224,7 @@ class Relay_log_info : public Rpl_info
+   Master_info *mi;
+ 
+   /* number of temporary tables open in this channel */
+-  Atomic_int32 channel_open_temp_tables;
++  std::atomic<int32> atomic_channel_open_temp_tables{0};
+ 
+   /*
+     Needed to deal properly with cur_log getting closed and re-opened with
+diff --git a/sql/rpl_rli_pdb.h b/sql/rpl_rli_pdb.h
+index dbfc30d8a9ca..41a12834cb2e 100644
+--- a/sql/rpl_rli_pdb.h
++++ b/sql/rpl_rli_pdb.h
+@@ -509,7 +509,7 @@ class Slave_worker : public Relay_log_info
+     Similarly to the Coordinator's
+     Relay_log_info::set_rli_description_event() the possibly existing
+     old FD is destoyed, carefully; each worker decrements
+-    Format_description_log_event::usage_counter and when it is made
++    Format_description_log_event::atomic_usage_counter and when it is made
+     zero the destructor runs.
+     Unlike to Coordinator's role, the usage counter of the new FD is *not*
+     incremented, see @c Log_event::get_slave_worker() where and why it's done
+@@ -565,9 +565,9 @@ class Slave_worker : public Relay_log_info
+     }
+     if (rli_description_event)
+     {
+-      DBUG_ASSERT(rli_description_event->usage_counter.atomic_get() > 0);
++      DBUG_ASSERT(rli_description_event->atomic_usage_counter > 0);
+ 
+-      if (rli_description_event->usage_counter.atomic_add(-1) == 1)
++      if (--rli_description_event->atomic_usage_counter == 0)
+       {
+         /* The being deleted by Worker FD can't be the latest one */
+         DBUG_ASSERT(rli_description_event != c_rli->get_rli_description_event());
+diff --git a/sql/rpl_slave.cc b/sql/rpl_slave.cc
+index 8c8f425a4815..030f9813ebb3 100644
+--- a/sql/rpl_slave.cc
++++ b/sql/rpl_slave.cc
+@@ -5860,7 +5860,7 @@ ignore_log_space_limit=%d",
+                         mi->get_for_channel_str(), mi->get_io_rpl_log_name(),
+                         llstr(mi->get_master_log_pos(), llbuff));
+   /* At this point the I/O thread will not try to reconnect anymore. */
+-  mi->is_stopping.atomic_set(1);
++  mi->atomic_is_stopping= true;
+   (void) RUN_HOOK(binlog_relay_io, thread_stop, (thd, mi));
+   /*
+     Pause the IO thread and wait for 'continue_to_stop_io_thread'
+@@ -5914,7 +5914,7 @@ ignore_log_space_limit=%d",
+ 
+   mi->abort_slave= 0;
+   mi->slave_running= 0;
+-  mi->is_stopping.atomic_set(0);
++  mi->atomic_is_stopping= false;
+   mysql_mutex_lock(&mi->info_thd_lock);
+   mi->info_thd= NULL;
+   mysql_mutex_unlock(&mi->info_thd_lock);
+@@ -7384,7 +7384,7 @@ llstr(rli->get_group_master_log_pos(), llbuff));
+ 
+  err:
+   /* At this point the SQL thread will not try to work anymore. */
+-  rli->is_stopping.atomic_set(1);
++  rli->atomic_is_stopping= true;
+   (void) RUN_HOOK(binlog_relay_io, applier_stop,
+                   (thd, rli->mi,
+                    rli->is_error() || !rli->sql_thread_kill_accepted));
+@@ -7430,7 +7430,7 @@ llstr(rli->get_group_master_log_pos(), llbuff));
+   DBUG_ASSERT(rli->slave_running == 1); // tracking buffer overrun
+   /* When master_pos_wait() wakes up it will check this and terminate */
+   rli->slave_running= 0;
+-  rli->is_stopping.atomic_set(0);
++  rli->atomic_is_stopping= false;
+   /* Forget the relay log's format */
+   rli->set_rli_description_event(NULL);
+   /* Wake up master_pos_wait() */
+@@ -9823,7 +9823,7 @@ int stop_slave(THD* thd, Master_info* mi, bool net_report, bool for_one_channel,
+     See WL#7441 regarding this command.
+   */
+ 
+-  if (mi->rli->channel_open_temp_tables.atomic_get() &&
++  if (mi->rli->atomic_channel_open_temp_tables &&
+       *push_temp_tables_warning)
+   {
+     push_warning(thd, Sql_condition::SL_WARNING,
+@@ -10708,7 +10708,7 @@ int change_master(THD* thd, Master_info* mi, LEX_MASTER_INFO* lex_mi,
+   */
+   if ((lex_mi->host || lex_mi->port || lex_mi->log_file_name || lex_mi->pos ||
+        lex_mi->relay_log_name || lex_mi->relay_log_pos) &&
+-      (mi->rli->channel_open_temp_tables.atomic_get() > 0))
++      (mi->rli->atomic_channel_open_temp_tables > 0))
+     push_warning(thd, Sql_condition::SL_WARNING,
+                  ER_WARN_OPEN_TEMP_TABLES_MUST_BE_ZERO,
+                  ER_THD(thd, ER_WARN_OPEN_TEMP_TABLES_MUST_BE_ZERO));
+diff --git a/sql/sql_base.cc b/sql/sql_base.cc
+index 869f83c34dad..affca912c1b7 100644
+--- a/sql/sql_base.cc
++++ b/sql/sql_base.cc
+@@ -1,4 +1,4 @@
+-/* Copyright (c) 2000, 2016 Oracle and/or its affiliates. All rights reserved.
++/* Copyright (c) 2000, 2016, Oracle and/or its affiliates. All rights reserved.
+ 
+    This program is free software; you can redistribute it and/or modify
+    it under the terms of the GNU General Public License as published by
+@@ -1704,7 +1704,7 @@ static inline uint  tmpkeyval(THD *thd, TABLE *table)
+   creates one DROP TEMPORARY TABLE binlog event for each pseudo-thread.
+ 
+   TODO: In future, we should have temporary_table= 0 and
+-        slave_open_temp_tables.atomic_add() at one place instead of repeating
++        slave_open_temp_tables.fetch_add() at one place instead of repeating
+         it all across the function. An alternative would be to use
+         close_temporary_table() instead of close_temporary() that maintains
+         the correct invariant regarding empty list of temporary tables
+@@ -1755,8 +1755,8 @@ bool close_temporary_tables(THD *thd)
+ #ifdef HAVE_REPLICATION
+     if (thd->slave_thread)
+     {
+-      slave_open_temp_tables.atomic_add(-slave_closed_temp_tables);
+-      thd->rli_slave->get_c_rli()->channel_open_temp_tables.atomic_add(-slave_closed_temp_tables);
++      atomic_slave_open_temp_tables -= slave_closed_temp_tables;
++      thd->rli_slave->get_c_rli()->atomic_channel_open_temp_tables -= slave_closed_temp_tables;
+     }
+ #endif
+ 
+@@ -1982,8 +1982,8 @@ bool close_temporary_tables(THD *thd)
+ #ifdef HAVE_REPLICATION
+   if (thd->slave_thread)
+   {
+-    slave_open_temp_tables.atomic_add(-slave_closed_temp_tables);
+-    thd->rli_slave->get_c_rli()->channel_open_temp_tables.atomic_add(-slave_closed_temp_tables);
++    atomic_slave_open_temp_tables -= slave_closed_temp_tables;
++    thd->rli_slave->get_c_rli()->atomic_channel_open_temp_tables -= slave_closed_temp_tables;
+   }
+ #endif
+ 
+@@ -2393,9 +2393,10 @@ void close_temporary_table(THD *thd, TABLE *table,
+   if (thd->slave_thread)
+   {
+     /* natural invariant of temporary_tables */
+-    DBUG_ASSERT(thd->rli_slave->get_c_rli()->channel_open_temp_tables.atomic_get() || !thd->temporary_tables);
+-    slave_open_temp_tables.atomic_add(-1);
+-    thd->rli_slave->get_c_rli()->channel_open_temp_tables.atomic_add(-1);
++    DBUG_ASSERT(thd->rli_slave->get_c_rli()->atomic_channel_open_temp_tables ||
++                !thd->temporary_tables);
++    --atomic_slave_open_temp_tables;
++    --thd->rli_slave->get_c_rli()->atomic_channel_open_temp_tables;
+   }
+ #endif
+   close_temporary(thd, table, free_share, delete_table);
+@@ -7117,8 +7118,8 @@ TABLE *open_table_uncached(THD *thd, const char *path, const char *db,
+ #ifdef HAVE_REPLICATION
+     if (thd->slave_thread)
+     {
+-      slave_open_temp_tables.atomic_add(1);
+-      thd->rli_slave->get_c_rli()->channel_open_temp_tables.atomic_add(1);
++      ++atomic_slave_open_temp_tables;
++      ++thd->rli_slave->get_c_rli()->atomic_channel_open_temp_tables;
+     }
+ #endif
+   }

@@ -1,0 +1,166 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=71a85387546e50b1a37b0fa45dadcae3bfb35cf6 ---
+
+From 71a85387546e50b1a37b0fa45dadcae3bfb35cf6 Mon Sep 17 00:00:00 2001
+From: Jens Axboe <axboe@kernel.dk>
+Date: Fri, 10 Dec 2021 08:29:30 -0700
+Subject: [PATCH] io-wq: check for wq exit after adding new worker task_work
+
+We check IO_WQ_BIT_EXIT before attempting to create a new worker, and
+wq exit cancels pending work if we have any. But it's possible to have
+a race between the two, where creation checks exit finding it not set,
+but we're in the process of exiting. The exit side will cancel pending
+creation task_work, but there's a gap where we add task_work after we've
+canceled existing creations at exit time.
+
+Fix this by checking the EXIT bit post adding the creation task_work.
+If it's set, run the same cancelation that exit does.
+
+Reported-and-tested-by: syzbot+b60c982cb0efc5e05a47@syzkaller.appspotmail.com
+Reviewed-by: Hao Xu <haoxu@linux.alibaba.com>
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+---
+ fs/io-wq.c | 31 +++++++++++++++++++++++++------
+ 1 file changed, 25 insertions(+), 6 deletions(-)
+
+diff --git a/fs/io-wq.c b/fs/io-wq.c
+index 35da9d90df7609..8d2bb818a3bb00 100644
+--- a/fs/io-wq.c
++++ b/fs/io-wq.c
+@@ -142,6 +142,7 @@ static bool io_acct_cancel_pending_work(struct io_wqe *wqe,
+ 					struct io_wqe_acct *acct,
+ 					struct io_cb_cancel_data *match);
+ static void create_worker_cb(struct callback_head *cb);
++static void io_wq_cancel_tw_create(struct io_wq *wq);
+ 
+ static bool io_worker_get(struct io_worker *worker)
+ {
+@@ -357,10 +358,22 @@ static bool io_queue_worker_create(struct io_worker *worker,
+ 	    test_and_set_bit_lock(0, &worker->create_state))
+ 		goto fail_release;
+ 
++	atomic_inc(&wq->worker_refs);
+ 	init_task_work(&worker->create_work, func);
+ 	worker->create_index = acct->index;
+-	if (!task_work_add(wq->task, &worker->create_work, TWA_SIGNAL))
++	if (!task_work_add(wq->task, &worker->create_work, TWA_SIGNAL)) {
++		/*
++		 * EXIT may have been set after checking it above, check after
++		 * adding the task_work and remove any creation item if it is
++		 * now set. wq exit does that too, but we can have added this
++		 * work item after we canceled in io_wq_exit_workers().
++		 */
++		if (test_bit(IO_WQ_BIT_EXIT, &wq->state))
++			io_wq_cancel_tw_create(wq);
++		io_worker_ref_put(wq);
+ 		return true;
++	}
++	io_worker_ref_put(wq);
+ 	clear_bit_unlock(0, &worker->create_state);
+ fail_release:
+ 	io_worker_release(worker);
+@@ -1196,13 +1209,9 @@ void io_wq_exit_start(struct io_wq *wq)
+ 	set_bit(IO_WQ_BIT_EXIT, &wq->state);
+ }
+ 
+-static void io_wq_exit_workers(struct io_wq *wq)
++static void io_wq_cancel_tw_create(struct io_wq *wq)
+ {
+ 	struct callback_head *cb;
+-	int node;
+-
+-	if (!wq->task)
+-		return;
+ 
+ 	while ((cb = task_work_cancel_match(wq->task, io_task_work_match, wq)) != NULL) {
+ 		struct io_worker *worker;
+@@ -1210,6 +1219,16 @@ static void io_wq_exit_workers(struct io_wq *wq)
+ 		worker = container_of(cb, struct io_worker, create_work);
+ 		io_worker_cancel_cb(worker);
+ 	}
++}
++
++static void io_wq_exit_workers(struct io_wq *wq)
++{
++	int node;
++
++	if (!wq->task)
++		return;
++
++	io_wq_cancel_tw_create(wq);
+ 
+ 	rcu_read_lock();
+ 	for_each_node(node) {
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=e47498afeca9a0c6d07eeeacc46d563555a3f677 ---
+
+From e47498afeca9a0c6d07eeeacc46d563555a3f677 Mon Sep 17 00:00:00 2001
+From: Jens Axboe <axboe@kernel.dk>
+Date: Mon, 6 Dec 2021 10:49:04 -0700
+Subject: [PATCH] io-wq: remove spurious bit clear on task_work addition
+
+There's a small race here where the task_work could finish and drop
+the worker itself, so that by the time that task_work_add() returns
+with a successful addition we've already put the worker.
+
+The worker callbacks clear this bit themselves, so we don't actually
+need to manually clear it in the caller. Get rid of it.
+
+Reported-by: syzbot+b60c982cb0efc5e05a47@syzkaller.appspotmail.com
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+---
+ fs/io-wq.c | 4 +---
+ 1 file changed, 1 insertion(+), 3 deletions(-)
+
+diff --git a/fs/io-wq.c b/fs/io-wq.c
+index 50cf9f92da3613..35da9d90df7609 100644
+--- a/fs/io-wq.c
++++ b/fs/io-wq.c
+@@ -359,10 +359,8 @@ static bool io_queue_worker_create(struct io_worker *worker,
+ 
+ 	init_task_work(&worker->create_work, func);
+ 	worker->create_index = acct->index;
+-	if (!task_work_add(wq->task, &worker->create_work, TWA_SIGNAL)) {
+-		clear_bit_unlock(0, &worker->create_state);
++	if (!task_work_add(wq->task, &worker->create_work, TWA_SIGNAL))
+ 		return true;
+-	}
+ 	clear_bit_unlock(0, &worker->create_state);
+ fail_release:
+ 	io_worker_release(worker);
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=360d1b65449356f56287e49d1b3d7579e758ca29 ---
+
+From 360d1b65449356f56287e49d1b3d7579e758ca29 Mon Sep 17 00:00:00 2001
+From: Ian Chen <ian.chen@amd.com>
+Date: Thu, 24 Jun 2021 10:48:43 +0800
+Subject: [PATCH] drm/amd/display: Extend dmub_cmd_psr_copy_settings_data
+ struct
+
+Reserve padding bytes for new feature implementation
+
+Acked-by: Rodrigo Siqueira <Rodrigo.Siqueira@amd.com>
+Signed-off-by: Ian Chen <ian.chen@amd.com>
+Signed-off-by: Alex Deucher <alexander.deucher@amd.com>
+---
+ drivers/gpu/drm/amd/display/dmub/inc/dmub_cmd.h | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/drivers/gpu/drm/amd/display/dmub/inc/dmub_cmd.h b/drivers/gpu/drm/amd/display/dmub/inc/dmub_cmd.h
+index 98bda0e3a6c364..53e3d7d573ca53 100644
+--- a/drivers/gpu/drm/amd/display/dmub/inc/dmub_cmd.h
++++ b/drivers/gpu/drm/amd/display/dmub/inc/dmub_cmd.h
+@@ -1409,6 +1409,10 @@ struct dmub_cmd_psr_copy_settings_data {
+ 	 * Currently the support is only for 0 or 1
+ 	 */
+ 	uint8_t panel_inst;
++	/**
++	 * Explicit padding to 4 byte boundary.
++	 */
++	uint8_t pad3[4];
+ };
+ 
+ /**

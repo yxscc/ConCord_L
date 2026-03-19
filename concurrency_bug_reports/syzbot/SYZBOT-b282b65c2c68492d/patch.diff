@@ -1,0 +1,296 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=8228c77d8b56e3f735baf71fefb1b548c23691a7 ---
+
+From 8228c77d8b56e3f735baf71fefb1b548c23691a7 Mon Sep 17 00:00:00 2001
+From: David Woodhouse <dwmw@amazon.co.uk>
+Date: Sat, 23 Oct 2021 21:29:22 +0100
+Subject: [PATCH] KVM: x86: switch pvclock_gtod_sync_lock to a raw spinlock
+
+On the preemption path when updating a Xen guest's runstate times, this
+lock is taken inside the scheduler rq->lock, which is a raw spinlock.
+This was shown in a lockdep warning:
+
+[   89.138354] =============================
+[   89.138356] [ BUG: Invalid wait context ]
+[   89.138358] 5.15.0-rc5+ #834 Tainted: G S        I E
+[   89.138360] -----------------------------
+[   89.138361] xen_shinfo_test/2575 is trying to lock:
+[   89.138363] ffffa34a0364efd8 (&kvm->arch.pvclock_gtod_sync_lock){....}-{3:3}, at: get_kvmclock_ns+0x1f/0x130 [kvm]
+[   89.138442] other info that might help us debug this:
+[   89.138444] context-{5:5}
+[   89.138445] 4 locks held by xen_shinfo_test/2575:
+[   89.138447]  #0: ffff972bdc3b8108 (&vcpu->mutex){+.+.}-{4:4}, at: kvm_vcpu_ioctl+0x77/0x6f0 [kvm]
+[   89.138483]  #1: ffffa34a03662e90 (&kvm->srcu){....}-{0:0}, at: kvm_arch_vcpu_ioctl_run+0xdc/0x8b0 [kvm]
+[   89.138526]  #2: ffff97331fdbac98 (&rq->__lock){-.-.}-{2:2}, at: __schedule+0xff/0xbd0
+[   89.138534]  #3: ffffa34a03662e90 (&kvm->srcu){....}-{0:0}, at: kvm_arch_vcpu_put+0x26/0x170 [kvm]
+...
+[   89.138695]  get_kvmclock_ns+0x1f/0x130 [kvm]
+[   89.138734]  kvm_xen_update_runstate+0x14/0x90 [kvm]
+[   89.138783]  kvm_xen_update_runstate_guest+0x15/0xd0 [kvm]
+[   89.138830]  kvm_arch_vcpu_put+0xe6/0x170 [kvm]
+[   89.138870]  kvm_sched_out+0x2f/0x40 [kvm]
+[   89.138900]  __schedule+0x5de/0xbd0
+
+Cc: stable@vger.kernel.org
+Reported-by: syzbot+b282b65c2c68492df769@syzkaller.appspotmail.com
+Fixes: 30b5c851af79 ("KVM: x86/xen: Add support for vCPU runstate information")
+Signed-off-by: David Woodhouse <dwmw@amazon.co.uk>
+Message-Id: <1b02a06421c17993df337493a68ba923f3bd5c0f.camel@infradead.org>
+Signed-off-by: Paolo Bonzini <pbonzini@redhat.com>
+---
+ arch/x86/include/asm/kvm_host.h |  2 +-
+ arch/x86/kvm/x86.c              | 28 ++++++++++++++--------------
+ 2 files changed, 15 insertions(+), 15 deletions(-)
+
+diff --git a/arch/x86/include/asm/kvm_host.h b/arch/x86/include/asm/kvm_host.h
+index f8f48a7ec577f6..70771376e24650 100644
+--- a/arch/x86/include/asm/kvm_host.h
++++ b/arch/x86/include/asm/kvm_host.h
+@@ -1097,7 +1097,7 @@ struct kvm_arch {
+ 	u64 cur_tsc_generation;
+ 	int nr_vcpus_matched_tsc;
+ 
+-	spinlock_t pvclock_gtod_sync_lock;
++	raw_spinlock_t pvclock_gtod_sync_lock;
+ 	bool use_master_clock;
+ 	u64 master_kernel_ns;
+ 	u64 master_cycle_now;
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 0c8b5129effdb5..5c82eff19e4a6c 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -2542,7 +2542,7 @@ static void kvm_synchronize_tsc(struct kvm_vcpu *vcpu, u64 data)
+ 	kvm_vcpu_write_tsc_offset(vcpu, offset);
+ 	raw_spin_unlock_irqrestore(&kvm->arch.tsc_write_lock, flags);
+ 
+-	spin_lock_irqsave(&kvm->arch.pvclock_gtod_sync_lock, flags);
++	raw_spin_lock_irqsave(&kvm->arch.pvclock_gtod_sync_lock, flags);
+ 	if (!matched) {
+ 		kvm->arch.nr_vcpus_matched_tsc = 0;
+ 	} else if (!already_matched) {
+@@ -2550,7 +2550,7 @@ static void kvm_synchronize_tsc(struct kvm_vcpu *vcpu, u64 data)
+ 	}
+ 
+ 	kvm_track_tsc_matching(vcpu);
+-	spin_unlock_irqrestore(&kvm->arch.pvclock_gtod_sync_lock, flags);
++	raw_spin_unlock_irqrestore(&kvm->arch.pvclock_gtod_sync_lock, flags);
+ }
+ 
+ static inline void adjust_tsc_offset_guest(struct kvm_vcpu *vcpu,
+@@ -2780,9 +2780,9 @@ static void kvm_gen_update_masterclock(struct kvm *kvm)
+ 	kvm_make_mclock_inprogress_request(kvm);
+ 
+ 	/* no guest entries from this point */
+-	spin_lock_irqsave(&ka->pvclock_gtod_sync_lock, flags);
++	raw_spin_lock_irqsave(&ka->pvclock_gtod_sync_lock, flags);
+ 	pvclock_update_vm_gtod_copy(kvm);
+-	spin_unlock_irqrestore(&ka->pvclock_gtod_sync_lock, flags);
++	raw_spin_unlock_irqrestore(&ka->pvclock_gtod_sync_lock, flags);
+ 
+ 	kvm_for_each_vcpu(i, vcpu, kvm)
+ 		kvm_make_request(KVM_REQ_CLOCK_UPDATE, vcpu);
+@@ -2800,15 +2800,15 @@ u64 get_kvmclock_ns(struct kvm *kvm)
+ 	unsigned long flags;
+ 	u64 ret;
+ 
+-	spin_lock_irqsave(&ka->pvclock_gtod_sync_lock, flags);
++	raw_spin_lock_irqsave(&ka->pvclock_gtod_sync_lock, flags);
+ 	if (!ka->use_master_clock) {
+-		spin_unlock_irqrestore(&ka->pvclock_gtod_sync_lock, flags);
++		raw_spin_unlock_irqrestore(&ka->pvclock_gtod_sync_lock, flags);
+ 		return get_kvmclock_base_ns() + ka->kvmclock_offset;
+ 	}
+ 
+ 	hv_clock.tsc_timestamp = ka->master_cycle_now;
+ 	hv_clock.system_time = ka->master_kernel_ns + ka->kvmclock_offset;
+-	spin_unlock_irqrestore(&ka->pvclock_gtod_sync_lock, flags);
++	raw_spin_unlock_irqrestore(&ka->pvclock_gtod_sync_lock, flags);
+ 
+ 	/* both __this_cpu_read() and rdtsc() should be on the same cpu */
+ 	get_cpu();
+@@ -2902,13 +2902,13 @@ static int kvm_guest_time_update(struct kvm_vcpu *v)
+ 	 * If the host uses TSC clock, then passthrough TSC as stable
+ 	 * to the guest.
+ 	 */
+-	spin_lock_irqsave(&ka->pvclock_gtod_sync_lock, flags);
++	raw_spin_lock_irqsave(&ka->pvclock_gtod_sync_lock, flags);
+ 	use_master_clock = ka->use_master_clock;
+ 	if (use_master_clock) {
+ 		host_tsc = ka->master_cycle_now;
+ 		kernel_ns = ka->master_kernel_ns;
+ 	}
+-	spin_unlock_irqrestore(&ka->pvclock_gtod_sync_lock, flags);
++	raw_spin_unlock_irqrestore(&ka->pvclock_gtod_sync_lock, flags);
+ 
+ 	/* Keep irq disabled to prevent changes to the clock */
+ 	local_irq_save(flags);
+@@ -6100,13 +6100,13 @@ long kvm_arch_vm_ioctl(struct file *filp,
+ 		 * is slightly ahead) here we risk going negative on unsigned
+ 		 * 'system_time' when 'user_ns.clock' is very small.
+ 		 */
+-		spin_lock_irq(&ka->pvclock_gtod_sync_lock);
++		raw_spin_lock_irq(&ka->pvclock_gtod_sync_lock);
+ 		if (kvm->arch.use_master_clock)
+ 			now_ns = ka->master_kernel_ns;
+ 		else
+ 			now_ns = get_kvmclock_base_ns();
+ 		ka->kvmclock_offset = user_ns.clock - now_ns;
+-		spin_unlock_irq(&ka->pvclock_gtod_sync_lock);
++		raw_spin_unlock_irq(&ka->pvclock_gtod_sync_lock);
+ 
+ 		kvm_make_all_cpus_request(kvm, KVM_REQ_CLOCK_UPDATE);
+ 		break;
+@@ -8139,9 +8139,9 @@ static void kvm_hyperv_tsc_notifier(void)
+ 	list_for_each_entry(kvm, &vm_list, vm_list) {
+ 		struct kvm_arch *ka = &kvm->arch;
+ 
+-		spin_lock_irqsave(&ka->pvclock_gtod_sync_lock, flags);
++		raw_spin_lock_irqsave(&ka->pvclock_gtod_sync_lock, flags);
+ 		pvclock_update_vm_gtod_copy(kvm);
+-		spin_unlock_irqrestore(&ka->pvclock_gtod_sync_lock, flags);
++		raw_spin_unlock_irqrestore(&ka->pvclock_gtod_sync_lock, flags);
+ 
+ 		kvm_for_each_vcpu(cpu, vcpu, kvm)
+ 			kvm_make_request(KVM_REQ_CLOCK_UPDATE, vcpu);
+@@ -11182,7 +11182,7 @@ int kvm_arch_init_vm(struct kvm *kvm, unsigned long type)
+ 
+ 	raw_spin_lock_init(&kvm->arch.tsc_write_lock);
+ 	mutex_init(&kvm->arch.apic_map_lock);
+-	spin_lock_init(&kvm->arch.pvclock_gtod_sync_lock);
++	raw_spin_lock_init(&kvm->arch.pvclock_gtod_sync_lock);
+ 
+ 	kvm->arch.kvmclock_offset = -get_kvmclock_base_ns();
+ 	pvclock_update_vm_gtod_copy(kvm);
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=a83829f56c7ce17d5d05370820e185d9a23d3090 ---
+
+From a83829f56c7ce17d5d05370820e185d9a23d3090 Mon Sep 17 00:00:00 2001
+From: Paolo Bonzini <pbonzini@redhat.com>
+Date: Thu, 25 Mar 2021 14:11:14 -0400
+Subject: [PATCH] KVM: x86: disable interrupts while pvclock_gtod_sync_lock is
+ taken
+
+pvclock_gtod_sync_lock can be taken with interrupts disabled if the
+preempt notifier calls get_kvmclock_ns to update the Xen
+runstate information:
+
+   spin_lock include/linux/spinlock.h:354 [inline]
+   get_kvmclock_ns+0x25/0x390 arch/x86/kvm/x86.c:2587
+   kvm_xen_update_runstate+0x3d/0x2c0 arch/x86/kvm/xen.c:69
+   kvm_xen_update_runstate_guest+0x74/0x320 arch/x86/kvm/xen.c:100
+   kvm_xen_runstate_set_preempted arch/x86/kvm/xen.h:96 [inline]
+   kvm_arch_vcpu_put+0x2d8/0x5a0 arch/x86/kvm/x86.c:4062
+
+So change the users of the spinlock to spin_lock_irqsave and
+spin_unlock_irqrestore.
+
+Reported-by: syzbot+b282b65c2c68492df769@syzkaller.appspotmail.com
+Fixes: 30b5c851af79 ("KVM: x86/xen: Add support for vCPU runstate information")
+Cc: David Woodhouse <dwmw@amazon.co.uk>
+Cc: Marcelo Tosatti <mtosatti@redhat.com>
+Signed-off-by: Paolo Bonzini <pbonzini@redhat.com>
+---
+ arch/x86/kvm/x86.c | 25 ++++++++++++++-----------
+ 1 file changed, 14 insertions(+), 11 deletions(-)
+
+diff --git a/arch/x86/kvm/x86.c b/arch/x86/kvm/x86.c
+index 2301623d3c53e7..e1960eed921f86 100644
+--- a/arch/x86/kvm/x86.c
++++ b/arch/x86/kvm/x86.c
+@@ -2328,7 +2328,7 @@ static void kvm_synchronize_tsc(struct kvm_vcpu *vcpu, u64 data)
+ 	kvm_vcpu_write_tsc_offset(vcpu, offset);
+ 	raw_spin_unlock_irqrestore(&kvm->arch.tsc_write_lock, flags);
+ 
+-	spin_lock(&kvm->arch.pvclock_gtod_sync_lock);
++	spin_lock_irqsave(&kvm->arch.pvclock_gtod_sync_lock, flags);
+ 	if (!matched) {
+ 		kvm->arch.nr_vcpus_matched_tsc = 0;
+ 	} else if (!already_matched) {
+@@ -2336,7 +2336,7 @@ static void kvm_synchronize_tsc(struct kvm_vcpu *vcpu, u64 data)
+ 	}
+ 
+ 	kvm_track_tsc_matching(vcpu);
+-	spin_unlock(&kvm->arch.pvclock_gtod_sync_lock);
++	spin_unlock_irqrestore(&kvm->arch.pvclock_gtod_sync_lock, flags);
+ }
+ 
+ static inline void adjust_tsc_offset_guest(struct kvm_vcpu *vcpu,
+@@ -2558,15 +2558,16 @@ static void kvm_gen_update_masterclock(struct kvm *kvm)
+ 	int i;
+ 	struct kvm_vcpu *vcpu;
+ 	struct kvm_arch *ka = &kvm->arch;
++	unsigned long flags;
+ 
+ 	kvm_hv_invalidate_tsc_page(kvm);
+ 
+ 	kvm_make_mclock_inprogress_request(kvm);
+ 
+ 	/* no guest entries from this point */
+-	spin_lock(&ka->pvclock_gtod_sync_lock);
++	spin_lock_irqsave(&ka->pvclock_gtod_sync_lock, flags);
+ 	pvclock_update_vm_gtod_copy(kvm);
+-	spin_unlock(&ka->pvclock_gtod_sync_lock);
++	spin_unlock_irqrestore(&ka->pvclock_gtod_sync_lock, flags);
+ 
+ 	kvm_for_each_vcpu(i, vcpu, kvm)
+ 		kvm_make_request(KVM_REQ_CLOCK_UPDATE, vcpu);
+@@ -2581,17 +2582,18 @@ u64 get_kvmclock_ns(struct kvm *kvm)
+ {
+ 	struct kvm_arch *ka = &kvm->arch;
+ 	struct pvclock_vcpu_time_info hv_clock;
++	unsigned long flags;
+ 	u64 ret;
+ 
+-	spin_lock(&ka->pvclock_gtod_sync_lock);
++	spin_lock_irqsave(&ka->pvclock_gtod_sync_lock, flags);
+ 	if (!ka->use_master_clock) {
+-		spin_unlock(&ka->pvclock_gtod_sync_lock);
++		spin_unlock_irqrestore(&ka->pvclock_gtod_sync_lock, flags);
+ 		return get_kvmclock_base_ns() + ka->kvmclock_offset;
+ 	}
+ 
+ 	hv_clock.tsc_timestamp = ka->master_cycle_now;
+ 	hv_clock.system_time = ka->master_kernel_ns + ka->kvmclock_offset;
+-	spin_unlock(&ka->pvclock_gtod_sync_lock);
++	spin_unlock_irqrestore(&ka->pvclock_gtod_sync_lock, flags);
+ 
+ 	/* both __this_cpu_read() and rdtsc() should be on the same cpu */
+ 	get_cpu();
+@@ -2685,13 +2687,13 @@ static int kvm_guest_time_update(struct kvm_vcpu *v)
+ 	 * If the host uses TSC clock, then passthrough TSC as stable
+ 	 * to the guest.
+ 	 */
+-	spin_lock(&ka->pvclock_gtod_sync_lock);
++	spin_lock_irqsave(&ka->pvclock_gtod_sync_lock, flags);
+ 	use_master_clock = ka->use_master_clock;
+ 	if (use_master_clock) {
+ 		host_tsc = ka->master_cycle_now;
+ 		kernel_ns = ka->master_kernel_ns;
+ 	}
+-	spin_unlock(&ka->pvclock_gtod_sync_lock);
++	spin_unlock_irqrestore(&ka->pvclock_gtod_sync_lock, flags);
+ 
+ 	/* Keep irq disabled to prevent changes to the clock */
+ 	local_irq_save(flags);
+@@ -7723,6 +7725,7 @@ static void kvm_hyperv_tsc_notifier(void)
+ 	struct kvm *kvm;
+ 	struct kvm_vcpu *vcpu;
+ 	int cpu;
++	unsigned long flags;
+ 
+ 	mutex_lock(&kvm_lock);
+ 	list_for_each_entry(kvm, &vm_list, vm_list)
+@@ -7738,9 +7741,9 @@ static void kvm_hyperv_tsc_notifier(void)
+ 	list_for_each_entry(kvm, &vm_list, vm_list) {
+ 		struct kvm_arch *ka = &kvm->arch;
+ 
+-		spin_lock(&ka->pvclock_gtod_sync_lock);
++		spin_lock_irqsave(&ka->pvclock_gtod_sync_lock, flags);
+ 		pvclock_update_vm_gtod_copy(kvm);
+-		spin_unlock(&ka->pvclock_gtod_sync_lock);
++		spin_unlock_irqrestore(&ka->pvclock_gtod_sync_lock, flags);
+ 
+ 		kvm_for_each_vcpu(cpu, vcpu, kvm)
+ 			kvm_make_request(KVM_REQ_CLOCK_UPDATE, vcpu);

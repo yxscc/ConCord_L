@@ -1,0 +1,3837 @@
+# --- Patch attachment: simdtype.patch (id=8714297) ---
+# HG changeset patch
+# User Benjamin Bouvier <benj@benj.me>
+# Date 1454334502 -3600
+#      Mon Feb 01 14:48:22 2016 +0100
+# Node ID f6535f9ef0a22cb2297677637095e8612a0f2854
+# Parent  f74ef730ba520b0e8cdc8048b30a18989527df3a
+Bug 1244254: Eagerly store MSimdBox's SIMD type when constructing it; r?nbp
+
+diff --git a/js/src/jit/MIR.h b/js/src/jit/MIR.h
+--- a/js/src/jit/MIR.h
++++ b/js/src/jit/MIR.h
+@@ -3258,29 +3258,34 @@ class MTypedObjectDescr
+ class MSimdBox
+   : public MUnaryInstruction,
+     public NoTypePolicy::Data
+ {
+   protected:
+     CompilerGCPointer<InlineTypedObject*> templateObject_;
+     gc::InitialHeap initialHeap_;
+ 
++    // Store the SIMD type when building the IR, to prevent an offthread read
++    // of the SimdTypeDescr that can be mutated on the main thread.
++    SimdType simdType_;
++
+     MSimdBox(CompilerConstraintList* constraints,
+              MDefinition* op,
+              InlineTypedObject* templateObject,
+              gc::InitialHeap initialHeap)
+       : MUnaryInstruction(op),
+         templateObject_(templateObject),
+         initialHeap_(initialHeap)
+     {
+         MOZ_ASSERT(IsSimdType(op->type()));
+         setMovable();
+         setResultType(MIRType_Object);
+         if (constraints)
+             setResultTypeSet(MakeSingletonTypeSet(constraints, templateObject));
++        simdType_ = templateObject->typeDescr().as<SimdTypeDescr>().type();
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdBox)
+ 
+     static MSimdBox* New(TempAllocator& alloc,
+                          CompilerConstraintList* constraints,
+                          MDefinition* op,
+@@ -3310,16 +3315,18 @@ class MSimdBox
+     AliasSet getAliasSet() const override {
+         return AliasSet::None();
+     }
+ 
+     bool writeRecoverData(CompactBufferWriter& writer) const override;
+     bool canRecoverOnBailout() const override {
+         return true;
+     }
++
++    SimdType simdType() const { return simdType_; }
+ };
+ 
+ class MSimdUnbox
+   : public MUnaryInstruction,
+     public SingleObjectPolicy::Data
+ {
+   protected:
+     MSimdUnbox(MDefinition* op, MIRType type)
+diff --git a/js/src/jit/Recover.cpp b/js/src/jit/Recover.cpp
+--- a/js/src/jit/Recover.cpp
++++ b/js/src/jit/Recover.cpp
+@@ -1331,18 +1331,17 @@ RLambda::recover(JSContext* cx, Snapshot
+ }
+ 
+ bool
+ MSimdBox::writeRecoverData(CompactBufferWriter& writer) const
+ {
+     MOZ_ASSERT(canRecoverOnBailout());
+     writer.writeUnsigned(uint32_t(RInstruction::Recover_SimdBox));
+     static_assert(sizeof(SimdType) == sizeof(uint8_t), "assuming uint8 storage class for SimdType");
+-    SimdType type = templateObject()->typeDescr().as<SimdTypeDescr>().type();
+-    writer.writeByte(uint8_t(type));
++    writer.writeByte(uint8_t(simdType()));
+     return true;
+ }
+ 
+ RSimdBox::RSimdBox(CompactBufferReader& reader)
+ {
+     type_ = reader.readByte();
+ }
+ 
+
+
+# --- Patch attachment: simdtype.patch (id=8714717) ---
+# HG changeset patch
+# User Benjamin Bouvier <benj@benj.me>
+# Date 1454406831 -3600
+#      Tue Feb 02 10:53:51 2016 +0100
+# Node ID c4f3460d1b0bd23b0dacbbf0f6773b150c1b82e8
+# Parent  b436fe906468bdc56d8f3969fc91dcb0939cabb1
+Bug 1244254: Infer SIMD type from the input when writing MSimdBox's recover data; r?nbp
+
+diff --git a/js/src/jit/Recover.cpp b/js/src/jit/Recover.cpp
+--- a/js/src/jit/Recover.cpp
++++ b/js/src/jit/Recover.cpp
+@@ -1331,18 +1331,18 @@ RLambda::recover(JSContext* cx, Snapshot
+ }
+ 
+ bool
+ MSimdBox::writeRecoverData(CompactBufferWriter& writer) const
+ {
+     MOZ_ASSERT(canRecoverOnBailout());
+     writer.writeUnsigned(uint32_t(RInstruction::Recover_SimdBox));
+     static_assert(sizeof(SimdType) == sizeof(uint8_t), "assuming uint8 storage class for SimdType");
+-    SimdType type = templateObject()->typeDescr().as<SimdTypeDescr>().type();
+-    writer.writeByte(uint8_t(type));
++    SimdType simdType = MIRTypeToSimdType(input()->type());
++    writer.writeByte(uint8_t(simdType));
+     return true;
+ }
+ 
+ RSimdBox::RSimdBox(CompactBufferReader& reader)
+ {
+     type_ = reader.readByte();
+ }
+ 
+
+
+# --- Patch attachment: simdtype.patch (id=8715305) ---
+# HG changeset patch
+# User Benjamin Bouvier <benj@benj.me>
+# Date 1454510593 -3600
+#      Wed Feb 03 15:43:13 2016 +0100
+# Node ID d6b3bde7f4b55391cec435da1fabdb97fec4770b
+# Parent  0c75357d1e158cb3138666cd333a985dea2ffd74
+Bug 1244254: Remove all off-thread type-inference reads in SimdBox; r?nbp
+
+diff --git a/js/src/jit/CodeGenerator.cpp b/js/src/jit/CodeGenerator.cpp
+--- a/js/src/jit/CodeGenerator.cpp
++++ b/js/src/jit/CodeGenerator.cpp
+@@ -5043,20 +5043,20 @@ void
+ CodeGenerator::visitSimdBox(LSimdBox* lir)
+ {
+     FloatRegister in = ToFloatRegister(lir->input());
+     Register object = ToRegister(lir->output());
+     Register temp = ToRegister(lir->temp());
+     InlineTypedObject* templateObject = lir->mir()->templateObject();
+     gc::InitialHeap initialHeap = lir->mir()->initialHeap();
+     MIRType type = lir->mir()->input()->type();
+-    registerSimdTemplate(templateObject);
+-
+-    MOZ_ASSERT(lir->safepoint()->liveRegs().has(in),
+-               "Save the input register across the oolCallVM");
++
++    registerSimdTemplate(lir->mir()->templateSimdType());
++
++    MOZ_ASSERT(lir->safepoint()->liveRegs().has(in), "Save the input register across oolCallVM");
+     OutOfLineCode* ool = oolCallVM(NewTypedObjectInfo, lir,
+                                    ArgList(ImmGCPtr(templateObject), Imm32(initialHeap)),
+                                    StoreRegisterTo(object));
+ 
+     masm.createGCObject(object, temp, templateObject, initialHeap, ool->entry());
+     masm.bind(ool->rejoin());
+ 
+     Address objectData(object, InlineTypedObject::offsetOfDataStart());
+@@ -5069,20 +5069,19 @@ CodeGenerator::visitSimdBox(LSimdBox* li
+         masm.storeUnalignedFloat32x4(in, objectData);
+         break;
+       default:
+         MOZ_CRASH("Unknown SIMD kind when generating code for SimdBox.");
+     }
+ }
+ 
+ void
+-CodeGenerator::registerSimdTemplate(InlineTypedObject* templateObject)
+-{
+-    simdRefreshTemplatesDuringLink_ |=
+-        1 << uint32_t(templateObject->typeDescr().as<SimdTypeDescr>().type());
++CodeGenerator::registerSimdTemplate(SimdType simdType)
++{
++    simdRefreshTemplatesDuringLink_ |= 1 << uint32_t(simdType);
+ }
+ 
+ void
+ CodeGenerator::captureSimdTemplate(JSContext* cx)
+ {
+     JitCompartment* jitCompartment = cx->compartment()->jitCompartment();
+     while (simdRefreshTemplatesDuringLink_) {
+         uint32_t typeIndex = mozilla::CountTrailingZeroes32(simdRefreshTemplatesDuringLink_);
+diff --git a/js/src/jit/CodeGenerator.h b/js/src/jit/CodeGenerator.h
+--- a/js/src/jit/CodeGenerator.h
++++ b/js/src/jit/CodeGenerator.h
+@@ -525,16 +525,16 @@ class CodeGenerator : public CodeGenerat
+     // Read Barriers, but such barrier cannot be used during the compilation. To
+     // work around this issue, the barriers are captured during
+     // CodeGenerator::link.
+     //
+     // Instead of saving the pointers, we just save the index of the Read
+     // Barriered objects in a bit mask.
+     uint32_t simdRefreshTemplatesDuringLink_;
+ 
+-    void registerSimdTemplate(InlineTypedObject* templateObject);
++    void registerSimdTemplate(SimdType simdType);
+     void captureSimdTemplate(JSContext* cx);
+ };
+ 
+ } // namespace jit
+ } // namespace js
+ 
+ #endif /* jit_CodeGenerator_h */
+diff --git a/js/src/jit/MIR.h b/js/src/jit/MIR.h
+--- a/js/src/jit/MIR.h
++++ b/js/src/jit/MIR.h
+@@ -3354,16 +3354,20 @@ class MSimdBox
+                          CompilerConstraintList* constraints,
+                          MDefinition* op,
+                          InlineTypedObject* templateObject,
+                          gc::InitialHeap initialHeap)
+     {
+         return new(alloc) MSimdBox(constraints, op, templateObject, initialHeap);
+     }
+ 
++    SimdType templateSimdType() const {
++        return MIRTypeToSimdType(input()->type());
++    }
++
+     InlineTypedObject* templateObject() const {
+         return templateObject_;
+     }
+ 
+     gc::InitialHeap initialHeap() const {
+         return initialHeap_;
+     }
+ 
+diff --git a/js/src/jit/Recover.cpp b/js/src/jit/Recover.cpp
+--- a/js/src/jit/Recover.cpp
++++ b/js/src/jit/Recover.cpp
+@@ -1331,18 +1331,17 @@ RLambda::recover(JSContext* cx, Snapshot
+ }
+ 
+ bool
+ MSimdBox::writeRecoverData(CompactBufferWriter& writer) const
+ {
+     MOZ_ASSERT(canRecoverOnBailout());
+     writer.writeUnsigned(uint32_t(RInstruction::Recover_SimdBox));
+     static_assert(sizeof(SimdType) == sizeof(uint8_t), "assuming uint8 storage class for SimdType");
+-    SimdType simdType = MIRTypeToSimdType(input()->type());
+-    writer.writeByte(uint8_t(simdType));
++    writer.writeByte(uint8_t(templateSimdType()));
+     return true;
+ }
+ 
+ RSimdBox::RSimdBox(CompactBufferReader& reader)
+ {
+     type_ = reader.readByte();
+ }
+ 
+
+
+# --- Patch attachment: wip.patch (id=8715395) ---
+# HG changeset patch
+# User Benjamin Bouvier <benj@benj.me>
+# Date 1454510593 -3600
+#      Wed Feb 03 15:43:13 2016 +0100
+# Node ID 6ba5900061adeafadf70ba69a052c342895e7df6
+# Parent  64b4a54825f01c67efb2f7ddd03ae13ad548c772
+Bug 1244254: Put SimdType directly in the MSimdBox to avoid off-thread read; r?nbp
+
+diff --git a/js/src/jit/CodeGenerator.cpp b/js/src/jit/CodeGenerator.cpp
+--- a/js/src/jit/CodeGenerator.cpp
++++ b/js/src/jit/CodeGenerator.cpp
+@@ -5043,20 +5043,20 @@ void
+ CodeGenerator::visitSimdBox(LSimdBox* lir)
+ {
+     FloatRegister in = ToFloatRegister(lir->input());
+     Register object = ToRegister(lir->output());
+     Register temp = ToRegister(lir->temp());
+     InlineTypedObject* templateObject = lir->mir()->templateObject();
+     gc::InitialHeap initialHeap = lir->mir()->initialHeap();
+     MIRType type = lir->mir()->input()->type();
+-    registerSimdTemplate(templateObject);
+-
+-    MOZ_ASSERT(lir->safepoint()->liveRegs().has(in),
+-               "Save the input register across the oolCallVM");
++
++    registerSimdTemplate(lir->mir()->simdType());
++
++    MOZ_ASSERT(lir->safepoint()->liveRegs().has(in), "Save the input register across oolCallVM");
+     OutOfLineCode* ool = oolCallVM(NewTypedObjectInfo, lir,
+                                    ArgList(ImmGCPtr(templateObject), Imm32(initialHeap)),
+                                    StoreRegisterTo(object));
+ 
+     masm.createGCObject(object, temp, templateObject, initialHeap, ool->entry());
+     masm.bind(ool->rejoin());
+ 
+     Address objectData(object, InlineTypedObject::offsetOfDataStart());
+@@ -5069,20 +5069,19 @@ CodeGenerator::visitSimdBox(LSimdBox* li
+         masm.storeUnalignedFloat32x4(in, objectData);
+         break;
+       default:
+         MOZ_CRASH("Unknown SIMD kind when generating code for SimdBox.");
+     }
+ }
+ 
+ void
+-CodeGenerator::registerSimdTemplate(InlineTypedObject* templateObject)
+-{
+-    simdRefreshTemplatesDuringLink_ |=
+-        1 << uint32_t(templateObject->typeDescr().as<SimdTypeDescr>().type());
++CodeGenerator::registerSimdTemplate(SimdType simdType)
++{
++    simdRefreshTemplatesDuringLink_ |= 1 << uint32_t(simdType);
+ }
+ 
+ void
+ CodeGenerator::captureSimdTemplate(JSContext* cx)
+ {
+     JitCompartment* jitCompartment = cx->compartment()->jitCompartment();
+     while (simdRefreshTemplatesDuringLink_) {
+         uint32_t typeIndex = mozilla::CountTrailingZeroes32(simdRefreshTemplatesDuringLink_);
+@@ -5122,17 +5121,17 @@ CodeGenerator::visitSimdUnbox(LSimdUnbox
+     // Check for the /Kind/ reserved slot of the TypeDescr.  This is an Int32
+     // Value which is equivalent to the object class check.
+     static_assert(JS_DESCR_SLOT_KIND < NativeObject::MAX_FIXED_SLOTS, "Load from fixed slots");
+     Address typeDescrKind(temp, NativeObject::getFixedSlotOffset(JS_DESCR_SLOT_KIND));
+     masm.assertTestInt32(Assembler::Equal, typeDescrKind,
+       "MOZ_ASSERT(obj->type()->typeDescr()->getReservedSlot(JS_DESCR_SLOT_KIND).isInt32())");
+     masm.branch32(Assembler::NotEqual, masm.ToPayload(typeDescrKind), Imm32(js::type::Simd), &bail);
+ 
+-    SimdType type = MIRTypeToSimdType(lir->mir()->type());
++    SimdType type = lir->mir()->simdType();
+ 
+     // Check if the SimdTypeDescr /Type/ match the specialization of this
+     // MSimdUnbox instruction.
+     static_assert(JS_DESCR_SLOT_TYPE < NativeObject::MAX_FIXED_SLOTS, "Load from fixed slots");
+     Address typeDescrType(temp, NativeObject::getFixedSlotOffset(JS_DESCR_SLOT_TYPE));
+     masm.assertTestInt32(Assembler::Equal, typeDescrType,
+       "MOZ_ASSERT(obj->type()->typeDescr()->getReservedSlot(JS_DESCR_SLOT_TYPE).isInt32())");
+     masm.branch32(Assembler::NotEqual, masm.ToPayload(typeDescrType), Imm32(int32_t(type)), &bail);
+diff --git a/js/src/jit/CodeGenerator.h b/js/src/jit/CodeGenerator.h
+--- a/js/src/jit/CodeGenerator.h
++++ b/js/src/jit/CodeGenerator.h
+@@ -525,16 +525,16 @@ class CodeGenerator : public CodeGenerat
+     // Read Barriers, but such barrier cannot be used during the compilation. To
+     // work around this issue, the barriers are captured during
+     // CodeGenerator::link.
+     //
+     // Instead of saving the pointers, we just save the index of the Read
+     // Barriered objects in a bit mask.
+     uint32_t simdRefreshTemplatesDuringLink_;
+ 
+-    void registerSimdTemplate(InlineTypedObject* templateObject);
++    void registerSimdTemplate(SimdType simdType);
+     void captureSimdTemplate(JSContext* cx);
+ };
+ 
+ } // namespace jit
+ } // namespace js
+ 
+ #endif /* jit_CodeGenerator_h */
+diff --git a/js/src/jit/EagerSimdUnbox.cpp b/js/src/jit/EagerSimdUnbox.cpp
+--- a/js/src/jit/EagerSimdUnbox.cpp
++++ b/js/src/jit/EagerSimdUnbox.cpp
+@@ -11,89 +11,90 @@
+ #include "jit/MIRGraph.h"
+ 
+ namespace js {
+ namespace jit {
+ 
+ // Do not optimize any Phi instruction which has conflicting Unbox operations,
+ // as this might imply some intended polymorphism.
+ static bool
+-CanUnboxSimdPhi(const JitCompartment* jitCompartment, MPhi* phi, MIRType unboxType)
++CanUnboxSimdPhi(const JitCompartment* jitCompartment, MPhi* phi, SimdType unboxType)
+ {
+     MOZ_ASSERT(phi->type() == MIRType_Object);
+ 
+     // If we are unboxing, we are more than likely to have boxed this SIMD type
+     // once in baseline, otherwise, we cannot create a MSimdBox as we have no
+     // template object to use.
+-    if (!jitCompartment->maybeGetSimdTemplateObjectFor(MIRTypeToSimdType(unboxType)))
++    if (!jitCompartment->maybeGetSimdTemplateObjectFor(unboxType))
+         return false;
+ 
+     MResumePoint* entry = phi->block()->entryResumePoint();
++    MIRType mirType = SimdTypeToMIRType(unboxType);
+     for (MUseIterator i(phi->usesBegin()), e(phi->usesEnd()); i != e; i++) {
+         // If we cannot recover the Simd object at the entry of the basic block,
+         // then we would have to box the content anyways.
+         if ((*i)->consumer() == entry && !entry->isRecoverableOperand(*i))
+             return false;
+ 
+         if (!(*i)->consumer()->isDefinition())
+             continue;
+ 
+         MDefinition* def = (*i)->consumer()->toDefinition();
+-        if (def->isSimdUnbox() && def->toSimdUnbox()->type() != unboxType)
++        if (def->isSimdUnbox() && def->toSimdUnbox()->type() != mirType)
+             return false;
+     }
+ 
+     return true;
+ }
+ 
+ static void
+-UnboxSimdPhi(const JitCompartment* jitCompartment, MIRGraph& graph, MPhi* phi, MIRType unboxType)
++UnboxSimdPhi(const JitCompartment* jitCompartment, MIRGraph& graph, MPhi* phi, SimdType unboxType)
+ {
+     TempAllocator& alloc = graph.alloc();
+ 
+     // Unbox and replace all operands.
+     for (size_t i = 0, e = phi->numOperands(); i < e; i++) {
+         MDefinition* op = phi->getOperand(i);
+         MSimdUnbox* unbox = MSimdUnbox::New(alloc, op, unboxType);
+         op->block()->insertAtEnd(unbox);
+         phi->replaceOperand(i, unbox);
+     }
+ 
+     // Change the MIRType of the Phi.
+-    phi->setResultType(unboxType);
++    MIRType mirType = SimdTypeToMIRType(unboxType);
++    phi->setResultType(mirType);
+ 
+     MBasicBlock* phiBlock = phi->block();
+     MInstruction* atRecover = phiBlock->safeInsertTop(nullptr, MBasicBlock::IgnoreRecover);
+     MInstruction* at = phiBlock->safeInsertTop(atRecover);
+ 
+     // Note, we capture the uses-list now, as new instructions are not visited.
+     MUseIterator i(phi->usesBegin()), e(phi->usesEnd());
+ 
+     // Add a MSimdBox, and replace all the Phi uses with it.
+-    JSObject* templateObject =
+-        jitCompartment->maybeGetSimdTemplateObjectFor(MIRTypeToSimdType(unboxType));
++    JSObject* templateObject = jitCompartment->maybeGetSimdTemplateObjectFor(unboxType);
+     InlineTypedObject* inlineTypedObject = &templateObject->as<InlineTypedObject>();
+-    MSimdBox* recoverBox = MSimdBox::New(alloc, nullptr, phi, inlineTypedObject, gc::DefaultHeap);
++    MSimdBox* recoverBox = MSimdBox::New(alloc, nullptr, phi, inlineTypedObject, unboxType, gc::DefaultHeap);
+     recoverBox->setRecoveredOnBailout();
+     phiBlock->insertBefore(atRecover, recoverBox);
+ 
+     MSimdBox* box = nullptr;
+     while (i != e) {
+         MUse* use = *i++;
+         MNode* ins = use->consumer();
+ 
+         if ((ins->isDefinition() && ins->toDefinition()->isRecoveredOnBailout()) ||
+             (ins->isResumePoint() && ins->toResumePoint()->isRecoverableOperand(use)))
+         {
+             use->replaceProducer(recoverBox);
+             continue;
+         }
+ 
+         if (!box) {
+-            box = MSimdBox::New(alloc, nullptr, phi, inlineTypedObject, gc::DefaultHeap);
++            box = MSimdBox::New(alloc, nullptr, phi, inlineTypedObject, unboxType, gc::DefaultHeap);
+             phiBlock->insertBefore(at, box);
+         }
+ 
+         use->replaceProducer(box);
+     }
+ }
+ 
+ bool
+@@ -108,20 +109,20 @@ EagerSimdUnbox(MIRGenerator* mir, MIRGra
+             if (!ins->isSimdUnbox())
+                 continue;
+ 
+             MSimdUnbox* unbox = ins->toSimdUnbox();
+             if (!unbox->input()->isPhi())
+                 continue;
+ 
+             MPhi* phi = unbox->input()->toPhi();
+-            if (!CanUnboxSimdPhi(jitCompartment, phi, unbox->type()))
++            if (!CanUnboxSimdPhi(jitCompartment, phi, unbox->simdType()))
+                 continue;
+ 
+-            UnboxSimdPhi(jitCompartment, graph, phi, unbox->type());
++            UnboxSimdPhi(jitCompartment, graph, phi, unbox->simdType());
+         }
+     }
+ 
+     return true;
+ }
+ 
+ } /* namespace jit */
+ } /* namespace js */
+diff --git a/js/src/jit/IonBuilder.h b/js/src/jit/IonBuilder.h
+--- a/js/src/jit/IonBuilder.h
++++ b/js/src/jit/IonBuilder.h
+@@ -872,17 +872,17 @@ class IonBuilder
+     InliningStatus inlineSimdUnary(CallInfo& callInfo, JSNative native,
+                                    MSimdUnaryArith::Operation op, MIRType mirType);
+     InliningStatus inlineSimdExtractLane(CallInfo& callInfo, JSNative native,
+                                          MIRType vecType, SimdSign sign);
+     InliningStatus inlineSimdReplaceLane(CallInfo& callInfo, JSNative native, MIRType mirType);
+     InliningStatus inlineSimdSplat(CallInfo& callInfo, JSNative native, MIRType mirType);
+     InliningStatus inlineSimdShuffle(CallInfo& callInfo, JSNative native, MIRType type,
+                                      unsigned numVectors, unsigned numLanes);
+-    InliningStatus inlineSimdCheck(CallInfo& callInfo, JSNative native, MIRType type);
++    InliningStatus inlineSimdCheck(CallInfo& callInfo, JSNative native);
+     InliningStatus inlineSimdConvert(CallInfo& callInfo, JSNative native, bool isCast,
+                                      MIRType from, MIRType to,
+                                      SimdSign sign = SimdSign::NotApplicable);
+     InliningStatus inlineSimdSelect(CallInfo& callInfo, JSNative native, MIRType type);
+ 
+     bool prepareForSimdLoadStore(CallInfo& callInfo, Scalar::Type simdType, MInstruction** elements,
+                                  MDefinition** index, Scalar::Type* arrayType);
+     InliningStatus inlineSimdLoad(CallInfo& callInfo, JSNative native, MIRType type,
+diff --git a/js/src/jit/MCallOptimize.cpp b/js/src/jit/MCallOptimize.cpp
+--- a/js/src/jit/MCallOptimize.cpp
++++ b/js/src/jit/MCallOptimize.cpp
+@@ -197,16 +197,18 @@ IonBuilder::inlineNativeCall(CallInfo& c
+       case InlinableNative::StringReplace:
+         return inlineStrReplace(callInfo);
+ 
+       // Object natives.
+       case InlinableNative::ObjectCreate:
+         return inlineObjectCreate(callInfo);
+ 
+       // SIMD natives.
++      // When adding new types here, don't forget to include them in
++      // SimdTypeToMIRType.
+       case InlinableNative::SimdInt32x4:
+         return inlineSimd(callInfo, target, MIRType_Int32x4, SimdSign::Signed);
+       case InlinableNative::SimdUint32x4:
+         return inlineSimd(callInfo, target, MIRType_Int32x4, SimdSign::Unsigned);
+       case InlinableNative::SimdFloat32x4:
+         return inlineSimd(callInfo, target, MIRType_Float32x4);
+       case InlinableNative::SimdBool32x4:
+         return inlineSimd(callInfo, target, MIRType_Bool32x4);
+@@ -3080,17 +3082,17 @@ IonBuilder::inlineSimd(CallInfo& callInf
+ 
+     switch(simdOp) {
+       case SimdOperation::Constructor:
+         // SIMD constructor calls are handled via inlineNonFunctionCall(), so
+         // they won't show up here where target is required to be a JSFunction.
+         // See also inlineConstructSimdObject().
+         MOZ_CRASH("SIMD constructor call not expected.");
+       case SimdOperation::Fn_check:
+-        return inlineSimdCheck(callInfo, native, simdType);
++        return inlineSimdCheck(callInfo, native);
+       case SimdOperation::Fn_splat:
+         return inlineSimdSplat(callInfo, native, simdType);
+       case SimdOperation::Fn_extractLane:
+         return inlineSimdExtractLane(callInfo, native, simdType, sign);
+       case SimdOperation::Fn_replaceLane:
+         return inlineSimdReplaceLane(callInfo, native, simdType);
+       case SimdOperation::Fn_select:
+         return inlineSimdSelect(callInfo, native, simdType);
+@@ -3262,27 +3264,16 @@ IonBuilder::convertToBooleanSimdLane(MDe
+         result = MSub::New(alloc(), inv, constant(Int32Value(1)));
+     }
+ 
+     result->setInt32Specialization();
+     current->add(result);
+     return result;
+ }
+ 
+-static inline
+-bool SimdTypeToMIRType(SimdType type, MIRType* mirType)
+-{
+-    switch (type) {
+-      case SimdType::Int32x4:     *mirType = MIRType_Int32x4;   return true;
+-      case SimdType::Float32x4:   *mirType = MIRType_Float32x4; return true;
+-      case SimdType::Bool32x4:    *mirType = MIRType_Bool32x4;  return true;
+-      default:                    return false;
+-    }
+-}
+-
+ IonBuilder::InliningStatus
+ IonBuilder::inlineConstructSimdObject(CallInfo& callInfo, SimdTypeDescr* descr)
+ {
+     if (!JitSupportsSimd()) {
+         trackOptimizationOutcome(TrackedOutcome::NoSimdJitSupport);
+         return InliningStatus_NotInlined;
+     }
+ 
+@@ -3328,17 +3319,17 @@ IonBuilder::inlineConstructSimdObject(Ca
+         for (unsigned i = 0; i < 4; i++)
+             lane[i] = convertToBooleanSimdLane(lane[i]);
+     }
+ 
+     MSimdValueX4* values =
+       MSimdValueX4::New(alloc(), simdType, lane[0], lane[1], lane[2], lane[3]);
+     current->add(values);
+ 
+-    MSimdBox* obj = MSimdBox::New(alloc(), constraints(), values, inlineTypedObject,
++    MSimdBox* obj = MSimdBox::New(alloc(), constraints(), values, inlineTypedObject, descr->type(),
+                                   inlineTypedObject->group()->initialHeap(constraints()));
+     current->add(obj);
+     current->push(obj);
+ 
+     callInfo.setImplicitlyUsedUnchecked();
+     return InliningStatus_Inlined;
+ }
+ 
+@@ -3353,34 +3344,36 @@ IonBuilder::canInlineSimd(CallInfo& call
+     if (!templateObject)
+         return false;
+ 
+     *templateObj = &templateObject->as<InlineTypedObject>();
+     return true;
+ }
+ 
+ IonBuilder::InliningStatus
+-IonBuilder::inlineSimdCheck(CallInfo& callInfo, JSNative native, MIRType mirType)
++IonBuilder::inlineSimdCheck(CallInfo& callInfo, JSNative native)
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 1, &templateObj))
+         return InliningStatus_NotInlined;
+ 
+-    MSimdUnbox* unbox = MSimdUnbox::New(alloc(), callInfo.getArg(0), mirType);
++    SimdType simdType = templateObj->typeDescr().as<SimdTypeDescr>().type();
++    MSimdUnbox* unbox = MSimdUnbox::New(alloc(), callInfo.getArg(0), simdType);
+     current->add(unbox);
+     current->push(callInfo.getArg(0));
+ 
+     callInfo.setImplicitlyUsedUnchecked();
+     return InliningStatus_Inlined;
+ }
+ 
+ IonBuilder::InliningStatus
+ IonBuilder::boxSimd(CallInfo& callInfo, MInstruction* ins, InlineTypedObject* templateObj)
+ {
+-    MSimdBox* obj = MSimdBox::New(alloc(), constraints(), ins, templateObj,
++    SimdType simdType = templateObj->typeDescr().as<SimdTypeDescr>().type();
++    MSimdBox* obj = MSimdBox::New(alloc(), constraints(), ins, templateObj, simdType,
+                                   templateObj->group()->initialHeap(constraints()));
+ 
+     // In some cases, ins has already been added to current.
+     if (!ins->block())
+         current->add(ins);
+     current->add(obj);
+     current->push(obj);
+ 
+diff --git a/js/src/jit/MIR.h b/js/src/jit/MIR.h
+--- a/js/src/jit/MIR.h
++++ b/js/src/jit/MIR.h
+@@ -63,25 +63,32 @@ MIRType MIRTypeFromValue(const js::Value
+           default:
+             MOZ_ASSERT(!"Unexpected magic constant");
+         }
+     }
+     return MIRTypeFromValueType(vp.extractNonDoubleType());
+ }
+ 
+ static inline
+-SimdType MIRTypeToSimdType(MIRType type)
++bool SimdTypeToMIRType(SimdType type, MIRType* mirType)
+ {
+     switch (type) {
+-      case MIRType_Float32x4: return SimdType::Float32x4;
+-      case MIRType_Int32x4:   return SimdType::Int32x4;
+-      case MIRType_Bool32x4:  return SimdType::Bool32x4;
+-      default:                break;
+-    }
+-    MOZ_CRASH("unhandled MIRType");
++      case SimdType::Uint32x4:
++      case SimdType::Int32x4:     *mirType = MIRType_Int32x4;   return true;
++      case SimdType::Float32x4:   *mirType = MIRType_Float32x4; return true;
++      case SimdType::Bool32x4:    *mirType = MIRType_Bool32x4;  return true;
++      default:                    return false;
++    }
++}
++static inline
++MIRType SimdTypeToMIRType(SimdType type)
++{
++    MIRType ret;
++    JS_ALWAYS_TRUE(SimdTypeToMIRType(type, &ret));
++    return ret;
+ }
+ 
+ #define MIR_FLAG_LIST(_)                                                        \
+     _(InWorklist)                                                               \
+     _(EmittedAtUses)                                                            \
+     _(Commutative)                                                              \
+     _(Movable)       /* Allow passes like LICM to move this instruction */      \
+     _(Lowered)       /* (Debug only) has a virtual register */                  \
+@@ -3325,56 +3332,65 @@ class MTypedObjectDescr
+ // takes as argument a SIMD instruction and returns a new SIMD object which
+ // corresponds to the MIRType of its operand.
+ class MSimdBox
+   : public MUnaryInstruction,
+     public NoTypePolicy::Data
+ {
+   protected:
+     CompilerGCPointer<InlineTypedObject*> templateObject_;
++    SimdType simdType_;
+     gc::InitialHeap initialHeap_;
+ 
+     MSimdBox(CompilerConstraintList* constraints,
+              MDefinition* op,
+              InlineTypedObject* templateObject,
++             SimdType simdType,
+              gc::InitialHeap initialHeap)
+       : MUnaryInstruction(op),
+         templateObject_(templateObject),
++        simdType_(simdType),
+         initialHeap_(initialHeap)
+     {
+         MOZ_ASSERT(IsSimdType(op->type()));
+         setMovable();
+         setResultType(MIRType_Object);
+         if (constraints)
+             setResultTypeSet(MakeSingletonTypeSet(constraints, templateObject));
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdBox)
+ 
+     static MSimdBox* New(TempAllocator& alloc,
+                          CompilerConstraintList* constraints,
+                          MDefinition* op,
+                          InlineTypedObject* templateObject,
++                         SimdType simdType,
+                          gc::InitialHeap initialHeap)
+     {
+-        return new(alloc) MSimdBox(constraints, op, templateObject, initialHeap);
++        return new(alloc) MSimdBox(constraints, op, templateObject, simdType, initialHeap);
+     }
+ 
+     InlineTypedObject* templateObject() const {
+         return templateObject_;
+     }
+ 
++    SimdType simdType() const {
++        return simdType_;
++    }
++
+     gc::InitialHeap initialHeap() const {
+         return initialHeap_;
+     }
+ 
+     bool congruentTo(const MDefinition* ins) const override {
+         if (congruentIfOperandsEqual(ins)) {
+             MOZ_ASSERT(ins->toSimdBox()->initialHeap() == initialHeap());
++            MOZ_ASSERT(ins->toSimdBox()->simdType() == simdType());
+             return true;
+         }
+ 
+         return false;
+     }
+ 
+     AliasSet getAliasSet() const override {
+         return AliasSet::None();
+@@ -3386,33 +3402,39 @@ class MSimdBox
+     }
+ };
+ 
+ class MSimdUnbox
+   : public MUnaryInstruction,
+     public SingleObjectPolicy::Data
+ {
+   protected:
+-    MSimdUnbox(MDefinition* op, MIRType type)
+-      : MUnaryInstruction(op)
+-    {
++    SimdType simdType_;
++
++    MSimdUnbox(MDefinition* op, SimdType simdType)
++      : MUnaryInstruction(op),
++        simdType_(simdType)
++    {
++        MIRType type = SimdTypeToMIRType(simdType);
+         MOZ_ASSERT(IsSimdType(type));
+         setGuard();
+         setMovable();
+         setResultType(type);
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdUnbox)
+     ALLOW_CLONE(MSimdUnbox)
+ 
+-    static MSimdUnbox* New(TempAllocator& alloc, MDefinition* op, MIRType type)
+-    {
+-        return new(alloc) MSimdUnbox(op, type);
+-    }
++    static MSimdUnbox* New(TempAllocator& alloc, MDefinition* op, SimdType simdType)
++    {
++        return new(alloc) MSimdUnbox(op, simdType);
++    }
++
++    SimdType simdType() const { return simdType_; }
+ 
+     MDefinition* foldsTo(TempAllocator& alloc) override;
+     bool congruentTo(const MDefinition* ins) const override {
+         return congruentIfOperandsEqual(ins);
+     }
+ 
+     AliasSet getAliasSet() const override {
+         return AliasSet::None();
+diff --git a/js/src/jit/Recover.cpp b/js/src/jit/Recover.cpp
+--- a/js/src/jit/Recover.cpp
++++ b/js/src/jit/Recover.cpp
+@@ -1331,18 +1331,17 @@ RLambda::recover(JSContext* cx, Snapshot
+ }
+ 
+ bool
+ MSimdBox::writeRecoverData(CompactBufferWriter& writer) const
+ {
+     MOZ_ASSERT(canRecoverOnBailout());
+     writer.writeUnsigned(uint32_t(RInstruction::Recover_SimdBox));
+     static_assert(sizeof(SimdType) == sizeof(uint8_t), "assuming uint8 storage class for SimdType");
+-    SimdType type = templateObject()->typeDescr().as<SimdTypeDescr>().type();
+-    writer.writeByte(uint8_t(type));
++    writer.writeByte(uint8_t(simdType()));
+     return true;
+ }
+ 
+ RSimdBox::RSimdBox(CompactBufferReader& reader)
+ {
+     type_ = reader.readByte();
+ }
+ 
+
+
+# --- Patch attachment: Bug-1244254---Move-SimdTypeToMIRType-into-the-head.patch (id=8716555) ---
+# HG changeset patch
+# User Jakob Stoklund Olesen <jolesen@mozilla.com>
+
+Bug 1244254 - Move SimdTypeToMIRType into the header. r=nbp
+
+Provide two versions of this function:
+
+- MaybeSimdTypeToMIRType returns false for unsupported SimdTypes.
+- SimdTypeToMIRType asserts that the type is supported.
+
+The conditional one is used in IonBuilder::inlineConstructSimdObject() to
+provide a 'SimdTypeNotOptimized' outcome for JIT coach.
+
+diff --git a/js/src/jit/MCallOptimize.cpp b/js/src/jit/MCallOptimize.cpp
+index 1854065..0c955b7 100644
+--- a/js/src/jit/MCallOptimize.cpp
++++ b/js/src/jit/MCallOptimize.cpp
+@@ -3262,40 +3262,30 @@ IonBuilder::convertToBooleanSimdLane(MDefinition* scalar)
+         result = MSub::New(alloc(), inv, constant(Int32Value(1)));
+     }
+ 
+     result->setInt32Specialization();
+     current->add(result);
+     return result;
+ }
+ 
+-static inline
+-bool SimdTypeToMIRType(SimdType type, MIRType* mirType)
+-{
+-    switch (type) {
+-      case SimdType::Int32x4:
+-      case SimdType::Uint32x4:    *mirType = MIRType_Int32x4;   return true;
+-      case SimdType::Float32x4:   *mirType = MIRType_Float32x4; return true;
+-      case SimdType::Bool32x4:    *mirType = MIRType_Bool32x4;  return true;
+-      default:                    return false;
+-    }
+-}
+-
+ IonBuilder::InliningStatus
+ IonBuilder::inlineConstructSimdObject(CallInfo& callInfo, SimdTypeDescr* descr)
+ {
+     if (!JitSupportsSimd()) {
+         trackOptimizationOutcome(TrackedOutcome::NoSimdJitSupport);
+         return InliningStatus_NotInlined;
+     }
+ 
+     // Generic constructor of SIMD valuesX4.
+     MIRType simdType;
+-    if (!SimdTypeToMIRType(descr->type(), &simdType))
++    if (!MaybeSimdTypeToMIRType(descr->type(), &simdType)) {
++        trackOptimizationOutcome(TrackedOutcome::SimdTypeNotOptimized);
+         return InliningStatus_NotInlined;
++    }
+ 
+     // Take the templateObject out of Baseline ICs, such that we can box
+     // SIMD value type in the same kind of objects.
+     MOZ_ASSERT(size_t(descr->size(descr->type())) < InlineTypedObject::MaximumSize);
+     JSObject* templateObject = inspector->getTemplateObjectForClassHook(pc, descr->getClass());
+     if (!templateObject)
+         return InliningStatus_NotInlined;
+ 
+diff --git a/js/src/jit/MIR.h b/js/src/jit/MIR.h
+index 5d078f0..74a679a 100644
+--- a/js/src/jit/MIR.h
++++ b/js/src/jit/MIR.h
+@@ -74,16 +74,44 @@ SimdType MIRTypeToSimdType(MIRType type)
+       case MIRType_Float32x4: return SimdType::Float32x4;
+       case MIRType_Int32x4:   return SimdType::Int32x4;
+       case MIRType_Bool32x4:  return SimdType::Bool32x4;
+       default:                break;
+     }
+     MOZ_CRASH("unhandled MIRType");
+ }
+ 
++// If simdType is one of the SIMD types suported by Ion, set mirType to the
++// corresponding MIRType, and return true.
++//
++// If simdType is not suported by Ion, return false.
++static inline
++bool MaybeSimdTypeToMIRType(SimdType type, MIRType* mirType)
++{
++    switch (type) {
++      case SimdType::Uint32x4:
++      case SimdType::Int32x4:     *mirType = MIRType_Int32x4;   return true;
++      case SimdType::Float32x4:   *mirType = MIRType_Float32x4; return true;
++      case SimdType::Bool32x4:    *mirType = MIRType_Bool32x4;  return true;
++      default:                    return false;
++    }
++}
++
++// Convert a SimdType to the corresponding MIRType, or crash.
++//
++// Note that this is not an injective mapping: SimdType has signed and unsigned
++// integer types that map to the same MIRType.
++static inline
++MIRType SimdTypeToMIRType(SimdType type)
++{
++    MIRType ret = MIRType_None;
++    JS_ALWAYS_TRUE(MaybeSimdTypeToMIRType(type, &ret));
++    return ret;
++}
++
+ #define MIR_FLAG_LIST(_)                                                        \
+     _(InWorklist)                                                               \
+     _(EmittedAtUses)                                                            \
+     _(Commutative)                                                              \
+     _(Movable)       /* Allow passes like LICM to move this instruction */      \
+     _(Lowered)       /* (Debug only) has a virtual register */                  \
+     _(Guard)         /* Not removable if uses == 0 */                           \
+                                                                                 \
+
+
+
+# --- Patch attachment: Bug-1244254---Pass-a-SimdType-to-inlineSimd-rnbp.patch (id=8716556) ---
+# HG changeset patch
+# User Jakob Stoklund Olesen <jolesen@mozilla.com>
+
+Bug 1244254 - Pass a SimdType to inlineSimd(). r=nbp
+
+We now have functions to create a (MIRType, SimdSign) from a SimdType, so use
+those instead.
+
+Calling SimdTypeToMIRType() also has the benefit of verifying that the list of
+supported types in this function is consistent with the types in InlinableNative.
+
+Following patches will push the SimdType to MIRType conversion further down the
+call tree.
+
+diff --git a/js/src/jit/IonBuilder.h b/js/src/jit/IonBuilder.h
+index c7f7011..44234a3 100644
+--- a/js/src/jit/IonBuilder.h
++++ b/js/src/jit/IonBuilder.h
+@@ -855,18 +855,17 @@ class IonBuilder
+ 
+     // SIMD helpers.
+     bool canInlineSimd(CallInfo& callInfo, JSNative native, unsigned numArgs,
+                        InlineTypedObject** templateObj);
+     IonBuilder::InliningStatus boxSimd(CallInfo& callInfo, MInstruction* ins,
+                                        InlineTypedObject* templateObj);
+     MDefinition* convertToBooleanSimdLane(MDefinition* scalar);
+ 
+-    InliningStatus inlineSimd(CallInfo& callInfo, JSFunction* target,
+-                              MIRType simdType, SimdSign sign = SimdSign::NotApplicable);
++    InliningStatus inlineSimd(CallInfo& callInfo, JSFunction* target, SimdType type);
+ 
+     template <typename T>
+     InliningStatus inlineSimdBinary(CallInfo& callInfo, JSNative native,
+                                     typename T::Operation op, MIRType mirType);
+     InliningStatus inlineSimdComp(CallInfo& callInfo, JSNative native,
+                                   MSimdBinaryComp::Operation op,
+                                   MIRType compType, SimdSign sign);
+     InliningStatus inlineSimdUnary(CallInfo& callInfo, JSNative native,
+diff --git a/js/src/jit/MCallOptimize.cpp b/js/src/jit/MCallOptimize.cpp
+index 0c955b7..5b0844f 100644
+--- a/js/src/jit/MCallOptimize.cpp
++++ b/js/src/jit/MCallOptimize.cpp
+@@ -198,23 +198,23 @@ IonBuilder::inlineNativeCall(CallInfo& callInfo, JSFunction* target)
+         return inlineStrReplace(callInfo);
+ 
+       // Object natives.
+       case InlinableNative::ObjectCreate:
+         return inlineObjectCreate(callInfo);
+ 
+       // SIMD natives.
+       case InlinableNative::SimdInt32x4:
+-        return inlineSimd(callInfo, target, MIRType_Int32x4, SimdSign::Signed);
++        return inlineSimd(callInfo, target, SimdType::Int32x4);
+       case InlinableNative::SimdUint32x4:
+-        return inlineSimd(callInfo, target, MIRType_Int32x4, SimdSign::Unsigned);
++        return inlineSimd(callInfo, target, SimdType::Uint32x4);
+       case InlinableNative::SimdFloat32x4:
+-        return inlineSimd(callInfo, target, MIRType_Float32x4);
++        return inlineSimd(callInfo, target, SimdType::Float32x4);
+       case InlinableNative::SimdBool32x4:
+-        return inlineSimd(callInfo, target, MIRType_Bool32x4);
++        return inlineSimd(callInfo, target, SimdType::Bool32x4);
+ 
+       // Testing functions.
+       case InlinableNative::TestBailout:
+         return inlineBailout(callInfo);
+       case InlinableNative::TestAssertFloat32:
+         return inlineAssertFloat32(callInfo);
+       case InlinableNative::TestAssertRecoveredOnBailout:
+         return inlineAssertRecoveredOnBailout(callInfo);
+@@ -3057,31 +3057,30 @@ IonBuilder::inlineConstructTypedObject(CallInfo& callInfo, TypeDescr* descr)
+ 
+     return InliningStatus_Inlined;
+ }
+ 
+ // Main entry point for SIMD inlining.
+ // When the controlling simdType is an integer type, sign indicates whether the lanes should
+ // be treated as signed or unsigned integers.
+ IonBuilder::InliningStatus
+-IonBuilder::inlineSimd(CallInfo& callInfo, JSFunction* target, MIRType simdType, SimdSign sign)
++IonBuilder::inlineSimd(CallInfo& callInfo, JSFunction* target, SimdType type)
+ {
+     if (!JitSupportsSimd()) {
+         trackOptimizationOutcome(TrackedOutcome::NoSimdJitSupport);
+         return InliningStatus_NotInlined;
+     }
+ 
+     JSNative native = target->native();
+     const JSJitInfo* jitInfo = target->jitInfo();
+     MOZ_ASSERT(jitInfo && jitInfo->type() == JSJitInfo::InlinableNative);
+     SimdOperation simdOp = SimdOperation(jitInfo->nativeOp);
+ 
+-    MOZ_ASSERT(IsSimdType(simdType));
+-    MOZ_ASSERT((sign != SimdSign::NotApplicable) == IsIntegerSimdType(simdType),
+-               "Signedness must be specified for ints, and only for ints");
++    MIRType simdType = SimdTypeToMIRType(type);
++    SimdSign sign = GetSimdSign(type);
+ 
+     switch(simdOp) {
+       case SimdOperation::Constructor:
+         // SIMD constructor calls are handled via inlineNonFunctionCall(), so
+         // they won't show up here where target is required to be a JSFunction.
+         // See also inlineConstructSimdObject().
+         MOZ_CRASH("SIMD constructor call not expected.");
+       case SimdOperation::Fn_check:
+
+
+
+# --- Patch attachment: Bug-1244254---Add-IonBuilderunboxSimd-rnbp.patch (id=8716557) ---
+# HG changeset patch
+# User Jakob Stoklund Olesen <jolesen@mozilla.com>
+
+Bug 1244254 - Add IonBuilder::unboxSimd(). r=nbp
+
+This helper function inserts an MUnboxSimd node which checks the arguments to
+an inlined SIMD operation.
+
+Use it for inlineSimdCheck() which now takes a SimdType argument. Also make
+inlineSimdCheck produce a value that is a box/unbox pair instead of simply
+returning its argument. This means that any SIMD type checking and unboxing
+will happen at the time the check() function is executed, rather than when its
+result is used. This is usually what you want.
+
+diff --git a/js/src/jit/IonBuilder.h b/js/src/jit/IonBuilder.h
+index 44234a3..2769775 100644
+--- a/js/src/jit/IonBuilder.h
++++ b/js/src/jit/IonBuilder.h
+@@ -851,17 +851,18 @@ class IonBuilder
+     InliningStatus inlineConstructTypedObject(CallInfo& callInfo, TypeDescr* target);
+ 
+     // SIMD intrinsics and natives.
+     InliningStatus inlineConstructSimdObject(CallInfo& callInfo, SimdTypeDescr* target);
+ 
+     // SIMD helpers.
+     bool canInlineSimd(CallInfo& callInfo, JSNative native, unsigned numArgs,
+                        InlineTypedObject** templateObj);
+-    IonBuilder::InliningStatus boxSimd(CallInfo& callInfo, MInstruction* ins,
++    MDefinition* unboxSimd(MDefinition* ins, SimdType type);
++    IonBuilder::InliningStatus boxSimd(CallInfo& callInfo, MDefinition* ins,
+                                        InlineTypedObject* templateObj);
+     MDefinition* convertToBooleanSimdLane(MDefinition* scalar);
+ 
+     InliningStatus inlineSimd(CallInfo& callInfo, JSFunction* target, SimdType type);
+ 
+     template <typename T>
+     InliningStatus inlineSimdBinary(CallInfo& callInfo, JSNative native,
+                                     typename T::Operation op, MIRType mirType);
+@@ -871,17 +872,17 @@ class IonBuilder
+     InliningStatus inlineSimdUnary(CallInfo& callInfo, JSNative native,
+                                    MSimdUnaryArith::Operation op, MIRType mirType);
+     InliningStatus inlineSimdExtractLane(CallInfo& callInfo, JSNative native,
+                                          MIRType vecType, SimdSign sign);
+     InliningStatus inlineSimdReplaceLane(CallInfo& callInfo, JSNative native, MIRType mirType);
+     InliningStatus inlineSimdSplat(CallInfo& callInfo, JSNative native, MIRType mirType);
+     InliningStatus inlineSimdShuffle(CallInfo& callInfo, JSNative native, MIRType type,
+                                      unsigned numVectors, unsigned numLanes);
+-    InliningStatus inlineSimdCheck(CallInfo& callInfo, JSNative native, MIRType type);
++    InliningStatus inlineSimdCheck(CallInfo& callInfo, JSNative native, SimdType type);
+     InliningStatus inlineSimdConvert(CallInfo& callInfo, JSNative native, bool isCast,
+                                      MIRType from, MIRType to,
+                                      SimdSign sign = SimdSign::NotApplicable);
+     InliningStatus inlineSimdSelect(CallInfo& callInfo, JSNative native, MIRType type);
+ 
+     bool prepareForSimdLoadStore(CallInfo& callInfo, Scalar::Type simdType, MInstruction** elements,
+                                  MDefinition** index, Scalar::Type* arrayType);
+     InliningStatus inlineSimdLoad(CallInfo& callInfo, JSNative native, MIRType type,
+diff --git a/js/src/jit/MCallOptimize.cpp b/js/src/jit/MCallOptimize.cpp
+index 5b0844f..6cc91e3 100644
+--- a/js/src/jit/MCallOptimize.cpp
++++ b/js/src/jit/MCallOptimize.cpp
+@@ -3079,17 +3079,17 @@ IonBuilder::inlineSimd(CallInfo& callInfo, JSFunction* target, SimdType type)
+ 
+     switch(simdOp) {
+       case SimdOperation::Constructor:
+         // SIMD constructor calls are handled via inlineNonFunctionCall(), so
+         // they won't show up here where target is required to be a JSFunction.
+         // See also inlineConstructSimdObject().
+         MOZ_CRASH("SIMD constructor call not expected.");
+       case SimdOperation::Fn_check:
+-        return inlineSimdCheck(callInfo, native, simdType);
++        return inlineSimdCheck(callInfo, native, type);
+       case SimdOperation::Fn_splat:
+         return inlineSimdSplat(callInfo, native, simdType);
+       case SimdOperation::Fn_extractLane:
+         return inlineSimdExtractLane(callInfo, native, simdType, sign);
+       case SimdOperation::Fn_replaceLane:
+         return inlineSimdReplaceLane(callInfo, native, simdType);
+       case SimdOperation::Fn_select:
+         return inlineSimdSelect(callInfo, native, simdType);
+@@ -3343,39 +3343,64 @@ IonBuilder::canInlineSimd(CallInfo& callInfo, JSNative native, unsigned numArgs,
+     if (!templateObject)
+         return false;
+ 
+     *templateObj = &templateObject->as<InlineTypedObject>();
+     return true;
+ }
+ 
+ IonBuilder::InliningStatus
+-IonBuilder::inlineSimdCheck(CallInfo& callInfo, JSNative native, MIRType mirType)
++IonBuilder::inlineSimdCheck(CallInfo& callInfo, JSNative native, SimdType type)
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 1, &templateObj))
+         return InliningStatus_NotInlined;
+ 
+-    MSimdUnbox* unbox = MSimdUnbox::New(alloc(), callInfo.getArg(0), mirType);
++    // Unboxing checks the SIMD object type and throws a TypeError if it doesn't
++    // match type.
++    MDefinition *arg = unboxSimd(callInfo.getArg(0), type);
++
++    // Create an unbox/box pair, expecting the box to be optimized away if
++    // anyone use the return value from this check() call. This is what you want
++    // for code like this:
++    //
++    // function f(x) {
++    //   x = Int32x4.check(x)
++    //   for(...) {
++    //     y = Int32x4.add(x, ...)
++    //   }
++    //
++    // The unboxing of x happens as early as possible, and only once.
++    return boxSimd(callInfo, arg, templateObj);
++}
++
++// Given a value or object, insert a dynamic check that this is a SIMD object of
++// the required SimdType, and unbox it into the corresponding SIMD MIRType.
++//
++// This represents the standard type checking that all the SIMD operations
++// perform on their arguments.
++MDefinition*
++IonBuilder::unboxSimd(MDefinition* ins, SimdType type)
++{
++    MIRType mirType = SimdTypeToMIRType(type);
++
++    MSimdUnbox* unbox = MSimdUnbox::New(alloc(), ins, mirType);
+     current->add(unbox);
+-    current->push(callInfo.getArg(0));
+-
+-    callInfo.setImplicitlyUsedUnchecked();
+-    return InliningStatus_Inlined;
++    return unbox;
+ }
+ 
+ IonBuilder::InliningStatus
+-IonBuilder::boxSimd(CallInfo& callInfo, MInstruction* ins, InlineTypedObject* templateObj)
++IonBuilder::boxSimd(CallInfo& callInfo, MDefinition* ins, InlineTypedObject* templateObj)
+ {
+     MSimdBox* obj = MSimdBox::New(alloc(), constraints(), ins, templateObj,
+                                   templateObj->group()->initialHeap(constraints()));
+ 
+     // In some cases, ins has already been added to current.
+-    if (!ins->block())
+-        current->add(ins);
++    if (!ins->block() && ins->isInstruction())
++        current->add(ins->toInstruction());
+     current->add(obj);
+     current->push(obj);
+ 
+     callInfo.setImplicitlyUsedUnchecked();
+     return InliningStatus_Inlined;
+ }
+ 
+ template<typename T>
+
+
+
+# --- Patch attachment: Bug-1244254---Check-SIMD-arguments-in-IonBuilder-r.patch (id=8716558) ---
+# HG changeset patch
+# User Jakob Stoklund Olesen <jolesen@mozilla.com>
+
+Bug 1244254 - Check SIMD arguments in IonBuilder. r=nbp
+
+When inlining SIMD operations that take a SIMD type as an argument, explicitly
+insert a type checking MSimdUnbox using the new unboxSimd() function. This
+requires passing down the SimdType argument from inlineSimd().
+
+- Remove SimdSign and other arguments that can be inferred from the SimdType.
+
+- Add a new function inlineSimdShift() to handle the shift operations where the
+  second argument is a scalar.
+
+- Add a GetSimdLanes() function to SIMD.h which counts the number of lanes in a
+  SIMD type.
+
+diff --git a/js/src/builtin/SIMD.h b/js/src/builtin/SIMD.h
+index 85ce1bf..1865ee1 100644
+--- a/js/src/builtin/SIMD.h
++++ b/js/src/builtin/SIMD.h
+@@ -867,16 +867,47 @@ GetBooleanSimdType(SimdType t)
+         return SimdType::Bool64x2;
+ 
+       case SimdType::Count:
+         break;
+     }
+     MOZ_MAKE_COMPILER_ASSUME_IS_UNREACHABLE("Bad SIMD type");
+ }
+ 
++// Get the number of lanes in a SIMD type.
++inline unsigned
++GetSimdLanes(SimdType t)
++{
++    switch(t) {
++      case SimdType::Int8x16:
++      case SimdType::Uint8x16:
++      case SimdType::Bool8x16:
++        return 16;
++
++      case SimdType::Int16x8:
++      case SimdType::Uint16x8:
++      case SimdType::Bool16x8:
++        return 8;
++
++      case SimdType::Int32x4:
++      case SimdType::Uint32x4:
++      case SimdType::Float32x4:
++      case SimdType::Bool32x4:
++        return 4;
++
++      case SimdType::Float64x2:
++      case SimdType::Bool64x2:
++        return 2;
++
++      case SimdType::Count:
++        break;
++    }
++    MOZ_MAKE_COMPILER_ASSUME_IS_UNREACHABLE("Bad SIMD type");
++}
++
+ // Complete set of SIMD operations.
+ //
+ // No SIMD types implement all of these operations.
+ //
+ // C++ defines keywords and/or/xor/not, so prepend Fn_ to all named functions to
+ // avoid clashes.
+ //
+ // Note: because of a gcc < v4.8's compiler bug, uint8_t can't be used as the
+diff --git a/js/src/jit/IonBuilder.h b/js/src/jit/IonBuilder.h
+index 2769775..1cd45ed 100644
+--- a/js/src/jit/IonBuilder.h
++++ b/js/src/jit/IonBuilder.h
+@@ -860,42 +860,42 @@ class IonBuilder
+     IonBuilder::InliningStatus boxSimd(CallInfo& callInfo, MDefinition* ins,
+                                        InlineTypedObject* templateObj);
+     MDefinition* convertToBooleanSimdLane(MDefinition* scalar);
+ 
+     InliningStatus inlineSimd(CallInfo& callInfo, JSFunction* target, SimdType type);
+ 
+     template <typename T>
+     InliningStatus inlineSimdBinary(CallInfo& callInfo, JSNative native,
+-                                    typename T::Operation op, MIRType mirType);
++                                    typename T::Operation op, SimdType type);
++    InliningStatus inlineSimdShift(CallInfo& callInfo, JSNative native, MSimdShift::Operation op,
++                                   SimdType type);
+     InliningStatus inlineSimdComp(CallInfo& callInfo, JSNative native,
+-                                  MSimdBinaryComp::Operation op,
+-                                  MIRType compType, SimdSign sign);
++                                  MSimdBinaryComp::Operation op, SimdType type);
+     InliningStatus inlineSimdUnary(CallInfo& callInfo, JSNative native,
+-                                   MSimdUnaryArith::Operation op, MIRType mirType);
+-    InliningStatus inlineSimdExtractLane(CallInfo& callInfo, JSNative native,
+-                                         MIRType vecType, SimdSign sign);
+-    InliningStatus inlineSimdReplaceLane(CallInfo& callInfo, JSNative native, MIRType mirType);
+-    InliningStatus inlineSimdSplat(CallInfo& callInfo, JSNative native, MIRType mirType);
+-    InliningStatus inlineSimdShuffle(CallInfo& callInfo, JSNative native, MIRType type,
+-                                     unsigned numVectors, unsigned numLanes);
++                                   MSimdUnaryArith::Operation op, SimdType type);
++    InliningStatus inlineSimdExtractLane(CallInfo& callInfo, JSNative native, SimdType type);
++    InliningStatus inlineSimdReplaceLane(CallInfo& callInfo, JSNative native, SimdType type);
++    InliningStatus inlineSimdSplat(CallInfo& callInfo, JSNative native, SimdType type);
++    InliningStatus inlineSimdShuffle(CallInfo& callInfo, JSNative native, SimdType type,
++                                     unsigned numVectors);
+     InliningStatus inlineSimdCheck(CallInfo& callInfo, JSNative native, SimdType type);
+     InliningStatus inlineSimdConvert(CallInfo& callInfo, JSNative native, bool isCast,
+-                                     MIRType from, MIRType to,
+-                                     SimdSign sign = SimdSign::NotApplicable);
+-    InliningStatus inlineSimdSelect(CallInfo& callInfo, JSNative native, MIRType type);
++                                     SimdType from, SimdType to);
++    InliningStatus inlineSimdSelect(CallInfo& callInfo, JSNative native, SimdType type);
+ 
+     bool prepareForSimdLoadStore(CallInfo& callInfo, Scalar::Type simdType, MInstruction** elements,
+                                  MDefinition** index, Scalar::Type* arrayType);
+-    InliningStatus inlineSimdLoad(CallInfo& callInfo, JSNative native, MIRType type,
++    InliningStatus inlineSimdLoad(CallInfo& callInfo, JSNative native, SimdType type,
+                                   unsigned numElems);
+-    InliningStatus inlineSimdStore(CallInfo& callInfo, JSNative native, MIRType type,
++    InliningStatus inlineSimdStore(CallInfo& callInfo, JSNative native, SimdType type,
+                                    unsigned numElems);
+ 
+-    InliningStatus inlineSimdAnyAllTrue(CallInfo& callInfo, bool IsAllTrue, JSNative native);
++    InliningStatus inlineSimdAnyAllTrue(CallInfo& callInfo, bool IsAllTrue, JSNative native,
++                                        SimdType type);
+ 
+     // Utility intrinsics.
+     InliningStatus inlineIsCallable(CallInfo& callInfo);
+     InliningStatus inlineIsObject(CallInfo& callInfo);
+     InliningStatus inlineToObject(CallInfo& callInfo);
+     InliningStatus inlineToInteger(CallInfo& callInfo);
+     InliningStatus inlineToString(CallInfo& callInfo);
+     InliningStatus inlineDump(CallInfo& callInfo);
+diff --git a/js/src/jit/MCallOptimize.cpp b/js/src/jit/MCallOptimize.cpp
+index 6cc91e3..016eac7 100644
+--- a/js/src/jit/MCallOptimize.cpp
++++ b/js/src/jit/MCallOptimize.cpp
+@@ -3069,170 +3069,160 @@ IonBuilder::inlineSimd(CallInfo& callInfo, JSFunction* target, SimdType type)
+         return InliningStatus_NotInlined;
+     }
+ 
+     JSNative native = target->native();
+     const JSJitInfo* jitInfo = target->jitInfo();
+     MOZ_ASSERT(jitInfo && jitInfo->type() == JSJitInfo::InlinableNative);
+     SimdOperation simdOp = SimdOperation(jitInfo->nativeOp);
+ 
+-    MIRType simdType = SimdTypeToMIRType(type);
+-    SimdSign sign = GetSimdSign(type);
+-
+     switch(simdOp) {
+       case SimdOperation::Constructor:
+         // SIMD constructor calls are handled via inlineNonFunctionCall(), so
+         // they won't show up here where target is required to be a JSFunction.
+         // See also inlineConstructSimdObject().
+         MOZ_CRASH("SIMD constructor call not expected.");
+       case SimdOperation::Fn_check:
+         return inlineSimdCheck(callInfo, native, type);
+       case SimdOperation::Fn_splat:
+-        return inlineSimdSplat(callInfo, native, simdType);
++        return inlineSimdSplat(callInfo, native, type);
+       case SimdOperation::Fn_extractLane:
+-        return inlineSimdExtractLane(callInfo, native, simdType, sign);
++        return inlineSimdExtractLane(callInfo, native, type);
+       case SimdOperation::Fn_replaceLane:
+-        return inlineSimdReplaceLane(callInfo, native, simdType);
++        return inlineSimdReplaceLane(callInfo, native, type);
+       case SimdOperation::Fn_select:
+-        return inlineSimdSelect(callInfo, native, simdType);
++        return inlineSimdSelect(callInfo, native, type);
+       case SimdOperation::Fn_swizzle:
+-        return inlineSimdShuffle(callInfo, native, simdType, 1, SimdTypeToLength(simdType));
++        return inlineSimdShuffle(callInfo, native, type, 1);
+       case SimdOperation::Fn_shuffle:
+-        return inlineSimdShuffle(callInfo, native, simdType, 2, SimdTypeToLength(simdType));
++        return inlineSimdShuffle(callInfo, native, type, 2);
+ 
+         // Unary arithmetic.
+       case SimdOperation::Fn_abs:
+-        return inlineSimdUnary(callInfo, native, MSimdUnaryArith::abs, simdType);
++        return inlineSimdUnary(callInfo, native, MSimdUnaryArith::abs, type);
+       case SimdOperation::Fn_neg:
+-        return inlineSimdUnary(callInfo, native, MSimdUnaryArith::neg, simdType);
++        return inlineSimdUnary(callInfo, native, MSimdUnaryArith::neg, type);
+       case SimdOperation::Fn_not:
+-        return inlineSimdUnary(callInfo, native, MSimdUnaryArith::not_, simdType);
++        return inlineSimdUnary(callInfo, native, MSimdUnaryArith::not_, type);
+       case SimdOperation::Fn_reciprocalApproximation:
+         return inlineSimdUnary(callInfo, native, MSimdUnaryArith::reciprocalApproximation,
+-                               simdType);
++                               type);
+       case SimdOperation::Fn_reciprocalSqrtApproximation:
+         return inlineSimdUnary(callInfo, native, MSimdUnaryArith::reciprocalSqrtApproximation,
+-                               simdType);
++                               type);
+       case SimdOperation::Fn_sqrt:
+-        return inlineSimdUnary(callInfo, native, MSimdUnaryArith::sqrt, simdType);
++        return inlineSimdUnary(callInfo, native, MSimdUnaryArith::sqrt, type);
+ 
+         // Binary arithmetic.
+       case SimdOperation::Fn_add:
+         return inlineSimdBinary<MSimdBinaryArith>(callInfo, native, MSimdBinaryArith::Op_add,
+-                                                  simdType);
++                                                  type);
+       case SimdOperation::Fn_sub:
+         return inlineSimdBinary<MSimdBinaryArith>(callInfo, native, MSimdBinaryArith::Op_sub,
+-                                                  simdType);
++                                                  type);
+       case SimdOperation::Fn_mul:
+         return inlineSimdBinary<MSimdBinaryArith>(callInfo, native, MSimdBinaryArith::Op_mul,
+-                                                  simdType);
++                                                  type);
+       case SimdOperation::Fn_div:
+         return inlineSimdBinary<MSimdBinaryArith>(callInfo, native, MSimdBinaryArith::Op_div,
+-                                                  simdType);
++                                                  type);
+       case SimdOperation::Fn_max:
+         return inlineSimdBinary<MSimdBinaryArith>(callInfo, native, MSimdBinaryArith::Op_max,
+-                                                  simdType);
++                                                  type);
+       case SimdOperation::Fn_min:
+         return inlineSimdBinary<MSimdBinaryArith>(callInfo, native, MSimdBinaryArith::Op_min,
+-                                                  simdType);
++                                                  type);
+       case SimdOperation::Fn_maxNum:
+         return inlineSimdBinary<MSimdBinaryArith>(callInfo, native, MSimdBinaryArith::Op_maxNum,
+-                                                  simdType);
++                                                  type);
+       case SimdOperation::Fn_minNum:
+         return inlineSimdBinary<MSimdBinaryArith>(callInfo, native, MSimdBinaryArith::Op_minNum,
+-                                                  simdType);
++                                                  type);
+ 
+         // Binary bitwise.
+       case SimdOperation::Fn_and:
+         return inlineSimdBinary<MSimdBinaryBitwise>(callInfo, native, MSimdBinaryBitwise::and_,
+-                                                    simdType);
++                                                    type);
+       case SimdOperation::Fn_or:
+         return inlineSimdBinary<MSimdBinaryBitwise>(callInfo, native, MSimdBinaryBitwise::or_,
+-                                                    simdType);
++                                                    type);
+       case SimdOperation::Fn_xor:
+         return inlineSimdBinary<MSimdBinaryBitwise>(callInfo, native, MSimdBinaryBitwise::xor_,
+-                                                    simdType);
++                                                    type);
+ 
+         // Shifts.
+       case SimdOperation::Fn_shiftLeftByScalar:
+-        return inlineSimdBinary<MSimdShift>(callInfo, native, MSimdShift::lsh, simdType);
++        return inlineSimdShift(callInfo, native, MSimdShift::lsh, type);
+       case SimdOperation::Fn_shiftRightByScalar:
+-        return inlineSimdBinary<MSimdShift>(callInfo, native, MSimdShift::rshForSign(sign),
+-                                            simdType);
++          return inlineSimdShift(callInfo, native, MSimdShift::rshForSign(GetSimdSign(type)),
++                                 type);
+       case SimdOperation::Fn_shiftRightArithmeticByScalar:
+-        return inlineSimdBinary<MSimdShift>(callInfo, native, MSimdShift::rsh, simdType);
++        return inlineSimdShift(callInfo, native, MSimdShift::rsh, type);
+       case SimdOperation::Fn_shiftRightLogicalByScalar:
+-        return inlineSimdBinary<MSimdShift>(callInfo, native, MSimdShift::ursh, simdType);
++        return inlineSimdShift(callInfo, native, MSimdShift::ursh, type);
+ 
+         // Boolean unary.
+       case SimdOperation::Fn_allTrue:
+-        return inlineSimdAnyAllTrue(callInfo, /* IsAllTrue= */true, native);
++        return inlineSimdAnyAllTrue(callInfo, /* IsAllTrue= */true, native, type);
+       case SimdOperation::Fn_anyTrue:
+-        return inlineSimdAnyAllTrue(callInfo, /* IsAllTrue= */false, native);
++        return inlineSimdAnyAllTrue(callInfo, /* IsAllTrue= */false, native, type);
+ 
+         // Comparisons.
+       case SimdOperation::Fn_lessThan:
+-        return inlineSimdComp(callInfo, native, MSimdBinaryComp::lessThan,
+-                              simdType, sign);
++        return inlineSimdComp(callInfo, native, MSimdBinaryComp::lessThan, type);
+       case SimdOperation::Fn_lessThanOrEqual:
+-        return inlineSimdComp(callInfo, native, MSimdBinaryComp::lessThanOrEqual,
+-                              simdType, sign);
++        return inlineSimdComp(callInfo, native, MSimdBinaryComp::lessThanOrEqual, type);
+       case SimdOperation::Fn_equal:
+-        return inlineSimdComp(callInfo, native, MSimdBinaryComp::equal,
+-                              simdType, sign);
++        return inlineSimdComp(callInfo, native, MSimdBinaryComp::equal, type);
+       case SimdOperation::Fn_notEqual:
+-        return inlineSimdComp(callInfo, native, MSimdBinaryComp::notEqual,
+-                              simdType, sign);
++        return inlineSimdComp(callInfo, native, MSimdBinaryComp::notEqual, type);
+       case SimdOperation::Fn_greaterThan:
+-        return inlineSimdComp(callInfo, native, MSimdBinaryComp::greaterThan,
+-                              simdType, sign);
++        return inlineSimdComp(callInfo, native, MSimdBinaryComp::greaterThan, type);
+       case SimdOperation::Fn_greaterThanOrEqual:
+-        return inlineSimdComp(callInfo, native, MSimdBinaryComp::greaterThanOrEqual,
+-                              simdType, sign);
++        return inlineSimdComp(callInfo, native, MSimdBinaryComp::greaterThanOrEqual, type);
+ 
+         // Int <-> Float conversions.
+       case SimdOperation::Fn_fromInt32x4:
+-        return inlineSimdConvert(callInfo, native, false, MIRType_Int32x4,
+-                                 simdType, SimdSign::Signed);
++        return inlineSimdConvert(callInfo, native, false, SimdType::Int32x4, type);
+       case SimdOperation::Fn_fromUint32x4:
+-        return inlineSimdConvert(callInfo, native, false, MIRType_Int32x4,
+-                                 simdType, SimdSign::Unsigned);
++        return inlineSimdConvert(callInfo, native, false, SimdType::Uint32x4, type);
+       case SimdOperation::Fn_fromFloat32x4:
+-        return inlineSimdConvert(callInfo, native, false, MIRType_Float32x4, simdType, sign);
++        return inlineSimdConvert(callInfo, native, false, SimdType::Float32x4, type);
+ 
+         // Load/store.
+       case SimdOperation::Fn_load:
+-        return inlineSimdLoad(callInfo, native, simdType, SimdTypeToLength(simdType));
++        return inlineSimdLoad(callInfo, native, type, GetSimdLanes(type));
+       case SimdOperation::Fn_load1:
+-        return inlineSimdLoad(callInfo, native, simdType, 1);
++        return inlineSimdLoad(callInfo, native, type, 1);
+       case SimdOperation::Fn_load2:
+-        return inlineSimdLoad(callInfo, native, simdType, 2);
++        return inlineSimdLoad(callInfo, native, type, 2);
+       case SimdOperation::Fn_load3:
+-        return inlineSimdLoad(callInfo, native, simdType, 3);
++        return inlineSimdLoad(callInfo, native, type, 3);
+       case SimdOperation::Fn_store:
+-        return inlineSimdStore(callInfo, native, simdType, SimdTypeToLength(simdType));
++        return inlineSimdStore(callInfo, native, type, GetSimdLanes(type));
+       case SimdOperation::Fn_store1:
+-        return inlineSimdStore(callInfo, native, simdType, 1);
++        return inlineSimdStore(callInfo, native, type, 1);
+       case SimdOperation::Fn_store2:
+-        return inlineSimdStore(callInfo, native, simdType, 2);
++        return inlineSimdStore(callInfo, native, type, 2);
+       case SimdOperation::Fn_store3:
+-        return inlineSimdStore(callInfo, native, simdType, 3);
++        return inlineSimdStore(callInfo, native, type, 3);
+ 
+         // Bitcasts. One for each type with a memory representation.
+       case SimdOperation::Fn_fromInt8x16Bits:
+       case SimdOperation::Fn_fromInt16x8Bits:
+         return InliningStatus_NotInlined;
+       case SimdOperation::Fn_fromInt32x4Bits:
++        return inlineSimdConvert(callInfo, native, true, SimdType::Int32x4, type);
+       case SimdOperation::Fn_fromUint32x4Bits:
+-        return inlineSimdConvert(callInfo, native, true, MIRType_Int32x4, simdType);
++        return inlineSimdConvert(callInfo, native, true, SimdType::Uint32x4, type);
+       case SimdOperation::Fn_fromUint8x16Bits:
+       case SimdOperation::Fn_fromUint16x8Bits:
+         return InliningStatus_NotInlined;
+       case SimdOperation::Fn_fromFloat32x4Bits:
+-        return inlineSimdConvert(callInfo, native, true, MIRType_Float32x4, simdType);
++        return inlineSimdConvert(callInfo, native, true, SimdType::Float32x4, type);
+       case SimdOperation::Fn_fromFloat64x2Bits:
+         return InliningStatus_NotInlined;
+     }
+ 
+     MOZ_CRASH("Unexpected SIMD opcode");
+ }
+ 
+ // The representation of boolean SIMD vectors is the same as the corresponding
+@@ -3398,231 +3388,265 @@ IonBuilder::boxSimd(CallInfo& callInfo, MDefinition* ins, InlineTypedObject* tem
+         current->add(ins->toInstruction());
+     current->add(obj);
+     current->push(obj);
+ 
+     callInfo.setImplicitlyUsedUnchecked();
+     return InliningStatus_Inlined;
+ }
+ 
++// Inline a binary SIMD operation where both arguments are SIMD types.
+ template<typename T>
+ IonBuilder::InliningStatus
+ IonBuilder::inlineSimdBinary(CallInfo& callInfo, JSNative native, typename T::Operation op,
+-                             MIRType mirType)
++                             SimdType type)
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 2, &templateObj))
+         return InliningStatus_NotInlined;
+ 
+-    // If the type of any of the arguments is neither a SIMD type, an Object
+-    // type, or a Value, then the applyTypes phase will add a fallible box &
+-    // unbox sequence.  This does not matter much as all binary SIMD
+-    // instructions are supposed to produce a TypeError when they're called
+-    // with non SIMD-arguments.
+-    T* ins = T::New(alloc(), callInfo.getArg(0), callInfo.getArg(1), op, mirType);
++    MDefinition* lhs = unboxSimd(callInfo.getArg(0), type);
++    MDefinition* rhs = unboxSimd(callInfo.getArg(1), type);
++
++    T* ins = T::New(alloc(), lhs, rhs, op, lhs->type());
++    return boxSimd(callInfo, ins, templateObj);
++}
++
++// Inline a SIMD shiftByScalar operation.
++IonBuilder::InliningStatus
++IonBuilder::inlineSimdShift(CallInfo& callInfo, JSNative native, MSimdShift::Operation op,
++                            SimdType type)
++{
++    InlineTypedObject* templateObj = nullptr;
++    if (!canInlineSimd(callInfo, native, 2, &templateObj))
++        return InliningStatus_NotInlined;
++
++    MDefinition* vec = unboxSimd(callInfo.getArg(0), type);
++
++    MInstruction* ins = MSimdShift::New(alloc(), vec, callInfo.getArg(1), op, vec->type());
+     return boxSimd(callInfo, ins, templateObj);
+ }
+ 
+ IonBuilder::InliningStatus
+ IonBuilder::inlineSimdComp(CallInfo& callInfo, JSNative native, MSimdBinaryComp::Operation op,
+-                           MIRType mirType, SimdSign sign)
++                           SimdType type)
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 2, &templateObj))
+         return InliningStatus_NotInlined;
+ 
+-    // If the type of any of the arguments is neither a SIMD type, an Object
+-    // type, or a Value, then the applyTypes phase will add a fallible box &
+-    // unbox sequence.  This does not matter much as all binary SIMD
+-    // instructions are supposed to produce a TypeError when they're called
+-    // with non SIMD-arguments.
+-    MDefinition* lhs = callInfo.getArg(0);
+-    MDefinition* rhs = callInfo.getArg(1);
+-    MInstruction* ins =
+-      MSimdBinaryComp::AddLegalized(alloc(), current, lhs, rhs, op, mirType, sign);
++    MDefinition* lhs = unboxSimd(callInfo.getArg(0), type);
++    MDefinition* rhs = unboxSimd(callInfo.getArg(1), type);
++    MInstruction* ins = MSimdBinaryComp::AddLegalized(alloc(), current, lhs, rhs, op, lhs->type(),
++                                                      GetSimdSign(type));
+     return boxSimd(callInfo, ins, templateObj);
+ }
+ 
+ IonBuilder::InliningStatus
+ IonBuilder::inlineSimdUnary(CallInfo& callInfo, JSNative native, MSimdUnaryArith::Operation op,
+-                            MIRType mirType)
++                            SimdType type)
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 1, &templateObj))
+         return InliningStatus_NotInlined;
+ 
+-    // See comment in inlineSimdBinary
+-    MSimdUnaryArith* ins = MSimdUnaryArith::New(alloc(), callInfo.getArg(0), op, mirType);
++    MDefinition* arg = unboxSimd(callInfo.getArg(0), type);
++
++    MSimdUnaryArith* ins = MSimdUnaryArith::New(alloc(), arg, op, arg->type());
+     return boxSimd(callInfo, ins, templateObj);
+ }
+ 
+ IonBuilder::InliningStatus
+-IonBuilder::inlineSimdSplat(CallInfo& callInfo, JSNative native, MIRType mirType)
++IonBuilder::inlineSimdSplat(CallInfo& callInfo, JSNative native, SimdType type)
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 1, &templateObj))
+         return InliningStatus_NotInlined;
+ 
+-    // See comment in inlineSimdBinary
++    MIRType mirType = SimdTypeToMIRType(type);
+     MDefinition* arg = callInfo.getArg(0);
+ 
+     // Convert to 0 / -1 before splatting a boolean lane.
+     if (SimdTypeToLaneType(mirType) == MIRType_Boolean)
+         arg = convertToBooleanSimdLane(arg);
+ 
+     MSimdSplatX4* ins = MSimdSplatX4::New(alloc(), arg, mirType);
+     return boxSimd(callInfo, ins, templateObj);
+ }
+ 
+ IonBuilder::InliningStatus
+-IonBuilder::inlineSimdExtractLane(CallInfo& callInfo, JSNative native,
+-                                  MIRType vecType, SimdSign sign)
++IonBuilder::inlineSimdExtractLane(CallInfo& callInfo, JSNative native, SimdType type)
+ {
+     // extractLane() returns a scalar, so don't use canInlineSimd() which looks
+     // for a template object.
+     if (callInfo.argc() != 2 || callInfo.constructing()) {
+         trackOptimizationOutcome(TrackedOutcome::CantInlineNativeBadForm);
+         return InliningStatus_NotInlined;
+     }
+ 
++    // Lane index.
+     MDefinition* arg = callInfo.getArg(1);
+     if (!arg->isConstantValue() || arg->type() != MIRType_Int32)
+         return InliningStatus_NotInlined;
+-    int32_t lane = callInfo.getArg(1)->constantValue().toInt32();
++    int32_t lane = arg->constantValue().toInt32();
+     if (lane < 0 || lane >= 4)
+         return InliningStatus_NotInlined;
+ 
+-    // See comment in inlineSimdBinary
++    // Original vector.
++    MDefinition* orig = unboxSimd(callInfo.getArg(0), type);
++    MIRType vecType = orig->type();
+     MIRType laneType = SimdTypeToLaneType(vecType);
++    SimdSign sign = GetSimdSign(type);
+ 
+     // An Uint32 lane can't be represented in MIRType_Int32. Get it as a double.
+-    if (sign == SimdSign::Unsigned && vecType == MIRType_Int32x4)
++    if (type == SimdType::Uint32x4)
+         laneType = MIRType_Double;
+ 
+-    MSimdExtractElement* ins = MSimdExtractElement::New(alloc(), callInfo.getArg(0),
+-                                                        vecType, laneType, SimdLane(lane), sign);
++    MSimdExtractElement* ins =
++      MSimdExtractElement::New(alloc(), orig, vecType, laneType, SimdLane(lane), sign);
+     current->add(ins);
+     current->push(ins);
+     callInfo.setImplicitlyUsedUnchecked();
+     return InliningStatus_Inlined;
+ }
+ 
+ IonBuilder::InliningStatus
+-IonBuilder::inlineSimdReplaceLane(CallInfo& callInfo, JSNative native, MIRType mirType)
++IonBuilder::inlineSimdReplaceLane(CallInfo& callInfo, JSNative native, SimdType type)
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 3, &templateObj))
+         return InliningStatus_NotInlined;
+ 
++    // Lane index.
+     MDefinition* arg = callInfo.getArg(1);
+     if (!arg->isConstantValue() || arg->type() != MIRType_Int32)
+         return InliningStatus_NotInlined;
+ 
+     int32_t lane = arg->constantValue().toInt32();
+     if (lane < 0 || lane >= 4)
+         return InliningStatus_NotInlined;
+ 
++    // Original vector.
++    MDefinition* orig = unboxSimd(callInfo.getArg(0), type);
++    MIRType vecType = orig->type();
++
+     // Convert to 0 / -1 before inserting a boolean lane.
+     MDefinition* value = callInfo.getArg(2);
+-    if (SimdTypeToLaneType(mirType) == MIRType_Boolean)
++    if (SimdTypeToLaneType(vecType) == MIRType_Boolean)
+         value = convertToBooleanSimdLane(value);
+ 
+     MSimdInsertElement* ins =
+-      MSimdInsertElement::New(alloc(), callInfo.getArg(0), value, mirType, SimdLane(lane));
++      MSimdInsertElement::New(alloc(), orig, value, vecType, SimdLane(lane));
+     return boxSimd(callInfo, ins, templateObj);
+ }
+ 
+ // Inline a SIMD conversion or bitcast. When isCast==false, one of the types
+ // must be floating point and the other integer. In this case, sign indicates if
+ // the integer lanes should be treated as signed or unsigned integers.
+ IonBuilder::InliningStatus
+-IonBuilder::inlineSimdConvert(CallInfo& callInfo, JSNative native, bool isCast,
+-                              MIRType fromType, MIRType toType, SimdSign sign)
++IonBuilder::inlineSimdConvert(CallInfo& callInfo, JSNative native, bool isCast, SimdType fromType,
++                              SimdType toType)
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 1, &templateObj))
+         return InliningStatus_NotInlined;
+ 
+-    // See comment in inlineSimdBinary
++    MDefinition* arg = unboxSimd(callInfo.getArg(0), fromType);
++    MIRType mirType = SimdTypeToMIRType(toType);
++
+     MInstruction* ins;
+-    if (isCast)
++    if (isCast) {
+         // Signed/Unsigned doesn't matter for bitcasts.
+-        ins = MSimdReinterpretCast::New(alloc(), callInfo.getArg(0), fromType, toType);
+-    else
++        ins = MSimdReinterpretCast::New(alloc(), arg, arg->type(), mirType);
++    } else {
++        // Exactly one of fromType, toType must be an integer type.
++        SimdSign sign = GetSimdSign(fromType);
++        if (sign == SimdSign::NotApplicable)
++            sign = GetSimdSign(toType);
++
+         // Possibly expand into multiple instructions.
+-        ins = MSimdConvert::AddLegalized(alloc(), current, callInfo.getArg(0),
+-                                         fromType, toType, sign);
++        ins = MSimdConvert::AddLegalized(alloc(), current, arg, arg->type(), mirType, sign);
++    }
+ 
+     return boxSimd(callInfo, ins, templateObj);
+ }
+ 
+ IonBuilder::InliningStatus
+-IonBuilder::inlineSimdSelect(CallInfo& callInfo, JSNative native, MIRType mirType)
++IonBuilder::inlineSimdSelect(CallInfo& callInfo, JSNative native, SimdType type)
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 3, &templateObj))
+         return InliningStatus_NotInlined;
+ 
+-    // See comment in inlineSimdBinary
+-    MSimdSelect* ins = MSimdSelect::New(alloc(), callInfo.getArg(0), callInfo.getArg(1),
+-                                        callInfo.getArg(2), mirType);
++    MDefinition* mask = unboxSimd(callInfo.getArg(0), GetBooleanSimdType(type));
++    MDefinition* tval = unboxSimd(callInfo.getArg(1), type);
++    MDefinition* fval = unboxSimd(callInfo.getArg(2), type);
++
++    MSimdSelect* ins = MSimdSelect::New(alloc(), mask, tval, fval, tval->type());
+     return boxSimd(callInfo, ins, templateObj);
+ }
+ 
+ IonBuilder::InliningStatus
+-IonBuilder::inlineSimdShuffle(CallInfo& callInfo, JSNative native, MIRType mirType,
+-                              unsigned numVectors, unsigned numLanes)
++IonBuilder::inlineSimdShuffle(CallInfo& callInfo, JSNative native, SimdType type,
++                              unsigned numVectors)
+ {
++    unsigned numLanes = GetSimdLanes(type);
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, numVectors + numLanes, &templateObj))
+         return InliningStatus_NotInlined;
+ 
++    MIRType mirType = SimdTypeToMIRType(type);
++
+     MSimdGeneralShuffle* ins = MSimdGeneralShuffle::New(alloc(), numVectors, numLanes, mirType);
+ 
+     if (!ins->init(alloc()))
+         return InliningStatus_Error;
+ 
+     for (unsigned i = 0; i < numVectors; i++)
+-        ins->setVector(i, callInfo.getArg(i));
++        ins->setVector(i, unboxSimd(callInfo.getArg(i), type));
+     for (size_t i = 0; i < numLanes; i++)
+         ins->setLane(i, callInfo.getArg(numVectors + i));
+ 
+     return boxSimd(callInfo, ins, templateObj);
+ }
+ 
+ IonBuilder::InliningStatus
+-IonBuilder::inlineSimdAnyAllTrue(CallInfo& callInfo, bool IsAllTrue, JSNative native)
++IonBuilder::inlineSimdAnyAllTrue(CallInfo& callInfo, bool IsAllTrue, JSNative native,
++                                 SimdType type)
+ {
+     // anyTrue() / allTrue() return a scalar, so don't use canInlineSimd() which looks
+     // for a template object.
+     if (callInfo.argc() != 1 || callInfo.constructing()) {
+         trackOptimizationOutcome(TrackedOutcome::CantInlineNativeBadForm);
+         return InliningStatus_NotInlined;
+     }
+ 
++    MDefinition* arg = unboxSimd(callInfo.getArg(0), type);
++
+     MUnaryInstruction* ins;
+     if (IsAllTrue)
+-        ins = MSimdAllTrue::New(alloc(), callInfo.getArg(0), MIRType_Bool32x4);
++        ins = MSimdAllTrue::New(alloc(), arg, arg->type());
+     else
+-        ins = MSimdAnyTrue::New(alloc(), callInfo.getArg(0), MIRType_Bool32x4);
++        ins = MSimdAnyTrue::New(alloc(), arg, arg->type());
+ 
+     current->add(ins);
+     current->push(ins);
+     callInfo.setImplicitlyUsedUnchecked();
+     return InliningStatus_Inlined;
+ }
+ 
+ // Get the typed array element type corresponding to the lanes in a SIMD vector type.
+ // This only applies to SIMD types that can be loaded and stored to a typed array.
+ static Scalar::Type
+-SimdTypeToArrayElementType(MIRType type)
++SimdTypeToArrayElementType(SimdType type)
+ {
+     switch (type) {
+-      case MIRType_Float32x4: return Scalar::Float32x4;
+-      case MIRType_Int32x4:   return Scalar::Int32x4;
++      case SimdType::Float32x4: return Scalar::Float32x4;
++      case SimdType::Int32x4:
++      case SimdType::Uint32x4:  return Scalar::Int32x4;
+       default:                MOZ_CRASH("unexpected simd type");
+     }
+ }
+ 
+ bool
+ IonBuilder::prepareForSimdLoadStore(CallInfo& callInfo, Scalar::Type simdType, MInstruction** elements,
+                                     MDefinition** index, Scalar::Type* arrayType)
+ {
+@@ -3662,60 +3686,62 @@ IonBuilder::prepareForSimdLoadStore(CallInfo& callInfo, Scalar::Type simdType, M
+     current->add(positiveCheck);
+ 
+     MInstruction* fullCheck = MBoundsCheck::New(alloc(), indexForBoundsCheck, length);
+     current->add(fullCheck);
+     return true;
+ }
+ 
+ IonBuilder::InliningStatus
+-IonBuilder::inlineSimdLoad(CallInfo& callInfo, JSNative native, MIRType type, unsigned numElems)
++IonBuilder::inlineSimdLoad(CallInfo& callInfo, JSNative native, SimdType type, unsigned numElems)
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 2, &templateObj))
+         return InliningStatus_NotInlined;
+ 
+     Scalar::Type elemType = SimdTypeToArrayElementType(type);
+ 
+     MDefinition* index = nullptr;
+     MInstruction* elements = nullptr;
+     Scalar::Type arrayType;
+     if (!prepareForSimdLoadStore(callInfo, elemType, &elements, &index, &arrayType))
+         return InliningStatus_NotInlined;
+ 
+     MLoadUnboxedScalar* load = MLoadUnboxedScalar::New(alloc(), elements, index, arrayType);
+-    load->setResultType(type);
++    load->setResultType(SimdTypeToMIRType(type));
+     load->setSimdRead(elemType, numElems);
+ 
+     return boxSimd(callInfo, load, templateObj);
+ }
+ 
+ IonBuilder::InliningStatus
+-IonBuilder::inlineSimdStore(CallInfo& callInfo, JSNative native, MIRType type, unsigned numElems)
++IonBuilder::inlineSimdStore(CallInfo& callInfo, JSNative native, SimdType type, unsigned numElems)
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 3, &templateObj))
+         return InliningStatus_NotInlined;
+ 
+     Scalar::Type elemType = SimdTypeToArrayElementType(type);
+ 
+     MDefinition* index = nullptr;
+     MInstruction* elements = nullptr;
+     Scalar::Type arrayType;
+     if (!prepareForSimdLoadStore(callInfo, elemType, &elements, &index, &arrayType))
+         return InliningStatus_NotInlined;
+ 
+-    MDefinition* valueToWrite = callInfo.getArg(2);
++    MDefinition* valueToWrite = unboxSimd(callInfo.getArg(2), type);
+     MStoreUnboxedScalar* store = MStoreUnboxedScalar::New(alloc(), elements, index,
+                                                           valueToWrite, arrayType,
+                                                           MStoreUnboxedScalar::TruncateInput);
+     store->setSimdWrite(elemType, numElems);
+ 
+     current->add(store);
+-    current->push(valueToWrite);
++    // Produce the original boxed value as our return value.
++    // This is unlikely to be used, so don't bother reboxing valueToWrite.
++    current->push(callInfo.getArg(2));
+ 
+     callInfo.setImplicitlyUsedUnchecked();
+ 
+     if (!resumeAfter(store))
+         return InliningStatus_Error;
+ 
+     return InliningStatus_Inlined;
+ }
+
+
+
+# --- Patch attachment: Bug-1244254---Replace-MaybeSimdUnbox-with-assertio.patch (id=8716559) ---
+# HG changeset patch
+# User Jakob Stoklund Olesen <jolesen@mozilla.com>
+
+Bug 1244254 - Replace MaybeSimdUnbox with assertions. r=nbp
+
+The SIMD type policies no longer needd to insert MSimdUnbox instructions before
+SIMD operations. This is already handled before the SIMD operations are created.
+
+Assert that the MIRTypes are as expected instead.
+
+diff --git a/js/src/jit/TypePolicy.cpp b/js/src/jit/TypePolicy.cpp
+index 5aec5f4..2f63dc0 100644
+--- a/js/src/jit/TypePolicy.cpp
++++ b/js/src/jit/TypePolicy.cpp
+@@ -797,75 +797,56 @@ ObjectPolicy<Op>::staticAdjustInputs(TempAllocator& alloc, MInstruction* ins)
+     return replace->typePolicy()->adjustInputs(alloc, replace);
+ }
+ 
+ template bool ObjectPolicy<0>::staticAdjustInputs(TempAllocator& alloc, MInstruction* ins);
+ template bool ObjectPolicy<1>::staticAdjustInputs(TempAllocator& alloc, MInstruction* ins);
+ template bool ObjectPolicy<2>::staticAdjustInputs(TempAllocator& alloc, MInstruction* ins);
+ template bool ObjectPolicy<3>::staticAdjustInputs(TempAllocator& alloc, MInstruction* ins);
+ 
+-static bool
+-MaybeSimdUnbox(TempAllocator& alloc, MInstruction* ins, MIRType type, unsigned op)
+-{
+-    MOZ_ASSERT(IsSimdType(type));
+-    MDefinition* in = ins->getOperand(op);
+-    if (in->type() == type)
+-        return true;
+-
+-    MSimdUnbox* replace = MSimdUnbox::New(alloc, in, type);
+-    ins->block()->insertBefore(ins, replace);
+-    ins->replaceOperand(op, replace);
+-
+-    return replace->typePolicy()->adjustInputs(alloc, replace);
+-}
+-
+ template <unsigned Op>
+ bool
+ SimdSameAsReturnedTypePolicy<Op>::staticAdjustInputs(TempAllocator& alloc, MInstruction* ins)
+ {
+-    return MaybeSimdUnbox(alloc, ins, ins->type(), Op);
++    MOZ_ASSERT(ins->type() == ins->getOperand(Op)->type());
++    return true;
+ }
+ 
+ template bool
+ SimdSameAsReturnedTypePolicy<0>::staticAdjustInputs(TempAllocator& alloc, MInstruction* ins);
+ template bool
+ SimdSameAsReturnedTypePolicy<1>::staticAdjustInputs(TempAllocator& alloc, MInstruction* ins);
+ 
+ bool
+ SimdAllPolicy::adjustInputs(TempAllocator& alloc, MInstruction* ins)
+ {
+-    MIRType specialization = ins->typePolicySpecialization();
+     for (unsigned i = 0, e = ins->numOperands(); i < e; i++) {
+-        if (!MaybeSimdUnbox(alloc, ins, specialization, i))
+-            return false;
++        MOZ_ASSERT(ins->getOperand(i)->type() == ins->typePolicySpecialization());
+     }
+     return true;
+ }
+ 
+ template <unsigned Op>
+ bool
+ SimdPolicy<Op>::adjustInputs(TempAllocator& alloc, MInstruction* ins)
+ {
+-    return MaybeSimdUnbox(alloc, ins, ins->typePolicySpecialization(), Op);
++    MOZ_ASSERT(ins->typePolicySpecialization() == ins->getOperand(Op)->type());
++    return true;
+ }
+ 
+ template bool
+ SimdPolicy<0>::adjustInputs(TempAllocator& alloc, MInstruction* ins);
+ 
+ bool
+ SimdShufflePolicy::adjustInputs(TempAllocator& alloc, MInstruction* ins)
+ {
+-    MIRType specialization = ins->typePolicySpecialization();
+-
+     MSimdGeneralShuffle* s = ins->toSimdGeneralShuffle();
+ 
+-    for (unsigned i = 0; i < s->numVectors(); i++) {
+-        if (!MaybeSimdUnbox(alloc, ins, specialization, i))
+-            return false;
+-    }
++    for (unsigned i = 0; i < s->numVectors(); i++)
++        MOZ_ASSERT(ins->getOperand(i)->type() == ins->typePolicySpecialization());
+ 
+     // Next inputs are the lanes, which need to be int32
+     for (unsigned i = 0; i < s->numLanes(); i++) {
+         MDefinition* in = ins->getOperand(s->numVectors() + i);
+         if (in->type() == MIRType_Int32)
+             continue;
+ 
+         MInstruction* replace = MToInt32::New(alloc, in, MacroAssembler::IntConversion_NumbersOnly);
+@@ -876,27 +857,22 @@ SimdShufflePolicy::adjustInputs(TempAllocator& alloc, MInstruction* ins)
+     }
+ 
+     return true;
+ }
+ 
+ bool
+ SimdSelectPolicy::adjustInputs(TempAllocator& alloc, MInstruction* ins)
+ {
+-    MIRType specialization = ins->typePolicySpecialization();
+-
+     // First input is the mask, which has to be a bool32x4.
+-    if (!MaybeSimdUnbox(alloc, ins, MIRType_Bool32x4, 0))
+-        return false;
++    MOZ_ASSERT(ins->getOperand(0)->type() == MIRType_Bool32x4);
+ 
+     // Next inputs are the two vectors of a particular type.
+-    for (unsigned i = 1; i < 3; i++) {
+-        if (!MaybeSimdUnbox(alloc, ins, specialization, i))
+-            return false;
+-    }
++    for (unsigned i = 1; i < 3; i++)
++        MOZ_ASSERT(ins->getOperand(i)->type() == ins->typePolicySpecialization());
+ 
+     return true;
+ }
+ 
+ bool
+ CallPolicy::adjustInputs(TempAllocator& alloc, MInstruction* ins)
+ {
+     MCall* call = ins->toCall();
+@@ -943,19 +919,22 @@ InstanceOfPolicy::adjustInputs(TempAllocator& alloc, MInstruction* def)
+     return true;
+ }
+ 
+ bool
+ StoreUnboxedScalarPolicy::adjustValueInput(TempAllocator& alloc, MInstruction* ins,
+                                            Scalar::Type writeType, MDefinition* value,
+                                            int valueOperand)
+ {
+-    // Storing a SIMD value just implies that we might need a SimdUnbox.
+-    if (Scalar::isSimdType(writeType))
+-        return MaybeSimdUnbox(alloc, ins, ScalarTypeToMIRType(writeType), valueOperand);
++    // Storing a SIMD value requires a valueOperand that has already been
++    // SimdUnboxed. See IonBuilder::inlineSimdStore(()
++    if (Scalar::isSimdType(writeType)) {
++        MOZ_ASSERT(IsSimdType(value->type()));
++        return true;
++    }
+ 
+     MDefinition* curValue = value;
+     // First, ensure the value is int32, boolean, double or Value.
+     // The conversion is based on TypedArrayObjectTemplate::setElementTail.
+     switch (value->type()) {
+       case MIRType_Int32:
+       case MIRType_Double:
+       case MIRType_Float32:
+
+
+
+# --- Patch attachment: Bug-1244254---Add-SimdType-to-MSimdBox-and-MSimdUn.patch (id=8716560) ---
+# HG changeset patch
+# User Jakob Stoklund Olesen <jolesen@mozilla.com>
+
+Bug 1244254 - Add SimdType to MSimdBox and MSimdUnbox. r=nbp
+
+The MIRType is not specific enough for MSimdUnbox to distinguish signed from
+unsigned SIMD types, and when generating code for a MSimdBox, we can't look at
+the templateObject to get the SimdType because it belongs to a different thread.
+
+Pass a SimdType to CodeGenerator::registerSimdTemplate() instead of inspecting
+the template object.
+
+Delete MIRTypeToSimdType() which can't be accurate because MIRType doesn't
+carry signedness information.
+
+Add an optimization to unboxSimd(): With a SimdType on MSimdBox, we can
+recognize the very common pattern where unboxSimd() gets called with an MSimdBox
+value. In the types check out, just reuse the MSimdBox input and don't even
+inert the check code.
+
+diff --git a/js/src/jit/CodeGenerator.cpp b/js/src/jit/CodeGenerator.cpp
+index f0b56d6..bf5e95b 100644
+--- a/js/src/jit/CodeGenerator.cpp
++++ b/js/src/jit/CodeGenerator.cpp
+@@ -5048,20 +5048,20 @@ void
+ CodeGenerator::visitSimdBox(LSimdBox* lir)
+ {
+     FloatRegister in = ToFloatRegister(lir->input());
+     Register object = ToRegister(lir->output());
+     Register temp = ToRegister(lir->temp());
+     InlineTypedObject* templateObject = lir->mir()->templateObject();
+     gc::InitialHeap initialHeap = lir->mir()->initialHeap();
+     MIRType type = lir->mir()->input()->type();
+-    registerSimdTemplate(templateObject);
+ 
+-    MOZ_ASSERT(lir->safepoint()->liveRegs().has(in),
+-               "Save the input register across the oolCallVM");
++    registerSimdTemplate(lir->mir()->simdType());
++
++    MOZ_ASSERT(lir->safepoint()->liveRegs().has(in), "Save the input register across oolCallVM");
+     OutOfLineCode* ool = oolCallVM(NewTypedObjectInfo, lir,
+                                    ArgList(ImmGCPtr(templateObject), Imm32(initialHeap)),
+                                    StoreRegisterTo(object));
+ 
+     masm.createGCObject(object, temp, templateObject, initialHeap, ool->entry());
+     masm.bind(ool->rejoin());
+ 
+     Address objectData(object, InlineTypedObject::offsetOfDataStart());
+@@ -5074,20 +5074,19 @@ CodeGenerator::visitSimdBox(LSimdBox* lir)
+         masm.storeUnalignedFloat32x4(in, objectData);
+         break;
+       default:
+         MOZ_CRASH("Unknown SIMD kind when generating code for SimdBox.");
+     }
+ }
+ 
+ void
+-CodeGenerator::registerSimdTemplate(InlineTypedObject* templateObject)
++CodeGenerator::registerSimdTemplate(SimdType simdType)
+ {
+-    simdRefreshTemplatesDuringLink_ |=
+-        1 << uint32_t(templateObject->typeDescr().as<SimdTypeDescr>().type());
++    simdRefreshTemplatesDuringLink_ |= 1 << uint32_t(simdType);
+ }
+ 
+ void
+ CodeGenerator::captureSimdTemplate(JSContext* cx)
+ {
+     JitCompartment* jitCompartment = cx->compartment()->jitCompartment();
+     while (simdRefreshTemplatesDuringLink_) {
+         uint32_t typeIndex = mozilla::CountTrailingZeroes32(simdRefreshTemplatesDuringLink_);
+@@ -5127,17 +5126,17 @@ CodeGenerator::visitSimdUnbox(LSimdUnbox* lir)
+     // Check for the /Kind/ reserved slot of the TypeDescr.  This is an Int32
+     // Value which is equivalent to the object class check.
+     static_assert(JS_DESCR_SLOT_KIND < NativeObject::MAX_FIXED_SLOTS, "Load from fixed slots");
+     Address typeDescrKind(temp, NativeObject::getFixedSlotOffset(JS_DESCR_SLOT_KIND));
+     masm.assertTestInt32(Assembler::Equal, typeDescrKind,
+       "MOZ_ASSERT(obj->type()->typeDescr()->getReservedSlot(JS_DESCR_SLOT_KIND).isInt32())");
+     masm.branch32(Assembler::NotEqual, masm.ToPayload(typeDescrKind), Imm32(js::type::Simd), &bail);
+ 
+-    SimdType type = MIRTypeToSimdType(lir->mir()->type());
++    SimdType type = lir->mir()->simdType();
+ 
+     // Check if the SimdTypeDescr /Type/ match the specialization of this
+     // MSimdUnbox instruction.
+     static_assert(JS_DESCR_SLOT_TYPE < NativeObject::MAX_FIXED_SLOTS, "Load from fixed slots");
+     Address typeDescrType(temp, NativeObject::getFixedSlotOffset(JS_DESCR_SLOT_TYPE));
+     masm.assertTestInt32(Assembler::Equal, typeDescrType,
+       "MOZ_ASSERT(obj->type()->typeDescr()->getReservedSlot(JS_DESCR_SLOT_TYPE).isInt32())");
+     masm.branch32(Assembler::NotEqual, masm.ToPayload(typeDescrType), Imm32(int32_t(type)), &bail);
+diff --git a/js/src/jit/CodeGenerator.h b/js/src/jit/CodeGenerator.h
+index de6d208..050e5c5 100644
+--- a/js/src/jit/CodeGenerator.h
++++ b/js/src/jit/CodeGenerator.h
+@@ -525,16 +525,16 @@ class CodeGenerator : public CodeGeneratorSpecific
+     // Read Barriers, but such barrier cannot be used during the compilation. To
+     // work around this issue, the barriers are captured during
+     // CodeGenerator::link.
+     //
+     // Instead of saving the pointers, we just save the index of the Read
+     // Barriered objects in a bit mask.
+     uint32_t simdRefreshTemplatesDuringLink_;
+ 
+-    void registerSimdTemplate(InlineTypedObject* templateObject);
++    void registerSimdTemplate(SimdType simdType);
+     void captureSimdTemplate(JSContext* cx);
+ };
+ 
+ } // namespace jit
+ } // namespace js
+ 
+ #endif /* jit_CodeGenerator_h */
+diff --git a/js/src/jit/EagerSimdUnbox.cpp b/js/src/jit/EagerSimdUnbox.cpp
+index 657be17..7f33994 100644
+--- a/js/src/jit/EagerSimdUnbox.cpp
++++ b/js/src/jit/EagerSimdUnbox.cpp
+@@ -11,89 +11,90 @@
+ #include "jit/MIRGraph.h"
+ 
+ namespace js {
+ namespace jit {
+ 
+ // Do not optimize any Phi instruction which has conflicting Unbox operations,
+ // as this might imply some intended polymorphism.
+ static bool
+-CanUnboxSimdPhi(const JitCompartment* jitCompartment, MPhi* phi, MIRType unboxType)
++CanUnboxSimdPhi(const JitCompartment* jitCompartment, MPhi* phi, SimdType unboxType)
+ {
+     MOZ_ASSERT(phi->type() == MIRType_Object);
+ 
+     // If we are unboxing, we are more than likely to have boxed this SIMD type
+     // once in baseline, otherwise, we cannot create a MSimdBox as we have no
+     // template object to use.
+-    if (!jitCompartment->maybeGetSimdTemplateObjectFor(MIRTypeToSimdType(unboxType)))
++    if (!jitCompartment->maybeGetSimdTemplateObjectFor(unboxType))
+         return false;
+ 
+     MResumePoint* entry = phi->block()->entryResumePoint();
++    MIRType mirType = SimdTypeToMIRType(unboxType);
+     for (MUseIterator i(phi->usesBegin()), e(phi->usesEnd()); i != e; i++) {
+         // If we cannot recover the Simd object at the entry of the basic block,
+         // then we would have to box the content anyways.
+         if ((*i)->consumer() == entry && !entry->isRecoverableOperand(*i))
+             return false;
+ 
+         if (!(*i)->consumer()->isDefinition())
+             continue;
+ 
+         MDefinition* def = (*i)->consumer()->toDefinition();
+-        if (def->isSimdUnbox() && def->toSimdUnbox()->type() != unboxType)
++        if (def->isSimdUnbox() && def->toSimdUnbox()->type() != mirType)
+             return false;
+     }
+ 
+     return true;
+ }
+ 
+ static void
+-UnboxSimdPhi(const JitCompartment* jitCompartment, MIRGraph& graph, MPhi* phi, MIRType unboxType)
++UnboxSimdPhi(const JitCompartment* jitCompartment, MIRGraph& graph, MPhi* phi, SimdType unboxType)
+ {
+     TempAllocator& alloc = graph.alloc();
+ 
+     // Unbox and replace all operands.
+     for (size_t i = 0, e = phi->numOperands(); i < e; i++) {
+         MDefinition* op = phi->getOperand(i);
+         MSimdUnbox* unbox = MSimdUnbox::New(alloc, op, unboxType);
+         op->block()->insertAtEnd(unbox);
+         phi->replaceOperand(i, unbox);
+     }
+ 
+     // Change the MIRType of the Phi.
+-    phi->setResultType(unboxType);
++    MIRType mirType = SimdTypeToMIRType(unboxType);
++    phi->setResultType(mirType);
+ 
+     MBasicBlock* phiBlock = phi->block();
+     MInstruction* atRecover = phiBlock->safeInsertTop(nullptr, MBasicBlock::IgnoreRecover);
+     MInstruction* at = phiBlock->safeInsertTop(atRecover);
+ 
+     // Note, we capture the uses-list now, as new instructions are not visited.
+     MUseIterator i(phi->usesBegin()), e(phi->usesEnd());
+ 
+     // Add a MSimdBox, and replace all the Phi uses with it.
+-    JSObject* templateObject =
+-        jitCompartment->maybeGetSimdTemplateObjectFor(MIRTypeToSimdType(unboxType));
++    JSObject* templateObject = jitCompartment->maybeGetSimdTemplateObjectFor(unboxType);
+     InlineTypedObject* inlineTypedObject = &templateObject->as<InlineTypedObject>();
+-    MSimdBox* recoverBox = MSimdBox::New(alloc, nullptr, phi, inlineTypedObject, gc::DefaultHeap);
++    MSimdBox* recoverBox = MSimdBox::New(alloc, nullptr, phi, inlineTypedObject, unboxType, gc::DefaultHeap);
+     recoverBox->setRecoveredOnBailout();
+     phiBlock->insertBefore(atRecover, recoverBox);
+ 
+     MSimdBox* box = nullptr;
+     while (i != e) {
+         MUse* use = *i++;
+         MNode* ins = use->consumer();
+ 
+         if ((ins->isDefinition() && ins->toDefinition()->isRecoveredOnBailout()) ||
+             (ins->isResumePoint() && ins->toResumePoint()->isRecoverableOperand(use)))
+         {
+             use->replaceProducer(recoverBox);
+             continue;
+         }
+ 
+         if (!box) {
+-            box = MSimdBox::New(alloc, nullptr, phi, inlineTypedObject, gc::DefaultHeap);
++            box = MSimdBox::New(alloc, nullptr, phi, inlineTypedObject, unboxType, gc::DefaultHeap);
+             phiBlock->insertBefore(at, box);
+         }
+ 
+         use->replaceProducer(box);
+     }
+ }
+ 
+ bool
+@@ -108,20 +109,20 @@ EagerSimdUnbox(MIRGenerator* mir, MIRGraph& graph)
+             if (!ins->isSimdUnbox())
+                 continue;
+ 
+             MSimdUnbox* unbox = ins->toSimdUnbox();
+             if (!unbox->input()->isPhi())
+                 continue;
+ 
+             MPhi* phi = unbox->input()->toPhi();
+-            if (!CanUnboxSimdPhi(jitCompartment, phi, unbox->type()))
++            if (!CanUnboxSimdPhi(jitCompartment, phi, unbox->simdType()))
+                 continue;
+ 
+-            UnboxSimdPhi(jitCompartment, graph, phi, unbox->type());
++            UnboxSimdPhi(jitCompartment, graph, phi, unbox->simdType());
+         }
+     }
+ 
+     return true;
+ }
+ 
+ } /* namespace jit */
+ } /* namespace js */
+diff --git a/js/src/jit/MCallOptimize.cpp b/js/src/jit/MCallOptimize.cpp
+index 016eac7..9f16fb8 100644
+--- a/js/src/jit/MCallOptimize.cpp
++++ b/js/src/jit/MCallOptimize.cpp
+@@ -3308,17 +3308,17 @@ IonBuilder::inlineConstructSimdObject(CallInfo& callInfo, SimdTypeDescr* descr)
+         for (unsigned i = 0; i < 4; i++)
+             lane[i] = convertToBooleanSimdLane(lane[i]);
+     }
+ 
+     MSimdValueX4* values =
+       MSimdValueX4::New(alloc(), simdType, lane[0], lane[1], lane[2], lane[3]);
+     current->add(values);
+ 
+-    MSimdBox* obj = MSimdBox::New(alloc(), constraints(), values, inlineTypedObject,
++    MSimdBox* obj = MSimdBox::New(alloc(), constraints(), values, inlineTypedObject, descr->type(),
+                                   inlineTypedObject->group()->initialHeap(constraints()));
+     current->add(obj);
+     current->push(obj);
+ 
+     callInfo.setImplicitlyUsedUnchecked();
+     return InliningStatus_Inlined;
+ }
+ 
+@@ -3365,27 +3365,39 @@ IonBuilder::inlineSimdCheck(CallInfo& callInfo, JSNative native, SimdType type)
+ // Given a value or object, insert a dynamic check that this is a SIMD object of
+ // the required SimdType, and unbox it into the corresponding SIMD MIRType.
+ //
+ // This represents the standard type checking that all the SIMD operations
+ // perform on their arguments.
+ MDefinition*
+ IonBuilder::unboxSimd(MDefinition* ins, SimdType type)
+ {
+-    MIRType mirType = SimdTypeToMIRType(type);
++    // Trivial optimization: If ins is a MSimdBox of the same SIMD type, there
++    // is no way the unboxing could fail, and we can skip it altogether.
++    // This is the same thing MSimdUnbox::foldsTo() does, but we can save the
++    // memory allocation here.
++    if (ins->isSimdBox()) {
++        MSimdBox* box = ins->toSimdBox();
++        if (box->simdType() == type) {
++            MDefinition* value = box->input();
++            MOZ_ASSERT(value->type() == SimdTypeToMIRType(type));
++            return value;
++        }
++    }
+ 
+-    MSimdUnbox* unbox = MSimdUnbox::New(alloc(), ins, mirType);
++    MSimdUnbox* unbox = MSimdUnbox::New(alloc(), ins, type);
+     current->add(unbox);
+     return unbox;
+ }
+ 
+ IonBuilder::InliningStatus
+ IonBuilder::boxSimd(CallInfo& callInfo, MDefinition* ins, InlineTypedObject* templateObj)
+ {
+-    MSimdBox* obj = MSimdBox::New(alloc(), constraints(), ins, templateObj,
++    SimdType simdType = templateObj->typeDescr().as<SimdTypeDescr>().type();
++    MSimdBox* obj = MSimdBox::New(alloc(), constraints(), ins, templateObj, simdType,
+                                   templateObj->group()->initialHeap(constraints()));
+ 
+     // In some cases, ins has already been added to current.
+     if (!ins->block() && ins->isInstruction())
+         current->add(ins->toInstruction());
+     current->add(obj);
+     current->push(obj);
+ 
+diff --git a/js/src/jit/MIR.cpp b/js/src/jit/MIR.cpp
+index 14f2da6..e90de4d 100644
+--- a/js/src/jit/MIR.cpp
++++ b/js/src/jit/MIR.cpp
+@@ -989,21 +989,22 @@ MSimdSplatX4::foldsTo(TempAllocator& alloc)
+ }
+ 
+ MDefinition*
+ MSimdUnbox::foldsTo(TempAllocator& alloc)
+ {
+     MDefinition* in = input();
+ 
+     if (in->isSimdBox()) {
++        MSimdBox* box = in->toSimdBox();
+         // If the operand is a MSimdBox, then we just reuse the operand of the
+         // MSimdBox as long as the type corresponds to what we are supposed to
+         // unbox.
+-        in = in->toSimdBox()->input();
+-        if (in->type() != type())
++        in = box->input();
++        if (box->simdType() != simdType() || in->type() != type())
+             return this;
+         return in;
+     }
+ 
+     return this;
+ }
+ 
+ MDefinition*
+diff --git a/js/src/jit/MIR.h b/js/src/jit/MIR.h
+index 74a679a..45350e0 100644
+--- a/js/src/jit/MIR.h
++++ b/js/src/jit/MIR.h
+@@ -62,28 +62,16 @@ MIRType MIRTypeFromValue(const js::Value& vp)
+             return MIRType_MagicUninitializedLexical;
+           default:
+             MOZ_ASSERT(!"Unexpected magic constant");
+         }
+     }
+     return MIRTypeFromValueType(vp.extractNonDoubleType());
+ }
+ 
+-static inline
+-SimdType MIRTypeToSimdType(MIRType type)
+-{
+-    switch (type) {
+-      case MIRType_Float32x4: return SimdType::Float32x4;
+-      case MIRType_Int32x4:   return SimdType::Int32x4;
+-      case MIRType_Bool32x4:  return SimdType::Bool32x4;
+-      default:                break;
+-    }
+-    MOZ_CRASH("unhandled MIRType");
+-}
+-
+ // If simdType is one of the SIMD types suported by Ion, set mirType to the
+ // corresponding MIRType, and return true.
+ //
+ // If simdType is not suported by Ion, return false.
+ static inline
+ bool MaybeSimdTypeToMIRType(SimdType type, MIRType* mirType)
+ {
+     switch (type) {
+@@ -3353,60 +3341,66 @@ class MTypedObjectDescr
+ // takes as argument a SIMD instruction and returns a new SIMD object which
+ // corresponds to the MIRType of its operand.
+ class MSimdBox
+   : public MUnaryInstruction,
+     public NoTypePolicy::Data
+ {
+   protected:
+     CompilerGCPointer<InlineTypedObject*> templateObject_;
++    SimdType simdType_;
+     gc::InitialHeap initialHeap_;
+ 
+     MSimdBox(CompilerConstraintList* constraints,
+              MDefinition* op,
+              InlineTypedObject* templateObject,
++             SimdType simdType,
+              gc::InitialHeap initialHeap)
+       : MUnaryInstruction(op),
+         templateObject_(templateObject),
++        simdType_(simdType),
+         initialHeap_(initialHeap)
+     {
+         MOZ_ASSERT(IsSimdType(op->type()));
+         setMovable();
+         setResultType(MIRType_Object);
+         if (constraints)
+             setResultTypeSet(MakeSingletonTypeSet(constraints, templateObject));
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdBox)
+ 
+     static MSimdBox* New(TempAllocator& alloc,
+                          CompilerConstraintList* constraints,
+                          MDefinition* op,
+                          InlineTypedObject* templateObject,
++                         SimdType simdType,
+                          gc::InitialHeap initialHeap)
+     {
+-        return new(alloc) MSimdBox(constraints, op, templateObject, initialHeap);
++        return new(alloc) MSimdBox(constraints, op, templateObject, simdType, initialHeap);
+     }
+ 
+     InlineTypedObject* templateObject() const {
+         return templateObject_;
+     }
+ 
++    SimdType simdType() const {
++        return simdType_;
++    }
++
+     gc::InitialHeap initialHeap() const {
+         return initialHeap_;
+     }
+ 
+     bool congruentTo(const MDefinition* ins) const override {
+-        if (congruentIfOperandsEqual(ins)) {
+-            MOZ_ASSERT(ins->toSimdBox()->initialHeap() == initialHeap());
+-            return true;
+-        }
+-
+-        return false;
++        if (!congruentIfOperandsEqual(ins))
++            return false;
++        const MSimdBox* box = ins->toSimdBox();
++        return box->initialHeap() == initialHeap() && box->simdType() == simdType();
+     }
+ 
+     AliasSet getAliasSet() const override {
+         return AliasSet::None();
+     }
+ 
+     bool writeRecoverData(CompactBufferWriter& writer) const override;
+     bool canRecoverOnBailout() const override {
+@@ -3414,37 +3408,45 @@ class MSimdBox
+     }
+ };
+ 
+ class MSimdUnbox
+   : public MUnaryInstruction,
+     public SingleObjectPolicy::Data
+ {
+   protected:
+-    MSimdUnbox(MDefinition* op, MIRType type)
+-      : MUnaryInstruction(op)
++    SimdType simdType_;
++
++    MSimdUnbox(MDefinition* op, SimdType simdType)
++      : MUnaryInstruction(op),
++        simdType_(simdType)
+     {
++        MIRType type = SimdTypeToMIRType(simdType);
+         MOZ_ASSERT(IsSimdType(type));
+         setGuard();
+         setMovable();
+         setResultType(type);
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdUnbox)
+     ALLOW_CLONE(MSimdUnbox)
+ 
+-    static MSimdUnbox* New(TempAllocator& alloc, MDefinition* op, MIRType type)
++    static MSimdUnbox* New(TempAllocator& alloc, MDefinition* op, SimdType simdType)
+     {
+-        return new(alloc) MSimdUnbox(op, type);
++        return new(alloc) MSimdUnbox(op, simdType);
+     }
+ 
++    SimdType simdType() const { return simdType_; }
++
+     MDefinition* foldsTo(TempAllocator& alloc) override;
+     bool congruentTo(const MDefinition* ins) const override {
+-        return congruentIfOperandsEqual(ins);
++        if (!congruentIfOperandsEqual(ins))
++            return false;
++        return ins->toSimdUnbox()->simdType() == simdType();
+     }
+ 
+     AliasSet getAliasSet() const override {
+         return AliasSet::None();
+     }
+ };
+ 
+ // Creates a new derived type object. At runtime, this is just a call
+diff --git a/js/src/jit/Recover.cpp b/js/src/jit/Recover.cpp
+index d7ac0f1..9522c5d 100644
+--- a/js/src/jit/Recover.cpp
++++ b/js/src/jit/Recover.cpp
+@@ -1331,18 +1331,17 @@ RLambda::recover(JSContext* cx, SnapshotIterator& iter) const
+ }
+ 
+ bool
+ MSimdBox::writeRecoverData(CompactBufferWriter& writer) const
+ {
+     MOZ_ASSERT(canRecoverOnBailout());
+     writer.writeUnsigned(uint32_t(RInstruction::Recover_SimdBox));
+     static_assert(sizeof(SimdType) == sizeof(uint8_t), "assuming uint8 storage class for SimdType");
+-    SimdType type = templateObject()->typeDescr().as<SimdTypeDescr>().type();
+-    writer.writeByte(uint8_t(type));
++    writer.writeByte(uint8_t(simdType()));
+     return true;
+ }
+ 
+ RSimdBox::RSimdBox(CompactBufferReader& reader)
+ {
+     type_ = reader.readByte();
+ }
+
+
+
+# --- Patch attachment: Bug-1244254---Simplify-MSimd-constructors-rnbp.patch (id=8716561) ---
+# HG changeset patch
+# User Jakob Stoklund Olesen <jolesen@mozilla.com>
+
+Bug 1244254 - Simplify MSimd* constructors. r=nbp
+
+Now that all the MSimd* instructions require unboxed arguments of the right
+type, there is no need to explicitly pass in the specialization MIRType when
+creating these instructions.
+
+- Remove the specialization MIRType argument from instruction constructors,
+  ::New() and ::NewAsmJS() functions.
+
+- Add tighter argument checking assertions in the constructors.
+
+diff --git a/js/src/asmjs/WasmIonCompile.cpp b/js/src/asmjs/WasmIonCompile.cpp
+index 142ea7b..14245c0 100644
+--- a/js/src/asmjs/WasmIonCompile.cpp
++++ b/js/src/asmjs/WasmIonCompile.cpp
+@@ -237,43 +237,43 @@ class FunctionCompiler
+     }
+ 
+     MDefinition* unarySimd(MDefinition* input, MSimdUnaryArith::Operation op, MIRType type)
+     {
+         if (inDeadCode())
+             return nullptr;
+ 
+         MOZ_ASSERT(IsSimdType(input->type()) && input->type() == type);
+-        MInstruction* ins = MSimdUnaryArith::NewAsmJS(alloc(), input, op, type);
++        MInstruction* ins = MSimdUnaryArith::NewAsmJS(alloc(), input, op);
+         curBlock_->add(ins);
+         return ins;
+     }
+ 
+     MDefinition* binarySimd(MDefinition* lhs, MDefinition* rhs, MSimdBinaryArith::Operation op,
+                             MIRType type)
+     {
+         if (inDeadCode())
+             return nullptr;
+ 
+         MOZ_ASSERT(IsSimdType(lhs->type()) && rhs->type() == lhs->type());
+         MOZ_ASSERT(lhs->type() == type);
+-        MSimdBinaryArith* ins = MSimdBinaryArith::NewAsmJS(alloc(), lhs, rhs, op, type);
++        MSimdBinaryArith* ins = MSimdBinaryArith::NewAsmJS(alloc(), lhs, rhs, op);
+         curBlock_->add(ins);
+         return ins;
+     }
+ 
+     MDefinition* binarySimd(MDefinition* lhs, MDefinition* rhs, MSimdBinaryBitwise::Operation op,
+                             MIRType type)
+     {
+         if (inDeadCode())
+             return nullptr;
+ 
+         MOZ_ASSERT(IsSimdType(lhs->type()) && rhs->type() == lhs->type());
+         MOZ_ASSERT(lhs->type() == type);
+-        MSimdBinaryBitwise* ins = MSimdBinaryBitwise::NewAsmJS(alloc(), lhs, rhs, op, type);
++        MSimdBinaryBitwise* ins = MSimdBinaryBitwise::NewAsmJS(alloc(), lhs, rhs, op);
+         curBlock_->add(ins);
+         return ins;
+     }
+ 
+     template<class T>
+     MDefinition* binarySimd(MDefinition* lhs, MDefinition* rhs, typename T::Operation op)
+     {
+         if (inDeadCode())
+@@ -285,53 +285,55 @@ class FunctionCompiler
+     }
+ 
+     MDefinition* swizzleSimd(MDefinition* vector, int32_t X, int32_t Y, int32_t Z, int32_t W,
+                              MIRType type)
+     {
+         if (inDeadCode())
+             return nullptr;
+ 
+-        MSimdSwizzle* ins = MSimdSwizzle::New(alloc(), vector, type, X, Y, Z, W);
++        MOZ_ASSERT(vector->type() == type);
++        MSimdSwizzle* ins = MSimdSwizzle::New(alloc(), vector, X, Y, Z, W);
+         curBlock_->add(ins);
+         return ins;
+     }
+ 
+     MDefinition* shuffleSimd(MDefinition* lhs, MDefinition* rhs, int32_t X, int32_t Y,
+                              int32_t Z, int32_t W, MIRType type)
+     {
+         if (inDeadCode())
+             return nullptr;
+ 
+-        MInstruction* ins = MSimdShuffle::New(alloc(), lhs, rhs, type, X, Y, Z, W);
++        MOZ_ASSERT(lhs->type() == type);
++        MInstruction* ins = MSimdShuffle::New(alloc(), lhs, rhs, X, Y, Z, W);
+         curBlock_->add(ins);
+         return ins;
+     }
+ 
+     MDefinition* insertElementSimd(MDefinition* vec, MDefinition* val, SimdLane lane, MIRType type)
+     {
+         if (inDeadCode())
+             return nullptr;
+ 
+         MOZ_ASSERT(IsSimdType(vec->type()) && vec->type() == type);
+         MOZ_ASSERT(!IsSimdType(val->type()));
+-        MSimdInsertElement* ins = MSimdInsertElement::NewAsmJS(alloc(), vec, val, type, lane);
++        MSimdInsertElement* ins = MSimdInsertElement::NewAsmJS(alloc(), vec, val, lane);
+         curBlock_->add(ins);
+         return ins;
+     }
+ 
+     MDefinition* selectSimd(MDefinition* mask, MDefinition* lhs, MDefinition* rhs, MIRType type)
+     {
+         if (inDeadCode())
+             return nullptr;
+ 
+         MOZ_ASSERT(IsSimdType(mask->type()));
+         MOZ_ASSERT(IsSimdType(lhs->type()) && rhs->type() == lhs->type());
+         MOZ_ASSERT(lhs->type() == type);
+-        MSimdSelect* ins = MSimdSelect::NewAsmJS(alloc(), mask, lhs, rhs, type);
++        MSimdSelect* ins = MSimdSelect::NewAsmJS(alloc(), mask, lhs, rhs);
+         curBlock_->add(ins);
+         return ins;
+     }
+ 
+     MDefinition* simdAllTrue(MDefinition* boolVector)
+     {
+         if (inDeadCode())
+             return nullptr;
+@@ -352,18 +354,19 @@ class FunctionCompiler
+     }
+ 
+     template<class T>
+     MDefinition* convertSimd(MDefinition* vec, MIRType from, MIRType to)
+     {
+         if (inDeadCode())
+             return nullptr;
+ 
++        MOZ_ASSERT(vec->type() == from);
+         MOZ_ASSERT(IsSimdType(from) && IsSimdType(to) && from != to);
+-        T* ins = T::NewAsmJS(alloc(), vec, from, to);
++        T* ins = T::NewAsmJS(alloc(), vec, to);
+         curBlock_->add(ins);
+         return ins;
+     }
+ 
+     MDefinition* splatSimd(MDefinition* v, MIRType type)
+     {
+         if (inDeadCode())
+             return nullptr;
+diff --git a/js/src/jit/MCallOptimize.cpp b/js/src/jit/MCallOptimize.cpp
+index 9f16fb8..c477066 100644
+--- a/js/src/jit/MCallOptimize.cpp
++++ b/js/src/jit/MCallOptimize.cpp
+@@ -3413,61 +3413,61 @@ IonBuilder::inlineSimdBinary(CallInfo& callInfo, JSNative native, typename T::Op
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 2, &templateObj))
+         return InliningStatus_NotInlined;
+ 
+     MDefinition* lhs = unboxSimd(callInfo.getArg(0), type);
+     MDefinition* rhs = unboxSimd(callInfo.getArg(1), type);
+ 
+-    T* ins = T::New(alloc(), lhs, rhs, op, lhs->type());
++    T* ins = T::New(alloc(), lhs, rhs, op);
+     return boxSimd(callInfo, ins, templateObj);
+ }
+ 
+ // Inline a SIMD shiftByScalar operation.
+ IonBuilder::InliningStatus
+ IonBuilder::inlineSimdShift(CallInfo& callInfo, JSNative native, MSimdShift::Operation op,
+                             SimdType type)
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 2, &templateObj))
+         return InliningStatus_NotInlined;
+ 
+     MDefinition* vec = unboxSimd(callInfo.getArg(0), type);
+ 
+-    MInstruction* ins = MSimdShift::New(alloc(), vec, callInfo.getArg(1), op, vec->type());
++    MInstruction* ins = MSimdShift::New(alloc(), vec, callInfo.getArg(1), op);
+     return boxSimd(callInfo, ins, templateObj);
+ }
+ 
+ IonBuilder::InliningStatus
+ IonBuilder::inlineSimdComp(CallInfo& callInfo, JSNative native, MSimdBinaryComp::Operation op,
+                            SimdType type)
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 2, &templateObj))
+         return InliningStatus_NotInlined;
+ 
+     MDefinition* lhs = unboxSimd(callInfo.getArg(0), type);
+     MDefinition* rhs = unboxSimd(callInfo.getArg(1), type);
+-    MInstruction* ins = MSimdBinaryComp::AddLegalized(alloc(), current, lhs, rhs, op, lhs->type(),
+-                                                      GetSimdSign(type));
++    MInstruction* ins =
++      MSimdBinaryComp::AddLegalized(alloc(), current, lhs, rhs, op, GetSimdSign(type));
+     return boxSimd(callInfo, ins, templateObj);
+ }
+ 
+ IonBuilder::InliningStatus
+ IonBuilder::inlineSimdUnary(CallInfo& callInfo, JSNative native, MSimdUnaryArith::Operation op,
+                             SimdType type)
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 1, &templateObj))
+         return InliningStatus_NotInlined;
+ 
+     MDefinition* arg = unboxSimd(callInfo.getArg(0), type);
+ 
+-    MSimdUnaryArith* ins = MSimdUnaryArith::New(alloc(), arg, op, arg->type());
++    MSimdUnaryArith* ins = MSimdUnaryArith::New(alloc(), arg, op);
+     return boxSimd(callInfo, ins, templateObj);
+ }
+ 
+ IonBuilder::InliningStatus
+ IonBuilder::inlineSimdSplat(CallInfo& callInfo, JSNative native, SimdType type)
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 1, &templateObj))
+@@ -3508,17 +3508,17 @@ IonBuilder::inlineSimdExtractLane(CallInfo& callInfo, JSNative native, SimdType
+     MIRType laneType = SimdTypeToLaneType(vecType);
+     SimdSign sign = GetSimdSign(type);
+ 
+     // An Uint32 lane can't be represented in MIRType_Int32. Get it as a double.
+     if (type == SimdType::Uint32x4)
+         laneType = MIRType_Double;
+ 
+     MSimdExtractElement* ins =
+-      MSimdExtractElement::New(alloc(), orig, vecType, laneType, SimdLane(lane), sign);
++      MSimdExtractElement::New(alloc(), orig, laneType, SimdLane(lane), sign);
+     current->add(ins);
+     current->push(ins);
+     callInfo.setImplicitlyUsedUnchecked();
+     return InliningStatus_Inlined;
+ }
+ 
+ IonBuilder::InliningStatus
+ IonBuilder::inlineSimdReplaceLane(CallInfo& callInfo, JSNative native, SimdType type)
+@@ -3540,18 +3540,17 @@ IonBuilder::inlineSimdReplaceLane(CallInfo& callInfo, JSNative native, SimdType
+     MDefinition* orig = unboxSimd(callInfo.getArg(0), type);
+     MIRType vecType = orig->type();
+ 
+     // Convert to 0 / -1 before inserting a boolean lane.
+     MDefinition* value = callInfo.getArg(2);
+     if (SimdTypeToLaneType(vecType) == MIRType_Boolean)
+         value = convertToBooleanSimdLane(value);
+ 
+-    MSimdInsertElement* ins =
+-      MSimdInsertElement::New(alloc(), orig, value, vecType, SimdLane(lane));
++    MSimdInsertElement* ins = MSimdInsertElement::New(alloc(), orig, value, SimdLane(lane));
+     return boxSimd(callInfo, ins, templateObj);
+ }
+ 
+ // Inline a SIMD conversion or bitcast. When isCast==false, one of the types
+ // must be floating point and the other integer. In this case, sign indicates if
+ // the integer lanes should be treated as signed or unsigned integers.
+ IonBuilder::InliningStatus
+ IonBuilder::inlineSimdConvert(CallInfo& callInfo, JSNative native, bool isCast, SimdType fromType,
+@@ -3562,42 +3561,42 @@ IonBuilder::inlineSimdConvert(CallInfo& callInfo, JSNative native, bool isCast,
+         return InliningStatus_NotInlined;
+ 
+     MDefinition* arg = unboxSimd(callInfo.getArg(0), fromType);
+     MIRType mirType = SimdTypeToMIRType(toType);
+ 
+     MInstruction* ins;
+     if (isCast) {
+         // Signed/Unsigned doesn't matter for bitcasts.
+-        ins = MSimdReinterpretCast::New(alloc(), arg, arg->type(), mirType);
++        ins = MSimdReinterpretCast::New(alloc(), arg, mirType);
+     } else {
+         // Exactly one of fromType, toType must be an integer type.
+         SimdSign sign = GetSimdSign(fromType);
+         if (sign == SimdSign::NotApplicable)
+             sign = GetSimdSign(toType);
+ 
+         // Possibly expand into multiple instructions.
+-        ins = MSimdConvert::AddLegalized(alloc(), current, arg, arg->type(), mirType, sign);
++        ins = MSimdConvert::AddLegalized(alloc(), current, arg, mirType, sign);
+     }
+ 
+     return boxSimd(callInfo, ins, templateObj);
+ }
+ 
+ IonBuilder::InliningStatus
+ IonBuilder::inlineSimdSelect(CallInfo& callInfo, JSNative native, SimdType type)
+ {
+     InlineTypedObject* templateObj = nullptr;
+     if (!canInlineSimd(callInfo, native, 3, &templateObj))
+         return InliningStatus_NotInlined;
+ 
+     MDefinition* mask = unboxSimd(callInfo.getArg(0), GetBooleanSimdType(type));
+     MDefinition* tval = unboxSimd(callInfo.getArg(1), type);
+     MDefinition* fval = unboxSimd(callInfo.getArg(2), type);
+ 
+-    MSimdSelect* ins = MSimdSelect::New(alloc(), mask, tval, fval, tval->type());
++    MSimdSelect* ins = MSimdSelect::New(alloc(), mask, tval, fval);
+     return boxSimd(callInfo, ins, templateObj);
+ }
+ 
+ IonBuilder::InliningStatus
+ IonBuilder::inlineSimdShuffle(CallInfo& callInfo, JSNative native, SimdType type,
+                               unsigned numVectors)
+ {
+     unsigned numLanes = GetSimdLanes(type);
+@@ -3630,19 +3629,19 @@ IonBuilder::inlineSimdAnyAllTrue(CallInfo& callInfo, bool IsAllTrue, JSNative na
+         trackOptimizationOutcome(TrackedOutcome::CantInlineNativeBadForm);
+         return InliningStatus_NotInlined;
+     }
+ 
+     MDefinition* arg = unboxSimd(callInfo.getArg(0), type);
+ 
+     MUnaryInstruction* ins;
+     if (IsAllTrue)
+-        ins = MSimdAllTrue::New(alloc(), arg, arg->type());
++        ins = MSimdAllTrue::New(alloc(), arg);
+     else
+-        ins = MSimdAnyTrue::New(alloc(), arg, arg->type());
++        ins = MSimdAnyTrue::New(alloc(), arg);
+ 
+     current->add(ins);
+     current->push(ins);
+     callInfo.setImplicitlyUsedUnchecked();
+     return InliningStatus_Inlined;
+ }
+ 
+ // Get the typed array element type corresponding to the lanes in a SIMD vector type.
+diff --git a/js/src/jit/MIR.cpp b/js/src/jit/MIR.cpp
+index e90de4d..683f5bd 100644
+--- a/js/src/jit/MIR.cpp
++++ b/js/src/jit/MIR.cpp
+@@ -1027,28 +1027,30 @@ MSimdGeneralShuffle::foldsTo(TempAllocator& alloc)
+             return this;
+         int32_t temp = lane(i)->toConstant()->value().toInt32();
+         if (temp < 0 || uint32_t(temp) >= numLanes() * numVectors())
+             return this;
+         lanes[i] = uint32_t(temp);
+     }
+ 
+     if (numVectors() == 1)
+-        return MSimdSwizzle::New(alloc, vector(0), type(), lanes[0], lanes[1], lanes[2], lanes[3]);
++        return MSimdSwizzle::New(alloc, vector(0), lanes[0], lanes[1], lanes[2], lanes[3]);
+ 
+     MOZ_ASSERT(numVectors() == 2);
+-    return MSimdShuffle::New(alloc, vector(0), vector(1), type(), lanes[0], lanes[1], lanes[2], lanes[3]);
++    return MSimdShuffle::New(alloc, vector(0), vector(1), lanes[0], lanes[1], lanes[2], lanes[3]);
+ }
+ 
+ MInstruction*
+ MSimdConvert::AddLegalized(TempAllocator& alloc, MBasicBlock* addTo, MDefinition* obj,
+-                           MIRType fromType, MIRType toType, SimdSign sign)
++                           MIRType toType, SimdSign sign)
+ {
++    MIRType fromType = obj->type();
++
+     if (SupportsUint32x4FloatConversions || sign != SimdSign::Unsigned) {
+-        MInstruction* ins = New(alloc, obj, fromType, toType, sign);
++        MInstruction* ins = New(alloc, obj, toType, sign);
+         addTo->add(ins);
+         return ins;
+     }
+ 
+     // This architecture can't do Uint32x4 <-> Float32x4 conversions (Hi SSE!)
+     MOZ_ASSERT(sign == SimdSign::Unsigned);
+     if (fromType == MIRType_Int32x4 && toType == MIRType_Float32x4) {
+         // Converting Uint32x4 -> Float32x4. This algorithm is from LLVM.
+@@ -1070,117 +1072,112 @@ MSimdConvert::AddLegalized(TempAllocator& alloc, MBasicBlock* addTo, MDefinition
+         //
+         // And finally combine:
+         //
+         // result = flo + fhi // lo + hi*2^16.
+ 
+         // Compute hi = obj >> 16 (lane-wise unsigned shift).
+         MInstruction* c16 = MConstant::New(alloc, Int32Value(16));
+         addTo->add(c16);
+-        MInstruction* hi = MSimdShift::New(alloc, obj, c16, MSimdShift::ursh, MIRType_Int32x4);
++        MInstruction* hi = MSimdShift::New(alloc, obj, c16, MSimdShift::ursh);
+         addTo->add(hi);
+ 
+         // Compute lo = obj & 0xffff (lane-wise).
+         MInstruction* m16 =
+           MSimdConstant::New(alloc, SimdConstant::SplatX4(0xffff), MIRType_Int32x4);
+         addTo->add(m16);
+-        MInstruction* lo =
+-          MSimdBinaryBitwise::New(alloc, obj, m16, MSimdBinaryBitwise::and_, MIRType_Int32x4);
++        MInstruction* lo = MSimdBinaryBitwise::New(alloc, obj, m16, MSimdBinaryBitwise::and_);
+         addTo->add(lo);
+ 
+         // Mix in the exponents.
+         MInstruction* exphi =
+           MSimdConstant::New(alloc, SimdConstant::SplatX4(0x53000000), MIRType_Int32x4);
+         addTo->add(exphi);
+-        MInstruction* mhi =
+-          MSimdBinaryBitwise::New(alloc, hi, exphi, MSimdBinaryBitwise::or_, MIRType_Int32x4);
++        MInstruction* mhi = MSimdBinaryBitwise::New(alloc, hi, exphi, MSimdBinaryBitwise::or_);
+         addTo->add(mhi);
+         MInstruction* explo =
+           MSimdConstant::New(alloc, SimdConstant::SplatX4(0x4b000000), MIRType_Int32x4);
+         addTo->add(explo);
+-        MInstruction* mlo =
+-          MSimdBinaryBitwise::New(alloc, lo, explo, MSimdBinaryBitwise::or_, MIRType_Int32x4);
++        MInstruction* mlo = MSimdBinaryBitwise::New(alloc, lo, explo, MSimdBinaryBitwise::or_);
+         addTo->add(mlo);
+ 
+         // Bit-cast both to Float32x4.
+-        MInstruction* fhi =
+-          MSimdReinterpretCast::New(alloc, mhi, MIRType_Int32x4, MIRType_Float32x4);
++        MInstruction* fhi = MSimdReinterpretCast::New(alloc, mhi, MIRType_Float32x4);
+         addTo->add(fhi);
+-        MInstruction* flo =
+-          MSimdReinterpretCast::New(alloc, mlo, MIRType_Int32x4, MIRType_Float32x4);
++        MInstruction* flo = MSimdReinterpretCast::New(alloc, mlo, MIRType_Float32x4);
+         addTo->add(flo);
+ 
+         // Subtract out the bias: 0x1.0p39f + 0x1.0p23f.
+         // MSVC doesn't support the hexadecimal float syntax.
+         const float BiasValue = 549755813888.f + 8388608.f;
+         MInstruction* bias =
+           MSimdConstant::New(alloc, SimdConstant::SplatX4(BiasValue), MIRType_Float32x4);
+         addTo->add(bias);
+         MInstruction* fhi_debiased =
+-          MSimdBinaryArith::New(alloc, fhi, bias, MSimdBinaryArith::Op_sub, MIRType_Float32x4);
++          MSimdBinaryArith::New(alloc, fhi, bias, MSimdBinaryArith::Op_sub);
+         addTo->add(fhi_debiased);
+ 
+         // Compute the final result.
+-        MInstruction* result = MSimdBinaryArith::New(alloc, fhi_debiased, flo,
+-                                                     MSimdBinaryArith::Op_add, MIRType_Float32x4);
++        MInstruction* result =
++          MSimdBinaryArith::New(alloc, fhi_debiased, flo, MSimdBinaryArith::Op_add);
+         addTo->add(result);
+ 
+         return result;
+     }
+ 
+     if (fromType == MIRType_Float32x4 && toType == MIRType_Int32x4) {
+         // The Float32x4 -> Uint32x4 conversion can throw if the input is out of
+         // range. This is handled by the LFloat32x4ToUint32x4 expansion.
+-        MInstruction* ins = New(alloc, obj, fromType, toType, sign);
++        MInstruction* ins = New(alloc, obj, toType, sign);
+         addTo->add(ins);
+         return ins;
+     }
+ 
+     MOZ_CRASH("Unhandled SIMD type conversion");
+ }
+ 
+ MInstruction*
+ MSimdBinaryComp::AddLegalized(TempAllocator& alloc, MBasicBlock* addTo, MDefinition* left,
+-                              MDefinition* right, Operation op, MIRType opType, SimdSign sign)
++                              MDefinition* right, Operation op, SimdSign sign)
+ {
++    MOZ_ASSERT(left->type() == right->type());
++    MIRType opType = left->type();
++    MOZ_ASSERT(IsSimdType(opType));
+     bool IsEquality = op == equal || op == notEqual;
+ 
+     if (!SupportsUint32x4Compares && sign == SimdSign::Unsigned && !IsEquality) {
+         MOZ_ASSERT(opType == MIRType_Int32x4);
+         // This is an order comparison of Uint32x4 vectors which are not supported on this target.
+         // Simply offset |left| and |right| by INT_MIN, then do a signed comparison.
+         MInstruction* bias =
+           MSimdConstant::New(alloc, SimdConstant::SplatX4(int32_t(0x80000000)), opType);
+         addTo->add(bias);
+ 
+         // Add the bias.
+-        MInstruction* bleft =
+-          MSimdBinaryArith::New(alloc, left, bias, MSimdBinaryArith::Op_add, opType);
++        MInstruction* bleft = MSimdBinaryArith::New(alloc, left, bias, MSimdBinaryArith::Op_add);
+         addTo->add(bleft);
+-        MInstruction* bright =
+-          MSimdBinaryArith::New(alloc, right, bias, MSimdBinaryArith::Op_add, opType);
++        MInstruction* bright = MSimdBinaryArith::New(alloc, right, bias, MSimdBinaryArith::Op_add);
+         addTo->add(bright);
+ 
+         // Do the equivalent signed comparison.
+-        MInstruction* result =
+-          MSimdBinaryComp::New(alloc, bleft, bright, op, opType, SimdSign::Signed);
++        MInstruction* result = MSimdBinaryComp::New(alloc, bleft, bright, op, SimdSign::Signed);
+         addTo->add(result);
+ 
+         return result;
+     }
+ 
+     if (!SupportsUint32x4Compares && sign == SimdSign::Unsigned && opType == MIRType_Int32x4) {
+         // The sign doesn't matter for equality tests. Flip it to make the
+         // backend assertions happy.
+         MOZ_ASSERT(IsEquality);
+         sign = SimdSign::Signed;
+     }
+ 
+     // This is a legal operation already. Just create the instruction requested.
+-    MInstruction* result = MSimdBinaryComp::New(alloc, left, right, op, opType, sign);
++    MInstruction* result = MSimdBinaryComp::New(alloc, left, right, op, sign);
+     addTo->add(result);
+     return result;
+ }
+ 
+ template <typename T>
+ static void
+ PrintOpcodeOperation(T* mir, GenericPrinter& out)
+ {
+diff --git a/js/src/jit/MIR.h b/js/src/jit/MIR.h
+index 45350e0..3cacf4d 100644
+--- a/js/src/jit/MIR.h
++++ b/js/src/jit/MIR.h
+@@ -1558,55 +1558,54 @@ class MSimdConvert
+   : public MUnaryInstruction,
+     public SimdPolicy<0>::Data
+ {
+     // When either fromType or toType is an integer vector, should it be treated
+     // as signed or unsigned. Note that we don't support int-int conversions -
+     // use MSimdReinterpretCast for that.
+     SimdSign sign_;
+ 
+-    MSimdConvert(MDefinition* obj, MIRType fromType, MIRType toType, SimdSign sign)
++    MSimdConvert(MDefinition* obj, MIRType toType, SimdSign sign)
+       : MUnaryInstruction(obj), sign_(sign)
+     {
++        MIRType fromType = obj->type();
++        MOZ_ASSERT(IsSimdType(fromType));
+         MOZ_ASSERT(IsSimdType(toType));
+         // All conversions are int <-> float, so signedness is required.
+         MOZ_ASSERT(sign != SimdSign::NotApplicable);
+ 
+         setResultType(toType);
+         specialization_ = fromType; // expects fromType as input
+ 
+         setMovable();
+         if (IsFloatingPointSimdType(fromType) && IsIntegerSimdType(toType)) {
+             // Does the extra range check => do not remove
+             setGuard();
+         }
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdConvert)
+-    static MSimdConvert* NewAsmJS(TempAllocator& alloc, MDefinition* obj, MIRType fromType,
+-                                  MIRType toType)
++    static MSimdConvert* NewAsmJS(TempAllocator& alloc, MDefinition* obj, MIRType toType)
+     {
+-        MOZ_ASSERT(IsSimdType(obj->type()) && fromType == obj->type());
+         // AsmJS only has signed integer vectors for now.
+-        return new(alloc) MSimdConvert(obj, fromType, toType, SimdSign::Signed);
++        return new(alloc) MSimdConvert(obj, toType, SimdSign::Signed);
+     }
+ 
+-    static MSimdConvert* New(TempAllocator& alloc, MDefinition* obj, MIRType fromType,
+-                             MIRType toType, SimdSign sign)
++    static MSimdConvert* New(TempAllocator& alloc, MDefinition* obj, MIRType toType, SimdSign sign)
+     {
+-        return new(alloc) MSimdConvert(obj, fromType, toType, sign);
++        return new(alloc) MSimdConvert(obj, toType, sign);
+     }
+ 
+     // Create a MSimdConvert instruction and add it to the basic block.
+     // Possibly create and add an equivalent sequence of instructions instead if
+     // the current target doesn't support the requested conversion directly.
+     // Return the inserted MInstruction that computes the converted value.
+     static MInstruction* AddLegalized(TempAllocator& alloc, MBasicBlock* addTo, MDefinition* obj,
+-                                      MIRType fromType, MIRType toType, SimdSign sign);
++                                      MIRType toType, SimdSign sign);
+ 
+     SimdSign signedness() const {
+         return sign_;
+     }
+ 
+     AliasSet getAliasSet() const override {
+         return AliasSet::None();
+     }
+@@ -1619,38 +1618,37 @@ class MSimdConvert
+     ALLOW_CLONE(MSimdConvert)
+ };
+ 
+ // Casts bits of a vector input to another SIMD type (doesn't generate code).
+ class MSimdReinterpretCast
+   : public MUnaryInstruction,
+     public SimdPolicy<0>::Data
+ {
+-    MSimdReinterpretCast(MDefinition* obj, MIRType fromType, MIRType toType)
++    MSimdReinterpretCast(MDefinition* obj, MIRType toType)
+       : MUnaryInstruction(obj)
+     {
++        MIRType fromType = obj->type();
++        MOZ_ASSERT(IsSimdType(fromType));
+         MOZ_ASSERT(IsSimdType(toType));
+         setMovable();
+         setResultType(toType);
+         specialization_ = fromType; // expects fromType as input
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdReinterpretCast)
+-    static MSimdReinterpretCast* NewAsmJS(TempAllocator& alloc, MDefinition* obj, MIRType fromType,
+-                                          MIRType toType)
++    static MSimdReinterpretCast* NewAsmJS(TempAllocator& alloc, MDefinition* obj, MIRType toType)
+     {
+-        MOZ_ASSERT(IsSimdType(obj->type()) && fromType == obj->type());
+-        return new(alloc) MSimdReinterpretCast(obj, fromType, toType);
++        return new(alloc) MSimdReinterpretCast(obj, toType);
+     }
+ 
+-    static MSimdReinterpretCast* New(TempAllocator& alloc, MDefinition* obj, MIRType fromType,
+-                                     MIRType toType)
++    static MSimdReinterpretCast* New(TempAllocator& alloc, MDefinition* obj, MIRType toType)
+     {
+-        return new(alloc) MSimdReinterpretCast(obj, fromType, toType);
++        return new(alloc) MSimdReinterpretCast(obj, toType);
+     }
+ 
+     AliasSet getAliasSet() const override {
+         return AliasSet::None();
+     }
+     bool congruentTo(const MDefinition* ins) const override {
+         return congruentIfOperandsEqual(ins);
+     }
+@@ -1664,20 +1662,20 @@ class MSimdReinterpretCast
+ class MSimdExtractElement
+   : public MUnaryInstruction,
+     public SimdPolicy<0>::Data
+ {
+   protected:
+     SimdLane lane_;
+     SimdSign sign_;
+ 
+-    MSimdExtractElement(MDefinition* obj, MIRType vecType, MIRType laneType, SimdLane lane,
+-                        SimdSign sign)
++    MSimdExtractElement(MDefinition* obj, MIRType laneType, SimdLane lane, SimdSign sign)
+       : MUnaryInstruction(obj), lane_(lane), sign_(sign)
+     {
++        MIRType vecType = obj->type();
+         MOZ_ASSERT(IsSimdType(vecType));
+         MOZ_ASSERT(uint32_t(lane) < SimdTypeToLength(vecType));
+         MOZ_ASSERT(!IsSimdType(laneType));
+         MOZ_ASSERT((sign != SimdSign::NotApplicable) == IsIntegerSimdType(vecType),
+                    "Signedness must be specified for integer SIMD extractLanes");
+         // The resulting type should match the lane type.
+         // Allow extracting boolean lanes directly into an Int32 (for asm.js).
+         // Allow extracting Uint32 lanes into a double.
+@@ -1700,23 +1698,23 @@ class MSimdExtractElement
+     INSTRUCTION_HEADER(SimdExtractElement)
+ 
+     static MSimdExtractElement* NewAsmJS(TempAllocator& alloc, MDefinition* obj, MIRType type,
+                                          SimdLane lane)
+     {
+         // Only signed integer types in AsmJS so far.
+         SimdSign sign =
+           IsIntegerSimdType(obj->type()) ? SimdSign::Signed : SimdSign::NotApplicable;
+-        return new (alloc) MSimdExtractElement(obj, obj->type(), type, lane, sign);
++        return new (alloc) MSimdExtractElement(obj, type, lane, sign);
+     }
+ 
+-    static MSimdExtractElement* New(TempAllocator& alloc, MDefinition* obj, MIRType vecType,
+-                                    MIRType scalarType, SimdLane lane, SimdSign sign)
++    static MSimdExtractElement* New(TempAllocator& alloc, MDefinition* obj, MIRType scalarType,
++                                    SimdLane lane, SimdSign sign)
+     {
+-        return new(alloc) MSimdExtractElement(obj, vecType, scalarType, lane, sign);
++        return new(alloc) MSimdExtractElement(obj, scalarType, lane, sign);
+     }
+ 
+     SimdLane lane() const {
+         return lane_;
+     }
+ 
+     SimdSign signedness() const {
+         return sign_;
+@@ -1739,39 +1737,39 @@ class MSimdExtractElement
+ // Replaces the datum in the given lane by a scalar value of the same type.
+ class MSimdInsertElement
+   : public MBinaryInstruction,
+     public MixPolicy< SimdSameAsReturnedTypePolicy<0>, SimdScalarPolicy<1> >::Data
+ {
+   private:
+     SimdLane lane_;
+ 
+-    MSimdInsertElement(MDefinition* vec, MDefinition* val, MIRType type, SimdLane lane)
++    MSimdInsertElement(MDefinition* vec, MDefinition* val, SimdLane lane)
+       : MBinaryInstruction(vec, val), lane_(lane)
+     {
++        MIRType type = vec->type();
+         MOZ_ASSERT(IsSimdType(type));
+         setMovable();
+         setResultType(type);
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdInsertElement)
+ 
+     static MSimdInsertElement* NewAsmJS(TempAllocator& alloc, MDefinition* vec, MDefinition* val,
+-                                         MIRType type, SimdLane lane)
++                                         SimdLane lane)
+     {
+-        MOZ_ASSERT(vec->type() == type);
+-        MOZ_ASSERT(SimdTypeToLaneArgumentType(type) == val->type());
+-        return new(alloc) MSimdInsertElement(vec, val, type, lane);
++        MOZ_ASSERT(SimdTypeToLaneArgumentType(vec->type()) == val->type());
++        return new(alloc) MSimdInsertElement(vec, val, lane);
+     }
+ 
+     static MSimdInsertElement* New(TempAllocator& alloc, MDefinition* vec, MDefinition* val,
+-                                   MIRType type, SimdLane lane)
++                                   SimdLane lane)
+     {
+-        return new(alloc) MSimdInsertElement(vec, val, type, lane);
++        return new(alloc) MSimdInsertElement(vec, val, lane);
+     }
+ 
+     MDefinition* vector() {
+         return getOperand(0);
+     }
+     MDefinition* value() {
+         return getOperand(1);
+     }
+@@ -1807,37 +1805,38 @@ class MSimdInsertElement
+ };
+ 
+ // Returns true if all lanes are true.
+ class MSimdAllTrue
+   : public MUnaryInstruction,
+     public SimdPolicy<0>::Data
+ {
+   protected:
+-    explicit MSimdAllTrue(MDefinition* obj, MIRType simdType, MIRType result)
++    explicit MSimdAllTrue(MDefinition* obj, MIRType result)
+       : MUnaryInstruction(obj)
+     {
++        MIRType simdType = obj->type();
++        MOZ_ASSERT(IsBooleanSimdType(simdType));
+         MOZ_ASSERT(result == MIRType_Boolean || result == MIRType_Int32);
+         setResultType(result);
+         specialization_ = simdType;
+         setMovable();
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdAllTrue)
+ 
+     static MSimdAllTrue* NewAsmJS(TempAllocator& alloc, MDefinition* obj)
+     {
+-        MOZ_ASSERT(IsSimdType(obj->type()));
+-        return new(alloc) MSimdAllTrue(obj, obj->type(), MIRType_Int32);
++        return new(alloc) MSimdAllTrue(obj, MIRType_Int32);
+     }
+ 
+-    static MSimdAllTrue* New(TempAllocator& alloc, MDefinition* obj, MIRType type)
++    static MSimdAllTrue* New(TempAllocator& alloc, MDefinition* obj)
+     {
+-        return new(alloc) MSimdAllTrue(obj, type, MIRType_Boolean);
++        return new(alloc) MSimdAllTrue(obj, MIRType_Boolean);
+     }
+ 
+     AliasSet getAliasSet() const override {
+         return AliasSet::None();
+     }
+     bool congruentTo(const MDefinition* ins) const override {
+         return congruentIfOperandsEqual(ins);
+     }
+@@ -1845,37 +1844,38 @@ class MSimdAllTrue
+ };
+ 
+ // Returns true if any lane is true.
+ class MSimdAnyTrue
+   : public MUnaryInstruction,
+     public SimdPolicy<0>::Data
+ {
+   protected:
+-    explicit MSimdAnyTrue(MDefinition* obj, MIRType simdType, MIRType result)
++    explicit MSimdAnyTrue(MDefinition* obj, MIRType result)
+       : MUnaryInstruction(obj)
+     {
++        MIRType simdType = obj->type();
++        MOZ_ASSERT(IsBooleanSimdType(simdType));
+         MOZ_ASSERT(result == MIRType_Boolean || result == MIRType_Int32);
+         setResultType(result);
+         specialization_ = simdType;
+         setMovable();
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdAnyTrue)
+ 
+     static MSimdAnyTrue* NewAsmJS(TempAllocator& alloc, MDefinition* obj)
+     {
+-        MOZ_ASSERT(IsSimdType(obj->type()));
+-        return new(alloc) MSimdAnyTrue(obj, obj->type(), MIRType_Int32);
++        return new(alloc) MSimdAnyTrue(obj, MIRType_Int32);
+     }
+ 
+-    static MSimdAnyTrue* New(TempAllocator& alloc, MDefinition* obj, MIRType type)
++    static MSimdAnyTrue* New(TempAllocator& alloc, MDefinition* obj)
+     {
+-        return new(alloc) MSimdAnyTrue(obj, type, MIRType_Boolean);
++        return new(alloc) MSimdAnyTrue(obj, MIRType_Boolean);
+     }
+ 
+     AliasSet getAliasSet() const override {
+         return AliasSet::None();
+     }
+     bool congruentTo(const MDefinition* ins) const override {
+         return congruentIfOperandsEqual(ins);
+     }
+@@ -1922,35 +1922,32 @@ class MSimdShuffleBase
+ // indicated in the output register's lanes. This implements the SIMD.js
+ // "shuffle" function, that takes one vector and one mask.
+ class MSimdSwizzle
+   : public MUnaryInstruction,
+     public MSimdShuffleBase,
+     public NoTypePolicy::Data
+ {
+   protected:
+-    MSimdSwizzle(MDefinition* obj, MIRType type,
++    MSimdSwizzle(MDefinition* obj,
+                  uint32_t laneX, uint32_t laneY, uint32_t laneZ, uint32_t laneW)
+-      : MUnaryInstruction(obj), MSimdShuffleBase(laneX, laneY, laneZ, laneW, type)
++      : MUnaryInstruction(obj), MSimdShuffleBase(laneX, laneY, laneZ, laneW, obj->type())
+     {
+         MOZ_ASSERT(laneX < 4 && laneY < 4 && laneZ < 4 && laneW < 4);
+-        MOZ_ASSERT(IsSimdType(obj->type()));
+-        MOZ_ASSERT(IsSimdType(type));
+-        MOZ_ASSERT(obj->type() == type);
+-        setResultType(type);
++        setResultType(obj->type());
+         setMovable();
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdSwizzle)
+ 
+-    static MSimdSwizzle* New(TempAllocator& alloc, MDefinition* obj, MIRType type,
++    static MSimdSwizzle* New(TempAllocator& alloc, MDefinition* obj,
+                              uint32_t laneX, uint32_t laneY, uint32_t laneZ, uint32_t laneW)
+     {
+-        return new(alloc) MSimdSwizzle(obj, type, laneX, laneY, laneZ, laneW);
++        return new(alloc) MSimdSwizzle(obj, laneX, laneY, laneZ, laneW);
+     }
+ 
+     bool congruentTo(const MDefinition* ins) const override {
+         if (!ins->isSimdSwizzle())
+             return false;
+         const MSimdSwizzle* other = ins->toSimdSwizzle();
+         return sameLanes(other) && congruentIfOperandsEqual(other);
+     }
+@@ -2044,54 +2041,51 @@ class MSimdGeneralShuffle :
+ // Applies a shuffle operation to the inputs, selecting the 2 first lanes of the
+ // output from lanes of the first input, and the 2 last lanes of the output from
+ // lanes of the second input.
+ class MSimdShuffle
+   : public MBinaryInstruction,
+     public MSimdShuffleBase,
+     public NoTypePolicy::Data
+ {
+-    MSimdShuffle(MDefinition* lhs, MDefinition* rhs, MIRType type,
++    MSimdShuffle(MDefinition* lhs, MDefinition* rhs,
+                  uint32_t laneX, uint32_t laneY, uint32_t laneZ, uint32_t laneW)
+       : MBinaryInstruction(lhs, rhs), MSimdShuffleBase(laneX, laneY, laneZ, laneW, lhs->type())
+     {
+         MOZ_ASSERT(laneX < 8 && laneY < 8 && laneZ < 8 && laneW < 8);
+         MOZ_ASSERT(IsSimdType(lhs->type()));
+         MOZ_ASSERT(IsSimdType(rhs->type()));
+         MOZ_ASSERT(lhs->type() == rhs->type());
+-        MOZ_ASSERT(IsSimdType(type));
+-        MOZ_ASSERT(lhs->type() == type);
+-        setResultType(type);
++        setResultType(lhs->type());
+         setMovable();
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdShuffle)
+ 
+     static MInstruction* New(TempAllocator& alloc, MDefinition* lhs, MDefinition* rhs,
+-                             MIRType type, uint32_t laneX, uint32_t laneY, uint32_t laneZ,
+-                             uint32_t laneW)
++                             uint32_t laneX, uint32_t laneY, uint32_t laneZ, uint32_t laneW)
+     {
+         // Swap operands so that new lanes come from LHS in majority.
+         // In the balanced case, swap operands if needs be, in order to be able
+         // to do only one vshufps on x86.
+         unsigned lanesFromLHS = (laneX < 4) + (laneY < 4) + (laneZ < 4) + (laneW < 4);
+         if (lanesFromLHS < 2 || (lanesFromLHS == 2 && laneX >= 4 && laneY >=4)) {
+             laneX = (laneX + 4) % 8;
+             laneY = (laneY + 4) % 8;
+             laneZ = (laneZ + 4) % 8;
+             laneW = (laneW + 4) % 8;
+             mozilla::Swap(lhs, rhs);
+         }
+ 
+         // If all lanes come from the same vector, just use swizzle instead.
+         if (laneX < 4 && laneY < 4 && laneZ < 4 && laneW < 4)
+-            return MSimdSwizzle::New(alloc, lhs, type, laneX, laneY, laneZ, laneW);
++            return MSimdSwizzle::New(alloc, lhs, laneX, laneY, laneZ, laneW);
+ 
+-        return new(alloc) MSimdShuffle(lhs, rhs, type, laneX, laneY, laneZ, laneW);
++        return new(alloc) MSimdShuffle(lhs, rhs, laneX, laneY, laneZ, laneW);
+     }
+ 
+     bool congruentTo(const MDefinition* ins) const override {
+         if (!ins->isSimdShuffle())
+             return false;
+         const MSimdShuffle* other = ins->toSimdShuffle();
+         return sameLanes(other) && binaryCongruentTo(other);
+     }
+@@ -2126,38 +2120,37 @@ class MSimdUnaryArith
+           case sqrt:                        return "sqrt";
+         }
+         MOZ_CRASH("unexpected operation");
+     }
+ 
+   private:
+     Operation operation_;
+ 
+-    MSimdUnaryArith(MDefinition* def, Operation op, MIRType type)
++    MSimdUnaryArith(MDefinition* def, Operation op)
+       : MUnaryInstruction(def), operation_(op)
+     {
++        MIRType type = def->type();
++        MOZ_ASSERT(IsSimdType(type));
+         MOZ_ASSERT_IF(type == MIRType_Int32x4, op == neg || op == not_);
+         setResultType(type);
+         setMovable();
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdUnaryArith)
+ 
+-    static MSimdUnaryArith* New(TempAllocator& alloc, MDefinition* def, Operation op, MIRType t)
++    static MSimdUnaryArith* New(TempAllocator& alloc, MDefinition* def, Operation op)
+     {
+-        return new(alloc) MSimdUnaryArith(def, op, t);
++        return new(alloc) MSimdUnaryArith(def, op);
+     }
+ 
+-    static MSimdUnaryArith* NewAsmJS(TempAllocator& alloc, MDefinition* def,
+-                                     Operation op, MIRType t)
++    static MSimdUnaryArith* NewAsmJS(TempAllocator& alloc, MDefinition* def, Operation op)
+     {
+-        MOZ_ASSERT(IsSimdType(t));
+-        MOZ_ASSERT(def->type() == t);
+-        return new(alloc) MSimdUnaryArith(def, op, t);
++        return new(alloc) MSimdUnaryArith(def, op);
+     }
+ 
+     Operation operation() const { return operation_; }
+ 
+     AliasSet getAliasSet() const override {
+         return AliasSet::None();
+     }
+ 
+@@ -2194,54 +2187,53 @@ class MSimdBinaryComp
+         }
+         MOZ_CRASH("unexpected operation");
+     }
+ 
+   private:
+     Operation operation_;
+     SimdSign sign_;
+ 
+-    MSimdBinaryComp(MDefinition* left, MDefinition* right, Operation op, MIRType opType,
+-                    SimdSign sign)
++    MSimdBinaryComp(MDefinition* left, MDefinition* right, Operation op, SimdSign sign)
+       : MBinaryInstruction(left, right), operation_(op), sign_(sign)
+     {
++        MOZ_ASSERT(left->type() == right->type());
++        MIRType opType = left->type();
++        MOZ_ASSERT(IsSimdType(opType));
+         MOZ_ASSERT((sign != SimdSign::NotApplicable) == IsIntegerSimdType(opType),
+                    "Signedness must be specified for integer SIMD compares");
+         setResultType(MIRType_Bool32x4);
+         specialization_ = opType;
+         setMovable();
+         if (op == equal || op == notEqual)
+             setCommutative();
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdBinaryComp)
+     static MSimdBinaryComp* NewAsmJS(TempAllocator& alloc, MDefinition* left, MDefinition* right,
+                                      Operation op)
+     {
+-        MOZ_ASSERT(IsSimdType(left->type()));
+-        MOZ_ASSERT(left->type() == right->type());
+         // AsmJS only has signed vectors for now.
+         SimdSign sign =
+           IsIntegerSimdType(left->type()) ? SimdSign::Signed : SimdSign::NotApplicable;
+-        return new (alloc) MSimdBinaryComp(left, right, op, left->type(), sign);
++        return new (alloc) MSimdBinaryComp(left, right, op, sign);
+     }
+ 
+     static MSimdBinaryComp* New(TempAllocator& alloc, MDefinition* left, MDefinition* right,
+-                                Operation op, MIRType opType, SimdSign sign)
++                                Operation op, SimdSign sign)
+     {
+-        return new(alloc) MSimdBinaryComp(left, right, op, opType, sign);
++        return new(alloc) MSimdBinaryComp(left, right, op, sign);
+     }
+ 
+     // Create a MSimdBinaryComp or an equivalent sequence of instructions
+     // supported by the current target.
+     // Add all instructions to the basic block |addTo|.
+     static MInstruction* AddLegalized(TempAllocator& alloc, MBasicBlock* addTo, MDefinition* left,
+-                                      MDefinition* right, Operation op, MIRType opType,
+-                                      SimdSign sign);
++                                      MDefinition* right, Operation op, SimdSign sign);
+ 
+     AliasSet getAliasSet() const override
+     {
+         return AliasSet::None();
+     }
+ 
+     Operation operation() const { return operation_; }
+     SimdSign signedness() const { return sign_; }
+@@ -2296,41 +2288,41 @@ class MSimdBinaryArith
+ #undef OP_CASE_LIST_
+         }
+         MOZ_CRASH("unexpected operation");
+     }
+ 
+   private:
+     Operation operation_;
+ 
+-    MSimdBinaryArith(MDefinition* left, MDefinition* right, Operation op, MIRType type)
++    MSimdBinaryArith(MDefinition* left, MDefinition* right, Operation op)
+       : MBinaryInstruction(left, right), operation_(op)
+     {
++        MOZ_ASSERT(left->type() == right->type());
++        MIRType type = left->type();
+         MOZ_ASSERT_IF(type == MIRType_Int32x4, op == Op_add || op == Op_sub || op == Op_mul);
+         MOZ_ASSERT(IsSimdType(type));
+         setResultType(type);
+         setMovable();
+         if (op == Op_add || op == Op_mul || op == Op_min || op == Op_max)
+             setCommutative();
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdBinaryArith)
+     static MSimdBinaryArith* New(TempAllocator& alloc, MDefinition* left, MDefinition* right,
+-                                 Operation op, MIRType t)
++                                 Operation op)
+     {
+-        return new(alloc) MSimdBinaryArith(left, right, op, t);
++        return new(alloc) MSimdBinaryArith(left, right, op);
+     }
+ 
+     static MSimdBinaryArith* NewAsmJS(TempAllocator& alloc, MDefinition* left, MDefinition* right,
+-                                      Operation op, MIRType t)
++                                      Operation op)
+     {
+-        MOZ_ASSERT(left->type() == right->type());
+-        MOZ_ASSERT(left->type() == t);
+-        return New(alloc, left, right, op, t);
++        return New(alloc, left, right, op);
+     }
+ 
+     AliasSet getAliasSet() const override {
+         return AliasSet::None();
+     }
+ 
+     Operation operation() const { return operation_; }
+ 
+@@ -2363,39 +2355,39 @@ class MSimdBinaryBitwise
+           case xor_: return "xor";
+         }
+         MOZ_CRASH("unexpected operation");
+     }
+ 
+   private:
+     Operation operation_;
+ 
+-    MSimdBinaryBitwise(MDefinition* left, MDefinition* right, Operation op, MIRType type)
++    MSimdBinaryBitwise(MDefinition* left, MDefinition* right, Operation op)
+       : MBinaryInstruction(left, right), operation_(op)
+     {
++        MOZ_ASSERT(left->type() == right->type());
++        MIRType type = left->type();
+         MOZ_ASSERT(IsSimdType(type));
+         setResultType(type);
+         setMovable();
+         setCommutative();
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdBinaryBitwise)
+     static MSimdBinaryBitwise* New(TempAllocator& alloc, MDefinition* left, MDefinition* right,
+-                                   Operation op, MIRType t)
++                                   Operation op)
+     {
+-        return new(alloc) MSimdBinaryBitwise(left, right, op, t);
++        return new(alloc) MSimdBinaryBitwise(left, right, op);
+     }
+ 
+     static MSimdBinaryBitwise* NewAsmJS(TempAllocator& alloc, MDefinition* left,
+-                                        MDefinition* right, Operation op, MIRType t)
++                                        MDefinition* right, Operation op)
+     {
+-        MOZ_ASSERT(left->type() == right->type());
+-        MOZ_ASSERT(left->type() == t);
+-        return new(alloc) MSimdBinaryBitwise(left, right, op, t);
++        return new(alloc) MSimdBinaryBitwise(left, right, op);
+     }
+ 
+     AliasSet getAliasSet() const override {
+         return AliasSet::None();
+     }
+ 
+     Operation operation() const { return operation_; }
+ 
+@@ -2422,33 +2414,34 @@ class MSimdShift
+     };
+ 
+   private:
+     Operation operation_;
+ 
+     MSimdShift(MDefinition* left, MDefinition* right, Operation op)
+       : MBinaryInstruction(left, right), operation_(op)
+     {
+-        setResultType(MIRType_Int32x4);
++        MIRType type = left->type();
++        MOZ_ASSERT(IsIntegerSimdType(type));
++        setResultType(type);
+         setMovable();
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdShift)
+-    static MSimdShift* NewAsmJS(TempAllocator& alloc, MDefinition* left,
+-                                MDefinition* right, Operation op)
++    static MSimdShift* NewAsmJS(TempAllocator& alloc, MDefinition* left, MDefinition* right,
++                                Operation op)
+     {
+         MOZ_ASSERT(left->type() == MIRType_Int32x4 && right->type() == MIRType_Int32);
+         return new(alloc) MSimdShift(left, right, op);
+     }
+ 
+     static MSimdShift* New(TempAllocator& alloc, MDefinition* left, MDefinition* right,
+-                           Operation op, MIRType type)
++                           Operation op)
+     {
+-        MOZ_ASSERT(type == MIRType_Int32x4);
+         return new(alloc) MSimdShift(left, right, op);
+     }
+ 
+     // Get the relevant right shift operation given the signedness of a type.
+     static Operation rshForSign(SimdSign sign) {
+         return sign == SimdSign::Unsigned ? ursh : rsh;
+     }
+ 
+@@ -2457,17 +2450,17 @@ class MSimdShift
+     }
+ 
+     Operation operation() const { return operation_; }
+ 
+     static const char* OperationName(Operation op) {
+         switch (op) {
+           case lsh:  return "lsh";
+           case rsh:  return "rsh-arithmetic";
+-          case ursh: return "rhs-logical";
++          case ursh: return "rsh-logical";
+         }
+         MOZ_CRASH("unexpected operation");
+     }
+ 
+     void printOpcode(GenericPrinter& out) const override;
+ 
+     bool congruentTo(const MDefinition* ins) const override {
+         if (!binaryCongruentTo(ins))
+@@ -2477,40 +2470,41 @@ class MSimdShift
+ 
+     ALLOW_CLONE(MSimdShift)
+ };
+ 
+ class MSimdSelect
+   : public MTernaryInstruction,
+     public SimdSelectPolicy::Data
+ {
+-    MSimdSelect(MDefinition* mask, MDefinition* lhs, MDefinition* rhs, MIRType type)
++    MSimdSelect(MDefinition* mask, MDefinition* lhs, MDefinition* rhs)
+       : MTernaryInstruction(mask, lhs, rhs)
+     {
++        MOZ_ASSERT(IsBooleanSimdType(mask->type()));
++        MOZ_ASSERT(lhs->type() == lhs->type());
++        MIRType type = lhs->type();
+         MOZ_ASSERT(IsSimdType(type));
+         setResultType(type);
+         specialization_ = type;
+         setMovable();
+     }
+ 
+   public:
+     INSTRUCTION_HEADER(SimdSelect)
+     static MSimdSelect* NewAsmJS(TempAllocator& alloc, MDefinition* mask, MDefinition* lhs,
+-                                 MDefinition* rhs, MIRType t)
++                                 MDefinition* rhs)
+     {
+         MOZ_ASSERT(mask->type() == MIRType_Bool32x4);
+-        MOZ_ASSERT(lhs->type() == rhs->type());
+-        MOZ_ASSERT(lhs->type() == t);
+-        return new(alloc) MSimdSelect(mask, lhs, rhs, t);
++        return new(alloc) MSimdSelect(mask, lhs, rhs);
+     }
+ 
+     static MSimdSelect* New(TempAllocator& alloc, MDefinition* mask, MDefinition* lhs,
+-                            MDefinition* rhs, MIRType t)
++                            MDefinition* rhs)
+     {
+-        return new(alloc) MSimdSelect(mask, lhs, rhs, t);
++        return new(alloc) MSimdSelect(mask, lhs, rhs);
+     }
+ 
+     MDefinition* mask() const {
+         return getOperand(0);
+     }
+ 
+     AliasSet getAliasSet() const override {
+         return AliasSet::None();
+

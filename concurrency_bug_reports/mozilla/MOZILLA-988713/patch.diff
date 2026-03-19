@@ -1,0 +1,110 @@
+# --- Patch attachment: 0001-Bug-988713.patch (id=8398404) ---
+From 5f7ec1983304df54ec15596ad70d686854c3d5e8 Mon Sep 17 00:00:00 2001
+From: peter chang <pchang@mozilla.com>
+Date: Fri, 28 Mar 2014 17:29:11 +0800
+Subject: [PATCH 1/2] Bug 988713
+
+---
+ gfx/layers/client/TextureClient.cpp |    5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/gfx/layers/client/TextureClient.cpp b/gfx/layers/client/TextureClient.cpp
+index 0ca36fa..cd9e4df 100644
+--- a/gfx/layers/client/TextureClient.cpp
++++ b/gfx/layers/client/TextureClient.cpp
+@@ -85,6 +85,7 @@ public:
+   , mTextureData(nullptr)
+   , mTextureClient(nullptr)
+   , mIPCOpen(false)
++  , mTextureClientReleaseSoon(false)
+   {
+     MOZ_COUNT_CTOR(TextureChild);
+   }
+@@ -152,6 +153,7 @@ private:
+   TextureClientData* mTextureData;
+   TextureClient* mTextureClient;
+   bool mIPCOpen;
++  bool mTextureClientReleaseSoon;
+ 
+   friend class TextureClient;
+ };
+@@ -177,7 +179,7 @@ TextureChild::Recv__delete__()
+ void
+ TextureChild::ActorDestroy(ActorDestroyReason why)
+ {
+-  if (mTextureClient) {
++  if (!mTextureClientReleaseSoon && mTextureClient) {
+     mTextureClient->mActor = nullptr;
+   }
+   mWaitForRecycle = nullptr;
+@@ -494,6 +496,7 @@ TextureClient::Finalize()
+   RefPtr<TextureChild> actor = mActor;
+ 
+   if (actor) {
++    actor->mTextureClientReleaseSoon = true;
+     // this will call ForceRemove in the right thread, using a sync proxy if needed
+     if (actor->GetForwarder()) {
+       actor->GetForwarder()->RemoveTexture(this);
+-- 
+1.7.9.5
+
+
+
+# --- Patch attachment: bug_988713.patch (id=8399193) ---
+diff --git a/gfx/layers/client/TextureClient.cpp b/gfx/layers/client/TextureClient.cpp
+index 0ca36fa..99c0cf4 100644
+--- a/gfx/layers/client/TextureClient.cpp
++++ b/gfx/layers/client/TextureClient.cpp
+@@ -494,12 +494,12 @@ TextureClient::Finalize()
+   RefPtr<TextureChild> actor = mActor;
+ 
+   if (actor) {
++    // The actor has a raw pointer to us, actor->mTextureClient. Null it before we die.
++    actor->mTextureClient = nullptr;
+     // this will call ForceRemove in the right thread, using a sync proxy if needed
+     if (actor->GetForwarder()) {
+       actor->GetForwarder()->RemoveTexture(this);
+     }
+-    // The actor has a raw pointer to us, actor->mTextureClient. Null it before we die.
+-    actor->mTextureClient = nullptr;
+   }
+ }
+ 
+
+
+# --- Patch attachment: bug-988713 (id=8399258) ---
+# HG changeset patch
+# Parent 8e3a8c0eb620935f9db551ad8ba14823878e8a2c
+# User Peter Chang <pchang@mozilla.com>
+Bug 988713 - Fix the race condition between TextureClient::Finalize() and TextureChild::ActorDestroy()
+
+diff --git a/gfx/layers/client/TextureClient.cpp b/gfx/layers/client/TextureClient.cpp
+--- a/gfx/layers/client/TextureClient.cpp
++++ b/gfx/layers/client/TextureClient.cpp
+@@ -489,22 +489,24 @@ void
+ TextureClient::Finalize()
+ {
+   MOZ_ASSERT(!IsLocked());
+   // Always make a temporary strong reference to the actor before we use it,
+   // in case TextureChild::ActorDestroy might null mActor concurrently.
+   RefPtr<TextureChild> actor = mActor;
+ 
+   if (actor) {
++    // The actor has a raw pointer to us, actor->mTextureClient. 
++    // Null it before RemoveTexture calls to avoid invalid actor->mTextureClient
++    // when calling TextureChild::ActorDestroy()
++    actor->mTextureClient = nullptr;
+     // this will call ForceRemove in the right thread, using a sync proxy if needed
+     if (actor->GetForwarder()) {
+       actor->GetForwarder()->RemoveTexture(this);
+     }
+-    // The actor has a raw pointer to us, actor->mTextureClient. Null it before we die.
+-    actor->mTextureClient = nullptr;
+   }
+ }
+ 
+ bool
+ TextureClient::ShouldDeallocateInDestructor() const
+ {
+   if (!IsAllocated()) {
+     return false;

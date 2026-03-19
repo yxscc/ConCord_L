@@ -1,0 +1,92 @@
+# --- Patch attachment: patch.patch (id=8686646) ---
+# HG changeset patch
+# User Jan de Mooij <jdemooij@mozilla.com>
+# Parent  839518b009ee5b7097fc667aed77fca24c922bfa
+
+diff --git a/js/src/jit/IonBuilder.cpp b/js/src/jit/IonBuilder.cpp
+--- a/js/src/jit/IonBuilder.cpp
++++ b/js/src/jit/IonBuilder.cpp
+@@ -156,16 +156,17 @@ IonBuilder::IonBuilder(JSContext* analys
+     failedShapeGuard_(info->script()->failedShapeGuard()),
+     failedLexicalCheck_(info->script()->failedLexicalCheck()),
+     nonStringIteration_(false),
+     lazyArguments_(nullptr),
+     inlineCallInfo_(nullptr),
+     maybeFallbackFunctionGetter_(nullptr)
+ {
+     script_ = info->script();
++    scriptHasIonScript_ = script_->hasIonScript();
+     pc = info->startPC();
+     abortReason_ = AbortReason_Disable;
+ 
+     MOZ_ASSERT(script()->hasBaselineScript() == (info->analysisMode() != Analysis_ArgumentsUsage));
+     MOZ_ASSERT(!!analysisContext == (info->analysisMode() == Analysis_DefiniteProperties));
+ 
+     if (!info->isAnalysis())
+         script()->baselineScript()->setIonCompiledOrInlined();
+diff --git a/js/src/jit/IonBuilder.h b/js/src/jit/IonBuilder.h
+--- a/js/src/jit/IonBuilder.h
++++ b/js/src/jit/IonBuilder.h
+@@ -1010,16 +1010,20 @@ class IonBuilder
+ 
+     void setCurrent(MBasicBlock* block) {
+         current = block;
+     }
+ 
+     // A builder is inextricably tied to a particular script.
+     JSScript* script_;
+ 
++    // script->hasIonScript() at the start of the compilation. Used to avoid
++    // calling hasIonScript() from background compilation threads.
++    bool scriptHasIonScript_;
++
+     // If off thread compilation is successful, the final code generator is
+     // attached here. Code has been generated, but not linked (there is not yet
+     // an IonScript). This is heap allocated, and must be explicitly destroyed,
+     // performed by FinishOffThreadBuilder().
+     CodeGenerator* backgroundCodegen_;
+ 
+     // Some aborts are actionable (e.g., using an unsupported bytecode). When
+     // optimization tracking is enabled, the location and message of the abort
+@@ -1029,16 +1033,17 @@ class IonBuilder
+     jsbytecode* actionableAbortPc_;
+     const char* actionableAbortMessage_;
+ 
+   public:
+     void clearForBackEnd();
+     JSObject* checkNurseryObject(JSObject* obj);
+ 
+     JSScript* script() const { return script_; }
++    bool scriptHasIonScript() const { return scriptHasIonScript_; }
+ 
+     CodeGenerator* backgroundCodegen() const { return backgroundCodegen_; }
+     void setBackgroundCodegen(CodeGenerator* codegen) { backgroundCodegen_ = codegen; }
+ 
+     CompilerConstraintList* constraints() {
+         return constraints_;
+     }
+ 
+diff --git a/js/src/vm/HelperThreads.cpp b/js/src/vm/HelperThreads.cpp
+--- a/js/src/vm/HelperThreads.cpp
++++ b/js/src/vm/HelperThreads.cpp
+@@ -757,18 +757,18 @@ IonBuilderHasHigherPriority(jit::IonBuil
+     // This method can return whatever it wants, though it really ought to be a
+     // total order. The ordering is allowed to race (change on the fly), however.
+ 
+     // A lower optimization level indicates a higher priority.
+     if (first->optimizationInfo().level() != second->optimizationInfo().level())
+         return first->optimizationInfo().level() < second->optimizationInfo().level();
+ 
+     // A script without an IonScript has precedence on one with.
+-    if (first->script()->hasIonScript() != second->script()->hasIonScript())
+-        return !first->script()->hasIonScript();
++    if (first->scriptHasIonScript() != second->scriptHasIonScript())
++        return !first->scriptHasIonScript();
+ 
+     // A higher warm-up counter indicates a higher priority.
+     return first->script()->getWarmUpCount() / first->script()->length() >
+            second->script()->getWarmUpCount() / second->script()->length();
+ }
+ 
+ bool
+ GlobalHelperThreadState::canStartIonCompile()

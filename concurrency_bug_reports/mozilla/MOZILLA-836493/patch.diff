@@ -1,0 +1,586 @@
+# --- Patch attachment: fix-race-condition-in-initializing-mozillastorageS.patch (id=708575) ---
+# HG changeset patch
+# User Nathan Froyd <froydnj@gmail.com>
+
+fix race condition in initializing mozilla::storage::Service
+
+diff --git a/storage/src/mozStorageService.cpp b/storage/src/mozStorageService.cpp
+index 51c0674..2859d83 100644
+--- a/storage/src/mozStorageService.cpp
++++ b/storage/src/mozStorageService.cpp
+@@ -315,21 +315,46 @@ Service::getSingleton()
+       message.AppendASCII("The application has been updated, but your version "
+                           "of SQLite is too old and the application cannot "
+                           "run.");
+       (void)ps->Alert(nullptr, title.get(), message.get());
+     }
+     ::PR_Abort();
+   }
+ 
+-  gService = new Service();
+-  if (gService) {
+-    NS_ADDREF(gService);
+-    if (NS_FAILED(gService->initialize()))
+-      NS_RELEASE(gService);
++  // Service::initialize may dispatch an event to the main thread.  We
++  // need to make sure that we don't try initializing two different
++  // instances of Service here.
++  //
++  // Note that we only attempt to initialize gService once; if
++  // |initialize| fails for some reason the first time, we assume that
++  // it will fail subsequent times as well.  We rely on higher-level
++  // machinery to deal with errors.
++  static int32_t sServiceInitializationStarted;
++  static int32_t sServiceInitializationCompleted;
++
++  int32_t started = PR_ATOMIC_SET(&sServiceInitializationStarted, 1);
++  if (started == 0) {
++    // We are the first thread to have requested an instance of Service.
++    nsRefPtr<Service> service = new Service();
++    if (NS_SUCCEEDED(service->initialize()))
++      service.forget(&gService);
++    PR_ATOMIC_SET(&sServiceInitializationCompleted, 1);
++  } else {
++    // Some other thread requested an instance of Service before we did.
++    // If we are the main thread, then that other thread will have enqueued
++    // a ServiceMainThreadInitializer event, which we need to wait on.
++    // If we are some other thread, then just busy-wait.
++    if (NS_IsMainThread()) {
++      while (!sServiceInitializationCompleted) {
++        NS_ProcessPendingEvents(nullptr);
++      }
++    } else {
++      while (!sServiceInitializationCompleted) { /* spin */ }
++    }
+   }
+ 
+   return gService;
+ }
+ 
+ nsIXPConnect *Service::sXPConnect = nullptr;
+ 
+ // static
+@@ -581,17 +606,17 @@ Service::initialize()
+ 
+   // Run the things that need to run on the main thread there.
+   nsCOMPtr<nsIRunnable> event =
+     new ServiceMainThreadInitializer(this, this, &sXPConnect, &sSynchronousPref);
+   if (event && ::NS_IsMainThread()) {
+     (void)event->Run();
+   }
+   else {
+-    (void)::NS_DispatchToMainThread(event);
++    (void)::NS_DispatchToMainThread(event, nsIEventTarget::DISPATCH_SYNC);
+   }
+ 
+   return NS_OK;
+ }
+ 
+ int
+ Service::localeCompareStrings(const nsAString &aStr1,
+                               const nsAString &aStr2,
+
+
+# --- Patch attachment: 836493.diff (id=710015) ---
+# HG changeset patch
+# Parent d8d2ea38b36b926c290d11c327125d683f1b49a6
+# User Marco Bonardo <mbonardo@mozilla.com>
+
+diff --git a/storage/src/mozStorageService.cpp b/storage/src/mozStorageService.cpp
+--- a/storage/src/mozStorageService.cpp
++++ b/storage/src/mozStorageService.cpp
+@@ -22,6 +22,7 @@
+ #include "nsIObserverService.h"
+ #include "mozilla/Services.h"
+ #include "mozilla/Preferences.h"
++#include "mozilla/Monitor.h"
+ 
+ #include "sqlite3.h"
+ 
+@@ -226,65 +227,36 @@ NS_IMPL_THREADSAFE_ISUPPORTS1(
+ class ServiceMainThreadInitializer : public nsRunnable
+ {
+ public:
+-  ServiceMainThreadInitializer(Service *aService,
+-                               nsIObserver *aObserver,
+-                               nsIXPConnect **aXPConnectPtr,
+-                               int32_t *aSynchronousPrefValPtr)
+-  : mService(aService)
+-  , mObserver(aObserver)
+-  , mXPConnectPtr(aXPConnectPtr)
+-  , mSynchronousPrefValPtr(aSynchronousPrefValPtr)
++  ServiceMainThreadInitializer()
+   {
+   }
+ 
+   NS_IMETHOD Run()
+   {
+-    NS_PRECONDITION(NS_IsMainThread(), "Must be running on the main thread!");
++    MOZ_ASSERT(NS_IsMainThread(), "Must be running on the main thread!");
+ 
+-    // NOTE:  All code that can only run on the main thread and needs to be run
+-    //        during initialization should be placed here.  During the off-
+-    //        chance that storage is initialized on a background thread, this
+-    //        will ensure everything that isn't threadsafe is initialized in
+-    //        the right place.
++    MonitorAutoLock lock(*sMonitor);
+ 
+-    // Register for xpcom-shutdown so we can cleanup after ourselves.  The
+-    // observer service can only be used on the main thread.
+-    nsCOMPtr<nsIObserverService> os =
+-      mozilla::services::GetObserverService();
+-    NS_ENSURE_TRUE(os, NS_ERROR_FAILURE);
+-    nsresult rv = os->AddObserver(mObserver, "xpcom-shutdown", false);
+-    NS_ENSURE_SUCCESS(rv, rv);
+-    rv = os->AddObserver(mObserver, "xpcom-shutdown-threads", false);
+-    NS_ENSURE_SUCCESS(rv, rv);
++    if (Service::gService) {
++      NS_ADDREF(Service::gService);
++    } else {
++      Service::gService = new Service();
++      NS_ADDREF(Service::gService);
++      if (NS_FAILED(Service::gService->initialize())) {
++        NS_RELEASE(Service::gService);
++        Service::gService = nullptr;
++      }
++    }
+ 
+-    // We cache XPConnect for our language helpers.  XPConnect can only be
+-    // used on the main thread.
+-    (void)CallGetService(nsIXPConnect::GetCID(), mXPConnectPtr);
+-
+-    // We need to obtain the toolkit.storage.synchronous preferences on the main
+-    // thread because the preference service can only be accessed there.  This
+-    // is cached in the service for all future Open[Unshared]Database calls.
+-    int32_t synchronous =
+-      Preferences::GetInt(PREF_TS_SYNCHRONOUS, PREF_TS_SYNCHRONOUS_DEFAULT);
+-    ::PR_ATOMIC_SET(mSynchronousPrefValPtr, synchronous);
+-
+-    // Create and register our SQLite memory reporters.  Registration can only
+-    // happen on the main thread (otherwise you'll get cryptic crashes).
+-    mService->mStorageSQLiteReporter = new NS_MEMORY_REPORTER_NAME(StorageSQLite);
+-    mService->mStorageSQLiteMultiReporter = new StorageSQLiteMultiReporter(mService);
+-    (void)::NS_RegisterMemoryReporter(mService->mStorageSQLiteReporter);
+-    (void)::NS_RegisterMemoryMultiReporter(mService->mStorageSQLiteMultiReporter);
+-
++    lock.NotifyAll();
+     return NS_OK;
+   }
+ 
+-private:
+-  Service *mService;
+-  nsIObserver *mObserver;
+-  nsIXPConnect **mXPConnectPtr;
+-  int32_t *mSynchronousPrefValPtr;
++  static Monitor *sMonitor;
+ };
+ 
++Monitor *ServiceMainThreadInitializer::sMonitor = nullptr;
++
+ ////////////////////////////////////////////////////////////////////////////////
+ //// Service
+ 
+@@ -299,11 +271,6 @@ Service *Service::gService = nullptr;
+ Service *
+ Service::getSingleton()
+ {
+-  if (gService) {
+-    NS_ADDREF(gService);
+-    return gService;
+-  }
+-
+   // Ensure that we are using the same version of SQLite that we compiled with
+   // or newer.  Our configure check ensures we are using a new enough version
+   // at compile time.
+@@ -320,13 +287,29 @@ Service::getSingleton()
+     ::PR_Abort();
+   }
+ 
+-  gService = new Service();
++  // getSingleton is invoked by CreateInstance, so this is protected by the
++  // Components Manager monitor.
++  if (!ServiceMainThreadInitializer::sMonitor) {
++    ServiceMainThreadInitializer::sMonitor = new Monitor("ServiceMainThreadInitializer::sMonitor");
++  }
++  MonitorAutoLock lock(*ServiceMainThreadInitializer::sMonitor);
++
+   if (gService) {
+     NS_ADDREF(gService);
+-    if (NS_FAILED(gService->initialize()))
+-      NS_RELEASE(gService);
++    return gService;
+   }
+ 
++  nsRefPtr<ServiceMainThreadInitializer> event = new ServiceMainThreadInitializer();
++  if (NS_IsMainThread()) {
++    MonitorAutoUnlock unlock(*ServiceMainThreadInitializer::sMonitor);
++    (void)event->Run();
++  }
++  else {
++    (void)NS_DispatchToMainThread(event);
++    lock.Wait();
++  }
++
++  MOZ_ASSERT(gService, "The service must be defined at this point");
+   return gService;
+ }
+ 
+@@ -390,6 +373,9 @@ Service::~Service()
+   gService = nullptr;
+   delete mSqliteVFS;
+   mSqliteVFS = nullptr;
++
++  delete ServiceMainThreadInitializer::sMonitor;
++  ServiceMainThreadInitializer::sMonitor = nullptr;
+ }
+ 
+ void
+@@ -575,19 +561,31 @@ Service::initialize()
+     NS_WARNING("Failed to register telemetry VFS");
+   }
+ 
+-  // Set the default value for the toolkit.storage.synchronous pref.  It will be
+-  // updated with the user preference on the main thread.
+-  sSynchronousPref = PREF_TS_SYNCHRONOUS_DEFAULT;
++  // Register for xpcom-shutdown so we can cleanup after ourselves.  The
++  // observer service can only be used on the main thread.
++  nsCOMPtr<nsIObserverService> os = mozilla::services::GetObserverService();
++  NS_ENSURE_TRUE(os, NS_ERROR_FAILURE);
++  nsresult rv = os->AddObserver(this, "xpcom-shutdown", false);
++  NS_ENSURE_SUCCESS(rv, rv);
++  rv = os->AddObserver(this, "xpcom-shutdown-threads", false);
++  NS_ENSURE_SUCCESS(rv, rv);
+ 
+-  // Run the things that need to run on the main thread there.
+-  nsCOMPtr<nsIRunnable> event =
+-    new ServiceMainThreadInitializer(this, this, &sXPConnect, &sSynchronousPref);
+-  if (event && ::NS_IsMainThread()) {
+-    (void)event->Run();
+-  }
+-  else {
+-    (void)::NS_DispatchToMainThread(event);
+-  }
++  // We cache XPConnect for our language helpers.  XPConnect can only be
++  // used on the main thread.
++  (void)CallGetService(nsIXPConnect::GetCID(), &sXPConnect);
++
++  // We need to obtain the toolkit.storage.synchronous preferences on the main
++  // thread because the preference service can only be accessed there.  This
++  // is cached in the service for all future Open[Unshared]Database calls.
++  sSynchronousPref =
++    Preferences::GetInt(PREF_TS_SYNCHRONOUS, PREF_TS_SYNCHRONOUS_DEFAULT);
++
++  // Create and register our SQLite memory reporters.  Registration can only
++  // happen on the main thread (otherwise you'll get cryptic crashes).
++  mStorageSQLiteReporter = new NS_MEMORY_REPORTER_NAME(StorageSQLite);
++  mStorageSQLiteMultiReporter = new StorageSQLiteMultiReporter(this);
++  (void)NS_RegisterMemoryReporter(mStorageSQLiteReporter);
++  (void)NS_RegisterMemoryMultiReporter(mStorageSQLiteMultiReporter);
+ 
+   return NS_OK;
+ }
+diff --git a/storage/src/mozStorageService.h b/storage/src/mozStorageService.h
+--- a/storage/src/mozStorageService.h
++++ b/storage/src/mozStorageService.h
+@@ -150,8 +150,6 @@ private:
+    */
+   nsCOMPtr<nsICollation> mLocaleCollation;
+ 
+-  nsCOMPtr<nsIFile> mProfileStorageFile;
+-
+   nsCOMPtr<nsIMemoryReporter> mStorageSQLiteReporter;
+   nsCOMPtr<nsIMemoryMultiReporter> mStorageSQLiteMultiReporter;
+ 
+
+
+# --- Patch attachment: part-1-ensure-that-the-initial-reference-to-mozSto.patch (id=711870) ---
+# HG changeset patch
+# User Nathan Froyd <froydnj@gmail.com>
+
+part 1: ensure that the initial reference to mozStorageService is obtained on the main thread
+
+diff --git a/storage/src/mozStorageService.cpp b/storage/src/mozStorageService.cpp
+index 51c0674..adf6151 100644
+--- a/storage/src/mozStorageService.cpp
++++ b/storage/src/mozStorageService.cpp
+@@ -315,16 +315,19 @@ Service::getSingleton()
+       message.AppendASCII("The application has been updated, but your version "
+                           "of SQLite is too old and the application cannot "
+                           "run.");
+       (void)ps->Alert(nullptr, title.get(), message.get());
+     }
+     ::PR_Abort();
+   }
+ 
++  // The first reference to the storage service must be obtained on the
++  // main thread.
++  NS_ENSURE_TRUE(NS_IsMainThread(), nullptr);
+   gService = new Service();
+   if (gService) {
+     NS_ADDREF(gService);
+     if (NS_FAILED(gService->initialize()))
+       NS_RELEASE(gService);
+   }
+ 
+   return gService;
+
+
+# --- Patch attachment: part-2-eliminate-now-unnecessary-ServiceMainThread.patch (id=711871) ---
+# HG changeset patch
+# User Nathan Froyd <froydnj@gmail.com>
+
+part 2: eliminate now-unnecessary ServiceMainThreadInitializer
+
+diff --git a/storage/src/mozStorageService.cpp b/storage/src/mozStorageService.cpp
+index adf6151..6f044b9 100644
+--- a/storage/src/mozStorageService.cpp
++++ b/storage/src/mozStorageService.cpp
+@@ -216,81 +216,16 @@ private:
+ };
+ 
+ NS_IMPL_THREADSAFE_ISUPPORTS1(
+   StorageSQLiteMultiReporter,
+   nsIMemoryMultiReporter
+ )
+ 
+ ////////////////////////////////////////////////////////////////////////////////
+-//// Helpers
+-
+-class ServiceMainThreadInitializer : public nsRunnable
+-{
+-public:
+-  ServiceMainThreadInitializer(Service *aService,
+-                               nsIObserver *aObserver,
+-                               nsIXPConnect **aXPConnectPtr,
+-                               int32_t *aSynchronousPrefValPtr)
+-  : mService(aService)
+-  , mObserver(aObserver)
+-  , mXPConnectPtr(aXPConnectPtr)
+-  , mSynchronousPrefValPtr(aSynchronousPrefValPtr)
+-  {
+-  }
+-
+-  NS_IMETHOD Run()
+-  {
+-    NS_PRECONDITION(NS_IsMainThread(), "Must be running on the main thread!");
+-
+-    // NOTE:  All code that can only run on the main thread and needs to be run
+-    //        during initialization should be placed here.  During the off-
+-    //        chance that storage is initialized on a background thread, this
+-    //        will ensure everything that isn't threadsafe is initialized in
+-    //        the right place.
+-
+-    // Register for xpcom-shutdown so we can cleanup after ourselves.  The
+-    // observer service can only be used on the main thread.
+-    nsCOMPtr<nsIObserverService> os =
+-      mozilla::services::GetObserverService();
+-    NS_ENSURE_TRUE(os, NS_ERROR_FAILURE);
+-    nsresult rv = os->AddObserver(mObserver, "xpcom-shutdown", false);
+-    NS_ENSURE_SUCCESS(rv, rv);
+-    rv = os->AddObserver(mObserver, "xpcom-shutdown-threads", false);
+-    NS_ENSURE_SUCCESS(rv, rv);
+-
+-    // We cache XPConnect for our language helpers.  XPConnect can only be
+-    // used on the main thread.
+-    (void)CallGetService(nsIXPConnect::GetCID(), mXPConnectPtr);
+-
+-    // We need to obtain the toolkit.storage.synchronous preferences on the main
+-    // thread because the preference service can only be accessed there.  This
+-    // is cached in the service for all future Open[Unshared]Database calls.
+-    int32_t synchronous =
+-      Preferences::GetInt(PREF_TS_SYNCHRONOUS, PREF_TS_SYNCHRONOUS_DEFAULT);
+-    ::PR_ATOMIC_SET(mSynchronousPrefValPtr, synchronous);
+-
+-    // Create and register our SQLite memory reporters.  Registration can only
+-    // happen on the main thread (otherwise you'll get cryptic crashes).
+-    mService->mStorageSQLiteReporter = new NS_MEMORY_REPORTER_NAME(StorageSQLite);
+-    mService->mStorageSQLiteMultiReporter = new StorageSQLiteMultiReporter(mService);
+-    (void)::NS_RegisterMemoryReporter(mService->mStorageSQLiteReporter);
+-    (void)::NS_RegisterMemoryMultiReporter(mService->mStorageSQLiteMultiReporter);
+-
+-    return NS_OK;
+-  }
+-
+-private:
+-  Service *mService;
+-  nsIObserver *mObserver;
+-  nsIXPConnect **mXPConnectPtr;
+-  int32_t *mSynchronousPrefValPtr;
+-};
+-
+-////////////////////////////////////////////////////////////////////////////////
+ //// Service
+ 
+ NS_IMPL_THREADSAFE_ISUPPORTS2(
+   Service,
+   mozIStorageService,
+   nsIObserver
+ )
+ 
+@@ -577,25 +512,41 @@ Service::initialize()
+   } else {
+     NS_WARNING("Failed to register telemetry VFS");
+   }
+ 
+   // Set the default value for the toolkit.storage.synchronous pref.  It will be
+   // updated with the user preference on the main thread.
+   sSynchronousPref = PREF_TS_SYNCHRONOUS_DEFAULT;
+ 
+-  // Run the things that need to run on the main thread there.
+-  nsCOMPtr<nsIRunnable> event =
+-    new ServiceMainThreadInitializer(this, this, &sXPConnect, &sSynchronousPref);
+-  if (event && ::NS_IsMainThread()) {
+-    (void)event->Run();
+-  }
+-  else {
+-    (void)::NS_DispatchToMainThread(event);
+-  }
++  // Register for xpcom-shutdown so we can cleanup after ourselves.  The
++  // observer service can only be used on the main thread.
++  nsCOMPtr<nsIObserverService> os = mozilla::services::GetObserverService();
++  NS_ENSURE_TRUE(os, NS_ERROR_FAILURE);
++  nsresult rv = os->AddObserver(this, "xpcom-shutdown", false);
++  NS_ENSURE_SUCCESS(rv, rv);
++  rv = os->AddObserver(this, "xpcom-shutdown-threads", false);
++  NS_ENSURE_SUCCESS(rv, rv);
++
++  // We cache XPConnect for our language helpers.  XPConnect can only be
++  // used on the main thread.
++  (void)CallGetService(nsIXPConnect::GetCID(), &sXPConnect);
++
++  // We need to obtain the toolkit.storage.synchronous preferences on the main
++  // thread because the preference service can only be accessed there.  This
++  // is cached in the service for all future Open[Unshared]Database calls.
++  sSynchronousPref =
++    Preferences::GetInt(PREF_TS_SYNCHRONOUS, PREF_TS_SYNCHRONOUS_DEFAULT);
++
++  // Create and register our SQLite memory reporters.  Registration can only
++  // happen on the main thread (otherwise you'll get cryptic crashes).
++  mStorageSQLiteReporter = new NS_MEMORY_REPORTER_NAME(StorageSQLite);
++  mStorageSQLiteMultiReporter = new StorageSQLiteMultiReporter(this);
++  (void)::NS_RegisterMemoryReporter(mStorageSQLiteReporter);
++  (void)::NS_RegisterMemoryMultiReporter(mStorageSQLiteMultiReporter);
+ 
+   return NS_OK;
+ }
+ 
+ int
+ Service::localeCompareStrings(const nsAString &aStr1,
+                               const nsAString &aStr2,
+                               int32_t aComparisonStrength)
+diff --git a/storage/src/mozStorageService.h b/storage/src/mozStorageService.h
+index 3f5a546..9dd418d 100644
+--- a/storage/src/mozStorageService.h
++++ b/storage/src/mozStorageService.h
+@@ -155,16 +155,14 @@ private:
+   nsCOMPtr<nsIMemoryReporter> mStorageSQLiteReporter;
+   nsCOMPtr<nsIMemoryMultiReporter> mStorageSQLiteMultiReporter;
+ 
+   static Service *gService;
+ 
+   static nsIXPConnect *sXPConnect;
+ 
+   static int32_t sSynchronousPref;
+-
+-  friend class ServiceMainThreadInitializer;
+ };
+ 
+ } // namespace storage
+ } // namespace mozilla
+ 
+ #endif /* MOZSTORAGESERVICE_H */
+
+
+# --- Patch attachment: part-0a---make-sure-IndexedDB-attempts-to-initiali.patch (id=713533) ---
+# HG changeset patch
+# User Nathan Froyd <froydnj@gmail.com>
+
+part 0a - make sure IndexedDB attempts to initialize the storage service on the main thread
+
+diff --git a/dom/indexedDB/IDBFactory.cpp b/dom/indexedDB/IDBFactory.cpp
+index 8173664..de04c60 100644
+--- a/dom/indexedDB/IDBFactory.cpp
++++ b/dom/indexedDB/IDBFactory.cpp
+@@ -58,20 +58,28 @@ struct ObjectStoreInfoMap
+   : id(INT64_MIN), info(nullptr) { }
+ 
+   int64_t id;
+   ObjectStoreInfo* info;
+ };
+ 
+ } // anonymous namespace
+ 
++bool IDBFactory::sInitializedStorageService;
++
+ IDBFactory::IDBFactory()
+ : mOwningObject(nullptr), mActorChild(nullptr), mActorParent(nullptr),
+   mContentParent(nullptr), mRootedOwningObject(false)
+ {
++  NS_ASSERTION(NS_IsMainThread(), "Wrong thread!");
++  if (!sInitializedStorageService) {
++    nsCOMPtr<mozIStorageService> ss
++      = do_GetService(MOZ_STORAGE_SERVICE_CONTRACTID);
++    sInitializedStorageService = true;
++  }
+ }
+ 
+ IDBFactory::~IDBFactory()
+ {
+   NS_ASSERTION(!mActorParent, "Actor parent owns us, how can we be dying?!");
+   if (mActorChild) {
+     NS_ASSERTION(!IndexedDatabaseManager::IsMainProcess(), "Wrong process!");
+     mActorChild->Send__delete__(mActorChild);
+diff --git a/dom/indexedDB/IDBFactory.h b/dom/indexedDB/IDBFactory.h
+index 49dad42..6eebb8c 100644
+--- a/dom/indexedDB/IDBFactory.h
++++ b/dom/indexedDB/IDBFactory.h
+@@ -146,13 +146,15 @@ private:
+   JSObject* mOwningObject;
+ 
+   IndexedDBChild* mActorChild;
+   IndexedDBParent* mActorParent;
+ 
+   mozilla::dom::ContentParent* mContentParent;
+ 
+   bool mRootedOwningObject;
++
++  static bool sInitializedStorageService;
+ };
+ 
+ END_INDEXEDDB_NAMESPACE
+ 
+ #endif // mozilla_dom_indexeddb_idbfactory_h__
+
+
+# --- Patch attachment: part-0a---make-sure-IndexedDB-attempts-to-initiali.patch (id=713951) ---
+# HG changeset patch
+# User Nathan Froyd <froydnj@gmail.com>
+
+part 0a - make sure IndexedDB attempts to initialize the storage service on the main thread
+
+diff --git a/dom/indexedDB/IndexedDatabaseManager.cpp b/dom/indexedDB/IndexedDatabaseManager.cpp
+index 0c8c2cb..142309b 100644
+--- a/dom/indexedDB/IndexedDatabaseManager.cpp
++++ b/dom/indexedDB/IndexedDatabaseManager.cpp
+@@ -413,16 +413,21 @@ IndexedDatabaseManager::GetOrCreate()
+     }
+ 
+     // Make sure that the quota manager is up.
+     NS_ENSURE_TRUE(QuotaManager::GetOrCreate(), nullptr);
+ 
+     nsCOMPtr<nsIObserverService> obs = GetObserverService();
+     NS_ENSURE_TRUE(obs, nullptr);
+ 
++    // Must initialize the storage service on the main thread.
++    nsCOMPtr<mozIStorageService> ss =
++      do_GetService(MOZ_STORAGE_SERVICE_CONTRACTID);
++    NS_ENSURE_TRUE(ss, nullptr);
++
+     // We need this callback to know when to shut down all our threads.
+     rv = obs->AddObserver(instance, PROFILE_BEFORE_CHANGE_OBSERVER_ID, false);
+     NS_ENSURE_SUCCESS(rv, nullptr);
+ 
+     if (NS_FAILED(Preferences::AddIntVarCache(&gIndexedDBQuotaMB,
+                                               PREF_INDEXEDDB_QUOTA,
+                                               DEFAULT_QUOTA_MB))) {
+       NS_WARNING("Unable to respond to quota pref changes!");

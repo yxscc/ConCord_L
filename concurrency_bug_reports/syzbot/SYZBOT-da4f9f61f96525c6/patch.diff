@@ -1,0 +1,2226 @@
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=da40448ce4eb4de18eb7b0db61dddece32677939 ---
+
+From da40448ce4eb4de18eb7b0db61dddece32677939 Mon Sep 17 00:00:00 2001
+From: Amir Goldstein <amir73il@gmail.com>
+Date: Thu, 30 Nov 2023 16:16:23 +0200
+Subject: [PATCH] fs: move file_start_write() into direct_splice_actor()
+
+The callers of do_splice_direct() hold file_start_write() on the output
+file.
+
+This may cause file permission hooks to be called indirectly on an
+overlayfs lower layer, which is on the same filesystem of the output
+file and could lead to deadlock with fanotify permission events.
+
+To fix this potential deadlock, move file_start_write() from the callers
+into the direct_splice_actor(), so file_start_write() will not be held
+while splicing from the input file.
+
+Suggested-by: Josef Bacik <josef@toxicpanda.com>
+Link: https://lore.kernel.org/r/20231128214258.GA2398475@perftesting/
+Reviewed-by: Jan Kara <jack@suse.cz>
+Signed-off-by: Amir Goldstein <amir73il@gmail.com>
+Link: https://lore.kernel.org/r/20231130141624.3338942-3-amir73il@gmail.com
+Signed-off-by: Christian Brauner <brauner@kernel.org>
+---
+ fs/overlayfs/copy_up.c |  2 --
+ fs/read_write.c        |  2 --
+ fs/splice.c            | 19 ++++++++++++++++---
+ 3 files changed, 16 insertions(+), 7 deletions(-)
+
+diff --git a/fs/overlayfs/copy_up.c b/fs/overlayfs/copy_up.c
+index 106f8643af3bb2..2f587ee0b33421 100644
+--- a/fs/overlayfs/copy_up.c
++++ b/fs/overlayfs/copy_up.c
+@@ -333,11 +333,9 @@ static int ovl_copy_up_file(struct ovl_fs *ofs, struct dentry *dentry,
+ 		if (error)
+ 			break;
+ 
+-		ovl_start_write(dentry);
+ 		bytes = do_splice_direct(old_file, &old_pos,
+ 					 new_file, &new_pos,
+ 					 this_len, SPLICE_F_MOVE);
+-		ovl_end_write(dentry);
+ 		if (bytes <= 0) {
+ 			error = bytes;
+ 			break;
+diff --git a/fs/read_write.c b/fs/read_write.c
+index 642c7ce1ced1f6..0bc99f38e623d7 100644
+--- a/fs/read_write.c
++++ b/fs/read_write.c
+@@ -1286,10 +1286,8 @@ static ssize_t do_sendfile(int out_fd, int in_fd, loff_t *ppos,
+ 		retval = rw_verify_area(WRITE, out.file, &out_pos, count);
+ 		if (retval < 0)
+ 			goto fput_out;
+-		file_start_write(out.file);
+ 		retval = do_splice_direct(in.file, &pos, out.file, &out_pos,
+ 					  count, fl);
+-		file_end_write(out.file);
+ 	} else {
+ 		if (out.file->f_flags & O_NONBLOCK)
+ 			fl |= SPLICE_F_NONBLOCK;
+diff --git a/fs/splice.c b/fs/splice.c
+index 9007b2c8baa884..7cda013e5a1ef1 100644
+--- a/fs/splice.c
++++ b/fs/splice.c
+@@ -1157,9 +1157,20 @@ static int direct_splice_actor(struct pipe_inode_info *pipe,
+ 			       struct splice_desc *sd)
+ {
+ 	struct file *file = sd->u.file;
++	long ret;
++
++	file_start_write(file);
++	ret = do_splice_from(pipe, file, sd->opos, sd->total_len, sd->flags);
++	file_end_write(file);
++	return ret;
++}
+ 
+-	return do_splice_from(pipe, file, sd->opos, sd->total_len,
+-			      sd->flags);
++static int splice_file_range_actor(struct pipe_inode_info *pipe,
++					struct splice_desc *sd)
++{
++	struct file *file = sd->u.file;
++
++	return do_splice_from(pipe, file, sd->opos, sd->total_len, sd->flags);
+ }
+ 
+ static void direct_file_splice_eof(struct splice_desc *sd)
+@@ -1233,6 +1244,8 @@ EXPORT_SYMBOL(do_splice_direct);
+  *
+  * Description:
+  *    For use by generic_copy_file_range() and ->copy_file_range() methods.
++ *    Like do_splice_direct(), but vfs_copy_file_range() already holds
++ *    start_file_write() on @out file.
+  *
+  * Callers already called rw_verify_area() on the entire range.
+  */
+@@ -1242,7 +1255,7 @@ long splice_file_range(struct file *in, loff_t *ppos, struct file *out,
+ 	lockdep_assert(file_write_started(out));
+ 
+ 	return do_splice_direct_actor(in, ppos, out, opos, len, 0,
+-				      direct_splice_actor);
++				      splice_file_range_actor);
+ }
+ EXPORT_SYMBOL(splice_file_range);
+ 
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=8a696a29c6905594e4abf78eaafcb62165ac61f1 ---
+
+From 6ba7843b59b77360812617d071313c7f35f3757a Mon Sep 17 00:00:00 2001
+From: Armin Wolf <W_Armin@gmx.de>
+Date: Wed, 3 Jan 2024 20:27:04 +0100
+Subject: [PATCH 01/20] platform/x86: wmi: Fix error handling in legacy WMI
+ notify handler functions
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+When wmi_install_notify_handler()/wmi_remove_notify_handler() are
+unable to enable/disable the WMI device, they unconditionally return
+an error to the caller.
+When registering legacy WMI notify handlers, this means that the
+callback remains registered despite wmi_install_notify_handler()
+having returned an error.
+When removing legacy WMI notify handlers, this means that the
+callback is removed despite wmi_remove_notify_handler() having
+returned an error.
+
+Fix this by only warning when the WMI device could not be enabled.
+This behaviour matches the bus-based WMI interface.
+
+Tested on a Dell Inspiron 3505 and a Acer Aspire E1-731.
+
+Fixes: 58f6425eb92f ("WMI: Cater for multiple events with same GUID")
+Signed-off-by: Armin Wolf <W_Armin@gmx.de>
+Reviewed-by: Ilpo Järvinen <ilpo.jarvinen@linux.intel.com>
+Reviewed-by: Hans de Goede <hdegoede@redhat.com>
+Link: https://lore.kernel.org/r/20240103192707.115512-2-W_Armin@gmx.de
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ drivers/platform/x86/wmi.c | 14 +++++++++-----
+ 1 file changed, 9 insertions(+), 5 deletions(-)
+
+diff --git a/drivers/platform/x86/wmi.c b/drivers/platform/x86/wmi.c
+index bd271a5730aa51..23b4043c0fe777 100644
+--- a/drivers/platform/x86/wmi.c
++++ b/drivers/platform/x86/wmi.c
+@@ -593,9 +593,10 @@ acpi_status wmi_install_notify_handler(const char *guid,
+ 			block->handler_data = data;
+ 
+ 			wmi_status = wmi_method_enable(block, true);
+-			if ((wmi_status != AE_OK) ||
+-			    ((wmi_status == AE_OK) && (status == AE_NOT_EXIST)))
+-				status = wmi_status;
++			if (ACPI_FAILURE(wmi_status))
++				dev_warn(&block->dev.dev, "Failed to enable device\n");
++
++			status = AE_OK;
+ 		}
+ 	}
+ 
+@@ -631,10 +632,13 @@ acpi_status wmi_remove_notify_handler(const char *guid)
+ 				return AE_NULL_ENTRY;
+ 
+ 			wmi_status = wmi_method_enable(block, false);
++			if (ACPI_FAILURE(wmi_status))
++				dev_warn(&block->dev.dev, "Failed to disable device\n");
++
+ 			block->handler = NULL;
+ 			block->handler_data = NULL;
+-			if (wmi_status != AE_OK || (wmi_status == AE_OK && status == AE_NOT_EXIST))
+-				status = wmi_status;
++
++			status = AE_OK;
+ 		}
+ 	}
+ 
+
+From 3d8a29fec2cb96b3aa75a595f20c4b73ff294a97 Mon Sep 17 00:00:00 2001
+From: Armin Wolf <W_Armin@gmx.de>
+Date: Wed, 3 Jan 2024 20:27:05 +0100
+Subject: [PATCH 02/20] platform/x86: wmi: Return immediately if an suitable
+ WMI event is found
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Commit 58f6425eb92f ("WMI: Cater for multiple events with same GUID")
+allowed legacy WMI notify handlers to be installed for multiple WMI
+devices with the same GUID.
+However this is useless since the legacy GUID-based interface is
+blacklisted from seeing WMI devices with duplicated GUIDs.
+
+Return immediately if a suitable WMI event is found in
+wmi_install/remove_notify_handler() since searching for other suitable
+events is pointless.
+
+Tested on a Dell Inspiron 3505 and a Acer Aspire E1-731.
+
+Signed-off-by: Armin Wolf <W_Armin@gmx.de>
+Reviewed-by: Ilpo Järvinen <ilpo.jarvinen@linux.intel.com>
+Reviewed-by: Hans de Goede <hdegoede@redhat.com>
+Link: https://lore.kernel.org/r/20240103192707.115512-3-W_Armin@gmx.de
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ drivers/platform/x86/wmi.c | 10 ++++------
+ 1 file changed, 4 insertions(+), 6 deletions(-)
+
+diff --git a/drivers/platform/x86/wmi.c b/drivers/platform/x86/wmi.c
+index 23b4043c0fe777..4e2d0e15b15593 100644
+--- a/drivers/platform/x86/wmi.c
++++ b/drivers/platform/x86/wmi.c
+@@ -573,7 +573,6 @@ acpi_status wmi_install_notify_handler(const char *guid,
+ 				       void *data)
+ {
+ 	struct wmi_block *block;
+-	acpi_status status = AE_NOT_EXIST;
+ 	guid_t guid_input;
+ 
+ 	if (!guid || !handler)
+@@ -596,11 +595,11 @@ acpi_status wmi_install_notify_handler(const char *guid,
+ 			if (ACPI_FAILURE(wmi_status))
+ 				dev_warn(&block->dev.dev, "Failed to enable device\n");
+ 
+-			status = AE_OK;
++			return AE_OK;
+ 		}
+ 	}
+ 
+-	return status;
++	return AE_NOT_EXIST;
+ }
+ EXPORT_SYMBOL_GPL(wmi_install_notify_handler);
+ 
+@@ -615,7 +614,6 @@ EXPORT_SYMBOL_GPL(wmi_install_notify_handler);
+ acpi_status wmi_remove_notify_handler(const char *guid)
+ {
+ 	struct wmi_block *block;
+-	acpi_status status = AE_NOT_EXIST;
+ 	guid_t guid_input;
+ 
+ 	if (!guid)
+@@ -638,11 +636,11 @@ acpi_status wmi_remove_notify_handler(const char *guid)
+ 			block->handler = NULL;
+ 			block->handler_data = NULL;
+ 
+-			status = AE_OK;
++			return AE_OK;
+ 		}
+ 	}
+ 
+-	return status;
++	return AE_NOT_EXIST;
+ }
+ EXPORT_SYMBOL_GPL(wmi_remove_notify_handler);
+ 
+
+From 3ea7f59af8ffa17ce5f5173d6f4bfbc73334187d Mon Sep 17 00:00:00 2001
+From: Armin Wolf <W_Armin@gmx.de>
+Date: Wed, 3 Jan 2024 20:27:06 +0100
+Subject: [PATCH 03/20] platform/x86: wmi: Decouple legacy WMI notify handlers
+ from wmi_block_list
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Until now, legacy WMI notify handler functions where using the
+wmi_block_list, which did no refcounting on the returned WMI device.
+This meant that the WMI device could disappear at any moment,
+potentially leading to various errors.
+Fix this by using bus_find_device() which returns an actual
+reference to the found WMI device.
+
+Tested on a Dell Inspiron 3505 and a Acer Aspire E1-731.
+
+Signed-off-by: Armin Wolf <W_Armin@gmx.de>
+Reviewed-by: Ilpo Järvinen <ilpo.jarvinen@linux.intel.com>
+Reviewed-by: Hans de Goede <hdegoede@redhat.com>
+Link: https://lore.kernel.org/r/20240103192707.115512-4-W_Armin@gmx.de
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ drivers/platform/x86/wmi.c | 118 +++++++++++++++++++++----------------
+ 1 file changed, 68 insertions(+), 50 deletions(-)
+
+diff --git a/drivers/platform/x86/wmi.c b/drivers/platform/x86/wmi.c
+index 4e2d0e15b15593..699157ce347ce1 100644
+--- a/drivers/platform/x86/wmi.c
++++ b/drivers/platform/x86/wmi.c
+@@ -219,6 +219,17 @@ static int wmidev_match_guid(struct device *dev, const void *data)
+ 	return 0;
+ }
+ 
++static int wmidev_match_notify_id(struct device *dev, const void *data)
++{
++	struct wmi_block *wblock = dev_to_wblock(dev);
++	const u32 *notify_id = data;
++
++	if (wblock->gblock.flags & ACPI_WMI_EVENT && wblock->gblock.notify_id == *notify_id)
++		return 1;
++
++	return 0;
++}
++
+ static struct bus_type wmi_bus_type;
+ 
+ static struct wmi_device *wmi_find_device_by_guid(const char *guid_string)
+@@ -238,6 +249,17 @@ static struct wmi_device *wmi_find_device_by_guid(const char *guid_string)
+ 	return dev_to_wdev(dev);
+ }
+ 
++static struct wmi_device *wmi_find_event_by_notify_id(const u32 notify_id)
++{
++	struct device *dev;
++
++	dev = bus_find_device(&wmi_bus_type, NULL, &notify_id, wmidev_match_notify_id);
++	if (!dev)
++		return ERR_PTR(-ENODEV);
++
++	return to_wmi_device(dev);
++}
++
+ static void wmi_device_put(struct wmi_device *wdev)
+ {
+ 	put_device(&wdev->dev);
+@@ -572,34 +594,30 @@ acpi_status wmi_install_notify_handler(const char *guid,
+ 				       wmi_notify_handler handler,
+ 				       void *data)
+ {
+-	struct wmi_block *block;
+-	guid_t guid_input;
+-
+-	if (!guid || !handler)
+-		return AE_BAD_PARAMETER;
+-
+-	if (guid_parse(guid, &guid_input))
+-		return AE_BAD_PARAMETER;
+-
+-	list_for_each_entry(block, &wmi_block_list, list) {
+-		acpi_status wmi_status;
++	struct wmi_block *wblock;
++	struct wmi_device *wdev;
++	acpi_status status;
+ 
+-		if (guid_equal(&block->gblock.guid, &guid_input)) {
+-			if (block->handler)
+-				return AE_ALREADY_ACQUIRED;
++	wdev = wmi_find_device_by_guid(guid);
++	if (IS_ERR(wdev))
++		return AE_ERROR;
+ 
+-			block->handler = handler;
+-			block->handler_data = data;
++	wblock = container_of(wdev, struct wmi_block, dev);
++	if (wblock->handler) {
++		status = AE_ALREADY_ACQUIRED;
++	} else {
++		wblock->handler = handler;
++		wblock->handler_data = data;
+ 
+-			wmi_status = wmi_method_enable(block, true);
+-			if (ACPI_FAILURE(wmi_status))
+-				dev_warn(&block->dev.dev, "Failed to enable device\n");
++		if (ACPI_FAILURE(wmi_method_enable(wblock, true)))
++			dev_warn(&wblock->dev.dev, "Failed to enable device\n");
+ 
+-			return AE_OK;
+-		}
++		status = AE_OK;
+ 	}
+ 
+-	return AE_NOT_EXIST;
++	wmi_device_put(wdev);
++
++	return status;
+ }
+ EXPORT_SYMBOL_GPL(wmi_install_notify_handler);
+ 
+@@ -613,34 +631,30 @@ EXPORT_SYMBOL_GPL(wmi_install_notify_handler);
+  */
+ acpi_status wmi_remove_notify_handler(const char *guid)
+ {
+-	struct wmi_block *block;
+-	guid_t guid_input;
+-
+-	if (!guid)
+-		return AE_BAD_PARAMETER;
+-
+-	if (guid_parse(guid, &guid_input))
+-		return AE_BAD_PARAMETER;
+-
+-	list_for_each_entry(block, &wmi_block_list, list) {
+-		acpi_status wmi_status;
++	struct wmi_block *wblock;
++	struct wmi_device *wdev;
++	acpi_status status;
+ 
+-		if (guid_equal(&block->gblock.guid, &guid_input)) {
+-			if (!block->handler)
+-				return AE_NULL_ENTRY;
++	wdev = wmi_find_device_by_guid(guid);
++	if (IS_ERR(wdev))
++		return AE_ERROR;
+ 
+-			wmi_status = wmi_method_enable(block, false);
+-			if (ACPI_FAILURE(wmi_status))
+-				dev_warn(&block->dev.dev, "Failed to disable device\n");
++	wblock = container_of(wdev, struct wmi_block, dev);
++	if (!wblock->handler) {
++		status = AE_NULL_ENTRY;
++	} else {
++		if (ACPI_FAILURE(wmi_method_enable(wblock, false)))
++			dev_warn(&wblock->dev.dev, "Failed to disable device\n");
+ 
+-			block->handler = NULL;
+-			block->handler_data = NULL;
++		wblock->handler = NULL;
++		wblock->handler_data = NULL;
+ 
+-			return AE_OK;
+-		}
++		status = AE_OK;
+ 	}
+ 
+-	return AE_NOT_EXIST;
++	wmi_device_put(wdev);
++
++	return status;
+ }
+ EXPORT_SYMBOL_GPL(wmi_remove_notify_handler);
+ 
+@@ -657,15 +671,19 @@ EXPORT_SYMBOL_GPL(wmi_remove_notify_handler);
+ acpi_status wmi_get_event_data(u32 event, struct acpi_buffer *out)
+ {
+ 	struct wmi_block *wblock;
++	struct wmi_device *wdev;
++	acpi_status status;
+ 
+-	list_for_each_entry(wblock, &wmi_block_list, list) {
+-		struct guid_block *gblock = &wblock->gblock;
++	wdev = wmi_find_event_by_notify_id(event);
++	if (IS_ERR(wdev))
++		return AE_NOT_FOUND;
+ 
+-		if ((gblock->flags & ACPI_WMI_EVENT) && gblock->notify_id == event)
+-			return get_event_data(wblock, out);
+-	}
++	wblock = container_of(wdev, struct wmi_block, dev);
++	status = get_event_data(wblock, out);
+ 
+-	return AE_NOT_FOUND;
++	wmi_device_put(wdev);
++
++	return status;
+ }
+ EXPORT_SYMBOL_GPL(wmi_get_event_data);
+ 
+
+From 29e473f4b51ee56b5808323e274a8369b4d181cb Mon Sep 17 00:00:00 2001
+From: Armin Wolf <W_Armin@gmx.de>
+Date: Wed, 3 Jan 2024 20:27:07 +0100
+Subject: [PATCH 04/20] platform/x86: wmi: Fix notify callback locking
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+When an legacy WMI event handler is removed, an WMI event could
+have called the handler just before it was removed, meaning the
+handler could still be running after wmi_remove_notify_handler()
+returns.
+Something similar could also happens when using the WMI bus, as
+the WMI core might still call the notify() callback from an WMI
+driver even if its remove() callback was just called.
+
+Fix this by introducing a rw semaphore which ensures that the
+event state of a WMI device does not change while the WMI core
+is handling an event for it.
+
+Tested on a Dell Inspiron 3505 and a Acer Aspire E1-731.
+
+Fixes: 1686f5444546 ("platform/x86: wmi: Incorporate acpi_install_notify_handler")
+Signed-off-by: Armin Wolf <W_Armin@gmx.de>
+Reviewed-by: Ilpo Järvinen <ilpo.jarvinen@linux.intel.com>
+Reviewed-by: Hans de Goede <hdegoede@redhat.com>
+Link: https://lore.kernel.org/r/20240103192707.115512-5-W_Armin@gmx.de
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ drivers/platform/x86/wmi.c | 71 +++++++++++++++++++++++++-------------
+ 1 file changed, 47 insertions(+), 24 deletions(-)
+
+diff --git a/drivers/platform/x86/wmi.c b/drivers/platform/x86/wmi.c
+index 699157ce347ce1..d1df1a31de0084 100644
+--- a/drivers/platform/x86/wmi.c
++++ b/drivers/platform/x86/wmi.c
+@@ -25,6 +25,7 @@
+ #include <linux/list.h>
+ #include <linux/module.h>
+ #include <linux/platform_device.h>
++#include <linux/rwsem.h>
+ #include <linux/slab.h>
+ #include <linux/sysfs.h>
+ #include <linux/types.h>
+@@ -56,7 +57,6 @@ static_assert(__alignof__(struct guid_block) == 1);
+ 
+ enum {	/* wmi_block flags */
+ 	WMI_READ_TAKES_NO_ARGS,
+-	WMI_PROBED,
+ };
+ 
+ struct wmi_block {
+@@ -64,8 +64,10 @@ struct wmi_block {
+ 	struct list_head list;
+ 	struct guid_block gblock;
+ 	struct acpi_device *acpi_device;
++	struct rw_semaphore notify_lock;	/* Protects notify callback add/remove */
+ 	wmi_notify_handler handler;
+ 	void *handler_data;
++	bool driver_ready;
+ 	unsigned long flags;
+ };
+ 
+@@ -603,6 +605,8 @@ acpi_status wmi_install_notify_handler(const char *guid,
+ 		return AE_ERROR;
+ 
+ 	wblock = container_of(wdev, struct wmi_block, dev);
++
++	down_write(&wblock->notify_lock);
+ 	if (wblock->handler) {
+ 		status = AE_ALREADY_ACQUIRED;
+ 	} else {
+@@ -614,6 +618,7 @@ acpi_status wmi_install_notify_handler(const char *guid,
+ 
+ 		status = AE_OK;
+ 	}
++	up_write(&wblock->notify_lock);
+ 
+ 	wmi_device_put(wdev);
+ 
+@@ -640,6 +645,8 @@ acpi_status wmi_remove_notify_handler(const char *guid)
+ 		return AE_ERROR;
+ 
+ 	wblock = container_of(wdev, struct wmi_block, dev);
++
++	down_write(&wblock->notify_lock);
+ 	if (!wblock->handler) {
+ 		status = AE_NULL_ENTRY;
+ 	} else {
+@@ -651,6 +658,7 @@ acpi_status wmi_remove_notify_handler(const char *guid)
+ 
+ 		status = AE_OK;
+ 	}
++	up_write(&wblock->notify_lock);
+ 
+ 	wmi_device_put(wdev);
+ 
+@@ -896,7 +904,9 @@ static int wmi_dev_probe(struct device *dev)
+ 		}
+ 	}
+ 
+-	set_bit(WMI_PROBED, &wblock->flags);
++	down_write(&wblock->notify_lock);
++	wblock->driver_ready = true;
++	up_write(&wblock->notify_lock);
+ 
+ 	return 0;
+ }
+@@ -906,7 +916,9 @@ static void wmi_dev_remove(struct device *dev)
+ 	struct wmi_block *wblock = dev_to_wblock(dev);
+ 	struct wmi_driver *wdriver = drv_to_wdrv(dev->driver);
+ 
+-	clear_bit(WMI_PROBED, &wblock->flags);
++	down_write(&wblock->notify_lock);
++	wblock->driver_ready = false;
++	up_write(&wblock->notify_lock);
+ 
+ 	if (wdriver->remove)
+ 		wdriver->remove(dev_to_wdev(dev));
+@@ -1019,6 +1031,8 @@ static int wmi_create_device(struct device *wmi_bus_dev,
+ 		wblock->dev.setable = true;
+ 
+  out_init:
++	init_rwsem(&wblock->notify_lock);
++	wblock->driver_ready = false;
+ 	wblock->dev.dev.bus = &wmi_bus_type;
+ 	wblock->dev.dev.parent = wmi_bus_dev;
+ 
+@@ -1191,6 +1205,26 @@ acpi_wmi_ec_space_handler(u32 function, acpi_physical_address address,
+ 	}
+ }
+ 
++static void wmi_notify_driver(struct wmi_block *wblock)
++{
++	struct wmi_driver *driver = drv_to_wdrv(wblock->dev.dev.driver);
++	struct acpi_buffer data = { ACPI_ALLOCATE_BUFFER, NULL };
++	acpi_status status;
++
++	if (!driver->no_notify_data) {
++		status = get_event_data(wblock, &data);
++		if (ACPI_FAILURE(status)) {
++			dev_warn(&wblock->dev.dev, "Failed to get event data\n");
++			return;
++		}
++	}
++
++	if (driver->notify)
++		driver->notify(&wblock->dev, data.pointer);
++
++	kfree(data.pointer);
++}
++
+ static int wmi_notify_device(struct device *dev, void *data)
+ {
+ 	struct wmi_block *wblock = dev_to_wblock(dev);
+@@ -1199,28 +1233,17 @@ static int wmi_notify_device(struct device *dev, void *data)
+ 	if (!(wblock->gblock.flags & ACPI_WMI_EVENT && wblock->gblock.notify_id == *event))
+ 		return 0;
+ 
+-	/* If a driver is bound, then notify the driver. */
+-	if (test_bit(WMI_PROBED, &wblock->flags) && wblock->dev.dev.driver) {
+-		struct wmi_driver *driver = drv_to_wdrv(wblock->dev.dev.driver);
+-		struct acpi_buffer evdata = { ACPI_ALLOCATE_BUFFER, NULL };
+-		acpi_status status;
+-
+-		if (!driver->no_notify_data) {
+-			status = get_event_data(wblock, &evdata);
+-			if (ACPI_FAILURE(status)) {
+-				dev_warn(&wblock->dev.dev, "failed to get event data\n");
+-				return -EIO;
+-			}
+-		}
+-
+-		if (driver->notify)
+-			driver->notify(&wblock->dev, evdata.pointer);
+-
+-		kfree(evdata.pointer);
+-	} else if (wblock->handler) {
+-		/* Legacy handler */
+-		wblock->handler(*event, wblock->handler_data);
++	down_read(&wblock->notify_lock);
++	/* The WMI driver notify handler conflicts with the legacy WMI handler.
++	 * Because of this the WMI driver notify handler takes precedence.
++	 */
++	if (wblock->dev.dev.driver && wblock->driver_ready) {
++		wmi_notify_driver(wblock);
++	} else {
++		if (wblock->handler)
++			wblock->handler(*event, wblock->handler_data);
+ 	}
++	up_read(&wblock->notify_lock);
+ 
+ 	acpi_bus_generate_netlink_event(wblock->acpi_device->pnp.device_class,
+ 					dev_name(&wblock->dev.dev), *event, 0);
+
+From 8446f9d11678bc268897882e86733d73204f83c4 Mon Sep 17 00:00:00 2001
+From: Dan Carpenter <dan.carpenter@linaro.org>
+Date: Fri, 5 Jan 2024 16:47:54 +0300
+Subject: [PATCH 05/20] platform/x86: wmi: Fix wmi_dev_probe()
+
+This has a reversed if statement so it accidentally disables the wmi
+method before returning.
+
+Fixes: 704af3a40747 ("platform/x86: wmi: Remove chardev interface")
+Signed-off-by: Dan Carpenter <dan.carpenter@linaro.org>
+Reviewed-by: Armin Wolf <W_Armin@gmx.de>
+Link: https://lore.kernel.org/r/9c81251b-bc87-4ca3-bb86-843dc85e5145@moroto.mountain
+Reviewed-by: Hans de Goede <hdegoede@redhat.com>
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ drivers/platform/x86/wmi.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/platform/x86/wmi.c b/drivers/platform/x86/wmi.c
+index d1df1a31de0084..3c288e8f404beb 100644
+--- a/drivers/platform/x86/wmi.c
++++ b/drivers/platform/x86/wmi.c
+@@ -896,7 +896,7 @@ static int wmi_dev_probe(struct device *dev)
+ 	if (wdriver->probe) {
+ 		ret = wdriver->probe(dev_to_wdev(dev),
+ 				find_guid_context(wblock, wdriver));
+-		if (!ret) {
++		if (ret) {
+ 			if (ACPI_FAILURE(wmi_method_enable(wblock, false)))
+ 				dev_warn(dev, "Failed to disable device\n");
+ 
+
+From 416de0246f35f43d871a57939671fe814f4455ee Mon Sep 17 00:00:00 2001
+From: Nathan Chancellor <nathan@kernel.org>
+Date: Thu, 4 Jan 2024 15:59:03 -0700
+Subject: [PATCH 06/20] platform/x86: intel-uncore-freq: Fix types in sysfs
+ callbacks
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+When booting a kernel with CONFIG_CFI_CLANG, there is a CFI failure when
+accessing any of the values under
+/sys/devices/system/cpu/intel_uncore_frequency/package_00_die_00:
+
+  $ cat /sys/devices/system/cpu/intel_uncore_frequency/package_00_die_00/max_freq_khz
+  fish: Job 1, 'cat /sys/devices/system/cpu/int…' terminated by signal SIGSEGV (Address boundary error)
+
+  $ sudo dmesg &| grep 'CFI failure'
+  [  170.953925] CFI failure at kobj_attr_show+0x19/0x30 (target: show_max_freq_khz+0x0/0xc0 [intel_uncore_frequency_common]; expected type: 0xd34078c5
+
+The sysfs callback functions such as show_domain_id() are written as if
+they are going to be called by dev_attr_show() but as the above message
+shows, they are instead called by kobj_attr_show(). kCFI checks that the
+destination of an indirect jump has the exact same type as the prototype
+of the function pointer it is called through and fails when they do not.
+
+These callbacks are called through kobj_attr_show() because
+uncore_root_kobj was initialized with kobject_create_and_add(), which
+means uncore_root_kobj has a ->sysfs_ops of kobj_sysfs_ops from
+kobject_create(), which uses kobj_attr_show() as its ->show() value.
+
+The only reason there has not been a more noticeable problem until this
+point is that 'struct kobj_attribute' and 'struct device_attribute' have
+the same layout, so getting the callback from container_of() works the
+same with either value.
+
+Change all the callbacks and their uses to be compatible with
+kobj_attr_show() and kobj_attr_store(), which resolves the kCFI failure
+and allows the sysfs files to work properly.
+
+Closes: https://github.com/ClangBuiltLinux/linux/issues/1974
+Fixes: ae7b2ce57851 ("platform/x86/intel/uncore-freq: Use sysfs API to create attributes")
+Cc: stable@vger.kernel.org
+Signed-off-by: Nathan Chancellor <nathan@kernel.org>
+Reviewed-by: Sami Tolvanen <samitolvanen@google.com>
+Acked-by: Srinivas Pandruvada <srinivas.pandruvada@linux.intel.com>
+Link: https://lore.kernel.org/r/20240104-intel-uncore-freq-kcfi-fix-v1-1-bf1e8939af40@kernel.org
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ .../uncore-frequency-common.c                 | 82 +++++++++----------
+ .../uncore-frequency-common.h                 | 32 ++++----
+ 2 files changed, 57 insertions(+), 57 deletions(-)
+
+diff --git a/drivers/platform/x86/intel/uncore-frequency/uncore-frequency-common.c b/drivers/platform/x86/intel/uncore-frequency/uncore-frequency-common.c
+index 33ab207493e3e6..33bb58dc3f78c3 100644
+--- a/drivers/platform/x86/intel/uncore-frequency/uncore-frequency-common.c
++++ b/drivers/platform/x86/intel/uncore-frequency/uncore-frequency-common.c
+@@ -23,23 +23,23 @@ static int (*uncore_read)(struct uncore_data *data, unsigned int *min, unsigned
+ static int (*uncore_write)(struct uncore_data *data, unsigned int input, unsigned int min_max);
+ static int (*uncore_read_freq)(struct uncore_data *data, unsigned int *freq);
+ 
+-static ssize_t show_domain_id(struct device *dev, struct device_attribute *attr, char *buf)
++static ssize_t show_domain_id(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+ {
+-	struct uncore_data *data = container_of(attr, struct uncore_data, domain_id_dev_attr);
++	struct uncore_data *data = container_of(attr, struct uncore_data, domain_id_kobj_attr);
+ 
+ 	return sprintf(buf, "%u\n", data->domain_id);
+ }
+ 
+-static ssize_t show_fabric_cluster_id(struct device *dev, struct device_attribute *attr, char *buf)
++static ssize_t show_fabric_cluster_id(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+ {
+-	struct uncore_data *data = container_of(attr, struct uncore_data, fabric_cluster_id_dev_attr);
++	struct uncore_data *data = container_of(attr, struct uncore_data, fabric_cluster_id_kobj_attr);
+ 
+ 	return sprintf(buf, "%u\n", data->cluster_id);
+ }
+ 
+-static ssize_t show_package_id(struct device *dev, struct device_attribute *attr, char *buf)
++static ssize_t show_package_id(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+ {
+-	struct uncore_data *data = container_of(attr, struct uncore_data, package_id_dev_attr);
++	struct uncore_data *data = container_of(attr, struct uncore_data, package_id_kobj_attr);
+ 
+ 	return sprintf(buf, "%u\n", data->package_id);
+ }
+@@ -97,30 +97,30 @@ static ssize_t show_perf_status_freq_khz(struct uncore_data *data, char *buf)
+ }
+ 
+ #define store_uncore_min_max(name, min_max)				\
+-	static ssize_t store_##name(struct device *dev,		\
+-				     struct device_attribute *attr,	\
++	static ssize_t store_##name(struct kobject *kobj,		\
++				     struct kobj_attribute *attr,	\
+ 				     const char *buf, size_t count)	\
+ 	{								\
+-		struct uncore_data *data = container_of(attr, struct uncore_data, name##_dev_attr);\
++		struct uncore_data *data = container_of(attr, struct uncore_data, name##_kobj_attr);\
+ 									\
+ 		return store_min_max_freq_khz(data, buf, count,	\
+ 					      min_max);		\
+ 	}
+ 
+ #define show_uncore_min_max(name, min_max)				\
+-	static ssize_t show_##name(struct device *dev,		\
+-				    struct device_attribute *attr, char *buf)\
++	static ssize_t show_##name(struct kobject *kobj,		\
++				    struct kobj_attribute *attr, char *buf)\
+ 	{                                                               \
+-		struct uncore_data *data = container_of(attr, struct uncore_data, name##_dev_attr);\
++		struct uncore_data *data = container_of(attr, struct uncore_data, name##_kobj_attr);\
+ 									\
+ 		return show_min_max_freq_khz(data, buf, min_max);	\
+ 	}
+ 
+ #define show_uncore_perf_status(name)					\
+-	static ssize_t show_##name(struct device *dev,		\
+-				   struct device_attribute *attr, char *buf)\
++	static ssize_t show_##name(struct kobject *kobj,		\
++				   struct kobj_attribute *attr, char *buf)\
+ 	{                                                               \
+-		struct uncore_data *data = container_of(attr, struct uncore_data, name##_dev_attr);\
++		struct uncore_data *data = container_of(attr, struct uncore_data, name##_kobj_attr);\
+ 									\
+ 		return show_perf_status_freq_khz(data, buf); \
+ 	}
+@@ -134,11 +134,11 @@ show_uncore_min_max(max_freq_khz, 1);
+ show_uncore_perf_status(current_freq_khz);
+ 
+ #define show_uncore_data(member_name)					\
+-	static ssize_t show_##member_name(struct device *dev,	\
+-					   struct device_attribute *attr, char *buf)\
++	static ssize_t show_##member_name(struct kobject *kobj,	\
++					   struct kobj_attribute *attr, char *buf)\
+ 	{                                                               \
+ 		struct uncore_data *data = container_of(attr, struct uncore_data,\
+-							  member_name##_dev_attr);\
++							  member_name##_kobj_attr);\
+ 									\
+ 		return sysfs_emit(buf, "%u\n",				\
+ 				 data->member_name);			\
+@@ -149,29 +149,29 @@ show_uncore_data(initial_max_freq_khz);
+ 
+ #define init_attribute_rw(_name)					\
+ 	do {								\
+-		sysfs_attr_init(&data->_name##_dev_attr.attr);	\
+-		data->_name##_dev_attr.show = show_##_name;		\
+-		data->_name##_dev_attr.store = store_##_name;		\
+-		data->_name##_dev_attr.attr.name = #_name;		\
+-		data->_name##_dev_attr.attr.mode = 0644;		\
++		sysfs_attr_init(&data->_name##_kobj_attr.attr);	\
++		data->_name##_kobj_attr.show = show_##_name;		\
++		data->_name##_kobj_attr.store = store_##_name;		\
++		data->_name##_kobj_attr.attr.name = #_name;		\
++		data->_name##_kobj_attr.attr.mode = 0644;		\
+ 	} while (0)
+ 
+ #define init_attribute_ro(_name)					\
+ 	do {								\
+-		sysfs_attr_init(&data->_name##_dev_attr.attr);	\
+-		data->_name##_dev_attr.show = show_##_name;		\
+-		data->_name##_dev_attr.store = NULL;			\
+-		data->_name##_dev_attr.attr.name = #_name;		\
+-		data->_name##_dev_attr.attr.mode = 0444;		\
++		sysfs_attr_init(&data->_name##_kobj_attr.attr);	\
++		data->_name##_kobj_attr.show = show_##_name;		\
++		data->_name##_kobj_attr.store = NULL;			\
++		data->_name##_kobj_attr.attr.name = #_name;		\
++		data->_name##_kobj_attr.attr.mode = 0444;		\
+ 	} while (0)
+ 
+ #define init_attribute_root_ro(_name)					\
+ 	do {								\
+-		sysfs_attr_init(&data->_name##_dev_attr.attr);	\
+-		data->_name##_dev_attr.show = show_##_name;		\
+-		data->_name##_dev_attr.store = NULL;			\
+-		data->_name##_dev_attr.attr.name = #_name;		\
+-		data->_name##_dev_attr.attr.mode = 0400;		\
++		sysfs_attr_init(&data->_name##_kobj_attr.attr);	\
++		data->_name##_kobj_attr.show = show_##_name;		\
++		data->_name##_kobj_attr.store = NULL;			\
++		data->_name##_kobj_attr.attr.name = #_name;		\
++		data->_name##_kobj_attr.attr.mode = 0400;		\
+ 	} while (0)
+ 
+ static int create_attr_group(struct uncore_data *data, char *name)
+@@ -186,21 +186,21 @@ static int create_attr_group(struct uncore_data *data, char *name)
+ 
+ 	if (data->domain_id != UNCORE_DOMAIN_ID_INVALID) {
+ 		init_attribute_root_ro(domain_id);
+-		data->uncore_attrs[index++] = &data->domain_id_dev_attr.attr;
++		data->uncore_attrs[index++] = &data->domain_id_kobj_attr.attr;
+ 		init_attribute_root_ro(fabric_cluster_id);
+-		data->uncore_attrs[index++] = &data->fabric_cluster_id_dev_attr.attr;
++		data->uncore_attrs[index++] = &data->fabric_cluster_id_kobj_attr.attr;
+ 		init_attribute_root_ro(package_id);
+-		data->uncore_attrs[index++] = &data->package_id_dev_attr.attr;
++		data->uncore_attrs[index++] = &data->package_id_kobj_attr.attr;
+ 	}
+ 
+-	data->uncore_attrs[index++] = &data->max_freq_khz_dev_attr.attr;
+-	data->uncore_attrs[index++] = &data->min_freq_khz_dev_attr.attr;
+-	data->uncore_attrs[index++] = &data->initial_min_freq_khz_dev_attr.attr;
+-	data->uncore_attrs[index++] = &data->initial_max_freq_khz_dev_attr.attr;
++	data->uncore_attrs[index++] = &data->max_freq_khz_kobj_attr.attr;
++	data->uncore_attrs[index++] = &data->min_freq_khz_kobj_attr.attr;
++	data->uncore_attrs[index++] = &data->initial_min_freq_khz_kobj_attr.attr;
++	data->uncore_attrs[index++] = &data->initial_max_freq_khz_kobj_attr.attr;
+ 
+ 	ret = uncore_read_freq(data, &freq);
+ 	if (!ret)
+-		data->uncore_attrs[index++] = &data->current_freq_khz_dev_attr.attr;
++		data->uncore_attrs[index++] = &data->current_freq_khz_kobj_attr.attr;
+ 
+ 	data->uncore_attrs[index] = NULL;
+ 
+diff --git a/drivers/platform/x86/intel/uncore-frequency/uncore-frequency-common.h b/drivers/platform/x86/intel/uncore-frequency/uncore-frequency-common.h
+index 7afb69977c7e8c..0e5bf507e55520 100644
+--- a/drivers/platform/x86/intel/uncore-frequency/uncore-frequency-common.h
++++ b/drivers/platform/x86/intel/uncore-frequency/uncore-frequency-common.h
+@@ -26,14 +26,14 @@
+  * @instance_id:	Unique instance id to append to directory name
+  * @name:		Sysfs entry name for this instance
+  * @uncore_attr_group:	Attribute group storage
+- * @max_freq_khz_dev_attr: Storage for device attribute max_freq_khz
+- * @mix_freq_khz_dev_attr: Storage for device attribute min_freq_khz
+- * @initial_max_freq_khz_dev_attr: Storage for device attribute initial_max_freq_khz
+- * @initial_min_freq_khz_dev_attr: Storage for device attribute initial_min_freq_khz
+- * @current_freq_khz_dev_attr: Storage for device attribute current_freq_khz
+- * @domain_id_dev_attr: Storage for device attribute domain_id
+- * @fabric_cluster_id_dev_attr: Storage for device attribute fabric_cluster_id
+- * @package_id_dev_attr: Storage for device attribute package_id
++ * @max_freq_khz_kobj_attr: Storage for kobject attribute max_freq_khz
++ * @mix_freq_khz_kobj_attr: Storage for kobject attribute min_freq_khz
++ * @initial_max_freq_khz_kobj_attr: Storage for kobject attribute initial_max_freq_khz
++ * @initial_min_freq_khz_kobj_attr: Storage for kobject attribute initial_min_freq_khz
++ * @current_freq_khz_kobj_attr: Storage for kobject attribute current_freq_khz
++ * @domain_id_kobj_attr: Storage for kobject attribute domain_id
++ * @fabric_cluster_id_kobj_attr: Storage for kobject attribute fabric_cluster_id
++ * @package_id_kobj_attr: Storage for kobject attribute package_id
+  * @uncore_attrs:	Attribute storage for group creation
+  *
+  * This structure is used to encapsulate all data related to uncore sysfs
+@@ -53,14 +53,14 @@ struct uncore_data {
+ 	char name[32];
+ 
+ 	struct attribute_group uncore_attr_group;
+-	struct device_attribute max_freq_khz_dev_attr;
+-	struct device_attribute min_freq_khz_dev_attr;
+-	struct device_attribute initial_max_freq_khz_dev_attr;
+-	struct device_attribute initial_min_freq_khz_dev_attr;
+-	struct device_attribute current_freq_khz_dev_attr;
+-	struct device_attribute domain_id_dev_attr;
+-	struct device_attribute fabric_cluster_id_dev_attr;
+-	struct device_attribute package_id_dev_attr;
++	struct kobj_attribute max_freq_khz_kobj_attr;
++	struct kobj_attribute min_freq_khz_kobj_attr;
++	struct kobj_attribute initial_max_freq_khz_kobj_attr;
++	struct kobj_attribute initial_min_freq_khz_kobj_attr;
++	struct kobj_attribute current_freq_khz_kobj_attr;
++	struct kobj_attribute domain_id_kobj_attr;
++	struct kobj_attribute fabric_cluster_id_kobj_attr;
++	struct kobj_attribute package_id_kobj_attr;
+ 	struct attribute *uncore_attrs[9];
+ };
+ 
+
+From 5913320eb0b3ec88158cfcb0fa5e996bf4ef681b Mon Sep 17 00:00:00 2001
+From: Shin'ichiro Kawasaki <shinichiro.kawasaki@wdc.com>
+Date: Mon, 8 Jan 2024 15:20:58 +0900
+Subject: [PATCH 07/20] platform/x86: p2sb: Allow p2sb_bar() calls during PCI
+ device probe
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+p2sb_bar() unhides P2SB device to get resources from the device. It
+guards the operation by locking pci_rescan_remove_lock so that parallel
+rescans do not find the P2SB device. However, this lock causes deadlock
+when PCI bus rescan is triggered by /sys/bus/pci/rescan. The rescan
+locks pci_rescan_remove_lock and probes PCI devices. When PCI devices
+call p2sb_bar() during probe, it locks pci_rescan_remove_lock again.
+Hence the deadlock.
+
+To avoid the deadlock, do not lock pci_rescan_remove_lock in p2sb_bar().
+Instead, do the lock at fs_initcall. Introduce p2sb_cache_resources()
+for fs_initcall which gets and caches the P2SB resources. At p2sb_bar(),
+refer the cache and return to the caller.
+
+Before operating the device at P2SB DEVFN for resource cache, check
+that its device class is PCI_CLASS_MEMORY_OTHER 0x0580 that PCH
+specifications define. This avoids unexpected operation to other devices
+at the same DEVFN.
+
+Link: https://lore.kernel.org/linux-pci/6xb24fjmptxxn5js2fjrrddjae6twex5bjaftwqsuawuqqqydx@7cl3uik5ef6j/
+Fixes: 9745fb07474f ("platform/x86/intel: Add Primary to Sideband (P2SB) bridge support")
+Cc: stable@vger.kernel.org
+Suggested-by: Andy Shevchenko <andriy.shevchenko@linux.intel.com>
+Signed-off-by: Shin'ichiro Kawasaki <shinichiro.kawasaki@wdc.com>
+Link: https://lore.kernel.org/r/20240108062059.3583028-2-shinichiro.kawasaki@wdc.com
+Reviewed-by: Andy Shevchenko <andriy.shevchenko@linux.intel.com>
+Reviewed-by: Ilpo Järvinen <ilpo.jarvinen@linux.intel.com>
+Tested-by Klara Modin <klarasmodin@gmail.com>
+Reviewed-by: Hans de Goede <hdegoede@redhat.com>
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ drivers/platform/x86/p2sb.c | 180 ++++++++++++++++++++++++++++--------
+ 1 file changed, 139 insertions(+), 41 deletions(-)
+
+diff --git a/drivers/platform/x86/p2sb.c b/drivers/platform/x86/p2sb.c
+index 1cf2471d54ddef..17cc4b45e0239b 100644
+--- a/drivers/platform/x86/p2sb.c
++++ b/drivers/platform/x86/p2sb.c
+@@ -26,6 +26,21 @@ static const struct x86_cpu_id p2sb_cpu_ids[] = {
+ 	{}
+ };
+ 
++/*
++ * Cache BAR0 of P2SB device functions 0 to 7.
++ * TODO: The constant 8 is the number of functions that PCI specification
++ *       defines. Same definitions exist tree-wide. Unify this definition and
++ *       the other definitions then move to include/uapi/linux/pci.h.
++ */
++#define NR_P2SB_RES_CACHE 8
++
++struct p2sb_res_cache {
++	u32 bus_dev_id;
++	struct resource res;
++};
++
++static struct p2sb_res_cache p2sb_resources[NR_P2SB_RES_CACHE];
++
+ static int p2sb_get_devfn(unsigned int *devfn)
+ {
+ 	unsigned int fn = P2SB_DEVFN_DEFAULT;
+@@ -39,8 +54,16 @@ static int p2sb_get_devfn(unsigned int *devfn)
+ 	return 0;
+ }
+ 
++static bool p2sb_valid_resource(struct resource *res)
++{
++	if (res->flags)
++		return true;
++
++	return false;
++}
++
+ /* Copy resource from the first BAR of the device in question */
+-static int p2sb_read_bar0(struct pci_dev *pdev, struct resource *mem)
++static void p2sb_read_bar0(struct pci_dev *pdev, struct resource *mem)
+ {
+ 	struct resource *bar0 = &pdev->resource[0];
+ 
+@@ -56,49 +79,66 @@ static int p2sb_read_bar0(struct pci_dev *pdev, struct resource *mem)
+ 	mem->end = bar0->end;
+ 	mem->flags = bar0->flags;
+ 	mem->desc = bar0->desc;
+-
+-	return 0;
+ }
+ 
+-static int p2sb_scan_and_read(struct pci_bus *bus, unsigned int devfn, struct resource *mem)
++static void p2sb_scan_and_cache_devfn(struct pci_bus *bus, unsigned int devfn)
+ {
++	struct p2sb_res_cache *cache = &p2sb_resources[PCI_FUNC(devfn)];
+ 	struct pci_dev *pdev;
+-	int ret;
+ 
+ 	pdev = pci_scan_single_device(bus, devfn);
+ 	if (!pdev)
+-		return -ENODEV;
++		return;
+ 
+-	ret = p2sb_read_bar0(pdev, mem);
++	p2sb_read_bar0(pdev, &cache->res);
++	cache->bus_dev_id = bus->dev.id;
+ 
+ 	pci_stop_and_remove_bus_device(pdev);
+-	return ret;
+ }
+ 
+-/**
+- * p2sb_bar - Get Primary to Sideband (P2SB) bridge device BAR
+- * @bus: PCI bus to communicate with
+- * @devfn: PCI slot and function to communicate with
+- * @mem: memory resource to be filled in
+- *
+- * The BIOS prevents the P2SB device from being enumerated by the PCI
+- * subsystem, so we need to unhide and hide it back to lookup the BAR.
+- *
+- * if @bus is NULL, the bus 0 in domain 0 will be used.
+- * If @devfn is 0, it will be replaced by devfn of the P2SB device.
+- *
+- * Caller must provide a valid pointer to @mem.
+- *
+- * Locking is handled by pci_rescan_remove_lock mutex.
+- *
+- * Return:
+- * 0 on success or appropriate errno value on error.
+- */
+-int p2sb_bar(struct pci_bus *bus, unsigned int devfn, struct resource *mem)
++static int p2sb_scan_and_cache(struct pci_bus *bus, unsigned int devfn)
++{
++	unsigned int slot, fn;
++
++	if (PCI_FUNC(devfn) == 0) {
++		/*
++		 * When function number of the P2SB device is zero, scan it and
++		 * other function numbers, and if devices are available, cache
++		 * their BAR0s.
++		 */
++		slot = PCI_SLOT(devfn);
++		for (fn = 0; fn < NR_P2SB_RES_CACHE; fn++)
++			p2sb_scan_and_cache_devfn(bus, PCI_DEVFN(slot, fn));
++	} else {
++		/* Scan the P2SB device and cache its BAR0 */
++		p2sb_scan_and_cache_devfn(bus, devfn);
++	}
++
++	if (!p2sb_valid_resource(&p2sb_resources[PCI_FUNC(devfn)].res))
++		return -ENOENT;
++
++	return 0;
++}
++
++static struct pci_bus *p2sb_get_bus(struct pci_bus *bus)
++{
++	static struct pci_bus *p2sb_bus;
++
++	bus = bus ?: p2sb_bus;
++	if (bus)
++		return bus;
++
++	/* Assume P2SB is on the bus 0 in domain 0 */
++	p2sb_bus = pci_find_bus(0, 0);
++	return p2sb_bus;
++}
++
++static int p2sb_cache_resources(void)
+ {
+-	struct pci_dev *pdev_p2sb;
+ 	unsigned int devfn_p2sb;
+ 	u32 value = P2SBC_HIDE;
++	struct pci_bus *bus;
++	u16 class;
+ 	int ret;
+ 
+ 	/* Get devfn for P2SB device itself */
+@@ -106,8 +146,17 @@ int p2sb_bar(struct pci_bus *bus, unsigned int devfn, struct resource *mem)
+ 	if (ret)
+ 		return ret;
+ 
+-	/* if @bus is NULL, use bus 0 in domain 0 */
+-	bus = bus ?: pci_find_bus(0, 0);
++	bus = p2sb_get_bus(NULL);
++	if (!bus)
++		return -ENODEV;
++
++	/*
++	 * When a device with same devfn exists and its device class is not
++	 * PCI_CLASS_MEMORY_OTHER for P2SB, do not touch it.
++	 */
++	pci_bus_read_config_word(bus, devfn_p2sb, PCI_CLASS_DEVICE, &class);
++	if (!PCI_POSSIBLE_ERROR(class) && class != PCI_CLASS_MEMORY_OTHER)
++		return -ENODEV;
+ 
+ 	/*
+ 	 * Prevent concurrent PCI bus scan from seeing the P2SB device and
+@@ -115,17 +164,16 @@ int p2sb_bar(struct pci_bus *bus, unsigned int devfn, struct resource *mem)
+ 	 */
+ 	pci_lock_rescan_remove();
+ 
+-	/* Unhide the P2SB device, if needed */
++	/*
++	 * The BIOS prevents the P2SB device from being enumerated by the PCI
++	 * subsystem, so we need to unhide and hide it back to lookup the BAR.
++	 * Unhide the P2SB device here, if needed.
++	 */
+ 	pci_bus_read_config_dword(bus, devfn_p2sb, P2SBC, &value);
+ 	if (value & P2SBC_HIDE)
+ 		pci_bus_write_config_dword(bus, devfn_p2sb, P2SBC, 0);
+ 
+-	pdev_p2sb = pci_scan_single_device(bus, devfn_p2sb);
+-	if (devfn)
+-		ret = p2sb_scan_and_read(bus, devfn, mem);
+-	else
+-		ret = p2sb_read_bar0(pdev_p2sb, mem);
+-	pci_stop_and_remove_bus_device(pdev_p2sb);
++	ret = p2sb_scan_and_cache(bus, devfn_p2sb);
+ 
+ 	/* Hide the P2SB device, if it was hidden */
+ 	if (value & P2SBC_HIDE)
+@@ -133,12 +181,62 @@ int p2sb_bar(struct pci_bus *bus, unsigned int devfn, struct resource *mem)
+ 
+ 	pci_unlock_rescan_remove();
+ 
+-	if (ret)
+-		return ret;
++	return ret;
++}
++
++/**
++ * p2sb_bar - Get Primary to Sideband (P2SB) bridge device BAR
++ * @bus: PCI bus to communicate with
++ * @devfn: PCI slot and function to communicate with
++ * @mem: memory resource to be filled in
++ *
++ * If @bus is NULL, the bus 0 in domain 0 will be used.
++ * If @devfn is 0, it will be replaced by devfn of the P2SB device.
++ *
++ * Caller must provide a valid pointer to @mem.
++ *
++ * Return:
++ * 0 on success or appropriate errno value on error.
++ */
++int p2sb_bar(struct pci_bus *bus, unsigned int devfn, struct resource *mem)
++{
++	struct p2sb_res_cache *cache;
++	int ret;
++
++	bus = p2sb_get_bus(bus);
++	if (!bus)
++		return -ENODEV;
++
++	if (!devfn) {
++		ret = p2sb_get_devfn(&devfn);
++		if (ret)
++			return ret;
++	}
+ 
+-	if (mem->flags == 0)
++	cache = &p2sb_resources[PCI_FUNC(devfn)];
++	if (cache->bus_dev_id != bus->dev.id)
+ 		return -ENODEV;
+ 
++	if (!p2sb_valid_resource(&cache->res))
++		return -ENOENT;
++
++	memcpy(mem, &cache->res, sizeof(*mem));
+ 	return 0;
+ }
+ EXPORT_SYMBOL_GPL(p2sb_bar);
++
++static int __init p2sb_fs_init(void)
++{
++	p2sb_cache_resources();
++	return 0;
++}
++
++/*
++ * pci_rescan_remove_lock to avoid access to unhidden P2SB devices can
++ * not be locked in sysfs pci bus rescan path because of deadlock. To
++ * avoid the deadlock, access to P2SB devices with the lock at an early
++ * step in kernel initialization and cache required resources. This
++ * should happen after subsys_initcall which initializes PCI subsystem
++ * and before device_initcall which requires P2SB resources.
++ */
++fs_initcall(p2sb_fs_init);
+
+From 9e054ed05ddae2c1b4b2bcb5dfcae49c5ac7637e Mon Sep 17 00:00:00 2001
+From: Shin'ichiro Kawasaki <shinichiro.kawasaki@wdc.com>
+Date: Mon, 8 Jan 2024 15:20:59 +0900
+Subject: [PATCH 08/20] platform/x86: p2sb: Use pci_resource_n() in
+ p2sb_read_bar0()
+
+Accesses to resource[] member of struct pci_dev shall be wrapped with
+pci_resource_n() for future compatibility. Call the helper function in
+p2sb_read_bar0().
+
+Suggested-by: Andy Shevchenko <andriy.shevchenko@linux.intel.com>
+Signed-off-by: Shin'ichiro Kawasaki <shinichiro.kawasaki@wdc.com>
+Link: https://lore.kernel.org/r/20240108062059.3583028-3-shinichiro.kawasaki@wdc.com
+Tested-by Klara Modin <klarasmodin@gmail.com>
+Reviewed-by: Hans de Goede <hdegoede@redhat.com>
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ drivers/platform/x86/p2sb.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/drivers/platform/x86/p2sb.c b/drivers/platform/x86/p2sb.c
+index 17cc4b45e0239b..6bd14d0132dbd7 100644
+--- a/drivers/platform/x86/p2sb.c
++++ b/drivers/platform/x86/p2sb.c
+@@ -65,7 +65,7 @@ static bool p2sb_valid_resource(struct resource *res)
+ /* Copy resource from the first BAR of the device in question */
+ static void p2sb_read_bar0(struct pci_dev *pdev, struct resource *mem)
+ {
+-	struct resource *bar0 = &pdev->resource[0];
++	struct resource *bar0 = pci_resource_n(pdev, 0);
+ 
+ 	/* Make sure we have no dangling pointers in the output */
+ 	memset(mem, 0, sizeof(*mem));
+
+From 348d9cc7bde30852aa4f54aa70a22c3ad5dd081a Mon Sep 17 00:00:00 2001
+From: Armin Wolf <W_Armin@gmx.de>
+Date: Sat, 6 Jan 2024 23:41:26 +0100
+Subject: [PATCH 09/20] platform/x86: intel-wmi-sbl-fw-update: Fix function
+ name in error message
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Since when the driver was converted to use the bus-based WMI
+interface, the old GUID-based WMI functions are not used anymore.
+Update the error message to avoid confusing users.
+
+Compile-tested only.
+
+Fixes: 75c487fcb69c ("platform/x86: intel-wmi-sbl-fw-update: Use bus-based WMI interface")
+Signed-off-by: Armin Wolf <W_Armin@gmx.de>
+Acked-by: Randy Dunlap <rdunlap@infradead.org>
+Reviewed-by: Ilpo Järvinen <ilpo.jarvinen@linux.intel.com>
+Link: https://lore.kernel.org/r/20240106224126.13803-1-W_Armin@gmx.de
+Reviewed-by: Hans de Goede <hdegoede@redhat.com>
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ drivers/platform/x86/intel/wmi/sbl-fw-update.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/platform/x86/intel/wmi/sbl-fw-update.c b/drivers/platform/x86/intel/wmi/sbl-fw-update.c
+index 9cf5ed0f8dc284..040153ad67c1cb 100644
+--- a/drivers/platform/x86/intel/wmi/sbl-fw-update.c
++++ b/drivers/platform/x86/intel/wmi/sbl-fw-update.c
+@@ -32,7 +32,7 @@ static int get_fwu_request(struct device *dev, u32 *out)
+ 		return -ENODEV;
+ 
+ 	if (obj->type != ACPI_TYPE_INTEGER) {
+-		dev_warn(dev, "wmi_query_block returned invalid value\n");
++		dev_warn(dev, "wmidev_block_query returned invalid value\n");
+ 		kfree(obj);
+ 		return -EINVAL;
+ 	}
+@@ -55,7 +55,7 @@ static int set_fwu_request(struct device *dev, u32 in)
+ 
+ 	status = wmidev_block_set(to_wmi_device(dev), 0, &input);
+ 	if (ACPI_FAILURE(status)) {
+-		dev_err(dev, "wmi_set_block failed\n");
++		dev_err(dev, "wmidev_block_set failed\n");
+ 		return -ENODEV;
+ 	}
+ 
+
+From 41237735ccde2cc3fe1d83ae0b776a085be6a22f Mon Sep 17 00:00:00 2001
+From: Hans de Goede <hdegoede@redhat.com>
+Date: Mon, 8 Jan 2024 15:06:55 +0100
+Subject: [PATCH 10/20] platform/x86: silicom-platform: Add missing
+ "Description:" for power_cycle sysfs attr
+
+The Documentation/ABI/testing/sysfs-platform-silicom entry
+for the power_cycle sysfs attr is missing the "Description:" keyword,
+add this.
+
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+Link: https://lore.kernel.org/r/20240108140655.547261-1-hdegoede@redhat.com
+---
+ Documentation/ABI/testing/sysfs-platform-silicom | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/Documentation/ABI/testing/sysfs-platform-silicom b/Documentation/ABI/testing/sysfs-platform-silicom
+index 2288b3665d160a..4d1cc5bdbcc5f9 100644
+--- a/Documentation/ABI/testing/sysfs-platform-silicom
++++ b/Documentation/ABI/testing/sysfs-platform-silicom
+@@ -10,6 +10,7 @@ What:		/sys/devices/platform/silicom-platform/power_cycle
+ Date:		November 2023
+ KernelVersion:	6.7
+ Contact:	Henry Shi <henrys@silicom-usa.com>
++Description:
+ 		This file allow user to power cycle the platform.
+ 		Default value is 0; when set to 1, it powers down
+ 		the platform, waits 5 seconds, then powers on the
+
+From 452c314988dbccc491a32b674a3945d93a23c87c Mon Sep 17 00:00:00 2001
+From: Heiner Kallweit <hkallweit1@gmail.com>
+Date: Sun, 14 Jan 2024 17:53:16 +0100
+Subject: [PATCH 11/20] MAINTAINERS: Remove Perry Yuan as DELL WMI HARDWARE
+ PRIVACY SUPPORT maintainer
+
+Recent mails to his Dell address bounced with "user unknown".
+So remove him as maintainer.
+
+Signed-off-by: Heiner Kallweit <hkallweit1@gmail.com>
+Link: https://lore.kernel.org/r/c9757d0a-2046-464b-93e1-a2d9ab0ce36b@gmail.com
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ MAINTAINERS | 1 -
+ 1 file changed, 1 deletion(-)
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 8d1052fa6a6924..30e231c8da372e 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -5958,7 +5958,6 @@ S:	Maintained
+ F:	drivers/platform/x86/dell/dell-wmi-descriptor.c
+ 
+ DELL WMI HARDWARE PRIVACY SUPPORT
+-M:	Perry Yuan <Perry.Yuan@dell.com>
+ L:	Dell.Client.Kernel@dell.com
+ L:	platform-driver-x86@vger.kernel.org
+ S:	Maintained
+
+From 20fe5e9be47efc952c66374334f7bb94e4a51d90 Mon Sep 17 00:00:00 2001
+From: "Luke D. Jones" <luke@ljones.dev>
+Date: Tue, 16 Jan 2024 10:18:29 +1300
+Subject: [PATCH 12/20] MAINTAINERS: add Luke Jones as maintainer for asus
+ notebooks
+
+Add myself as maintainer for "ASUS NOTEBOOKS AND EEEPC ACPI/WMI EXTRAS
+DRIVERS" as suggested by Hans de Goede based on my history of
+contributions.
+
+Signed-off-by: Luke D. Jones <luke@ljones.dev>
+Link: https://lore.kernel.org/r/20240115211829.48251-1-luke@ljones.dev
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ MAINTAINERS | 1 +
+ 1 file changed, 1 insertion(+)
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 30e231c8da372e..8be1d172cc06f7 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -3168,6 +3168,7 @@ F:	drivers/hwmon/asus-ec-sensors.c
+ 
+ ASUS NOTEBOOKS AND EEEPC ACPI/WMI EXTRAS DRIVERS
+ M:	Corentin Chary <corentin.chary@gmail.com>
++M:	Luke D. Jones <luke@ljones.dev>
+ L:	acpi4asus-user@lists.sourceforge.net
+ L:	platform-driver-x86@vger.kernel.org
+ S:	Maintained
+
+From 8530ecaf35f23d02fdce49aded7227fc8f14ebcc Mon Sep 17 00:00:00 2001
+From: Hans de Goede <hdegoede@redhat.com>
+Date: Tue, 16 Jan 2024 11:39:21 +0100
+Subject: [PATCH 13/20] MAINTAINERS: remove defunct acpi4asus project info from
+ asus notebooks section
+
+The acpi4asus project appears to be defunct, according to:
+https://sourceforge.net/p/acpi4asus/mailman/acpi4asus-user/
+the last posts to the list were done in May 2020 and even then
+they were mostly spam.
+
+And the http://acpi4asus.sf.net website still talks about 2.6.x kernels.
+
+Drop the defunct mailing-list and update the W: entry to point to
+the new up2date https://asus-linux.org/ site.
+
+Cc: Corentin Chary <corentin.chary@gmail.com>
+Cc: Luke D. Jones <luke@ljones.dev>
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ MAINTAINERS | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+diff --git a/MAINTAINERS b/MAINTAINERS
+index 8be1d172cc06f7..d9f66b5dec6b3f 100644
+--- a/MAINTAINERS
++++ b/MAINTAINERS
+@@ -3169,10 +3169,9 @@ F:	drivers/hwmon/asus-ec-sensors.c
+ ASUS NOTEBOOKS AND EEEPC ACPI/WMI EXTRAS DRIVERS
+ M:	Corentin Chary <corentin.chary@gmail.com>
+ M:	Luke D. Jones <luke@ljones.dev>
+-L:	acpi4asus-user@lists.sourceforge.net
+ L:	platform-driver-x86@vger.kernel.org
+ S:	Maintained
+-W:	http://acpi4asus.sf.net
++W:	https://asus-linux.org/
+ F:	drivers/platform/x86/asus*.c
+ F:	drivers/platform/x86/eeepc*.c
+ 
+
+From 8cbc756b802605dee3dd40019bd75960772bacf5 Mon Sep 17 00:00:00 2001
+From: Liming Sun <limings@nvidia.com>
+Date: Thu, 11 Jan 2024 12:31:06 -0500
+Subject: [PATCH 14/20] platform/mellanox: mlxbf-tmfifo: Drop Tx network packet
+ when Tx TmFIFO is full
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Starting from Linux 5.16 kernel, Tx timeout mechanism was added
+in the virtio_net driver which prints the "Tx timeout" warning
+message when a packet stays in Tx queue for too long. Below is an
+example of the reported message:
+
+"[494105.316739] virtio_net virtio1 tmfifo_net0: TX timeout on
+queue: 0, sq: output.0, vq: 0×1, name: output.0, usecs since
+last trans: 3079892256".
+
+This issue could happen when external host driver which drains the
+FIFO is restared, stopped or upgraded. To avoid such confusing
+"Tx timeout" messages, this commit adds logic to drop the outstanding
+Tx packet if it's not able to transmit in two seconds due to Tx FIFO
+full, which can be considered as congestion or out-of-resource drop.
+
+This commit also handles the special case that the packet is half-
+transmitted into the Tx FIFO. In such case, the packet is discarded
+with remaining length stored in vring->rem_padding. So paddings with
+zeros can be sent out when Tx space is available to maintain the
+integrity of the packet format. The padded packet will be dropped on
+the receiving side.
+
+Signed-off-by: Liming Sun <limings@nvidia.com>
+Reviewed-by: Ilpo Järvinen <ilpo.jarvinen@linux.intel.com>
+Link: https://lore.kernel.org/r/20240111173106.96958-1-limings@nvidia.com
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ drivers/platform/mellanox/mlxbf-tmfifo.c | 67 ++++++++++++++++++++++++
+ 1 file changed, 67 insertions(+)
+
+diff --git a/drivers/platform/mellanox/mlxbf-tmfifo.c b/drivers/platform/mellanox/mlxbf-tmfifo.c
+index ed16ec422a7b33..b8d1e32e97ebaf 100644
+--- a/drivers/platform/mellanox/mlxbf-tmfifo.c
++++ b/drivers/platform/mellanox/mlxbf-tmfifo.c
+@@ -47,6 +47,9 @@
+ /* Message with data needs at least two words (for header & data). */
+ #define MLXBF_TMFIFO_DATA_MIN_WORDS		2
+ 
++/* Tx timeout in milliseconds. */
++#define TMFIFO_TX_TIMEOUT			2000
++
+ /* ACPI UID for BlueField-3. */
+ #define TMFIFO_BF3_UID				1
+ 
+@@ -62,12 +65,14 @@ struct mlxbf_tmfifo;
+  * @drop_desc: dummy desc for packet dropping
+  * @cur_len: processed length of the current descriptor
+  * @rem_len: remaining length of the pending packet
++ * @rem_padding: remaining bytes to send as paddings
+  * @pkt_len: total length of the pending packet
+  * @next_avail: next avail descriptor id
+  * @num: vring size (number of descriptors)
+  * @align: vring alignment size
+  * @index: vring index
+  * @vdev_id: vring virtio id (VIRTIO_ID_xxx)
++ * @tx_timeout: expire time of last tx packet
+  * @fifo: pointer to the tmfifo structure
+  */
+ struct mlxbf_tmfifo_vring {
+@@ -79,12 +84,14 @@ struct mlxbf_tmfifo_vring {
+ 	struct vring_desc drop_desc;
+ 	int cur_len;
+ 	int rem_len;
++	int rem_padding;
+ 	u32 pkt_len;
+ 	u16 next_avail;
+ 	int num;
+ 	int align;
+ 	int index;
+ 	int vdev_id;
++	unsigned long tx_timeout;
+ 	struct mlxbf_tmfifo *fifo;
+ };
+ 
+@@ -819,6 +826,50 @@ static bool mlxbf_tmfifo_rxtx_one_desc(struct mlxbf_tmfifo_vring *vring,
+ 	return true;
+ }
+ 
++static void mlxbf_tmfifo_check_tx_timeout(struct mlxbf_tmfifo_vring *vring)
++{
++	unsigned long flags;
++
++	/* Only handle Tx timeout for network vdev. */
++	if (vring->vdev_id != VIRTIO_ID_NET)
++		return;
++
++	/* Initialize the timeout or return if not expired. */
++	if (!vring->tx_timeout) {
++		/* Initialize the timeout. */
++		vring->tx_timeout = jiffies +
++			msecs_to_jiffies(TMFIFO_TX_TIMEOUT);
++		return;
++	} else if (time_before(jiffies, vring->tx_timeout)) {
++		/* Return if not timeout yet. */
++		return;
++	}
++
++	/*
++	 * Drop the packet after timeout. The outstanding packet is
++	 * released and the remaining bytes will be sent with padding byte 0x00
++	 * as a recovery. On the peer(host) side, the padding bytes 0x00 will be
++	 * either dropped directly, or appended into existing outstanding packet
++	 * thus dropped as corrupted network packet.
++	 */
++	vring->rem_padding = round_up(vring->rem_len, sizeof(u64));
++	mlxbf_tmfifo_release_pkt(vring);
++	vring->cur_len = 0;
++	vring->rem_len = 0;
++	vring->fifo->vring[0] = NULL;
++
++	/*
++	 * Make sure the load/store are in order before
++	 * returning back to virtio.
++	 */
++	virtio_mb(false);
++
++	/* Notify upper layer. */
++	spin_lock_irqsave(&vring->fifo->spin_lock[0], flags);
++	vring_interrupt(0, vring->vq);
++	spin_unlock_irqrestore(&vring->fifo->spin_lock[0], flags);
++}
++
+ /* Rx & Tx processing of a queue. */
+ static void mlxbf_tmfifo_rxtx(struct mlxbf_tmfifo_vring *vring, bool is_rx)
+ {
+@@ -841,6 +892,7 @@ static void mlxbf_tmfifo_rxtx(struct mlxbf_tmfifo_vring *vring, bool is_rx)
+ 		return;
+ 
+ 	do {
++retry:
+ 		/* Get available FIFO space. */
+ 		if (avail == 0) {
+ 			if (is_rx)
+@@ -851,6 +903,17 @@ static void mlxbf_tmfifo_rxtx(struct mlxbf_tmfifo_vring *vring, bool is_rx)
+ 				break;
+ 		}
+ 
++		/* Insert paddings for discarded Tx packet. */
++		if (!is_rx) {
++			vring->tx_timeout = 0;
++			while (vring->rem_padding >= sizeof(u64)) {
++				writeq(0, vring->fifo->tx.data);
++				vring->rem_padding -= sizeof(u64);
++				if (--avail == 0)
++					goto retry;
++			}
++		}
++
+ 		/* Console output always comes from the Tx buffer. */
+ 		if (!is_rx && devid == VIRTIO_ID_CONSOLE) {
+ 			mlxbf_tmfifo_console_tx(fifo, avail);
+@@ -860,6 +923,10 @@ static void mlxbf_tmfifo_rxtx(struct mlxbf_tmfifo_vring *vring, bool is_rx)
+ 		/* Handle one descriptor. */
+ 		more = mlxbf_tmfifo_rxtx_one_desc(vring, is_rx, &avail);
+ 	} while (more);
++
++	/* Check Tx timeout. */
++	if (avail <= 0 && !is_rx)
++		mlxbf_tmfifo_check_tx_timeout(vring);
+ }
+ 
+ /* Handle Rx or Tx queues. */
+
+From 732c35ce6d4892f7b07cc9aca61a6ad0fd400a26 Mon Sep 17 00:00:00 2001
+From: Shravan Kumar Ramani <shravankr@nvidia.com>
+Date: Wed, 17 Jan 2024 05:01:34 -0500
+Subject: [PATCH 15/20] platform/mellanox: mlxbf-pmc: Fix offset calculation
+ for crspace events
+
+The event selector fields for 2 counters are contained in one
+32-bit register and the current logic does not account for this.
+
+Fixes: 423c3361855c ("platform/mellanox: mlxbf-pmc: Add support for BlueField-3")
+Signed-off-by: Shravan Kumar Ramani <shravankr@nvidia.com>
+Reviewed-by: David Thompson <davthompson@nvidia.com>
+Reviewed-by: Vadim Pasternak <vadimp@nvidia.com>
+Link: https://lore.kernel.org/r/8834cfa496c97c7c2fcebcfca5a2aa007e20ae96.1705485095.git.shravankr@nvidia.com
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ drivers/platform/mellanox/mlxbf-pmc.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/platform/mellanox/mlxbf-pmc.c b/drivers/platform/mellanox/mlxbf-pmc.c
+index 1dd84c7a79de97..b1995ac268d77a 100644
+--- a/drivers/platform/mellanox/mlxbf-pmc.c
++++ b/drivers/platform/mellanox/mlxbf-pmc.c
+@@ -1170,7 +1170,7 @@ static int mlxbf_pmc_program_crspace_counter(int blk_num, uint32_t cnt_num,
+ 	int ret;
+ 
+ 	addr = pmc->block[blk_num].mmio_base +
+-		(rounddown(cnt_num, 2) * MLXBF_PMC_CRSPACE_PERFSEL_SZ);
++		((cnt_num / 2) * MLXBF_PMC_CRSPACE_PERFSEL_SZ);
+ 	ret = mlxbf_pmc_readl(addr, &word);
+ 	if (ret)
+ 		return ret;
+@@ -1413,7 +1413,7 @@ static int mlxbf_pmc_read_crspace_event(int blk_num, uint32_t cnt_num,
+ 	int ret;
+ 
+ 	addr = pmc->block[blk_num].mmio_base +
+-		(rounddown(cnt_num, 2) * MLXBF_PMC_CRSPACE_PERFSEL_SZ);
++		((cnt_num / 2) * MLXBF_PMC_CRSPACE_PERFSEL_SZ);
+ 	ret = mlxbf_pmc_readl(addr, &word);
+ 	if (ret)
+ 		return ret;
+
+From 118063f3803324411be0e601d560ed7d1c9824b0 Mon Sep 17 00:00:00 2001
+From: Shyam Sundar S K <Shyam-sundar.S-k@amd.com>
+Date: Tue, 23 Jan 2024 19:44:57 +0530
+Subject: [PATCH 16/20] platform/x86/amd/pmf: Get Human presence information
+ from AMD SFH driver
+
+AMD SFH driver has APIs defined to export the human presence information;
+use this within the PMF driver to send inputs to the PMF TA, so that PMF
+driver can enact to the actions coming from the TA.
+
+Signed-off-by: Shyam Sundar S K <Shyam-sundar.S-k@amd.com>
+Reviewed-by: Mario Limonciello <mario.limonciello@amd.com>
+Link: https://lore.kernel.org/r/20240123141458.3715211-1-Shyam-sundar.S-k@amd.com
+Reviewed-by: Hans de Goede <hdegoede@redhat.com>
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ drivers/platform/x86/amd/pmf/Kconfig |  1 +
+ drivers/platform/x86/amd/pmf/spc.c   | 28 ++++++++++++++++++++++++++++
+ 2 files changed, 29 insertions(+)
+
+diff --git a/drivers/platform/x86/amd/pmf/Kconfig b/drivers/platform/x86/amd/pmf/Kconfig
+index f246252bddd85d..f4fa8bd8bda832 100644
+--- a/drivers/platform/x86/amd/pmf/Kconfig
++++ b/drivers/platform/x86/amd/pmf/Kconfig
+@@ -10,6 +10,7 @@ config AMD_PMF
+ 	depends on AMD_NB
+ 	select ACPI_PLATFORM_PROFILE
+ 	depends on TEE && AMDTEE
++	depends on AMD_SFH_HID
+ 	help
+ 	  This driver provides support for the AMD Platform Management Framework.
+ 	  The goal is to enhance end user experience by making AMD PCs smarter,
+diff --git a/drivers/platform/x86/amd/pmf/spc.c b/drivers/platform/x86/amd/pmf/spc.c
+index a0423942f771e4..87ae7c41c9f8a3 100644
+--- a/drivers/platform/x86/amd/pmf/spc.c
++++ b/drivers/platform/x86/amd/pmf/spc.c
+@@ -10,6 +10,7 @@
+  */
+ 
+ #include <acpi/button.h>
++#include <linux/amd-pmf-io.h>
+ #include <linux/power_supply.h>
+ #include <linux/units.h>
+ #include "pmf.h"
+@@ -44,6 +45,7 @@ void amd_pmf_dump_ta_inputs(struct amd_pmf_dev *dev, struct ta_pmf_enact_table *
+ 	dev_dbg(dev->dev, "Max C0 Residency: %u\n", in->ev_info.max_c0residency);
+ 	dev_dbg(dev->dev, "GFX Busy: %u\n", in->ev_info.gfx_busy);
+ 	dev_dbg(dev->dev, "LID State: %s\n", in->ev_info.lid_state ? "close" : "open");
++	dev_dbg(dev->dev, "User Presence: %s\n", in->ev_info.user_present ? "Present" : "Away");
+ 	dev_dbg(dev->dev, "==== TA inputs END ====\n");
+ }
+ #else
+@@ -147,6 +149,31 @@ static int amd_pmf_get_slider_info(struct amd_pmf_dev *dev, struct ta_pmf_enact_
+ 	return 0;
+ }
+ 
++static int amd_pmf_get_sensor_info(struct amd_pmf_dev *dev, struct ta_pmf_enact_table *in)
++{
++	struct amd_sfh_info sfh_info;
++	int ret;
++
++	/* get HPD data */
++	ret = amd_get_sfh_info(&sfh_info, MT_HPD);
++	if (ret)
++		return ret;
++
++	switch (sfh_info.user_present) {
++	case SFH_NOT_DETECTED:
++		in->ev_info.user_present = 0xff; /* assume no sensors connected */
++		break;
++	case SFH_USER_PRESENT:
++		in->ev_info.user_present = 1;
++		break;
++	case SFH_USER_AWAY:
++		in->ev_info.user_present = 0;
++		break;
++	}
++
++	return 0;
++}
++
+ void amd_pmf_populate_ta_inputs(struct amd_pmf_dev *dev, struct ta_pmf_enact_table *in)
+ {
+ 	/* TA side lid open is 1 and close is 0, hence the ! here */
+@@ -155,4 +182,5 @@ void amd_pmf_populate_ta_inputs(struct amd_pmf_dev *dev, struct ta_pmf_enact_tab
+ 	amd_pmf_get_smu_info(dev, in);
+ 	amd_pmf_get_battery_info(dev, in);
+ 	amd_pmf_get_slider_info(dev, in);
++	amd_pmf_get_sensor_info(dev, in);
+ }
+
+From cedecdba60f4a42a8562574119f317ed0c674b5a Mon Sep 17 00:00:00 2001
+From: Shyam Sundar S K <Shyam-sundar.S-k@amd.com>
+Date: Tue, 23 Jan 2024 19:44:58 +0530
+Subject: [PATCH 17/20] platform/x86/amd/pmf: Get ambient light information
+ from AMD SFH driver
+
+AMD SFH driver has APIs defined to export the ambient light information;
+use this within the PMF driver to send inputs to the PMF TA, so that PMF
+driver can enact to the actions coming from the TA.
+
+Signed-off-by: Shyam Sundar S K <Shyam-sundar.S-k@amd.com>
+Reviewed-by: Mario Limonciello <mario.limonciello@amd.com>
+Link: https://lore.kernel.org/r/20240123141458.3715211-2-Shyam-sundar.S-k@amd.com
+Reviewed-by: Hans de Goede <hdegoede@redhat.com>
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ drivers/platform/x86/amd/pmf/spc.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/drivers/platform/x86/amd/pmf/spc.c b/drivers/platform/x86/amd/pmf/spc.c
+index 87ae7c41c9f8a3..a3dec14c30043e 100644
+--- a/drivers/platform/x86/amd/pmf/spc.c
++++ b/drivers/platform/x86/amd/pmf/spc.c
+@@ -46,6 +46,7 @@ void amd_pmf_dump_ta_inputs(struct amd_pmf_dev *dev, struct ta_pmf_enact_table *
+ 	dev_dbg(dev->dev, "GFX Busy: %u\n", in->ev_info.gfx_busy);
+ 	dev_dbg(dev->dev, "LID State: %s\n", in->ev_info.lid_state ? "close" : "open");
+ 	dev_dbg(dev->dev, "User Presence: %s\n", in->ev_info.user_present ? "Present" : "Away");
++	dev_dbg(dev->dev, "Ambient Light: %d\n", in->ev_info.ambient_light);
+ 	dev_dbg(dev->dev, "==== TA inputs END ====\n");
+ }
+ #else
+@@ -154,6 +155,13 @@ static int amd_pmf_get_sensor_info(struct amd_pmf_dev *dev, struct ta_pmf_enact_
+ 	struct amd_sfh_info sfh_info;
+ 	int ret;
+ 
++	/* Get ALS data */
++	ret = amd_get_sfh_info(&sfh_info, MT_ALS);
++	if (!ret)
++		in->ev_info.ambient_light = sfh_info.ambient_light;
++	else
++		return ret;
++
+ 	/* get HPD data */
+ 	ret = amd_get_sfh_info(&sfh_info, MT_HPD);
+ 	if (ret)
+
+From a692a86efe97fe0aba7cb15f38cbce866c080689 Mon Sep 17 00:00:00 2001
+From: Cong Liu <liucong2@kylinos.cn>
+Date: Wed, 24 Jan 2024 09:29:38 +0800
+Subject: [PATCH 18/20] platform/x86/amd/pmf: Fix memory leak in
+ amd_pmf_get_pb_data()
+
+amd_pmf_get_pb_data() will allocate memory for the policy buffer,
+but does not free it if copy_from_user() fails. This leads to a memory
+leak.
+
+Fixes: 10817f28e533 ("platform/x86/amd/pmf: Add capability to sideload of policy binary")
+Reviewed-by: Shyam Sundar S K <Shyam-sundar.S-k@amd.com>
+Signed-off-by: Cong Liu <liucong2@kylinos.cn>
+Link: https://lore.kernel.org/r/20240124012939.6550-1-liucong2@kylinos.cn
+Reviewed-by: Hans de Goede <hdegoede@redhat.com>
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ drivers/platform/x86/amd/pmf/tee-if.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/platform/x86/amd/pmf/tee-if.c b/drivers/platform/x86/amd/pmf/tee-if.c
+index 502ce93d5cddac..f8c0177afb0dae 100644
+--- a/drivers/platform/x86/amd/pmf/tee-if.c
++++ b/drivers/platform/x86/amd/pmf/tee-if.c
+@@ -298,8 +298,10 @@ static ssize_t amd_pmf_get_pb_data(struct file *filp, const char __user *buf,
+ 	if (!new_policy_buf)
+ 		return -ENOMEM;
+ 
+-	if (copy_from_user(new_policy_buf, buf, length))
++	if (copy_from_user(new_policy_buf, buf, length)) {
++		kfree(new_policy_buf);
+ 		return -EFAULT;
++	}
+ 
+ 	kfree(dev->policy_buf);
+ 	dev->policy_buf = new_policy_buf;
+
+From 8c898ec07a2fc1d4694e81097a48e94a3816308d Mon Sep 17 00:00:00 2001
+From: Jithu Joseph <jithu.joseph@intel.com>
+Date: Thu, 25 Jan 2024 00:22:50 -0800
+Subject: [PATCH 19/20] platform/x86/intel/ifs: Call release_firmware() when
+ handling errors.
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Missing release_firmware() due to error handling blocked any future image
+loading.
+
+Fix the return code and release_fiwmare() to release the bad image.
+
+Fixes: 25a76dbb36dd ("platform/x86/intel/ifs: Validate image size")
+Reported-by: Pengfei Xu <pengfei.xu@intel.com>
+Signed-off-by: Jithu Joseph <jithu.joseph@intel.com>
+Signed-off-by: Ashok Raj <ashok.raj@intel.com>
+Tested-by: Pengfei Xu <pengfei.xu@intel.com>
+Reviewed-by: Tony Luck <tony.luck@intel.com>
+Reviewed-by: Ilpo Järvinen <ilpo.jarvinen@linux.intel.com>
+Link: https://lore.kernel.org/r/20240125082254.424859-2-ashok.raj@intel.com
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ drivers/platform/x86/intel/ifs/load.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/platform/x86/intel/ifs/load.c b/drivers/platform/x86/intel/ifs/load.c
+index a1ee1a74fc3c4c..2cf3b4a8813f9b 100644
+--- a/drivers/platform/x86/intel/ifs/load.c
++++ b/drivers/platform/x86/intel/ifs/load.c
+@@ -399,7 +399,8 @@ int ifs_load_firmware(struct device *dev)
+ 	if (fw->size != expected_size) {
+ 		dev_err(dev, "File size mismatch (expected %u, actual %zu). Corrupted IFS image.\n",
+ 			expected_size, fw->size);
+-		return -EINVAL;
++		ret = -EINVAL;
++		goto release;
+ 	}
+ 
+ 	ret = image_sanity_check(dev, (struct microcode_header_intel *)fw->data);
+
+From 1abdf288b0ef5606f76b6e191fa6df05330e3d7e Mon Sep 17 00:00:00 2001
+From: Phoenix Chen <asbeltogf@gmail.com>
+Date: Fri, 26 Jan 2024 17:53:08 +0800
+Subject: [PATCH 20/20] platform/x86: touchscreen_dmi: Add info for the TECLAST
+ X16 Plus tablet
+
+Add touch screen info for TECLAST X16 Plus tablet.
+
+Signed-off-by: Phoenix Chen <asbeltogf@gmail.com>
+Link: https://lore.kernel.org/r/20240126095308.5042-1-asbeltogf@gmail.com
+Reviewed-by: Hans de Goede <hdegoede@redhat.com>
+Signed-off-by: Hans de Goede <hdegoede@redhat.com>
+---
+ drivers/platform/x86/touchscreen_dmi.c | 35 ++++++++++++++++++++++++++
+ 1 file changed, 35 insertions(+)
+
+diff --git a/drivers/platform/x86/touchscreen_dmi.c b/drivers/platform/x86/touchscreen_dmi.c
+index 0c673377269840..7aee5e9ff2b8dd 100644
+--- a/drivers/platform/x86/touchscreen_dmi.c
++++ b/drivers/platform/x86/touchscreen_dmi.c
+@@ -944,6 +944,32 @@ static const struct ts_dmi_data teclast_tbook11_data = {
+ 	.properties	= teclast_tbook11_props,
+ };
+ 
++static const struct property_entry teclast_x16_plus_props[] = {
++	PROPERTY_ENTRY_U32("touchscreen-min-x", 8),
++	PROPERTY_ENTRY_U32("touchscreen-min-y", 14),
++	PROPERTY_ENTRY_U32("touchscreen-size-x", 1916),
++	PROPERTY_ENTRY_U32("touchscreen-size-y", 1264),
++	PROPERTY_ENTRY_BOOL("touchscreen-inverted-y"),
++	PROPERTY_ENTRY_STRING("firmware-name", "gsl3692-teclast-x16-plus.fw"),
++	PROPERTY_ENTRY_U32("silead,max-fingers", 10),
++	PROPERTY_ENTRY_BOOL("silead,home-button"),
++	{ }
++};
++
++static const struct ts_dmi_data teclast_x16_plus_data = {
++	.embedded_fw = {
++		.name	= "silead/gsl3692-teclast-x16-plus.fw",
++		.prefix = { 0xf0, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00 },
++		.length	= 43560,
++		.sha256	= { 0x9d, 0xb0, 0x3d, 0xf1, 0x00, 0x3c, 0xb5, 0x25,
++			    0x62, 0x8a, 0xa0, 0x93, 0x4b, 0xe0, 0x4e, 0x75,
++			    0xd1, 0x27, 0xb1, 0x65, 0x3c, 0xba, 0xa5, 0x0f,
++			    0xcd, 0xb4, 0xbe, 0x00, 0xbb, 0xf6, 0x43, 0x29 },
++	},
++	.acpi_name	= "MSSL1680:00",
++	.properties	= teclast_x16_plus_props,
++};
++
+ static const struct property_entry teclast_x3_plus_props[] = {
+ 	PROPERTY_ENTRY_U32("touchscreen-size-x", 1980),
+ 	PROPERTY_ENTRY_U32("touchscreen-size-y", 1500),
+@@ -1612,6 +1638,15 @@ const struct dmi_system_id touchscreen_dmi_table[] = {
+ 			DMI_MATCH(DMI_PRODUCT_SKU, "E5A6_A1"),
+ 		},
+ 	},
++	{
++		/* Teclast X16 Plus */
++		.driver_data = (void *)&teclast_x16_plus_data,
++		.matches = {
++			DMI_MATCH(DMI_SYS_VENDOR, "TECLAST"),
++			DMI_MATCH(DMI_PRODUCT_NAME, "Default string"),
++			DMI_MATCH(DMI_PRODUCT_SKU, "D3A5_A1"),
++		},
++	},
+ 	{
+ 		/* Teclast X3 Plus */
+ 		.driver_data = (void *)&teclast_x3_plus_data,
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=f0a78b3e2a0c842cc7b4c2686f4a35681f02ca72 ---
+
+From f0a78b3e2a0c842cc7b4c2686f4a35681f02ca72 Mon Sep 17 00:00:00 2001
+From: Florian Fainelli <florian.fainelli@broadcom.com>
+Date: Mon, 8 Jan 2024 17:09:04 -0800
+Subject: [PATCH] arm64: Update __NR_compat_syscalls for statmount/listmount
+
+Commit d8b0f5465012 ("wire up syscalls for statmount/listmount") added
+two new system calls to arch/arm64/include/asm/unistd32.h but forgot to
+update the __NR_compat_syscalls number, thus causing the following build
+failures:
+
+  arch/arm64/include/asm/unistd32.h:922:24: error: array index in initializer exceeds array bounds
+    922 | #define __NR_statmount 457
+        |                        ^~~
+  arch/arm64/kernel/sys32.c:130:34: note: in definition of macro '__SYSCALL'
+    130 | #define __SYSCALL(nr, sym)      [nr] = __arm64_##sym,
+        |                                  ^~
+
+Bump up the number by two to accomodate for the new system calls added.
+
+Fixes: d8b0f5465012 ("wire up syscalls for statmount/listmount")
+Signed-off-by: Florian Fainelli <florian.fainelli@broadcom.com>
+Signed-off-by: Linus Torvalds <torvalds@linux-foundation.org>
+---
+ arch/arm64/include/asm/unistd.h | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/arch/arm64/include/asm/unistd.h b/arch/arm64/include/asm/unistd.h
+index 531effca5f1fc0..b63f870debafd4 100644
+--- a/arch/arm64/include/asm/unistd.h
++++ b/arch/arm64/include/asm/unistd.h
+@@ -39,7 +39,7 @@
+ #define __ARM_NR_compat_set_tls		(__ARM_NR_COMPAT_BASE + 5)
+ #define __ARM_NR_COMPAT_END		(__ARM_NR_COMPAT_BASE + 0x800)
+ 
+-#define __NR_compat_syscalls		457
++#define __NR_compat_syscalls		459
+ #endif
+ 
+ #define __ARCH_WANT_SYS_CLONE
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/vfs/vfs.git/commit/?id=d9e5d31084b024734e64307521414ef0ae1d5333 ---
+
+From d9e5d31084b024734e64307521414ef0ae1d5333 Mon Sep 17 00:00:00 2001
+From: Amir Goldstein <amir73il@gmail.com>
+Date: Tue, 12 Dec 2023 11:44:40 +0200
+Subject: [PATCH] fsnotify: optionally pass access range in file permission
+ hooks
+
+In preparation for pre-content permission events with file access range,
+move fsnotify_file_perm() hook out of security_file_permission() and into
+the callers.
+
+Callers that have the access range information call the new hook
+fsnotify_file_area_perm() with the access range.
+
+Reviewed-by: Jan Kara <jack@suse.cz>
+Signed-off-by: Amir Goldstein <amir73il@gmail.com>
+Link: https://lore.kernel.org/r/20231212094440.250945-6-amir73il@gmail.com
+Signed-off-by: Christian Brauner <brauner@kernel.org>
+---
+ fs/open.c                |  4 ++++
+ fs/read_write.c          | 10 ++++++++--
+ fs/readdir.c             |  4 ++++
+ fs/remap_range.c         |  8 +++++++-
+ include/linux/fsnotify.h | 13 +++++++++++--
+ security/security.c      |  8 +-------
+ 6 files changed, 35 insertions(+), 12 deletions(-)
+
+diff --git a/fs/open.c b/fs/open.c
+index 02dc608d40d81f..d877228d5939cc 100644
+--- a/fs/open.c
++++ b/fs/open.c
+@@ -304,6 +304,10 @@ int vfs_fallocate(struct file *file, int mode, loff_t offset, loff_t len)
+ 	if (ret)
+ 		return ret;
+ 
++	ret = fsnotify_file_area_perm(file, MAY_WRITE, &offset, len);
++	if (ret)
++		return ret;
++
+ 	if (S_ISFIFO(inode->i_mode))
+ 		return -ESPIPE;
+ 
+diff --git a/fs/read_write.c b/fs/read_write.c
+index e3abf603eaaf84..d4c036e82b6c38 100644
+--- a/fs/read_write.c
++++ b/fs/read_write.c
+@@ -354,6 +354,9 @@ SYSCALL_DEFINE5(llseek, unsigned int, fd, unsigned long, offset_high,
+ 
+ int rw_verify_area(int read_write, struct file *file, const loff_t *ppos, size_t count)
+ {
++	int mask = read_write == READ ? MAY_READ : MAY_WRITE;
++	int ret;
++
+ 	if (unlikely((ssize_t) count < 0))
+ 		return -EINVAL;
+ 
+@@ -371,8 +374,11 @@ int rw_verify_area(int read_write, struct file *file, const loff_t *ppos, size_t
+ 		}
+ 	}
+ 
+-	return security_file_permission(file,
+-				read_write == READ ? MAY_READ : MAY_WRITE);
++	ret = security_file_permission(file, mask);
++	if (ret)
++		return ret;
++
++	return fsnotify_file_area_perm(file, mask, ppos, count);
+ }
+ EXPORT_SYMBOL(rw_verify_area);
+ 
+diff --git a/fs/readdir.c b/fs/readdir.c
+index c8c46e29443139..278bc025473274 100644
+--- a/fs/readdir.c
++++ b/fs/readdir.c
+@@ -96,6 +96,10 @@ int iterate_dir(struct file *file, struct dir_context *ctx)
+ 	if (res)
+ 		goto out;
+ 
++	res = fsnotify_file_perm(file, MAY_READ);
++	if (res)
++		goto out;
++
+ 	res = down_read_killable(&inode->i_rwsem);
+ 	if (res)
+ 		goto out;
+diff --git a/fs/remap_range.c b/fs/remap_range.c
+index 12131f2a6c9e8c..f8c1120b8311f6 100644
+--- a/fs/remap_range.c
++++ b/fs/remap_range.c
+@@ -102,7 +102,9 @@ static int generic_remap_checks(struct file *file_in, loff_t pos_in,
+ static int remap_verify_area(struct file *file, loff_t pos, loff_t len,
+ 			     bool write)
+ {
++	int mask = write ? MAY_WRITE : MAY_READ;
+ 	loff_t tmp;
++	int ret;
+ 
+ 	if (unlikely(pos < 0 || len < 0))
+ 		return -EINVAL;
+@@ -110,7 +112,11 @@ static int remap_verify_area(struct file *file, loff_t pos, loff_t len,
+ 	if (unlikely(check_add_overflow(pos, len, &tmp)))
+ 		return -EINVAL;
+ 
+-	return security_file_permission(file, write ? MAY_WRITE : MAY_READ);
++	ret = security_file_permission(file, mask);
++	if (ret)
++		return ret;
++
++	return fsnotify_file_area_perm(file, mask, &pos, len);
+ }
+ 
+ /*
+diff --git a/include/linux/fsnotify.h b/include/linux/fsnotify.h
+index 0a9d6a8a747ace..11e6434b8e714a 100644
+--- a/include/linux/fsnotify.h
++++ b/include/linux/fsnotify.h
+@@ -101,9 +101,10 @@ static inline int fsnotify_file(struct file *file, __u32 mask)
+ }
+ 
+ /*
+- * fsnotify_file_perm - permission hook before file access
++ * fsnotify_file_area_perm - permission hook before access to file range
+  */
+-static inline int fsnotify_file_perm(struct file *file, int perm_mask)
++static inline int fsnotify_file_area_perm(struct file *file, int perm_mask,
++					  const loff_t *ppos, size_t count)
+ {
+ 	__u32 fsnotify_mask = FS_ACCESS_PERM;
+ 
+@@ -120,6 +121,14 @@ static inline int fsnotify_file_perm(struct file *file, int perm_mask)
+ 	return fsnotify_file(file, fsnotify_mask);
+ }
+ 
++/*
++ * fsnotify_file_perm - permission hook before file access
++ */
++static inline int fsnotify_file_perm(struct file *file, int perm_mask)
++{
++	return fsnotify_file_area_perm(file, perm_mask, NULL, 0);
++}
++
+ /*
+  * fsnotify_open_perm - permission hook before file open
+  */
+diff --git a/security/security.c b/security/security.c
+index d7f3703c590560..2a7fc7881cbca2 100644
+--- a/security/security.c
++++ b/security/security.c
+@@ -2580,13 +2580,7 @@ int security_kernfs_init_security(struct kernfs_node *kn_dir,
+  */
+ int security_file_permission(struct file *file, int mask)
+ {
+-	int ret;
+-
+-	ret = call_int_hook(file_permission, 0, file, mask);
+-	if (ret)
+-		return ret;
+-
+-	return fsnotify_file_perm(file, mask);
++	return call_int_hook(file_permission, 0, file, mask);
+ }
+ 
+ /**
+
+
+# --- Patch from: https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=1e8c813b083c4122dfeaa5c3b11028331026e85d ---
+
+From 1e8c813b083c4122dfeaa5c3b11028331026e85d Mon Sep 17 00:00:00 2001
+From: Christoph Hellwig <hch@lst.de>
+Date: Wed, 31 May 2023 14:55:32 +0200
+Subject: [PATCH] PM: hibernate: don't use early_lookup_bdev in resume_store
+
+resume_store is a sysfs attribute written during normal kernel runtime,
+and it should not use the early_lookup_bdev API that bypasses all normal
+path based permission checking, and might cause problems with certain
+container environments renaming devices.
+
+Switch to lookup_bdev, which does a normal path lookup instead, and fall
+back to trying to parse a numeric dev_t just like early_lookup_bdev did.
+
+Note that this strictly speaking changes the kernel ABI as the PARTUUID=
+and PARTLABEL= style syntax is now not available during a running
+systems.  They never were intended for that, but this breaks things
+we'll have to figure out a way to make them available again.  But if
+avoidable in any way I'd rather avoid that.
+
+Fixes: 421a5fa1a6cf ("PM / hibernate: use name_to_dev_t to parse resume")
+Signed-off-by: Christoph Hellwig <hch@lst.de>
+Acked-by: Rafael J. Wysocki <rafael@kernel.org>
+Link: https://lore.kernel.org/r/20230531125535.676098-22-hch@lst.de
+Signed-off-by: Jens Axboe <axboe@kernel.dk>
+---
+ kernel/power/hibernate.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/kernel/power/hibernate.c b/kernel/power/hibernate.c
+index c52dedb9f7c8e8..7ae95ec72f9902 100644
+--- a/kernel/power/hibernate.c
++++ b/kernel/power/hibernate.c
+@@ -1178,7 +1178,23 @@ static ssize_t resume_store(struct kobject *kobj, struct kobj_attribute *attr,
+ 	if (!name)
+ 		return -ENOMEM;
+ 
+-	error = early_lookup_bdev(name, &dev);
++	error = lookup_bdev(name, &dev);
++	if (error) {
++		unsigned maj, min, offset;
++		char *p, dummy;
++
++		if (sscanf(name, "%u:%u%c", &maj, &min, &dummy) == 2 ||
++		    sscanf(name, "%u:%u:%u:%c", &maj, &min, &offset,
++				&dummy) == 3) {
++			dev = MKDEV(maj, min);
++			if (maj != MAJOR(dev) || min != MINOR(dev))
++				error = -EINVAL;
++		} else {
++			dev = new_decode_dev(simple_strtoul(name, &p, 16));
++			if (*p)
++				error = -EINVAL;
++		}
++	}
+ 	kfree(name);
+ 	if (error)
+ 		return error;

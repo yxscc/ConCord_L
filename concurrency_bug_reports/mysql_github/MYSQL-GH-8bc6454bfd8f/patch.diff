@@ -1,0 +1,330 @@
+
+
+# --- Patch from: https://github.com/mysql/mysql-server/commit/8bc6454bfd8fc676aa047332b6c41c76a89c4357 ---
+
+From 8bc6454bfd8fc676aa047332b6c41c76a89c4357 Mon Sep 17 00:00:00 2001
+From: Gabor Buella <gabor.buella@oracle.com>
+Date: Wed, 5 Jun 2024 16:40:36 +0200
+Subject: [PATCH] Bug#35200385 The parallel tablespace scan in 8.0 doesn't work
+ as expected
+
+Problem:
+Validate_files::validate opens ibd files in multiple threads, but
+this file operation is protected using a mutex, which is originally
+used for protecting access to in-memory data structures during
+validation. This is unnecessary, as each thread can freely open a
+separate ibd file.
+
+Solution:
+Narrow down the scope protected with said mutex, making sure that
+the ibd files are checked outside that scope
+The mutex now only used when accessing the vector of moved
+tablespaces.
+
+Change-Id: I094ec539b230efa07c7c2757407160e698e38c0c
+---
+ storage/innobase/fil/fil0fil.cc       | 81 ++++++++++++++-------------
+ storage/innobase/handler/ha_innodb.cc | 25 +++------
+ storage/innobase/include/log0recv.h   |  4 +-
+ storage/innobase/log/log0recv.cc      | 35 ++++--------
+ 4 files changed, 66 insertions(+), 79 deletions(-)
+
+diff --git a/storage/innobase/fil/fil0fil.cc b/storage/innobase/fil/fil0fil.cc
+index 8cb05aed7ac7..84e44ce43017 100644
+--- a/storage/innobase/fil/fil0fil.cc
++++ b/storage/innobase/fil/fil0fil.cc
+@@ -1579,6 +1579,7 @@ class Fil_system {
+   void moved(dd::Object_id object_id, space_id_t space_id,
+              const char *space_name, const std::string &old_path,
+              const std::string &new_path, bool before_90000) {
++    std::lock_guard guard(m_moved_mutex);
+     m_moved.push_back(
+         {object_id, space_id, space_name, old_path, new_path, before_90000});
+   }
+@@ -1768,6 +1769,9 @@ class Fil_system {
+   update the DD when it is safe to do so. */
+   dd_fil::Tablespaces m_moved;
+ 
++  /** Mutex protecting the list of relocated tablespaces */
++  std::mutex m_moved_mutex;
++
+   /** Tablespace directories scanned at startup */
+   Tablespace_dirs m_dirs;
+ 
+@@ -9805,32 +9809,37 @@ bool fil_op_replay_rename_for_ddl(const page_id_t &page_id,
+ @param[in]      space_id                Tablespace ID to lookup
+ @return true if the space ID is known. */
+ bool Fil_system::lookup_for_recovery(space_id_t space_id) {
+-  ut_ad(recv_recovery_is_on() || Log_DDL::is_in_recovery());
+-
+   /* Single threaded code, no need to acquire mutex. */
+-  const auto result = get_scanned_filename_by_space_id(space_id);
++  const bool is_known =
++      get_scanned_filename_by_space_id(space_id).second != nullptr;
+ 
+   if (recv_recovery_is_on()) {
+-    const auto &end = recv_sys->deleted.end();
+-    const auto &it = recv_sys->deleted.find(space_id);
+-
+-    if (result.second == nullptr) {
+-      /* If it wasn't deleted after finding it on disk then
+-      we tag it as missing. */
+-
+-      if (it == end) {
++    /* Simple consistency checks */
++    if (is_known) {
++      /* It could only be in missing_ids if it was added here earlier,
++      because get_scanned_filename_by_space_id has not found it. But it
++      could not be a known space_id now, it would mean something went
++      quite wrong. */
++      ut_a(!recv_sys->missing_ids.contains(space_id));
++
++      /* Every time a space_id is marked deleted, the path
++      is also removed from m_dirs. */
++      ut_a(!recv_sys->deleted.contains(space_id));
++    } else {
++      /* Should belong to exactly one of `deleted` or `missing_ids`, as whenever
++      adding to deleted we remove from missing_ids, and
++      we add to missing_ids only if it's not in deleted. */
++      if (recv_sys->deleted.contains(space_id)) {
++        ut_a(!recv_sys->missing_ids.contains(space_id));
++      } else {
+         recv_sys->missing_ids.insert(space_id);
+       }
+-
+-      return false;
+     }
+-
+-    /* Check that it wasn't deleted. */
+-
+-    return (it == end);
++  } else {
++    ut_a(Log_DDL::is_in_recovery());
+   }
+ 
+-  return (result.second != nullptr);
++  return is_known;
+ }
+ 
+ /** Lookup the tablespace ID.
+@@ -9898,6 +9907,7 @@ Fil_state fil_tablespace_path_equals(space_id_t space_id,
+                                      std::string old_path,
+                                      bool data_dir_flag_missing,
+                                      std::string *new_path) {
++  ut_a(!recv_recovery_is_on());
+   ut_ad((fsp_is_ibd_tablespace(space_id) &&
+          Fil_path::has_suffix(IBD, old_path)) ||
+         fsp_is_undo_tablespace(space_id));
+@@ -9921,9 +9931,6 @@ Fil_state fil_tablespace_path_equals(space_id_t space_id,
+     undo::spaces->s_unlock();
+   }
+ 
+-  /* Single threaded code, no need to acquire mutex. */
+-  const auto &end = recv_sys->deleted.end();
+-  const auto &it = recv_sys->deleted.find(space_id);
+   const auto result = fil_system->get_scanned_filename_by_space_id(space_id);
+ 
+   if (result.second == nullptr) {
+@@ -9944,19 +9951,16 @@ Fil_state fil_tablespace_path_equals(space_id_t space_id,
+       return Fil_state::MATCHES;
+     }
+ 
+-    /* If it wasn't deleted during redo apply, we tag it as missing. */
+-
+-    if (it == end && recv_recovery_is_on()) {
+-      recv_sys->missing_ids.insert(space_id);
+-    }
+-
+     return Fil_state::MISSING;
+   }
+ 
+-  /* Check if it was deleted according to the redo log. */
+-  if (it != end) {
+-    return Fil_state::DELETED;
+-  }
++  /* While we redo the MLOG_FILE_DELETE in the redo log recovery, we are adding
++  the space to the deleted list and we remove it from the tablespace_scanning
++  mapping. A space once deleted, can't be created with the same ID. So we should
++  never reach here with deleted space. We are running in context of threads of
++  DD validation. No one is modifying this data in parallel
++  so it is safe to read it without mutex protection. */
++  ut_a(!recv_sys->deleted.contains(space_id));
+ 
+   /* A file with this space_id was found during scanning.
+   Validate its location and check if it was moved from where
+@@ -10105,20 +10109,21 @@ or MLOG_FILE_RENAME record. These could not be recovered.
+         ignore redo log records during the apply phase */
+ bool Fil_system::check_missing_tablespaces() {
+   bool missing = false;
+-  const auto end = recv_sys->deleted.end();
+ 
+   /* Called in single threaded mode, no need to acquire the mutex. */
+ 
+   recv_sys->dblwr->check_missing_tablespaces();
+ 
+   for (auto space_id : recv_sys->missing_ids) {
+-    if (recv_sys->deleted.find(space_id) != end) {
+-      continue;
+-    }
++    /* space_id can't belong to recv_sys->deleted, because whenever we insert
++    an id into it, we remove it from recv_sys->missing_ids, and we insert into
++    recv_sys->missing_ids only if it's not in recv_sys->deleted.
++    No space id should be present in both containers. */
++    ut_a(!recv_sys->deleted.contains(space_id));
+ 
+-    const auto result = get_scanned_filename_by_space_id(space_id);
++    const auto result = get_scanned_filename_by_space_id(space_id).second;
+ 
+-    if (result.second == nullptr) {
++    if (result == nullptr) {
+       if (fsp_is_undo_tablespace(space_id)) {
+         /* This could happen if an undo truncate is in progress because
+         undo tablespace construction is not redo logged.  The DD is updated
+@@ -10131,7 +10136,7 @@ bool Fil_system::check_missing_tablespaces() {
+       missing = true;
+ 
+     } else {
+-      ut_a(!result.second->empty());
++      ut_a(!result->empty());
+     }
+   }
+ 
+diff --git a/storage/innobase/handler/ha_innodb.cc b/storage/innobase/handler/ha_innodb.cc
+index 5227343a4d62..9efefed4ad57 100644
+--- a/storage/innobase/handler/ha_innodb.cc
++++ b/storage/innobase/handler/ha_innodb.cc
+@@ -3349,8 +3349,7 @@ class Validate_files {
+  public:
+   /** Constructor */
+   Validate_files()
+-      : m_mutex(),
+-        m_space_max_id(),
++      : m_space_max_id(),
+         m_n_to_check(),
+         m_n_threads(),
+         m_start_time(std::chrono::steady_clock::time_point{}),
+@@ -3390,11 +3389,8 @@ class Validate_files {
+   space_id_t get_space_max_id() const { return (m_space_max_id); }
+ 
+  private:
+-  /** Mutex protecting the parallel check. */
+-  std::mutex m_mutex;
+-
+   /** Maximum tablespace ID found. */
+-  space_id_t m_space_max_id;
++  std::atomic<space_id_t> m_space_max_id;
+ 
+   /** Number of tablespaces to check. */
+   size_t m_n_to_check;
+@@ -3528,14 +3524,13 @@ void Validate_files::check(const Const_iter &begin, const Const_iter &end,
+       break;
+     }
+ 
+-    {
+-      std::lock_guard<std::mutex> guard(m_mutex);
+-
+-      if (!dict_sys_t::is_reserved(space_id) && space_id > m_space_max_id) {
+-        /* Currently try to find the max space_id only.
+-        It should be able to reuse the deleted smaller ones later */
+-        m_space_max_id = space_id;
+-      }
++    if (!dict_sys_t::is_reserved(space_id)) {
++      /* Currently try to find the max space_id only.
++      It should be able to reuse the deleted smaller ones later */
++      auto current_max = m_space_max_id.load();
++      while (current_max < space_id &&
++             !m_space_max_id.compare_exchange_weak(current_max, space_id))
++        ;
+     }
+ 
+     /* System and temp files are tracked and opened separately.
+@@ -3625,8 +3620,6 @@ void Validate_files::check(const Const_iter &begin, const Const_iter &end,
+     Fil_path::normalize(dd_path);
+     Fil_state state = Fil_state::MATCHES;
+ 
+-    std::lock_guard<std::mutex> guard(m_mutex);
+-
+     state = fil_tablespace_path_equals(space_id, space_name, fsp_flags, dd_path,
+                                        data_directory_property_in_dd_missing,
+                                        &new_path);
+diff --git a/storage/innobase/include/log0recv.h b/storage/innobase/include/log0recv.h
+index 46cce7fa17c2..2c6d07244898 100644
+--- a/storage/innobase/include/log0recv.h
++++ b/storage/innobase/include/log0recv.h
+@@ -47,8 +47,8 @@ this program; if not, write to the Free Software Foundation, Inc.,
+ #include "ut0new.h"
+ 
+ #include <list>
+-#include <set>
+ #include <unordered_map>
++#include <unordered_set>
+ 
+ class MetadataRecover;
+ class PersistentTableMetadata;
+@@ -398,7 +398,7 @@ struct recv_sys_t {
+     Pages m_pages;
+   };
+ 
+-  using Missing_Ids = std::set<space_id_t>;
++  using Missing_Ids = std::unordered_set<space_id_t>;
+ 
+   using Spaces = std::unordered_map<space_id_t, Space, std::hash<space_id_t>,
+                                     std::equal_to<space_id_t>>;
+diff --git a/storage/innobase/log/log0recv.cc b/storage/innobase/log/log0recv.cc
+index 6a9ce54e09f5..02aa24e75467 100644
+--- a/storage/innobase/log/log0recv.cc
++++ b/storage/innobase/log/log0recv.cc
+@@ -3029,20 +3029,14 @@ static bool recv_single_rec(byte *ptr, byte *end_ptr) {
+ 
+     default:
+ 
+-      if (recv_recovery_on) {
++      if (recv_recovery_on
+ #ifndef UNIV_HOTBACKUP
+-        if (space_id == TRX_SYS_SPACE ||
+-            fil_tablespace_lookup_for_recovery(space_id)) {
+-#endif /* !UNIV_HOTBACKUP */
+-
+-          recv_add_to_hash_table(type, space_id, page_no, body, ptr + len,
+-                                 old_lsn, recv_sys->recovered_lsn);
+-
+-#ifndef UNIV_HOTBACKUP
+-        } else {
+-          recv_sys->missing_ids.insert(space_id);
+-        }
++          && (space_id == TRX_SYS_SPACE ||
++              fil_tablespace_lookup_for_recovery(space_id))
+ #endif /* !UNIV_HOTBACKUP */
++      ) {
++        recv_add_to_hash_table(type, space_id, page_no, body, ptr + len,
++                               old_lsn, recv_sys->recovered_lsn);
+       }
+ 
+       [[fallthrough]];
+@@ -3212,20 +3206,15 @@ static bool recv_multi_rec(byte *ptr, byte *end_ptr) {
+           break;
+         }
+ 
+-        if (recv_recovery_on) {
++        if (recv_recovery_on
+ #ifndef UNIV_HOTBACKUP
+-          if (space_id == TRX_SYS_SPACE ||
+-              fil_tablespace_lookup_for_recovery(space_id)) {
++            && (space_id == TRX_SYS_SPACE ||
++                fil_tablespace_lookup_for_recovery(space_id))
+ #endif /* !UNIV_HOTBACKUP */
++        ) {
+ 
+-            recv_add_to_hash_table(type, space_id, page_no, body, ptr + len,
+-                                   old_lsn, new_recovered_lsn);
+-
+-#ifndef UNIV_HOTBACKUP
+-          } else {
+-            recv_sys->missing_ids.insert(space_id);
+-          }
+-#endif /* !UNIV_HOTBACKUP */
++          recv_add_to_hash_table(type, space_id, page_no, body, ptr + len,
++                                 old_lsn, new_recovered_lsn);
+         }
+     }
+ 

@@ -1,0 +1,60 @@
+{
+  "sections": [
+    {
+      "files": [
+        {
+          "path": "arch/riscv/net/bpf_jit_comp64.c",
+          "changed_lines": [
+            "+\t\tif (insn->src_reg == BPF_PSEUDO_KFUNC_CALL) {",
+            "+\t\t\tconst struct btf_func_model *fm;",
+            "+\t\t\tint idx;",
+            "+",
+            "+\t\t\tfm = bpf_jit_find_kfunc_model(ctx->prog, insn);",
+            "+\t\t\tif (!fm)",
+            "+\t\t\t\treturn -EINVAL;",
+            "+",
+            "+\t\t\tfor (idx = 0; idx < fm->nr_args; idx++) {",
+            "+\t\t\t\tu8 reg = bpf_to_rv_reg(BPF_REG_1 + idx, ctx);",
+            "+",
+            "+\t\t\t\tif (fm->arg_size[idx] == sizeof(int))",
+            "+\t\t\t\t\temit_sextw(reg, reg, ctx);",
+            "+\t\t\t}",
+            "+\t\t}",
+            "+"
+          ],
+          "hunks": [
+            {
+              "old_start": 1463,
+              "new_start": 1463
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] riscv, bpf: Fix kfunc parameters incompatibility between bpf\n and riscv abi\n\nWe encountered a failing case when running selftest in no_alu32 mode:\n\nThe failure case is `kfunc_call/kfunc_call_test4` and its source code is\nlike bellow:\n```\nlong bpf_kfunc_call_test4(signed char a, short b, int c, long d) __ksym;\nint kfunc_call_test4(struct __sk_buff *skb)\n{\n\t...\n\ttmp = bpf_kfunc_call_test4(-3, -30, -200, -1000);\n\t...\n}\n```\n\nAnd its corresponding asm code is:\n```\n0: r1 = -3\n1: r2 = -30\n2: r3 = 0xffffff38 # opcode: 18 03 00 00 38 ff ff ff 00 00 00 00 00 00 00 00\n4: r4 = -1000\n5: call bpf_kfunc_call_test4\n```\n\ninsn 2 is parsed to ld_imm64 insn to emit 0x00000000ffffff38 imm, and\nconverted to int type and then send to bpf_kfunc_call_test4. But since\nit is zero-extended in the bpf calling convention, riscv jit will\ndirectly treat it as an unsigned 32-bit int value, and then fails with\nthe message \"actual 4294966063 != expected -1234\".\n\nThe reason is the incompatibility between bpf and riscv abi, that is,\nbpf will do zero-extension on uint, but riscv64 requires sign-extension\non int or uint. We can solve this problem by sign extending the 32-bit\nparameters in kfunc.\n\nThe issue is related to [0], and thanks to Yonghong and Alexei.\n\nLink: https://github.com/llvm/llvm-project/pull/84874 [0]\nFixes: d40c3847b485 (\"riscv, bpf: Add kfunc support for RV64\")\nSigned-off-by: Pu Lehui <pulehui@huawei.com>\nTested-by: Puranjay Mohan <puranjay12@gmail.com>\nReviewed-by: Puranjay Mohan <puranjay12@gmail.com>\nLink: https://lore.kernel.org/r/20240324103306.2202954-1-pulehui@huaweicloud.com\nSigned-off-by: Alexei Starovoitov <ast@kernel.org>\n---\n arch/riscv/net/bpf_jit_comp64.c | 16 ++++++++++++++++\n 1 file changed, 16 insertions(+)",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/bpf/bpf.git/commit/?id=443574b033876c85a35de4c65c14f7fe092222b2"
+    },
+    {
+      "files": [
+        {
+          "path": "net/unix/af_unix.c",
+          "changed_lines": [
+            "-\t\t\t\tconsume_skb(skb);",
+            "+\t\t\t\tWRITE_ONCE(u->oob_skb, NULL);",
+            "+\t\t\t\tif (!WARN_ON_ONCE(skb_unref(skb)))",
+            "+\t\t\t\t\tkfree_skb(skb);"
+          ],
+          "hunks": [
+            {
+              "old_start": 2665,
+              "new_start": 2665
+            }
+          ],
+          "functions": []
+        }
+      ],
+      "commit_message": "[PATCH] af_unix: Clear stale u->oob_skb.\n\nsyzkaller started to report deadlock of unix_gc_lock after commit\n4090fa373f0e (\"af_unix: Replace garbage collection algorithm.\"), but\nit just uncovers the bug that has been there since commit 314001f0bf92\n(\"af_unix: Add OOB support\").\n\nThe repro basically does the following.\n\n  from socket import *\n  from array import array\n\n  c1, c2 = socketpair(AF_UNIX, SOCK_STREAM)\n  c1.sendmsg([b'a'], [(SOL_SOCKET, SCM_RIGHTS, array(\"i\", [c2.fileno()]))], MSG_OOB)\n  c2.recv(1)  # blocked as no normal data in recv queue\n\n  c2.close()  # done async and unblock recv()\n  c1.close()  # done async and trigger GC\n\nA socket sends its file descriptor to itself as OOB data and tries to\nreceive normal data, but finally recv() fails due to async close().\n\nThe problem here is wrong handling of OOB skb in manage_oob().  When\nrecvmsg() is called without MSG_OOB, manage_oob() is called to check\nif the peeked skb is OOB skb.  In such a case, manage_oob() pops it\nout of the receive queue but does not clear unix_sock(sk)->oob_skb.\nThis is wrong in terms of uAPI.\n\nLet's say we send \"hello\" with MSG_OOB, and \"world\" without MSG_OOB.\nThe 'o' is handled as OOB data.  When recv() is called twice without\nMSG_OOB, the OOB data should be lost.\n\n  >>> from socket import *\n  >>> c1, c2 = socketpair(AF_UNIX, SOCK_STREAM, 0)\n  >>> c1.send(b'hello', MSG_OOB)  # 'o' is OOB data\n  5\n  >>> c1.send(b'world')\n  5\n  >>> c2.recv(5)  # OOB data is not received\n  b'hell'\n  >>> c2.recv(5)  # OOB date is skipped\n  b'world'\n  >>> c2.recv(5, MSG_OOB)  # This should return an error\n  b'o'\n\nIn the same situation, TCP actually returns -EINVAL for the last\nrecv().\n\nAlso, if we do not clear unix_sk(sk)->oob_skb, unix_poll() always set\nEPOLLPRI even though the data has passed through by previous recv().\n\nTo avoid these issues, we must clear unix_sk(sk)->oob_skb when dequeuing\nit from recv queue.\n\nThe reason why the old GC did not trigger the deadlock is because the\nold GC relied on the ",
+      "source_url": "https://git.kernel.org/pub/scm/linux/kernel/git/torvalds/linux.git/commit/?id=b46f4eaa4f0ec38909fb0072eea3aeddb32f954e"
+    }
+  ]
+}
