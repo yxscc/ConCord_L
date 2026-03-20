@@ -1,6 +1,6 @@
 # Module Dataset Selection Report
 
-Generated: 2026-03-17
+Generated: 2026-03-17 (Updated: 2026-03-19)
 
 ## Overview
 
@@ -69,6 +69,8 @@ Generated: 2026-03-17
 
 **总计**: 3 个模块, 67 个高质量 bug
 
+> **注**: 2026-03-19 新增了 4 个小型模块，见下方"新增小型模块"章节。
+
 ### 选择理由
 
 1. **fs/btrfs** (15 bugs)
@@ -86,16 +88,56 @@ Generated: 2026-03-17
    - 包含 UAF、DataRace、Deadlock 三种主要类型
    - 适合全面评估工具能力
 
+## 新增小型模块（2026-03-19 更新）
+
+为补充评估数据集，新增以下 4 个小型模块（均 <100K LOC），适合快速评估：
+
+### 新增选定模块
+
+| 模块 | LOC | 版本 | 日期 | Bug 数 | 类型分布 |
+|------|----:|------|------|-------:|----------|
+| **net/tipc** | 27K | 60c253069632^ | 2018-01-19 | 24 | UAF:18, RCU:3, Deadlock:1, unknown:2 |
+| **net/xfrm** | 17K | 12750abad517^ | 2019-01-09 | 18 | UAF:9, RCU:5, DataRace:3, Deadlock:1 |
+| **net/sctp** | 43K | 1d88ba1ebb27^ | 2018-06-05 | 18 | UAF:12, RCU:3, DataRace:2, Deadlock:1 |
+| **net/l2tp** | 7K | 6b9f34239b00^ | 2018-04-11 | 14 | Deadlock:7, UAF:6, DataRace:1 |
+
+**新增总计**: 4 个模块, 74 个高质量 bug
+
+### 新增模块选择理由
+
+1. **net/tipc** (27K LOC, 24 bugs) — **推荐首选**
+   - 代码量适中，bug 数量最多
+   - 以 UAF 为主（75%），符合工具特长
+   - TIPC 协议栈自包含性好
+
+2. **net/xfrm** (17K LOC, 18 bugs)
+   - IPsec/XFRM 子系统，安全相关
+   - 类型多样：UAF、RCU、DataRace 均有覆盖
+   - 代码量小，运行快
+
+3. **net/sctp** (43K LOC, 18 bugs)
+   - SCTP 协议实现，网络子系统经典模块
+   - UAF 占比高（67%）
+   - 并发场景丰富
+
+4. **net/l2tp** (7K LOC, 14 bugs) — **最小模块**
+   - 代码量最小，适合快速验证
+   - Deadlock 和 UAF 各半，类型均衡
+   - L2TP 隧道协议，场景典型
+
 ## 备选模块
 
 以下模块也通过了筛选，可作为备选：
 
-| 模块 | 模块内 Bug | 总 Bug | 类型 |
-|------|------------|--------|------|
-| kernel/rcu | 42 | 50 | RCU:36, DataRace:6 |
-| kernel/trace | 5 | 52 | UAF:2, Deadlock:2, Other:1 |
+| 模块 | LOC | 模块内 Bug | 类型 |
+|------|----:|------------|------|
+| net/bluetooth | 60K | 21 | UAF:18, Deadlock:1 |
+| net/sched | 61K | 24 | UAF:18, Deadlock:4 |
+| net/netlink | 5K | 20 | UAF:11, DataRace:7, Deadlock:2 |
+| kernel/rcu | — | 48 | RCU:37, DataRace:10 |
+| kernel/trace | 68K | 20 | UAF:7, Deadlock:6 |
 
-**kernel/rcu** 虽然 bug 数多，但类型过于单一（72% 为 RCU 类型），可能不适合全面评估。
+**kernel/rcu** 虽然 bug 数多，但类型过于单一（77% 为 RCU 类型），可能不适合全面评估。
 
 ## 生成的文件
 
@@ -151,9 +193,22 @@ python experiments/evaluation/run_multi_target_eval.py --all
 ### 效率提升
 
 相比逐个 bug 评估：
-- **版本切换**: 从 67 次减少到 3 次
-- **图构建**: 从 67 次减少到 3 次
+- **版本切换**: 从 141 次减少到 7 次（原 3 + 新增 4）
+- **图构建**: 从 141 次减少到 7 次
 - **预计效率提升**: ~20 倍
+
+### 运行新增小型模块
+
+```bash
+# net/tipc (推荐首选，24 bugs)
+cd /home/ConCord/targets/linux.git
+git checkout 60c253069632^
+python experiments/evaluation/run_multi_target_eval.py --targets net/tipc
+
+# net/l2tp (最小模块，14 bugs)
+git checkout 6b9f34239b00^
+python experiments/evaluation/run_multi_target_eval.py --targets net/l2tp
+```
 
 ## 附录：Bug 类型说明
 

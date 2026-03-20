@@ -2754,6 +2754,8 @@ class V4PatternChecker:
         - equal($a, $b): $a 和 $b 的绑定值必须相同
         - same_obj($a, $b): $a 和 $b 必须指向同一对象（轻量归一化比较）
         - not_same_obj($a, $b): $a 和 $b 不能指向同一对象
+        - contains($container, $member): $member 是 $container 的成员字段
+        - member_of($member, $container): $member 是 $container 的成员字段（反向语义）
         
         返回 True 如果所有约束都满足，否则返回 False。
         """
@@ -2779,7 +2781,58 @@ class V4PatternChecker:
             elif c.kind == "not_same_obj":
                 if self._same_object_value(left_val, right_val):
                     return False
+            elif c.kind == "contains":
+                # left_val (container) 必须包含 right_val (member)
+                if not self._is_member_of_container(right_val, left_val):
+                    return False
+            elif c.kind == "member_of":
+                # left_val (member) 必须是 right_val (container) 的成员
+                if not self._is_member_of_container(left_val, right_val):
+                    return False
         return True
+    
+    def _is_member_of_container(self, member_expr: str, container_expr: str) -> bool:
+        """
+        检查 member_expr 是否是 container_expr 的成员字段。
+        
+        例如：
+        - _is_member_of_container("dev->tx_work", "dev") -> True
+        - _is_member_of_container("priv->work", "priv") -> True
+        - _is_member_of_container("work", "dev") -> False (无法确定关系)
+        - _is_member_of_container("&dev->tx_work", "dev") -> True
+        
+        策略：
+        1. 规范化两个表达式
+        2. 检查 member 是否以 container-> 或 container. 开头
+        3. 支持 & 前缀和类型转换
+        """
+        if not member_expr or not container_expr:
+            return False
+        
+        # 规范化
+        member = self._normalize_expr_for_alias(member_expr)
+        container = self._normalize_expr_for_alias(container_expr)
+        
+        if not member or not container:
+            return False
+        
+        # 直接检查前缀关系
+        if member.startswith(container + "->") or member.startswith(container + "."):
+            return True
+        
+        # 检查是否有共同的 base（启发式）
+        # 例如：member = "priv->tx_work", container = "priv"
+        member_base, _ = self._extract_base_and_field(member)
+        if member_base == container:
+            return True
+        
+        # 检查嵌套情况：member = "dev->priv->work", container = "dev"
+        if member_base and member_base.startswith(container + "->"):
+            return True
+        if member_base and member_base.startswith(container + "."):
+            return True
+        
+        return False
 
     def _expr_to_binding_name(self, expr: Expr) -> str:
         """

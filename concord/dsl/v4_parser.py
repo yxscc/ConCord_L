@@ -276,7 +276,9 @@ class V4DSLParser:
                 
                 # 解析 binding 约束:
                 # not_equal($a, $b), equal($a, $b), same_obj($a, $b), not_same_obj($a, $b)
-                constraint_pattern = r"(not_equal|equal|same_obj|not_same_obj)\s*\(\s*([^,]+?)\s*,\s*([^)]+?)\s*\)"
+                # contains($container, $member): $member 是 $container 的成员字段
+                # member_of($member, $container): $member 是 $container 的成员字段（反向语义）
+                constraint_pattern = r"(not_equal|equal|same_obj|not_same_obj|contains|member_of)\s*\(\s*([^,]+?)\s*,\s*([^)]+?)\s*\)"
                 for m in re.finditer(constraint_pattern, p):
                     kind = m.group(1)
                     left_expr = self._parse_expr(m.group(2).strip())
@@ -294,7 +296,7 @@ class V4DSLParser:
                     ternary_matches.add(m.start())
                     negated = bool(m.group(1))
                     pred_name = m.group(2)
-                    if pred_name in ("not_equal", "equal", "same_obj", "not_same_obj"):
+                    if pred_name in ("not_equal", "equal", "same_obj", "not_same_obj", "contains", "member_of"):
                         continue
                     left = m.group(3)
                     right = m.group(4)
@@ -312,7 +314,7 @@ class V4DSLParser:
                         negated = True
                     pred_name = m.group(2)
                     # 跳过约束关键字
-                    if pred_name in ("not_equal", "equal", "same_obj", "not_same_obj"):
+                    if pred_name in ("not_equal", "equal", "same_obj", "not_same_obj", "contains", "member_of"):
                         continue
                     left = m.group(3)
                     right = m.group(4)

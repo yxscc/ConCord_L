@@ -1,121 +1,166 @@
 # ConCord Evaluation Progress
 
-Last updated: 2026-03-19
-Owner: ConCord evaluation workflow
+Last updated: 2026-03-19 22:55
 
-## 1) 这是什么工具
+## 1) 工具简介
 
-ConCord 是一个基于 CPG/ACPG + DSL 规则的并发缺陷检测工具，主要覆盖：
+ConCord 是基于 CPG/ACPG + DSL 规则的并发缺陷检测工具，覆盖 Deadlock、UAF、DataRace/RCU 等模式。
 
-- Deadlock（锁顺序/上下文冲突）
-- UAF（异步释放与访问时序问题）
-- 部分 DataRace/RCU 相关模式
+- 检测入口：`concord/main.py`
+- DSL 规则：`experiments/recall/linux_kernel/specs/*.concord`
+- 评估脚本：`experiments/evaluation/run_multi_target_eval.py`
 
-检测入口为 `concord/main.py`，规则位于 `experiments/recall/linux_kernel/specs/*.concord`。
+## 2) 历史评估结果
 
-## 2) 实验资产位置
+| 数据集 | LOC | Bug 数 | Recall |
+|--------|----:|-------:|--------|
+| `net/core` | 82K | 16 | 12/16 (75.0%) |
+| `drivers/net_root` | 44K | 8 | 5/8 (62.5%) |
 
-- 数据集配置：`experiments/evaluation/module_eval_config.json`
-- 多目标评估脚本：`experiments/evaluation/run_multi_target_eval.py`
-- 单模块评估脚本：`experiments/evaluation/run_module_eval.py`
-- 结果目录：`experiments/evaluation/results/`
-- DSL 规则目录：`experiments/recall/linux_kernel/specs/`
-- syzbot 原始语料：`concurrency_bug_reports/syzbot/`
+合计：**17/24 (70.8%)**
 
-## 3) 如何做实验
+## 3) 本轮实验 (2026-03-19)
 
-### 3.1 常用命令
+### 3.1 数据集
 
+本轮评估使用 6 个小型模块（均 <100K LOC），来自 `MODULE_DATASET_SELECTION.md`：
+
+| 模块 | 版本 | LOC | Bug 数 | 类型分布 |
+|------|------|----:|-------:|----------|
+| `sound/core` | `e1a7bfe38079^` | 45K | 27 | UAF:12, DataRace:8, Deadlock:5 |
+| `drivers/usb/misc` | `fc05481b2fca^` | 24K | 8 | UAF:8 |
+| `net/tipc` | `60c253069632^` | 27K | 24 | UAF:18, RCU:3, Deadlock:1 |
+| `net/xfrm` | `12750abad517^` | 17K | 18 | UAF:9, RCU:5, DataRace:3 |
+| `net/sctp` | `1d88ba1ebb27^` | 43K | 18 | UAF:12, RCU:3, DataRace:2 |
+| `net/l2tp` | `6b9f34239b00^` | 7K | 14 | Deadlock:7, UAF:6 |
+
+**总计**：163K LOC，109 bugs
+
+### 3.2 检测结果
+
+运行命令：
 ```bash
-# 列出可用模块
-python3 experiments/evaluation/run_multi_target_eval.py --list
-
-# 评估指定模块
-python3 experiments/evaluation/run_multi_target_eval.py --targets net/core drivers/net_root fs/btrfs
-
-# 单模块（旧流程）
-python3 experiments/evaluation/run_module_eval.py --module "net/core"
+python3 experiments/evaluation/run_multi_target_eval.py \
+    --targets sound/core drivers/usb/misc net/tipc net/xfrm net/sctp net/l2tp
 ```
 
-### 3.2 配置方式
+结果目录：`experiments/evaluation/results/multi_eval_20260319_215639/`
 
-在 `module_eval_config.json` 中配置：
+| 模块 | 预期 Bugs | Findings | 耗时 |
+|------|----------:|---------:|-----:|
+| `sound/core` | 27 | 22 | 240s |
+| `drivers/usb/misc` | 8 | 20 | 144s |
+| `net/tipc` | 24 | 223 | 240s |
+| `net/xfrm` | 18 | 18 | 89s |
+| `net/sctp` | 18 | 20 | 182s |
+| `net/l2tp` | 14 | 0 | 48s |
 
-- `module`：逻辑模块名
-- `target_path`：实际分析目录（可选）
-- `version`：目标 commit
-- `bug_ids`：该数据集的基准 bug 列表
-- `root_files_only`：是否只分析根目录文件（如 `drivers/net_root`）
+**总计**：109 bugs，303 findings，**15.7 分钟**完成
 
-## 4) 之前做过的关键尝试（简述）
+### 3.3 LLM Recall 分析
 
-- 数据集清洗：剔除了非并发问题、跨模块不可评估样本、以及“目标 commit 尚未引入”的 bug。
-- 规则增强：新增/修正多组 lock/UAF/RCU 规则（含 `q18~q23` 相关模式）。
-- 谓词增强：新增 `bracketed_by` 三元谓词，降低 RCU 锁配对类误报。
-- 性能优化：
-  - 日志降噪（按 pattern 摘要输出）
-  - 锁序相关引入 LDG 快剪枝
-  - 本轮新增 `is_concurrent` 快剪枝（见第 6 节）
+使用 `llm_recall_analyzer.py` 对 findings 与 ground truth bugs 进行匹配：
 
-## 5) 当前核心检测结果
+```bash
+python3 experiments/evaluation/llm_recall_analyzer.py \
+    --results-dir experiments/evaluation/results/multi_eval_20260319_215639 \
+    --output experiments/evaluation/results/multi_eval_20260319_215639/llm_recall_analysis.json
+```
 
-### 5.1 已完成数据集
+**结果**：
+- 数据集 Bug 总数：101（部分 bug 无法加载）
+- 匹配到的 Bug：**1**
+- **Recall：1.0%**
 
-| 数据集 | 规模 | 基准 Bug | 结果 |
-|---|---:|---:|---|
-| `net/core` | ~82K LOC | 16 | 12/16（75.0%） |
-| `drivers/net_root` | ~44K LOC | 8 | 5/8（62.5%） |
+**匹配到的 Bug**：
+- `SYZBOT-48df349490c36f9f`: KASAN: use-after-free Read in snd_info_free_entry
+- 被 4 个 findings (ID 15-18) 匹配，confidence: medium
 
-> 两个已完成数据集合计：17/24（70.8%）。
+### 3.4 低 Recall 原因分析
 
-### 5.2 `fs/btrfs`（关键状态）
+LLM 分析显示主要未匹配原因为 `location_mismatch`：
 
-- 基准：7 个 bug（3 Deadlock + 4 UAF）
-- 曾经的“全量 spec”运行在 DSL 阶段**卡住/中断**于：
-  - `Pattern 10/109: RCUListTraversalRace`
-  - 当时 `pairs=12064`
-- 为避免该瓶颈，改为“定向 spec”运行（仅 Deadlock/UAF 相关规则），并与 `is_concurrent` 优化并行验证。
+1. **代码位置不匹配**：我们的 findings 检测到的代码位置与实际 bug 修复位置不同
+   - 例如：多个 bug 在 `sound/core/timer.c`，但 findings 在 `sound/core/seq/*`、`sound/core/pcm*` 等
 
-## 6) 本轮重点：is_concurrent 优化（已落地）
+2. **Pattern 覆盖不足**：部分 bug 类型没有对应的 pattern
+   - 例如：`InsufficientLockScope`（锁范围不足）、`RaceAddRemoveControl`（添加/删除竞争）
 
-代码位置：
+3. **数据集质量问题**：
+   - 部分 bug 的 fix commit 涉及多个文件，难以精确定位
+   - 部分 bug 的触发位置与修复位置不同
 
-- `concord/acpg/predicate_engine.py`
-- `concord/acpg/v4_checker.py`
+4. **跨模块 bug**：部分 bug 的 patch 涉及多个模块，单模块分析无法覆盖
 
-已实现内容：
+## 4) 本轮优化
 
-1. **同函数快速拒绝**
-   - `may_concurrent(a,b)` 中若 `a_fn == b_fn`，直接 `False`。
-2. **双非-SPAWN函数快速拒绝**
-   - 两侧函数都不在 `spawn_targets` 时直接 `False`。
-3. **函数级预计算**
-   - 预计算函数级 `CG/SPAWN` 可达关系（`_func_spawn_reachable`）。
-4. **checker 侧批量预筛**
-   - 对 `is_concurrent/may_concurrent` 的 pair 先按函数分组过滤，减少无效 BFS。
+### 4.1 DSL `bracketed_by` 谓词优化
 
-验证状态：
+**问题**：使用两个 `happens_before` 表达"操作在锁内"的语义时，pairs 数量爆炸。
 
-- 语法检查通过（`py_compile`）。
-- 合成 smoke test 通过。
-- 已在真实评估流程中使用。
+例如 `SpinlockHoldSleepingAlloc` pattern 在 `fs/btrfs` 上有 62832 pairs，导致检测卡住超过 2 小时。
 
-## 7) 当前运行中的实验
+**方案**：将 `happens_before(Lock, Action) + happens_before(Action, Unlock)` 改为 `bracketed_by(Action, Lock, Unlock)`。
 
-- `fs/btrfs` 定向评估脚本：`experiments/evaluation/run_btrfs_targeted.py`
-- 仅加载 6 个 spec（topology + deadlock/UAF 相关）
-- 日志路径示例：`experiments/evaluation/results/btrfs_targeted_20260319_094140/output.log`
-- 当前状态：C2Graph/CPG 已完成，DSL 已推进至中段 pattern（长耗时主要在 timer/workqueue 族）。
+`bracketed_by` 谓词利用 `$lock` 变量约束，只检查同一把锁的 lock/unlock 配对。
 
-## 8) 结论与下一步
+**已修改的 pattern**：
 
-- ConCord 在 `net/core` 与 `drivers/net_root` 上已获得可复现的基础 recall（75.0% / 62.5%）。
-- `fs/btrfs` 的主要性能阻塞点已明确：`RCUListTraversalRace`（全量规则下）。
-- 已通过“定向规则 + `is_concurrent` 快剪枝”推进可执行实验路径。
+| 文件 | Pattern | 修改前 | 修改后 |
+|------|---------|--------|--------|
+| `q7_sleep_in_atomic.concord` | `SpinlockHoldSleepingAlloc` | 2x happens_before | bracketed_by |
+| `q7_sleep_in_atomic.concord` | `AtomicContextSpinlock` | 2x happens_before | bracketed_by |
+| `q7_sleep_in_atomic.concord` | `SpinlockIndirectSleep` | 2x happens_before | bracketed_by |
+| `q21_object_lifecycle_uaf.concord` | `LockContainerFreeBeforeUnlock` | 2x happens_before | bracketed_by |
+| `q21_object_lifecycle_uaf.concord` | `DevlinkReporterLockUAF` | 2x happens_before | bracketed_by |
+| `q19_netdev_unregister_lookup_uaf.concord` | `LockUnlockAfterDestroy` | 2x happens_before | bracketed_by |
+| `q19_netdev_unregister_lookup_uaf.concord` | `DevlinkReporterDestroyUnlock` | 2x happens_before | bracketed_by |
+| `q10_lock_coverage_missing.concord` | `LockReferenceEscape` | 部分改为 bracketed_by |
 
-下一步：
+**效果**：
+- 优化前：`SpinlockHoldSleepingAlloc` 在 btrfs 上卡住 2+ 小时
+- 优化后：同类 pattern 在 sound/core 上 < 1 秒完成
 
-1. 完成 `fs/btrfs` 定向 run，统计 7-bug 集合的 recall。
-2. 对比优化前后 `is_concurrent` 密集 pattern 的耗时差异。
-3. 视结果决定是否加入 pattern 级超时/预算控制（仅性能保护，不改语义）。
+### 4.2 新增小型数据集
+
+在 `MODULE_DATASET_SELECTION.md` 和 `module_eval_config.json` 中新增 4 个小型模块：
+
+| 模块 | LOC | Bug 数 | 推荐版本 |
+|------|----:|-------:|----------|
+| `net/tipc` | 27K | 24 | `60c253069632^` |
+| `net/xfrm` | 17K | 18 | `12750abad517^` |
+| `net/sctp` | 43K | 18 | `1d88ba1ebb27^` |
+| `net/l2tp` | 7K | 14 | `6b9f34239b00^` |
+
+## 5) 问题与下一步
+
+### 5.1 当前问题
+
+1. **Recall 过低 (1%)**：检测到的 findings 与 ground truth bugs 位置不匹配
+2. **Pattern 覆盖不足**：需要针对具体 bug 类型设计更精确的 pattern
+3. **数据集选择**：syzbot 数据集的 bug 可能过于复杂，难以用通用 pattern 覆盖
+
+### 5.2 可能的改进方向
+
+1. **精确化 Pattern**：
+   - 分析 miss 的 bug，提取共性，设计新 pattern
+   - 参考 LLM 建议的 `suggested_pattern` 字段
+
+2. **扩展事件匹配**：
+   - 增加更多函数签名匹配
+   - 支持更细粒度的代码位置约束
+
+3. **数据集优化**：
+   - 筛选更"典型"的并发 bug（修复位置集中、pattern 明确）
+   - 考虑使用 CVE 数据集替代 syzbot
+
+4. **评估方法改进**：
+   - 除了精确匹配，考虑"相关性"评估（同文件、同函数）
+   - 引入 precision 指标，评估 findings 质量
+
+### 5.3 待完成任务
+
+- [ ] 分析 `net/l2tp` 为何 0 findings（14 bugs 全部 miss）
+- [ ] 针对高频 miss 原因设计新 pattern
+- [ ] 评估 `fs/btrfs_v2` (139K LOC) - 之前因超时终止
 

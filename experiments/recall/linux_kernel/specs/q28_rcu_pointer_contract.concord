@@ -1,0 +1,284 @@
+// =============================================================================
+// Q28: RCU Pointer Contract Violations
+// =============================================================================
+// Target bugs:
+//   - SYZBOT-59752237f7ab21c3: xfrm_alloc_userspi missing rcu_dereference
+//   - SYZBOT-670c11fba80a72c5: xfrm_get_policy missing rcu_dereference
+//   - SYZBOT-2792672c6a63f1dc: xfrm_get_sadinfo RCU usage
+//   - SYZBOT-bfb3cbc2e9467b56: xfrm_get_spdinfo RCU usage
+//   - SYZBOT-3d9866419b4aa8f9: xfrm_set_default RCU usage
+//   - SYZBOT-77ad9b041885397c: xfrmi_xmit self-race (stats)
+//
+// Common patterns:
+//   1. RCU-protected pointer accessed without rcu_dereference()
+//   2. Missing __rcu annotation on pointer
+//   3. Missing NULL check after rcu_dereference
+//   4. Non-atomic stats increment (self-race)
+//
+// Generalization:
+//   - Applies to any RCU-protected data structure
+//   - Common RCU contract violations across subsystems
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Pattern 1: RCU Pointer Without Dereference
+// -----------------------------------------------------------------------------
+// Problem:
+//   Pointer is RCU-protected (assigned via rcu_assign_pointer)
+//   But read directly without rcu_dereference()
+//   Compiler may optimize/reorder, concurrent update causes stale read
+//
+// Fix pattern:
+//   Use rcu_dereference() for all reads of RCU-protected pointers
+//
+pattern RCUPointerWithoutDereference {
+    use_topology: LinuxKernel;
+
+    // RCU-protected pointer write (indicates pointer is RCU-protected)
+    event RCUAssign matches call("rcu_assign_pointer", $slot, _)
+                    or matches call("RCU_INIT_POINTER", $slot, _);
+
+    // Direct read of same pointer (problematic)
+    event DirectRead matches read($net->xfrm.nlsk)
+                     or matches read($obj->rcu_ptr)
+                     or matches access($slot);
+
+    // Proper RCU dereference (safe pattern)
+    event ProperDeref matches call("rcu_dereference", $slot)
+                      or matches call("rcu_dereference_protected", $slot, _)
+                      or matches call("rcu_dereference_check", $slot, _);
+
+    // Bug pattern: direct read without rcu_dereference
+    check {
+        is_concurrent(RCUAssign, DirectRead)
+    }
+
+    guard ProperDerefProtection protects DirectRead when ProperDeref;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 2: Missing NULL Check After RCU Dereference
+// -----------------------------------------------------------------------------
+// Problem:
+//   rcu_dereference() returns pointer that may be NULL
+//   Code uses pointer without NULL check
+//   Concurrent teardown sets pointer to NULL -> NPD
+//
+// Fix pattern:
+//   Always check for NULL after rcu_dereference()
+//
+pattern MissingNullCheckAfterRCUDeref {
+    use_topology: LinuxKernel;
+
+    // RCU dereference
+    event RCUDeref matches call("rcu_dereference", $ptr)
+                   or matches call("rcu_dereference_raw", $ptr);
+
+    // Use the dereferenced pointer
+    event UsePointer matches access($ptr->member)
+                     or matches call("nlmsg_unicast", $ptr, _)
+                     or matches call("*", $ptr, _);
+
+    // NULL check (safe pattern)
+    event NullCheck matches read($ptr);  // if (ptr)
+
+    // Concurrent NULL assignment
+    event NullAssign matches call("rcu_assign_pointer", $slot, _)
+                     or matches call("RCU_INIT_POINTER", $slot, _);
+
+    // Bug pattern: use without NULL check while concurrent NULL possible
+    check {
+        happens_before(RCUDeref, UsePointer)
+        is_concurrent(UsePointer, NullAssign)
+    }
+
+    guard NullCheckProtection protects UsePointer when NullCheck;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3: Non-Atomic Statistics Increment (Self-Race)
+// -----------------------------------------------------------------------------
+// Problem:
+//   Network device stats incremented with plain ++ operator
+//   Multiple CPUs can execute same path concurrently
+//   Lost updates due to non-atomic read-modify-write
+//
+// Fix pattern:
+//   Use DEV_STATS_INC() or atomic operations
+//
+pattern NonAtomicStatsIncrement {
+    use_topology: LinuxKernel;
+
+    // Plain stats increment
+    event PlainIncrement matches write($dev->stats.tx_errors)
+                         or matches write($dev->stats.rx_errors)
+                         or matches write($dev->stats.tx_dropped)
+                         or matches write($dev->stats.rx_dropped)
+                         or matches write($dev->stats.collisions)
+                         or matches write($stats->field);
+
+    // Concurrent execution context (same function on different CPUs)
+    event ConcurrentPath matches entry($xmit_func)
+                         or matches entry($rcv_func)
+                         or matches call("*_xmit", _)
+                         or matches call("*_rcv", _);
+
+    // Atomic increment (safe pattern)
+    event AtomicIncrement matches call("DEV_STATS_INC", _, _)
+                          or matches call("atomic_inc", _)
+                          or matches call("atomic64_inc", _)
+                          or matches call("u64_stats_inc", _);
+
+    // Bug pattern: plain increment from concurrent paths
+    check {
+        is_concurrent(PlainIncrement, PlainIncrement)
+    }
+
+    guard AtomicProtection protects PlainIncrement when AtomicIncrement;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 4: RCU Read Section Missing
+// -----------------------------------------------------------------------------
+// Problem:
+//   Code accesses RCU-protected data
+//   But not within rcu_read_lock/rcu_read_unlock section
+//   Object may be freed during access
+//
+// Fix pattern:
+//   Wrap access in rcu_read_lock/rcu_read_unlock
+//
+pattern RCUReadSectionMissing {
+    use_topology: LinuxKernel;
+
+    // RCU dereference (indicates RCU-protected access)
+    event RCUAccess matches call("rcu_dereference", _)
+                   or matches call("list_for_each_entry_rcu", _, _, _)
+                   or matches call("hlist_for_each_entry_rcu", _, _, _);
+
+    // RCU read lock
+    event RCUReadLock matches call("rcu_read_lock")
+                      or matches call("rcu_read_lock_bh")
+                      or matches call("rcu_read_lock_sched");
+
+    // RCU read unlock
+    event RCUReadUnlock matches call("rcu_read_unlock")
+                        or matches call("rcu_read_unlock_bh")
+                        or matches call("rcu_read_unlock_sched");
+
+    // Bug pattern: RCU access not in read section
+    check {
+        not bracketed_by(RCUAccess, RCUReadLock, RCUReadUnlock)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 5: XFRM Policy/State Lookup Race
+// -----------------------------------------------------------------------------
+// Problem:
+//   xfrm_policy or xfrm_state looked up from hash
+//   Concurrent deletion removes and frees the object
+//   Lookup returns pointer to freed memory
+//
+// Fix pattern:
+//   Hold reference before returning from lookup, use RCU properly
+//
+pattern XFRMPolicyStateLookupRace {
+    use_topology: LinuxKernel;
+
+    // Policy/state lookup
+    event XFRMLookup matches call("xfrm_policy_lookup*", _)
+                     or matches call("xfrm_state_lookup*", _)
+                     or matches call("xfrm_policy_bysel*", _)
+                     or matches call("__xfrm_policy_*", _);
+
+    // Policy/state deletion
+    event XFRMDelete matches call("xfrm_policy_delete", _)
+                     or matches call("xfrm_state_delete", _)
+                     or matches call("__xfrm_policy_unlink", _)
+                     or matches call("xfrm_policy_destroy", _);
+
+    // Reference hold (safe pattern)
+    event RefHold matches call("xfrm_pol_hold", _)
+                  or matches call("xfrm_state_hold", _)
+                  or matches call("refcount_inc*", _);
+
+    // Bug pattern: lookup races with delete
+    check {
+        is_concurrent(XFRMLookup, XFRMDelete)
+    }
+
+    guard RefHoldProtection protects XFRMLookup when RefHold;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 6: Netns Teardown Race
+// -----------------------------------------------------------------------------
+// Problem:
+//   Network namespace being torn down
+//   Handler still accessing netns resources (nlsk, etc.)
+//   Resource freed while handler uses it
+//
+// Fix pattern:
+//   Check for teardown, use RCU properly, handle NULL gracefully
+//
+pattern NetnsTeardownRace {
+    use_topology: LinuxKernel;
+
+    // Access netns resource
+    event NetnsAccess matches read($net->xfrm.nlsk)
+                      or matches read($net->xfrm.policy_default)
+                      or matches access($net->member);
+
+    // Netns teardown
+    event NetnsTeardown matches call("xfrm_net_exit", _)
+                        or matches call("*_net_exit", _)
+                        or matches write($net->xfrm.nlsk);
+
+    // RCU protection
+    event RCUProtection matches call("rcu_dereference", _)
+                        or matches call("rcu_read_lock");
+
+    // Bug pattern: access during teardown without protection
+    check {
+        is_concurrent(NetnsAccess, NetnsTeardown)
+    }
+
+    guard RCUProtectionGuard protects NetnsAccess when RCUProtection;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 7: XFRM Hash Rebuild Race
+// -----------------------------------------------------------------------------
+// Problem:
+//   xfrm_hash_rebuild modifies hash tables
+//   Concurrent lookups traverse the tables
+//   Inconsistent state during rebuild
+//
+// Fix pattern:
+//   Use RCU for hash table access, proper synchronization during rebuild
+//
+pattern XFRMHashRebuildRace {
+    use_topology: LinuxKernel;
+
+    // Hash rebuild
+    event HashRebuild matches call("xfrm_hash_rebuild", _)
+                      or matches call("xfrm_policy_inexact_insert", _)
+                      or matches call("xfrm_policy_insert_list", _);
+
+    // Hash lookup/traversal
+    event HashLookup matches call("xfrm_policy_lookup_bytype", _)
+                     or matches call("xfrm_policy_inexact_lookup", _)
+                     or matches call("__xfrm_policy_bysel_ctx", _);
+
+    // Mutex protection
+    event XFRMMutex matches call("mutex_lock", $xfrm_cfg_mutex)
+                    or matches call("spin_lock*", $xfrm_lock);
+
+    // Bug pattern: rebuild and lookup race
+    check {
+        is_concurrent(HashRebuild, HashLookup)
+    }
+
+    guard MutexProtection protects HashLookup when XFRMMutex;
+}

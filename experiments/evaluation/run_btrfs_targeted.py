@@ -16,15 +16,16 @@ SPECS_DIR = PROJECT_ROOT / "experiments" / "recall" / "linux_kernel" / "specs"
 
 # btrfs bugs:
 # - 3 Deadlock: q6_lock_order_violation.concord
-# - 4 UAF: q2_timer_remove_uaf.concord, q3_workqueue_lifecycle_uaf.concord, q17_async_free_uaf.concord
+# - 4 UAF: q2_timer_remove_uaf.concord, q3_workqueue_lifecycle_uaf.concord
+#
+# 注意: 移除 q17_async_free_uaf.concord，因为 RefcountZeroAsyncAccess 在 btrfs 上太耗时
+#       移除 q21_object_lifecycle_uaf.concord，减少不必要的 pattern
 
 TARGETED_SPECS = [
     SPECS_DIR / "linux_kernel_topology.concord",  # topology 必须
     SPECS_DIR / "q6_lock_order_violation.concord",  # Deadlock patterns
     SPECS_DIR / "q2_timer_remove_uaf.concord",      # Timer UAF
     SPECS_DIR / "q3_workqueue_lifecycle_uaf.concord",  # Workqueue UAF
-    SPECS_DIR / "q17_async_free_uaf.concord",       # Async free UAF
-    SPECS_DIR / "q21_object_lifecycle_uaf.concord", # General object lifecycle
 ]
 
 # btrfs config

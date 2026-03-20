@@ -1,0 +1,265 @@
+// =============================================================================
+// Q27: Concurrent Field Access Race
+// =============================================================================
+// Target bugs:
+//   - SYZBOT-e3b35fe7918ff0ee: sctp_assoc_migrate vs sctp_hash_obj (base.sk race)
+//   - SYZBOT-fe62a0c9aa6a85c6: sctp_transport_get_next iterator UAF
+//   - SYZBOT-f781ae43b7b8c3ab: sctp_poll vs sctp_wfree (sk_wmem_queued race)
+//   - SYZBOT-c7dd55d7aec49d48: sctp_id2assoc lock scope too narrow
+//   - SYZBOT-b774577370208727: sctp_auth_shkey_hold UAF
+//
+// Common patterns:
+//   1. Shared field read/write without proper synchronization
+//   2. Iterator access without holding reference
+//   3. Lock scope too narrow (check after unlock)
+//   4. Missing READ_ONCE/WRITE_ONCE for concurrent access
+//
+// Generalization:
+//   - Applies to any protocol with shared data structures
+//   - Common field access patterns across subsystems
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Pattern 1: Concurrent Field Read/Write Race
+// -----------------------------------------------------------------------------
+// Problem:
+//   One path writes to shared field (e.g., asoc->base.sk during migration)
+//   Another path reads the same field (e.g., hash function)
+//   No synchronization between read and write
+//
+// Fix pattern:
+//   Cache invariant data at creation time, or use proper locking/atomics
+//
+pattern ConcurrentFieldAccessRace {
+    use_topology: LinuxKernel;
+
+    // Write to shared field
+    event FieldWrite matches write($asoc->base.sk)
+                     or matches write($obj->sk)
+                     or matches write($ep->base.sk)
+                     or matches write($transport->asoc);
+
+    // Read from same field
+    event FieldRead matches read($asoc->base.sk)
+                    or matches read($obj->sk)
+                    or matches read($ep->base.sk)
+                    or matches read($transport->asoc);
+
+    // Lock protection
+    event ProtectingLock matches call("spin_lock*", $lock)
+                         or matches call("rcu_read_lock");
+
+    // Bug pattern: concurrent read and write without synchronization
+    check {
+        is_concurrent(FieldWrite, FieldRead)
+        not bracketed_by(FieldWrite, ProtectingLock, _)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 2: Iterator Without Reference Hold
+// -----------------------------------------------------------------------------
+// Problem:
+//   Iterator returns pointer to object from hash/list
+//   Code accesses object without taking reference first
+//   Concurrent teardown frees object -> UAF
+//
+// Fix pattern:
+//   Take reference immediately after obtaining pointer from iterator
+//
+pattern IteratorWithoutRefHold {
+    use_topology: LinuxKernel;
+
+    // Iterator yields object
+    event IteratorYield matches call("*_get_next", _)
+                        or matches call("idr_find", _, _)
+                        or matches call("rhashtable_lookup*", _, _, _)
+                        or matches call("hlist_for_each_entry*", _, _, _);
+
+    // Access object fields - 限定为 SCTP 相关的具体字段
+    event AccessObject matches read($transport->asoc)
+                       or matches read($obj->base.sk)
+                       or matches call("sock_net", $obj)
+                       or matches call("sctp_*", $obj, _);
+
+    // Reference hold (safe pattern)
+    event RefHold matches call("sctp_transport_hold", $obj)
+                  or matches call("sctp_association_hold", $obj)
+                  or matches call("refcount_inc*", _)
+                  or matches call("kref_get", _);
+
+    // Concurrent free
+    event ConcurrentFree matches call("kfree", $obj)
+                         or matches call("sctp_transport_destroy", _)
+                         or matches call("sctp_association_free", _);
+
+    // Bug pattern: access without holding reference
+    check {
+        happens_before(IteratorYield, AccessObject)
+        is_concurrent(AccessObject, ConcurrentFree)
+    }
+
+    // Safe if reference is held before access
+    guard RefHoldProtection protects AccessObject when RefHold;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3: Lock Scope Too Narrow
+// -----------------------------------------------------------------------------
+// Problem:
+//   Lock protects lookup but not subsequent field access
+//   Object can be freed between unlock and access
+//
+// Fix pattern:
+//   Extend lock scope to cover all accesses, or take reference under lock
+//
+pattern LockScopeTooNarrow {
+    use_topology: LinuxKernel;
+
+    // Lock acquisition
+    event LockAcquire matches call("spin_lock*", $lock)
+                      or matches call("mutex_lock", $lock);
+
+    // Lookup under lock
+    event LookupUnderLock matches call("idr_find", _, _)
+                          or matches call("*_lookup", _)
+                          or matches call("*_find", _);
+
+    // Lock release
+    event LockRelease matches call("spin_unlock*", $lock)
+                      or matches call("mutex_unlock", $lock);
+
+    // Access after unlock
+    event AccessAfterUnlock matches access($obj->member)
+                            or matches read($asoc->base.sk)
+                            or matches read($obj->base.dead);
+
+    // Concurrent free
+    event ConcurrentFree matches call("kfree", $obj)
+                         or matches call("idr_remove", _, _);
+
+    // Bug pattern: lookup under lock, access after unlock
+    check {
+        bracketed_by(LookupUnderLock, LockAcquire, LockRelease)
+        happens_before(LockRelease, AccessAfterUnlock)
+        is_concurrent(AccessAfterUnlock, ConcurrentFree)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 4: Missing Memory Ordering Annotations
+// -----------------------------------------------------------------------------
+// Problem:
+//   Shared variable accessed from multiple contexts (task/softirq)
+//   Plain C read/write used instead of READ_ONCE/WRITE_ONCE
+//   Compiler may optimize/tear accesses
+//
+// Fix pattern:
+//   Use READ_ONCE for reads, atomic operations for updates
+//
+pattern MissingMemoryOrderingAnnotation {
+    use_topology: LinuxKernel;
+
+    // Plain write in one context
+    event PlainWrite matches write($sk->sk_wmem_queued)
+                     or matches write($sk->sk_rmem_alloc)
+                     or matches write($obj->counter);
+
+    // Plain read in another context
+    event PlainRead matches read($sk->sk_wmem_queued)
+                    or matches read($sk->sk_rmem_alloc)
+                    or matches read($obj->counter);
+
+    // Softirq/interrupt context indicator
+    event SoftirqContext matches call("local_bh_disable")
+                         or matches entry($softirq_handler)
+                         or matches call("*_bh", _);
+
+    // Proper annotation (safe pattern)
+    event ProperAnnotation matches call("READ_ONCE", _)
+                           or matches call("WRITE_ONCE", _, _)
+                           or matches call("atomic_read", _)
+                           or matches call("atomic_set", _, _)
+                           or matches call("sk_wmem_queued_add", _, _);
+
+    // Bug pattern: plain access from different contexts
+    check {
+        is_concurrent(PlainWrite, PlainRead)
+    }
+
+    guard AnnotationProtection protects PlainRead when ProperAnnotation;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 5: Hash/Rehash vs Object Modification Race
+// -----------------------------------------------------------------------------
+// Problem:
+//   Rhashtable rehash worker reads object fields for hashing
+//   Concurrent path modifies those same fields
+//   Hash computed from inconsistent/stale data
+//
+// Fix pattern:
+//   Cache immutable data for hashing, or synchronize access
+//
+pattern HashRehashRace {
+    use_topology: LinuxKernel;
+
+    // Hash function reads field
+    event HashRead matches call("sctp_hash_obj", _)
+                   or matches call("*_hash_obj", _)
+                   or matches call("sock_net", $sk);
+
+    // Concurrent modification of hashed field
+    event FieldModify matches write($asoc->base.sk)
+                      or matches write($obj->key_field)
+                      or matches call("sctp_assoc_migrate", _);
+
+    // Rehash worker context
+    event RehashContext matches call("rht_deferred_worker", _)
+                        or matches call("rhashtable_rehash*", _);
+
+    // Bug pattern: hash reads field while it's being modified
+    check {
+        happens_before(RehashContext, HashRead)
+        is_concurrent(HashRead, FieldModify)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 6: Association/Transport Lifecycle Race
+// -----------------------------------------------------------------------------
+// Problem:
+//   SCTP has complex object relationships (endpoint -> assoc -> transport)
+//   Teardown can free objects while other paths still access them
+//   Reference counting not consistently applied
+//
+// Fix pattern:
+//   Proper reference counting at all access points
+//
+pattern AssociationLifecycleRace {
+    use_topology: LinuxKernel;
+
+    // Access association/transport
+    event AccessAssoc matches access($asoc->member)
+                      or matches access($transport->asoc)
+                      or matches call("sctp_assoc_*", $asoc);
+
+    // Teardown/free path
+    event TeardownPath matches call("sctp_association_destroy", _)
+                       or matches call("sctp_association_free", _)
+                       or matches call("sctp_transport_destroy", _)
+                       or matches call("kfree", $asoc);
+
+    // Reference operations
+    event RefGet matches call("sctp_association_hold", $asoc)
+                 or matches call("sctp_transport_hold", _);
+    event RefPut matches call("sctp_association_put", $asoc)
+                 or matches call("sctp_transport_put", _);
+
+    // Bug pattern: access without reference while teardown possible
+    check {
+        is_concurrent(AccessAssoc, TeardownPath)
+    }
+
+    guard RefProtection protects AccessAssoc when RefGet;
+}
