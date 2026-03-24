@@ -6,18 +6,11 @@
 C2GRAPH_DIR=$(dirname $(realpath $0))/../C2Graph
 echo "Using C2Graph directory: $C2GRAPH_DIR"
 
-# 2. 动态构建 Classpath
-CP="$C2GRAPH_DIR/target/C2Graph-1.0-SNAPSHOT.jar"
+# 2. 使用 jar-with-dependencies (包含所有依赖)
+CP="$C2GRAPH_DIR/target/C2Graph-1.0-SNAPSHOT-jar-with-dependencies.jar"
 
-# 添加 lib 目录下的 jar
+# 添加 lib 目录下的 jar (CDT 等额外依赖)
 for jar in $C2GRAPH_DIR/lib/*.jar; do
-  CP="$CP:$jar"
-done
-
-# 添加 dependency-libs 目录下的 jar
-# 注意：这个目录路径比较奇怪，是 C2Graph/C2Graph/...
-DEP_LIBS_DIR="$C2GRAPH_DIR/C2Graph/target/dependency-libs"
-for jar in $DEP_LIBS_DIR/*.jar; do
   CP="$CP:$jar"
 done
 

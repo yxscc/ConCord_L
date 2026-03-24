@@ -15,6 +15,7 @@ from concord.acpg.acpg_graph import ACPG
 from concord.acpg.spawn_resolver import WorkTable, SpawnResolver
 from concord.acpg.event_mapper import extract_call_args, normalize_bind_value
 from concord.acpg.predicate_engine import V4PredicateEngine, PredicateResult
+from concord.acpg.value_flow import ValueFlowGraph
 from concord.dsl.v4_ast import (
     ArgExpr,
     ArgPattern,
@@ -270,6 +271,25 @@ class V4EventMatcher:
                             seen_ids.add(target.id)
                             file, line, func = _node_loc(target)
                             binding = {placeholder_name: target.get_signature() or ""} if placeholder_name else {}
+                            # 记录该 callback 的 spawn kind，供 spawn_kind_is 约束使用。
+                            # 可能存在多个来源边，按优先级挑选一个最具体的 kind。
+                            spawn_kinds: Set[str] = set()
+                            for in_edge in target.get_in_edges():
+                                if in_edge.edge_type != EdgeType.SPAWN:
+                                    continue
+                                kind = (in_edge.properties or {}).get("spawn_kind")
+                                if kind:
+                                    spawn_kinds.add(str(kind))
+                            chosen_kind = "unknown"
+                            for candidate in ("timer", "workqueue", "tasklet", "kthread", "pthread", "rcu", "srcu", "fptr"):
+                                if candidate in spawn_kinds:
+                                    chosen_kind = candidate
+                                    break
+                            if chosen_kind == "unknown" and spawn_kinds:
+                                chosen_kind = sorted(spawn_kinds)[0]
+                            if placeholder_name:
+                                binding[f"{placeholder_name}.__spawn_kind"] = chosen_kind
+                                binding["__spawn_kind"] = chosen_kind
                             user_binding = dict(binding)
                             out.append(EventInstance(event=ev_name, node_id=target.id, binding=binding, user_binding=user_binding, file=file, line=line, function=func))
             else:
@@ -353,6 +373,8 @@ class V4TopologyApplier:
     def apply(self, topo: Topology) -> None:
         resolver = SpawnResolver(self.cpg, spec=None)
         work_table = resolver.scan_work_table()
+        # 扫描函数指针赋值（如 obj->callback = func）
+        resolver.scan_fptr_assignments(work_table)
         for prim in topo.primitives:
             if prim.kind == "Fork":
                 self._apply_fork(prim, work_table)
@@ -372,8 +394,35 @@ class V4TopologyApplier:
             if not trigger_node:
                 continue
             target_nodes = self._resolve_target_nodes(prim, inst, work_table)
+            spawn_kind = self._infer_spawn_kind(prim)
             for tgt in target_nodes:
-                self.cpg.add_edge_by_nodes(trigger_node, tgt, edge_type=EdgeType.SPAWN)
+                self.cpg.add_edge_by_nodes(
+                    trigger_node,
+                    tgt,
+                    edge_type=EdgeType.SPAWN,
+                    properties={"spawn_kind": spawn_kind},
+                )
+
+    def _infer_spawn_kind(self, prim: Primitive) -> str:
+        """根据 Fork primitive 的 trigger 名称推断 spawn kind。"""
+        if not isinstance(prim.trigger, CallSelector):
+            return "unknown"
+        name = (prim.trigger.name_pattern or "").lower()
+        if name in ("add_timer", "mod_timer", "timer_setup"):
+            return "timer"
+        if name in ("queue_work", "schedule_work", "queue_delayed_work", "schedule_delayed_work", "task_work_add"):
+            return "workqueue"
+        if name in ("tasklet_schedule",):
+            return "tasklet"
+        if name in ("kthread_create", "kthread_run"):
+            return "kthread"
+        if name in ("pthread_create",):
+            return "pthread"
+        if name in ("call_rcu",):
+            return "rcu"
+        if name in ("call_srcu",):
+            return "srcu"
+        return "unknown"
 
     def _apply_join(self, prim: Primitive, work_table: WorkTable) -> None:
         if not prim.trigger or not prim.source:
@@ -722,6 +771,7 @@ class V4PatternChecker:
         self._event_node_map_cache: Dict[int, Dict[str, str]] = {}
         self._guarded_by_cache: Dict[Tuple[str, str], Tuple[bool, Optional[List[str]]]] = {}
         self._predicate_engine: Optional[V4PredicateEngine] = None
+        self._value_flow: Optional[ValueFlowGraph] = None
         # Per-pattern lock-aware fast path context (LDG-based early pruning).
         self._pattern_lock_fastpath: Optional[Dict[str, object]] = None
         # Cached for is_concurrent fast pre-filter.
@@ -731,6 +781,24 @@ class V4PatternChecker:
         bugs: List[BugReport] = []
         topo_map = {t.name: t for t in self.spec.topologies}
         total_start = time.time()
+        # Build value-flow index once per checker run.
+        if os.getenv("CONCORD_DISABLE_VALUE_FLOW", "0") == "1":
+            self._value_flow = None
+            print("[ValueFlow] disabled by CONCORD_DISABLE_VALUE_FLOW=1")
+        elif self._value_flow is None:
+            try:
+                self._value_flow = ValueFlowGraph(self.cpg)
+                stats = self._value_flow.stats()
+                print(
+                    "[ValueFlow] built: "
+                    f"symbols={stats.get('symbol_count', 0)}, "
+                    f"classes={stats.get('equiv_classes', 0)}, "
+                    f"anchors={stats.get('anchored_nodes', 0)}"
+                )
+            except Exception as exc:
+                # Fail-open: value-flow is only an optimization/pruning layer.
+                self._value_flow = None
+                print(f"[ValueFlow] disabled due to build error: {exc}")
 
         for pattern_idx, pattern in enumerate(self.spec.patterns, start=1):
             pattern_start = time.time()
@@ -1415,7 +1483,53 @@ class V4PatternChecker:
                     continue
                 seen.add(key)
                 pairs.append((a, b))
-        return pairs
+        return self._filter_pairs_by_value_flow(lhs, rhs, pairs)
+
+    def _shared_binding_vars(self, lhs: List[EventInstance], rhs: List[EventInstance]) -> List[str]:
+        """
+        返回 lhs/rhs 事件中共享的用户绑定变量名（排除内部字段和 arg[i]）。
+        """
+        lhs_vars: Set[str] = set()
+        rhs_vars: Set[str] = set()
+
+        def _collect(insts: List[EventInstance], out: Set[str]) -> None:
+            for inst in insts:
+                for k in (inst.user_binding or {}).keys():
+                    if not k or k.startswith("arg[") or k.startswith("__"):
+                        continue
+                    out.add(k)
+
+        _collect(lhs, lhs_vars)
+        _collect(rhs, rhs_vars)
+        return sorted(lhs_vars & rhs_vars)
+
+    def _filter_pairs_by_value_flow(
+        self,
+        lhs: List[EventInstance],
+        rhs: List[EventInstance],
+        pairs: List[Tuple[EventInstance, EventInstance]],
+    ) -> List[Tuple[EventInstance, EventInstance]]:
+        """
+        使用值流别名信息过滤候选 pair。
+        保守策略：无法判定时保留 pair。
+        """
+        if not pairs or self._value_flow is None:
+            return pairs
+        shared_vars = self._shared_binding_vars(lhs, rhs)
+        if not shared_vars:
+            return pairs
+
+        out: List[Tuple[EventInstance, EventInstance]] = []
+        for a, b in pairs:
+            if self._value_flow.events_may_alias(
+                a.node_id,
+                a.user_binding or {},
+                b.node_id,
+                b.user_binding or {},
+                shared_vars,
+            ):
+                out.append((a, b))
+        return out
 
     def _eval_bracketed_by_predicate(
         self,
@@ -2756,6 +2870,7 @@ class V4PatternChecker:
         - not_same_obj($a, $b): $a 和 $b 不能指向同一对象
         - contains($container, $member): $member 是 $container 的成员字段
         - member_of($member, $container): $member 是 $container 的成员字段（反向语义）
+        - spawn_kind_is($callback, "timer"): callback 来源必须是指定 spawn kind
         
         返回 True 如果所有约束都满足，否则返回 False。
         """
@@ -2788,6 +2903,16 @@ class V4PatternChecker:
             elif c.kind == "member_of":
                 # left_val (member) 必须是 right_val (container) 的成员
                 if not self._is_member_of_container(left_val, right_val):
+                    return False
+            elif c.kind == "spawn_kind_is":
+                left_key = self._expr_to_binding_name(c.left)
+                expected_kind = right_val
+                actual_kind = merged_binding.get(f"{left_key}.__spawn_kind")
+                if actual_kind is None:
+                    actual_kind = merged_binding.get("__spawn_kind")
+                if actual_kind is None:
+                    continue
+                if str(actual_kind) != str(expected_kind):
                     return False
         return True
     
@@ -2866,6 +2991,8 @@ class V4PatternChecker:
         # 兼容 NameExpr 写成 "$x" 这种字符串场景
         if isinstance(expr, NameExpr):
             name = expr.name
+            if (name.startswith('"') and name.endswith('"')) or (name.startswith("'") and name.endswith("'")):
+                return name[1:-1]
             if name.startswith("$") and name[1:] in merged_binding:
                 return merged_binding.get(name[1:])
             return merged_binding.get(name)
