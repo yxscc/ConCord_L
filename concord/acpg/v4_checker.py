@@ -15,7 +15,6 @@ from concord.acpg.acpg_graph import ACPG
 from concord.acpg.spawn_resolver import WorkTable, SpawnResolver
 from concord.acpg.event_mapper import extract_call_args, normalize_bind_value
 from concord.acpg.predicate_engine import V4PredicateEngine, PredicateResult
-from concord.acpg.value_flow import ValueFlowGraph
 from concord.dsl.v4_ast import (
     ArgExpr,
     ArgPattern,
@@ -771,7 +770,6 @@ class V4PatternChecker:
         self._event_node_map_cache: Dict[int, Dict[str, str]] = {}
         self._guarded_by_cache: Dict[Tuple[str, str], Tuple[bool, Optional[List[str]]]] = {}
         self._predicate_engine: Optional[V4PredicateEngine] = None
-        self._value_flow: Optional[ValueFlowGraph] = None
         # Per-pattern lock-aware fast path context (LDG-based early pruning).
         self._pattern_lock_fastpath: Optional[Dict[str, object]] = None
         # Cached for is_concurrent fast pre-filter.
@@ -781,24 +779,6 @@ class V4PatternChecker:
         bugs: List[BugReport] = []
         topo_map = {t.name: t for t in self.spec.topologies}
         total_start = time.time()
-        # Build value-flow index once per checker run.
-        if os.getenv("CONCORD_DISABLE_VALUE_FLOW", "0") == "1":
-            self._value_flow = None
-            print("[ValueFlow] disabled by CONCORD_DISABLE_VALUE_FLOW=1")
-        elif self._value_flow is None:
-            try:
-                self._value_flow = ValueFlowGraph(self.cpg)
-                stats = self._value_flow.stats()
-                print(
-                    "[ValueFlow] built: "
-                    f"symbols={stats.get('symbol_count', 0)}, "
-                    f"classes={stats.get('equiv_classes', 0)}, "
-                    f"anchors={stats.get('anchored_nodes', 0)}"
-                )
-            except Exception as exc:
-                # Fail-open: value-flow is only an optimization/pruning layer.
-                self._value_flow = None
-                print(f"[ValueFlow] disabled due to build error: {exc}")
 
         for pattern_idx, pattern in enumerate(self.spec.patterns, start=1):
             pattern_start = time.time()
@@ -1483,53 +1463,7 @@ class V4PatternChecker:
                     continue
                 seen.add(key)
                 pairs.append((a, b))
-        return self._filter_pairs_by_value_flow(lhs, rhs, pairs)
-
-    def _shared_binding_vars(self, lhs: List[EventInstance], rhs: List[EventInstance]) -> List[str]:
-        """
-        返回 lhs/rhs 事件中共享的用户绑定变量名（排除内部字段和 arg[i]）。
-        """
-        lhs_vars: Set[str] = set()
-        rhs_vars: Set[str] = set()
-
-        def _collect(insts: List[EventInstance], out: Set[str]) -> None:
-            for inst in insts:
-                for k in (inst.user_binding or {}).keys():
-                    if not k or k.startswith("arg[") or k.startswith("__"):
-                        continue
-                    out.add(k)
-
-        _collect(lhs, lhs_vars)
-        _collect(rhs, rhs_vars)
-        return sorted(lhs_vars & rhs_vars)
-
-    def _filter_pairs_by_value_flow(
-        self,
-        lhs: List[EventInstance],
-        rhs: List[EventInstance],
-        pairs: List[Tuple[EventInstance, EventInstance]],
-    ) -> List[Tuple[EventInstance, EventInstance]]:
-        """
-        使用值流别名信息过滤候选 pair。
-        保守策略：无法判定时保留 pair。
-        """
-        if not pairs or self._value_flow is None:
-            return pairs
-        shared_vars = self._shared_binding_vars(lhs, rhs)
-        if not shared_vars:
-            return pairs
-
-        out: List[Tuple[EventInstance, EventInstance]] = []
-        for a, b in pairs:
-            if self._value_flow.events_may_alias(
-                a.node_id,
-                a.user_binding or {},
-                b.node_id,
-                b.user_binding or {},
-                shared_vars,
-            ):
-                out.append((a, b))
-        return out
+        return pairs
 
     def _eval_bracketed_by_predicate(
         self,
