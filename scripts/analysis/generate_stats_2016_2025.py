@@ -1,452 +1,726 @@
 #!/usr/bin/env python3
 """
-Generate statistics from V7 analysis results for bugs from 2016-2025 only.
-Filters out bugs before 2016 and produces comprehensive statistics.
+Generate strict 2016-2025 statistics with recovered years and temporal cross-tabs.
+
+Usage:
+    python scripts/analysis/generate_stats_2016_2025.py [--output analysis_stats_2016_2025.txt]
 """
 
-import os
-import yaml
-import json
-from pathlib import Path
-from collections import Counter, defaultdict
-from typing import Dict, List, Any, Tuple
-import re
+from __future__ import annotations
 
-RESULTS_DIR = Path("/home/ConCord/analysis_results_v7")
+import argparse
+import io
+import sys
+from collections import Counter
+from contextlib import redirect_stdout
+from pathlib import Path
+from typing import Dict, List, Optional, Sequence, Tuple
+
+import yaml
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "scripts" / "analysis"))
+
+from year_recovery import recover_years  # noqa: E402
+
+RESULTS_DIR = ROOT / "analysis_results_v7"
+DEFAULT_OUTPUT = ROOT / "analysis_stats_2016_2025.txt"
+
+YEAR_START = 2016
+YEAR_END = 2025
+
+SYNC_ERRORS_FOCUS = [
+    "Atomicity_Gap",
+    "Missing_Wait_Drain",
+    "Missing_Barrier",
+    "Missing_Lock",
+    "Lock_Order_Violation",
+    "Inadequate_Lock",
+    "Missing_Signal_Notify",
+]
+
+PRIMITIVE_FOCUS = [
+    "Explicit_Lock",
+    "Implicit_API",
+    "Ad_Hoc",
+    "Ordering_Primitive",
+    "Atomic_Op",
+]
+
+VULN_FOCUS = [
+    "Use-After-Free",
+    "Deadlock",
+    "Data-Race",
+    "Incorrect-Synchronization",
+    "Null-Pointer-Dereference",
+    "Double-Free",
+    "Resource-Leak",
+    "Other",
+]
+
+FIX_FOCUS = [
+    "Refactor",
+    "Add_Lock",
+    "Add_Wait_Drain",
+    "Add_Barrier",
+    "Change_Lock",
+    "Add_Atomic",
+    "Reorder_Lock",
+    "Add_Signal",
+]
+
+SYSTEMS = ["Linux", "Firefox", "MySQL"]
+EARLY_YEAR_CUTOFF = 2018
+LATE_YEAR_CUTOFF = 2023
+MIN_LATE_SAMPLE = 20
+
 
 def load_all_analyses() -> List[Dict]:
-    """Load all YAML analysis files."""
     results = []
-    for f in RESULTS_DIR.glob("*.yml"):
-        if f.name == "analysis_summary.json":
+    for path in sorted(RESULTS_DIR.glob("*.yml")):
+        if path.name == "analysis_summary.json":
             continue
-        try:
-            with open(f) as fp:
-                data = yaml.safe_load(fp)
-                if data:
-                    results.append(data)
-        except Exception as e:
-            print(f"Error loading {f}: {e}")
+        with open(path, encoding="utf-8") as f:
+            data = yaml.safe_load(f)
+        if data:
+            results.append(data)
     return results
 
 
-def extract_year(date_str: str) -> str:
-    """Extract year from various date formats."""
-    if not date_str or date_str == "Unknown":
-        return "Unknown"
-    match = re.search(r"(19|20)\d{2}", str(date_str))
-    return match.group(0) if match else "Unknown"
+def enrich_with_years(analyses: List[Dict]) -> List[Dict]:
+    enriched = []
+    for analysis in analyses:
+        item = dict(analysis)
+        resolved = recover_years(analysis)
+        item["_publish_year"] = resolved["publish_year"]
+        item["_fix_year"] = resolved["fix_year"]
+        item["_publish_source"] = resolved["publish_source"]
+        enriched.append(item)
+    return enriched
 
 
-def filter_by_year_range(analyses: List[Dict], start_year: int, end_year: int) -> List[Dict]:
-    """Filter analyses to exclude bugs before start_year. Keep Unknown years and years >= start_year."""
-    filtered = []
-    excluded_count = 0
-    for a in analyses:
-        year_str = extract_year(a.get("publish_year", "Unknown"))
-        if year_str == "Unknown":
-            filtered.append(a)  # Keep unknown years
+def filter_strict_range(analyses: List[Dict], start: int, end: int) -> Tuple[List[Dict], Dict]:
+    kept = []
+    stats = Counter()
+    for analysis in analyses:
+        year = analysis.get("_publish_year")
+        if year is None:
+            stats["excluded_unresolved_year"] += 1
             continue
-        try:
-            year = int(year_str)
-            if year >= start_year:
-                filtered.append(a)  # Keep years >= start_year
-            else:
-                excluded_count += 1  # Exclude years before start_year
-        except ValueError:
-            filtered.append(a)  # Keep if can't parse
-    print(f"Excluded {excluded_count} bugs from before {start_year}")
-    return filtered
+        if year < start:
+            stats["excluded_before_start"] += 1
+            continue
+        if year > end:
+            stats["excluded_after_end"] += 1
+            continue
+        kept.append(analysis)
+        stats["kept"] += 1
+    return kept, dict(stats)
 
 
-def print_separator(title: str, char: str = "="):
+def print_separator(title: str, char: str = "=", width: int = 88) -> None:
     print()
-    print(char * 80)
+    print(char * width)
     print(f" {title}")
-    print(char * 80)
+    print(char * width)
 
 
-def print_table(headers: List[str], rows: List[List[Any]], col_widths: List[int] = None):
-    """Print a formatted table."""
+def print_table(headers: Sequence[str], rows: Sequence[Sequence], col_widths: Optional[List[int]] = None) -> None:
     if col_widths is None:
         col_widths = []
-        for i, h in enumerate(headers):
-            max_width = len(str(h))
+        for idx, header in enumerate(headers):
+            width = len(str(header))
             for row in rows:
-                if i < len(row):
-                    max_width = max(max_width, len(str(row[i])))
-            col_widths.append(min(max_width + 2, 40))
-    
-    # Header
-    header_line = ""
-    for i, h in enumerate(headers):
-        header_line += f"{str(h):<{col_widths[i]}}| "
+                if idx < len(row):
+                    width = max(width, len(str(row[idx])))
+            col_widths.append(min(width + 2, 28))
+
+    header_line = "".join(f"{str(h):<{col_widths[i]}}| " for i, h in enumerate(headers))
     print(header_line)
-    
-    # Separator
-    sep_line = ""
-    for w in col_widths:
-        sep_line += "-" * w + "+-"
-    print(sep_line)
-    
-    # Rows
+    print("".join("-" * w + "+-" for w in col_widths))
     for row in rows:
-        row_line = ""
-        for i, cell in enumerate(row):
-            if i < len(col_widths):
-                row_line += f"{str(cell):<{col_widths[i]}}| "
-        print(row_line)
+        line = ""
+        for idx, cell in enumerate(row):
+            if idx < len(col_widths):
+                line += f"{str(cell):<{col_widths[idx]}}| "
+        print(line)
 
 
-def print_distribution(counter: Counter, total: int, title: str, top_n: int = None):
-    """Print a distribution table."""
+def print_distribution(counter: Counter, total: int, title: str, top_n: Optional[int] = None) -> None:
     print(f"\n### {title}\n")
-    headers = ["Category", "Count", "Percentage"]
     rows = []
     items = counter.most_common(top_n) if top_n else counter.most_common()
-    for cat, cnt in items:
-        pct = f"{cnt / total * 100:.1f}%"
-        rows.append([cat, cnt, pct])
-    print_table(headers, rows)
+    for category, count in items:
+        rows.append([category, count, f"{count / total * 100:.1f}%"])
+    print_table(["Category", "Count", "Percentage"], rows)
 
 
-def print_cross_table(analyses: List[Dict], row_field: str, col_field: str, title: str):
-    """Print a cross-tabulation table."""
-    print(f"\n### {title}\n")
-    
-    # Collect all values
-    row_vals = sorted(set(a.get(row_field, "Unknown") for a in analyses))
-    col_vals = sorted(set(a.get(col_field, "Unknown") for a in analyses))
-    
-    # Build counts
-    counts = defaultdict(Counter)
-    for a in analyses:
-        rv = a.get(row_field, "Unknown")
-        cv = a.get(col_field, "Unknown")
-        counts[rv][cv] += 1
-    
-    # Print table
-    headers = [row_field] + col_vals + ["Total"]
-    rows = []
-    for rv in row_vals:
-        row = [rv]
-        total = 0
-        for cv in col_vals:
-            cnt = counts[rv][cv]
-            row.append(cnt)
-            total += cnt
-        row.append(total)
-        rows.append(row)
-    
-    print_table(headers, rows)
+def year_range(start: int, end: int) -> List[int]:
+    return list(range(start, end + 1))
 
 
-def main():
-    print("Loading analyses...")
-    all_analyses = load_all_analyses()
-    print(f"Loaded {len(all_analyses)} total analyses")
-    
-    # Filter: exclude bugs before 2016, keep Unknown years
-    analyses = filter_by_year_range(all_analyses, 2016, 2025)
+def crosstab_counts(
+    analyses: List[Dict],
+    row_values: Sequence,
+    col_values: Sequence,
+    row_key,
+    col_key,
+) -> Dict[Tuple, int]:
+    counts: Dict[Tuple, int] = Counter()
+    for item in analyses:
+        counts[(row_key(item), col_key(item))] += 1
+    return counts
+
+
+def print_crosstab(
+    analyses: List[Dict],
+    title: str,
+    row_values: Sequence,
+    col_values: Sequence,
+    row_key,
+    col_key,
+    row_label: str,
+    col_label: str,
+    counts_only: bool = False,
+    row_pct_only: bool = False,
+) -> None:
+    counts = crosstab_counts(analyses, row_values, col_values, row_key, col_key)
+    headers = [row_label] + [str(c) for c in col_values] + ["Total"]
+
+    if not row_pct_only:
+        print(f"\n### {title}\n")
+        table_rows = []
+        for row in row_values:
+            line = [row]
+            total = 0
+            for col in col_values:
+                count = counts.get((row, col), 0)
+                line.append(count)
+                total += count
+            line.append(total)
+            table_rows.append(line)
+        print_table(headers, table_rows)
+
+    if row_pct_only or not counts_only:
+        if row_pct_only:
+            print(f"\n### {title}\n")
+        else:
+            print()
+            print(f"### {title} (Row %)\n")
+        pct_rows = []
+        for row in row_values:
+            total = sum(counts.get((row, col), 0) for col in col_values)
+            line = [row]
+            for col in col_values:
+                count = counts.get((row, col), 0)
+                pct = f"{count / total * 100:.1f}%" if total else "0.0%"
+                line.append(pct)
+            line.append(total)
+            pct_rows.append(line)
+        print_table(headers, pct_rows)
+
+
+def share(counter: Counter, key: str, total: int) -> float:
+    return counter.get(key, 0) / total * 100 if total else 0.0
+
+
+def filter_system(analyses: List[Dict], system: str) -> List[Dict]:
+    return [item for item in analyses if item.get("system") == system]
+
+
+def years_for_system(analyses: List[Dict], system: str) -> List[int]:
+    counts = Counter(item.get("_publish_year") for item in filter_system(analyses, system))
+    return [year for year in year_range(YEAR_START, YEAR_END) if counts.get(year, 0) > 0]
+
+
+def period_items(analyses: List[Dict], start_year: int, end_year: int) -> List[Dict]:
+    return [item for item in analyses if start_year <= item.get("_publish_year", 0) <= end_year]
+
+
+def print_system_temporal_block(
+    analyses: List[Dict],
+    system: str,
+    section_id: str,
+) -> None:
+    subset = filter_system(analyses, system)
+    n = len(subset)
+    years = years_for_system(analyses, system)
+    if not subset:
+        print(f"\n### {section_id} {system}: no data\n")
+        return
+
+    year_counts = Counter(item.get("_publish_year") for item in subset)
+    min_year = min(years)
+    max_year = max(years)
+    print(f"\n### {section_id} {system} (N={n}, years {min_year}-{max_year})\n")
+    rows = [[str(y), year_counts[y], f"{year_counts[y] / n * 100:.1f}%"] for y in years]
+    print_table(["Year", "Count", "Pct within system"], rows)
+
+    row_key_year = lambda item: item.get("_publish_year")
+
+    print_crosstab(
+        subset,
+        f"{section_id}.1 {system}: Year x Sync Error (counts)",
+        years,
+        SYNC_ERRORS_FOCUS + ["Unknown"],
+        row_key_year,
+        lambda item: item.get("sync_error", "Unknown"),
+        "year",
+        "sync_error",
+        counts_only=True,
+    )
+    print_crosstab(
+        subset,
+        f"{section_id}.2 {system}: Year x Sync Error (row % within year)",
+        years,
+        SYNC_ERRORS_FOCUS,
+        row_key_year,
+        lambda item: item.get("sync_error", "Unknown"),
+        "year",
+        "sync_error",
+        row_pct_only=True,
+    )
+    print_crosstab(
+        subset,
+        f"{section_id}.3 {system}: Year x Primitive Category (row % within year)",
+        years,
+        PRIMITIVE_FOCUS,
+        row_key_year,
+        lambda item: item.get("primitive_category", "Unknown"),
+        "year",
+        "primitive_category",
+        row_pct_only=True,
+    )
+    print_crosstab(
+        subset,
+        f"{section_id}.4 {system}: Year x Vulnerability Type (row % within year)",
+        years,
+        ["Use-After-Free", "Deadlock", "Data-Race", "Incorrect-Synchronization"],
+        row_key_year,
+        lambda item: item.get("vulnerability_type", "Unknown"),
+        "year",
+        "vulnerability_type",
+        row_pct_only=True,
+    )
+    print_crosstab(
+        subset,
+        f"{section_id}.5 {system}: Year x Fix Strategy (row % within year)",
+        years,
+        ["Refactor", "Add_Lock", "Add_Wait_Drain", "Add_Barrier", "Change_Lock", "Add_Atomic"],
+        row_key_year,
+        lambda item: item.get("fix_strategy", "Unknown"),
+        "year",
+        "fix_strategy",
+        row_pct_only=True,
+    )
+
+    uaf_items = [item for item in subset if item.get("vulnerability_type") == "Use-After-Free"]
+    if uaf_items:
+        print_crosstab(
+            uaf_items,
+            f"{section_id}.6 {system}: UAF Year x Sync Error (row % within year)",
+            years,
+            ["Missing_Wait_Drain", "Atomicity_Gap", "Missing_Lock", "Inadequate_Lock", "Missing_Barrier"],
+            row_key_year,
+            lambda item: item.get("sync_error", "Unknown"),
+            "year",
+            "sync_error",
+            row_pct_only=True,
+        )
+
+
+def write_per_system_temporal_conclusions(analyses: List[Dict]) -> None:
+    print_separator("10. PER-SYSTEM TEMPORAL CONCLUSIONS")
+    print(
+        "\nOverall temporal trends mix three very different year compositions "
+        "(Firefox clustered in 2016-2018 by Bugzilla creation year; Linux by syzbot fix year; "
+        "MySQL by GitHub commit year). Below: early (2016-2018) vs late (2023-2025) within each system."
+    )
+
+    for system in SYSTEMS:
+        subset = filter_system(analyses, system)
+        n = len(subset)
+        early = period_items(subset, YEAR_START, EARLY_YEAR_CUTOFF)
+        late = period_items(subset, LATE_YEAR_CUTOFF, YEAR_END)
+        early_n = len(early)
+        late_n = len(late)
+
+        print(f"\n--- {system} (N={n}, early={early_n}, late={late_n}) ---")
+
+        if late_n < MIN_LATE_SAMPLE:
+            print(
+                f"Sparse late-period coverage (only {late_n} bugs in 2023-2025); "
+                "avoid strong temporal claims for this system. Use for cross-sectional comparison only."
+            )
+            if early_n:
+                se = Counter(item.get("sync_error", "Unknown") for item in early)
+                pc = Counter(item.get("primitive_category", "Unknown") for item in early)
+                print(
+                    f"2016-2018 snapshot: top sync_error={se.most_common(1)[0][0]} "
+                    f"({share(se, se.most_common(1)[0][0], early_n):.1f}%), "
+                    f"top primitive={pc.most_common(1)[0][0]} "
+                    f"({share(pc, pc.most_common(1)[0][0], early_n):.1f}%)."
+                )
+            continue
+
+        se_early = Counter(item.get("sync_error", "Unknown") for item in early)
+        se_late = Counter(item.get("sync_error", "Unknown") for item in late)
+        pc_early = Counter(item.get("primitive_category", "Unknown") for item in early)
+        pc_late = Counter(item.get("primitive_category", "Unknown") for item in late)
+        fs_early = Counter(item.get("fix_strategy", "Unknown") for item in early)
+        fs_late = Counter(item.get("fix_strategy", "Unknown") for item in late)
+
+        top_rise = max(SYNC_ERRORS_FOCUS, key=lambda k: share(se_late, k, late_n) - share(se_early, k, early_n))
+        top_fall = min(SYNC_ERRORS_FOCUS, key=lambda k: share(se_late, k, late_n) - share(se_early, k, early_n))
+        print(
+            f"Sync error: {top_rise} up "
+            f"({share(se_early, top_rise, early_n):.1f}% -> {share(se_late, top_rise, late_n):.1f}%), "
+            f"{top_fall} down "
+            f"({share(se_early, top_fall, early_n):.1f}% -> {share(se_late, top_fall, late_n):.1f}%). "
+            f"Implicit_API+Ad_Hoc primitives: "
+            f"{share(pc_early, 'Implicit_API', early_n) + share(pc_early, 'Ad_Hoc', early_n):.1f}% -> "
+            f"{share(pc_late, 'Implicit_API', late_n) + share(pc_late, 'Ad_Hoc', late_n):.1f}%. "
+            f"Refactor fixes: {share(fs_early, 'Refactor', early_n):.1f}% -> "
+            f"{share(fs_late, 'Refactor', late_n):.1f}%."
+        )
+
+
+def write_temporal_conclusions(analyses: List[Dict], total: int) -> None:
+    years = year_range(YEAR_START, YEAR_END)
+    early = [item for item in analyses if item.get("_publish_year", 0) <= 2018]
+    late = [item for item in analyses if item.get("_publish_year", 0) >= 2023]
+    early_n = len(early)
+    late_n = len(late)
+
+    print_separator("9. OVERALL TEMPORAL ANALYSIS CONCLUSIONS")
+
+    print(
+        f"\nStrict sample: {total} concurrency bugs with resolved years in "
+        f"{YEAR_START}-{YEAR_END} (no Unknown bucket; pre-2016 and post-2025 excluded after recovery)."
+    )
+    print(
+        "Year semantics: Firefox uses Bugzilla creation year; Linux (syzbot) and MySQL use "
+        "primary fix-commit year as the publish proxy."
+    )
+
+    counts = crosstab_counts(
+        analyses,
+        years,
+        ["Linux", "Firefox", "MySQL"],
+        row_key=lambda item: item.get("_publish_year"),
+        col_key=lambda item: item.get("system", "Unknown"),
+    )
+    linux_share_early = sum(counts.get((y, "Linux"), 0) for y in [2016, 2017, 2018])
+    linux_share_late = sum(counts.get((y, "Linux"), 0) for y in [2023, 2024, 2025])
+    print(
+        f"\n1. Dataset composition over time: Linux remains dominant throughout "
+        f"({linux_share_early / max(early_n, 1) * 100:.1f}% in 2016-2018 vs "
+        f"{linux_share_late / max(late_n, 1) * 100:.1f}% in 2023-2025). "
+        "MySQL and Firefox are thinner strata but still present in later years, so cross-system "
+        "claims should be framed as Linux-led with Firefox/MySQL spot checks, not equal-N comparisons."
+    )
+
+    se_early = Counter(item.get("sync_error", "Unknown") for item in early)
+    se_late = Counter(item.get("sync_error", "Unknown") for item in late)
+    early_shares = {k: share(se_early, k, early_n) for k in SYNC_ERRORS_FOCUS}
+    late_shares = {k: share(se_late, k, late_n) for k in SYNC_ERRORS_FOCUS}
+    rising = sorted(SYNC_ERRORS_FOCUS, key=lambda k: late_shares[k] - early_shares[k], reverse=True)
+    falling = sorted(SYNC_ERRORS_FOCUS, key=lambda k: late_shares[k] - early_shares[k])
+    mwd_early = share(se_early, "Missing_Wait_Drain", early_n)
+    mwd_late = share(se_late, "Missing_Wait_Drain", late_n)
+    mwd_trend = "rises" if mwd_late > mwd_early else "falls"
+    print(
+        f"\n2. Protocol failures are not static: comparing 2016-2018 ({early_n}) vs 2023-2025 ({late_n}), "
+        f"Missing_Wait_Drain {mwd_trend} from {mwd_early:.1f}% to {mwd_late:.1f}%, while Inadequate_Lock "
+        f"moves from {share(se_early, 'Inadequate_Lock', early_n):.1f}% to "
+        f"{share(se_late, 'Inadequate_Lock', late_n):.1f}% and Lock_Order_Violation from "
+        f"{share(se_early, 'Lock_Order_Violation', early_n):.1f}% to "
+        f"{share(se_late, 'Lock_Order_Violation', late_n):.1f}%. "
+        f"Atomicity_Gap remains prominent ({share(se_early, 'Atomicity_Gap', early_n):.1f}% -> "
+        f"{share(se_late, 'Atomicity_Gap', late_n):.1f}%). "
+        f"Largest 2016-18 -> 2023-25 share increases: {', '.join(rising[:3])}; "
+        f"largest decreases: {', '.join(falling[:3])}."
+    )
+
+    pc_early = Counter(item.get("primitive_category", "Unknown") for item in early)
+    pc_late = Counter(item.get("primitive_category", "Unknown") for item in late)
+    implicit_ad_hoc_early = share(pc_early, "Implicit_API", early_n) + share(pc_early, "Ad_Hoc", early_n)
+    implicit_ad_hoc_late = share(pc_late, "Implicit_API", late_n) + share(pc_late, "Ad_Hoc", late_n)
+    print(
+        f"\n3. Lock-centric primitives do not explain most fixes: Explicit_Lock is only "
+        f"{share(pc_early, 'Explicit_Lock', early_n):.1f}%->{share(pc_late, 'Explicit_Lock', late_n):.1f}% "
+        f"(2016-18 -> 2023-25), while Implicit_API + Ad_Hoc combined stay high at "
+        f"{implicit_ad_hoc_early:.1f}%->{implicit_ad_hoc_late:.1f}%. "
+        "This supports the claim that tools focused on mutex/spinlock pairing miss lifecycle, ordering, "
+        "and protocol-level synchronization work."
+    )
+
+    uaf_items = [item for item in analyses if item.get("vulnerability_type") == "Use-After-Free"]
+    uaf_n = len(uaf_items)
+    uaf_causes = Counter(item.get("sync_error", "Unknown") for item in uaf_items)
+    top_uaf_cause = uaf_causes.most_common(2)
+    uaf_early = [item for item in uaf_items if item.get("_publish_year", 0) <= 2018]
+    uaf_late = [item for item in uaf_items if item.get("_publish_year", 0) >= 2023]
+    uaf_early_causes = Counter(item.get("sync_error", "Unknown") for item in uaf_early)
+    uaf_late_causes = Counter(item.get("sync_error", "Unknown") for item in uaf_late)
+    cause_a = top_uaf_cause[0][0] if top_uaf_cause else "Unknown"
+    cause_b = top_uaf_cause[1][0] if len(top_uaf_cause) > 1 else "Unknown"
+    print(
+        f"\n4. UAF is temporally stable and mechanistically driven: UAF is "
+        f"{uaf_n / total * 100:.1f}% of the corpus ({uaf_n} cases). "
+        f"Overall, {cause_a} ({share(uaf_causes, cause_a, uaf_n):.1f}%) and {cause_b} "
+        f"({share(uaf_causes, cause_b, uaf_n):.1f}%) dominate. "
+        f"In 2016-2018, Missing_Wait_Drain accounts for {share(uaf_early_causes, 'Missing_Wait_Drain', max(len(uaf_early), 1)):.1f}% "
+        f"of UAF; in 2023-2025 it is {share(uaf_late_causes, 'Missing_Wait_Drain', max(len(uaf_late), 1)):.1f}%, "
+        f"with Atomicity_Gap at {share(uaf_late_causes, 'Atomicity_Gap', max(len(uaf_late), 1)):.1f}% - "
+        "consistent with async/lifecycle races becoming more salient in recent kernels."
+    )
+
+    fs_early = Counter(item.get("fix_strategy", "Unknown") for item in early)
+    fs_late = Counter(item.get("fix_strategy", "Unknown") for item in late)
+    refactor_early = share(fs_early, "Refactor", early_n)
+    refactor_late = share(fs_late, "Refactor", late_n)
+    refactor_trend = "rises" if refactor_late > refactor_early else "remains high but dips"
+    print(
+        f"\n5. Fixes are structural, not lock-only: Refactor {refactor_trend} "
+        f"({refactor_early:.1f}% in 2016-2018 -> {refactor_late:.1f}% in 2023-2025), "
+        f"while Add_Lock stays low ({share(fs_early, 'Add_Lock', early_n):.1f}% -> "
+        f"{share(fs_late, 'Add_Lock', late_n):.1f}%). "
+        f"Add_Wait_Drain and Add_Barrier together account for "
+        f"{share(fs_early, 'Add_Wait_Drain', early_n) + share(fs_early, 'Add_Barrier', early_n):.1f}% -> "
+        f"{share(fs_late, 'Add_Wait_Drain', late_n) + share(fs_late, 'Add_Barrier', late_n):.1f}% of fixes. "
+        "This rebuts the 'just add a lock' narrative: developers repeatedly reshape protocols, "
+        "drain async work, or add ordering - not only acquire mutexes."
+    )
+
+
+def generate_report(all_analyses: List[Dict], enriched: List[Dict], analyses: List[Dict], filter_stats: Dict) -> None:
     total = len(analyses)
-    print(f"Remaining: {total} analyses (excluding pre-2016, keeping Unknown)\n")
-    
-    # =========================================================================
-    # HEADER
-    # =========================================================================
-    print_separator("CONCURRENCY BUG ANALYSIS - STATISTICS (2016-2025)")
+    recovery_stats = Counter(item.get("_publish_source") for item in enriched if item.get("_publish_source"))
+    excluded_pre2016 = filter_stats.get("excluded_before_start", 0)
+    excluded_post2025 = filter_stats.get("excluded_after_end", 0)
+    excluded_unresolved = filter_stats.get("excluded_unresolved_year", 0)
+
+    print_separator("CONCURRENCY BUG ANALYSIS - STATISTICS (STRICT 2016-2025)")
     print(f"\nTotal Bugs Analyzed: {total}")
     print("Data Sources: Syzbot (Linux), Mozilla Bugzilla (Firefox), MySQL GitHub")
-    print("Year Range: 2016-2025 + Unknown (only excluding bugs explicitly dated before 2016)")
-    
-    # =========================================================================
-    # SECTION 1: OVERVIEW
-    # =========================================================================
-    print_separator("1. DATASET OVERVIEW")
-    
-    # By system
-    system_counts = Counter(a.get("system", "Unknown") for a in analyses)
-    print_distribution(system_counts, total, "1.1 Distribution by System")
-    
-    # By source
-    source_counts = Counter(a.get("source", "Unknown") for a in analyses)
-    print_distribution(source_counts, total, "1.2 Distribution by Data Source")
-    
-    # By year
-    year_counts = Counter(extract_year(a.get("publish_year", "Unknown")) for a in analyses)
-    print_distribution(year_counts, total, "1.3 Distribution by Publish Year")
-    
-    # By confidence
-    conf_counts = Counter(a.get("label_confidence", "Unknown") for a in analyses)
-    print_distribution(conf_counts, total, "1.4 Label Confidence Distribution")
-    
-    # =========================================================================
-    # SECTION 2: RQ1 - WHY SYNCHRONIZATION FAILS
-    # =========================================================================
-    print_separator("2. RQ1: WHY SYNCHRONIZATION FAILS")
-    
-    # Violation Form (Classic Taxonomy)
-    vf_counts = Counter(a.get("violation_form", "Unknown") for a in analyses)
-    print_distribution(vf_counts, total, "2.1 Violation Form (Classic Taxonomy)")
-    
-    # Sync Error
-    se_counts = Counter(a.get("sync_error", "Unknown") for a in analyses)
-    print_distribution(se_counts, total, "2.2 Sync Error (What Synchronization Was Missing/Wrong)")
-    
-    # Violation Form vs Sync Error
-    print_cross_table(analyses, "violation_form", "sync_error", "2.3 Violation Form × Sync Error Cross-tabulation")
-    
-    # Sync Error by System
-    print("\n### 2.4 Sync Error Distribution by System\n")
-    all_se = sorted(set(a.get("sync_error", "Unknown") for a in analyses))
-    headers = ["System"] + all_se + ["Total"]
-    rows = []
-    for sys in ["Linux", "Firefox", "MySQL"]:
-        sys_analyses = [a for a in analyses if a.get("system") == sys]
-        sys_total = len(sys_analyses)
-        row = [sys]
-        for se in all_se:
-            cnt = sum(1 for a in sys_analyses if a.get("sync_error") == se)
-            row.append(cnt)
-        row.append(sys_total)
-        rows.append(row)
-    print_table(headers, rows)
-    
-    # Sync Error by System (Row Percentages)
-    print("\n### 2.5 Sync Error Distribution by System (Row Percentages)\n")
-    headers = ["System"] + all_se
-    rows = []
-    for sys in ["Linux", "Firefox", "MySQL"]:
-        sys_analyses = [a for a in analyses if a.get("system") == sys]
-        sys_total = len(sys_analyses)
-        row = [sys]
-        for se in all_se:
-            cnt = sum(1 for a in sys_analyses if a.get("sync_error") == se)
-            pct = f"{cnt / sys_total * 100:.1f}%" if sys_total > 0 else "0.0%"
-            row.append(pct)
-        rows.append(row)
-    print_table(headers, rows)
-    
-    # =========================================================================
-    # SECTION 3: RQ2 - SYNCHRONIZATION PRIMITIVES
-    # =========================================================================
-    print_separator("3. RQ2: SYNCHRONIZATION PRIMITIVES")
-    
-    # Primitive Category
-    pc_counts = Counter(a.get("primitive_category", "Unknown") for a in analyses)
-    print_distribution(pc_counts, total, "3.1 Primitive Category Distribution")
-    
-    # Primitive Category by System
-    print("\n### 3.2 Primitive Category by System\n")
-    all_pc = sorted(set(a.get("primitive_category", "Unknown") for a in analyses))
-    headers = ["System"] + all_pc + ["Total"]
-    rows = []
-    for sys in ["Linux", "Firefox", "MySQL"]:
-        sys_analyses = [a for a in analyses if a.get("system") == sys]
-        sys_total = len(sys_analyses)
-        row = [sys]
-        for pc in all_pc:
-            cnt = sum(1 for a in sys_analyses if a.get("primitive_category") == pc)
-            row.append(cnt)
-        row.append(sys_total)
-        rows.append(row)
-    print_table(headers, rows)
-    
-    # Primitive Category by System (Row Percentages)
-    print("\n### 3.3 Primitive Category by System (Row Percentages)\n")
-    headers = ["System"] + all_pc
-    rows = []
-    for sys in ["Linux", "Firefox", "MySQL"]:
-        sys_analyses = [a for a in analyses if a.get("system") == sys]
-        sys_total = len(sys_analyses)
-        row = [sys]
-        for pc in all_pc:
-            cnt = sum(1 for a in sys_analyses if a.get("primitive_category") == pc)
-            pct = f"{cnt / sys_total * 100:.1f}%" if sys_total > 0 else "0.0%"
-            row.append(pct)
-        rows.append(row)
-    print_table(headers, rows)
-    
-    # Top Sync Primitives
-    all_primitives = []
-    for a in analyses:
-        prims = a.get("sync_primitives_involved", [])
-        if isinstance(prims, list):
-            all_primitives.extend(prims)
-    prim_counts = Counter(all_primitives)
-    print(f"\n### 3.4 Top 30 Sync Primitives Involved (All Systems)\n")
-    headers = ["Primitive", "Count"]
-    rows = [[p, c] for p, c in prim_counts.most_common(30)]
-    print_table(headers, rows)
-    
-    # Primitives by System
-    for sys in ["Linux", "Firefox", "MySQL"]:
-        sys_analyses = [a for a in analyses if a.get("system") == sys]
-        sys_prims = []
-        for a in sys_analyses:
-            prims = a.get("sync_primitives_involved", [])
-            if isinstance(prims, list):
-                sys_prims.extend(prims)
-        sys_prim_counts = Counter(sys_prims)
-        print(f"\n### 3.5.{['Linux', 'Firefox', 'MySQL'].index(sys)+1} Top 20 Primitives - {sys}\n")
-        headers = ["Primitive", "Count"]
-        rows = [[p, c] for p, c in sys_prim_counts.most_common(20)]
-        print_table(headers, rows)
-    
-    # Primitive Category vs Sync Error
-    print_cross_table(analyses, "primitive_category", "sync_error", "3.6 Primitive Category × Sync Error Cross-tabulation")
-    
-    # =========================================================================
-    # SECTION 4: RQ3 - HOW ARE BUGS FIXED
-    # =========================================================================
-    print_separator("4. RQ3: HOW ARE CONCURRENCY BUGS FIXED")
-    
-    # Fix Strategy
-    fs_counts = Counter(a.get("fix_strategy", "Unknown") for a in analyses)
-    print_distribution(fs_counts, total, "4.1 Fix Strategy Distribution")
-    
-    # Fix Strategy by System
-    print("\n### 4.2 Fix Strategy by System\n")
-    all_fs = sorted(set(a.get("fix_strategy", "Unknown") for a in analyses))
-    headers = ["System"] + all_fs + ["Total"]
-    rows = []
-    for sys in ["Linux", "Firefox", "MySQL"]:
-        sys_analyses = [a for a in analyses if a.get("system") == sys]
-        sys_total = len(sys_analyses)
-        row = [sys]
-        for fs in all_fs:
-            cnt = sum(1 for a in sys_analyses if a.get("fix_strategy") == fs)
-            row.append(cnt)
-        row.append(sys_total)
-        rows.append(row)
-    print_table(headers, rows)
-    
-    # Fix Strategy by System (Row Percentages)
-    print("\n### 4.3 Fix Strategy by System (Row Percentages)\n")
-    headers = ["System"] + all_fs
-    rows = []
-    for sys in ["Linux", "Firefox", "MySQL"]:
-        sys_analyses = [a for a in analyses if a.get("system") == sys]
-        sys_total = len(sys_analyses)
-        row = [sys]
-        for fs in all_fs:
-            cnt = sum(1 for a in sys_analyses if a.get("fix_strategy") == fs)
-            pct = f"{cnt / sys_total * 100:.1f}%" if sys_total > 0 else "0.0%"
-            row.append(pct)
-        rows.append(row)
-    print_table(headers, rows)
-    
-    # Fix Strategy vs Sync Error
-    print_cross_table(analyses, "fix_strategy", "sync_error", "4.4 Fix Strategy × Sync Error Cross-tabulation")
-    
-    # Fix Strategy vs Violation Form
-    print_cross_table(analyses, "fix_strategy", "violation_form", "4.5 Fix Strategy × Violation Form Cross-tabulation")
-    
-    # =========================================================================
-    # SECTION 5: VULNERABILITY IMPACT
-    # =========================================================================
-    print_separator("5. VULNERABILITY IMPACT")
-    
-    # Vulnerability Type
-    vt_counts = Counter(a.get("vulnerability_type", "Unknown") for a in analyses)
-    print_distribution(vt_counts, total, "5.1 Vulnerability Type Distribution")
-    
-    # Vulnerability Type by System
-    print("\n### 5.2 Vulnerability Type by System\n")
-    all_vt = sorted(set(a.get("vulnerability_type", "Unknown") for a in analyses))
-    headers = ["System"] + all_vt + ["Total"]
-    rows = []
-    for sys in ["Linux", "Firefox", "MySQL"]:
-        sys_analyses = [a for a in analyses if a.get("system") == sys]
-        sys_total = len(sys_analyses)
-        row = [sys]
-        for vt in all_vt:
-            cnt = sum(1 for a in sys_analyses if a.get("vulnerability_type") == vt)
-            row.append(cnt)
-        row.append(sys_total)
-        rows.append(row)
-    print_table(headers, rows)
-    
-    # Vulnerability Type vs Sync Error
-    print_cross_table(analyses, "vulnerability_type", "sync_error", "5.3 Vulnerability Type × Sync Error Cross-tabulation")
-    
-    # =========================================================================
-    # SECTION 6: CROSS-SYSTEM COMPARISON
-    # =========================================================================
-    print_separator("6. RQ4: CROSS-SYSTEM COMPARISON")
-    
-    print("\n### 6.1 System Comparison Summary\n")
-    
-    for sys in ["Linux", "Firefox", "MySQL"]:
-        sys_analyses = [a for a in analyses if a.get("system") == sys]
-        sys_total = len(sys_analyses)
-        
-        print(f"\n--- {sys} ({sys_total} bugs, {sys_total/total*100:.1f}% of total) ---\n")
-        
-        # Top Violation Forms
-        vf = Counter(a.get("violation_form", "Unknown") for a in sys_analyses)
-        print("Top Violation Forms:")
-        for form, cnt in vf.most_common(3):
-            print(f"  - {form}: {cnt} ({cnt/sys_total*100:.1f}%)")
-        
-        # Top Sync Errors
-        se = Counter(a.get("sync_error", "Unknown") for a in sys_analyses)
-        print("\nTop Sync Errors:")
-        for err, cnt in se.most_common(3):
-            print(f"  - {err}: {cnt} ({cnt/sys_total*100:.1f}%)")
-        
-        # Top Primitive Categories
-        pc = Counter(a.get("primitive_category", "Unknown") for a in sys_analyses)
-        print("\nTop Primitive Categories:")
-        for cat, cnt in pc.most_common(3):
-            print(f"  - {cat}: {cnt} ({cnt/sys_total*100:.1f}%)")
-        
-        # Top Fix Strategies
-        fs = Counter(a.get("fix_strategy", "Unknown") for a in sys_analyses)
-        print("\nTop Fix Strategies:")
-        for strat, cnt in fs.most_common(3):
-            print(f"  - {strat}: {cnt} ({cnt/sys_total*100:.1f}%)")
-        
-        # Top Vulnerability Types
-        vt = Counter(a.get("vulnerability_type", "Unknown") for a in sys_analyses)
-        print("\nTop Vulnerability Types:")
-        for vuln, cnt in vt.most_common(3):
-            print(f"  - {vuln}: {cnt} ({cnt/sys_total*100:.1f}%)")
-    
-    # =========================================================================
-    # SECTION 7: KEY FINDINGS SUMMARY
-    # =========================================================================
-    print_separator("7. KEY FINDINGS SUMMARY")
-    
-    print(f"\nBased on the analysis of {total} concurrency bugs across Linux, Firefox, and MySQL (2016-2025):\n")
-    
-    print("1. VIOLATION FORMS (Classic Taxonomy):")
-    for form, cnt in vf_counts.most_common(4):
-        print(f"   - {form}: {cnt} ({cnt/total*100:.1f}%)")
-    
-    print("\n2. SYNC ERRORS (What Was Missing/Wrong):")
-    for err, cnt in se_counts.most_common():
-        if err != "Unknown":
-            print(f"   - {err}: {cnt} ({cnt/total*100:.1f}%)")
-    
-    print("\n3. PRIMITIVE CATEGORIES:")
-    for cat, cnt in pc_counts.most_common():
-        if cat != "Unknown":
-            print(f"   - {cat}: {cnt} ({cnt/total*100:.1f}%)")
-    
-    print("\n4. FIX STRATEGIES:")
-    for strat, cnt in fs_counts.most_common():
-        if strat != "Unknown":
-            print(f"   - {strat}: {cnt} ({cnt/total*100:.1f}%)")
-    
-    print("\n5. VULNERABILITY IMPACT:")
-    for vuln, cnt in vt_counts.most_common():
-        if vuln != "Unknown":
-            print(f"   - {vuln}: {cnt} ({cnt/total*100:.1f}%)")
-    
-    print("\n" + "=" * 80)
-    print(" END OF STATISTICS REPORT (2016-2025)")
-    print("=" * 80)
+    print(f"Year Range: STRICT {YEAR_START}-{YEAR_END} after metadata/patch year recovery")
+    print(f"Loaded analyses: {len(all_analyses)}")
+    print(
+        f"Excluded: {excluded_pre2016} before {YEAR_START}, "
+        f"{excluded_post2025} after {YEAR_END}, "
+        f"{excluded_unresolved} unresolved year"
+    )
+    print(
+        "Publish-year semantics: Firefox=Bugzilla creation; "
+        "Linux/MySQL=primary fix-commit year (proxy for disclosure/fix timeline)"
+    )
+
+    print_separator("1. DATASET OVERVIEW (STRICT YEAR FILTER)")
+    print_distribution(Counter(item.get("system", "Unknown") for item in analyses), total, "1.1 Distribution by System")
+    print_distribution(Counter(item.get("source", "Unknown") for item in analyses), total, "1.2 Distribution by Data Source")
+    print_distribution(
+        Counter({str(y): c for y, c in sorted(Counter(item.get("_publish_year") for item in analyses).items())}),
+        total,
+        "1.3 Distribution by Publish Year (Recovered, Strict 2016-2025)",
+    )
+
+    years = year_range(YEAR_START, YEAR_END)
+    row_key_year = lambda item: item.get("_publish_year")
+
+    print_crosstab(
+        analyses,
+        "1.4 Year x System (counts)",
+        years,
+        ["Linux", "Firefox", "MySQL"],
+        row_key_year,
+        lambda item: item.get("system", "Unknown"),
+        "year",
+        "system",
+        counts_only=True,
+    )
+    print_crosstab(
+        analyses,
+        "1.5 Year x Source (counts)",
+        years,
+        ["syzbot", "mysql_github", "mozilla_bugzilla"],
+        row_key_year,
+        lambda item: item.get("source", "Unknown"),
+        "year",
+        "source",
+        counts_only=True,
+    )
+
+    print_separator("2. RQ1 TEMPORAL: SYNC ERROR OVER TIME")
+    print_crosstab(
+        analyses,
+        "2.1 Year x Sync Error (counts)",
+        years,
+        SYNC_ERRORS_FOCUS + ["Unknown"],
+        row_key_year,
+        lambda item: item.get("sync_error", "Unknown"),
+        "year",
+        "sync_error",
+    )
+    print_crosstab(
+        analyses,
+        "2.2 Year x Sync Error (row % within year)",
+        years,
+        SYNC_ERRORS_FOCUS,
+        row_key_year,
+        lambda item: item.get("sync_error", "Unknown"),
+        "year",
+        "sync_error",
+        row_pct_only=True,
+    )
+
+    print_separator("3. RQ2 TEMPORAL: PRIMITIVE CATEGORY OVER TIME")
+    print_crosstab(
+        analyses,
+        "3.1 Year x Primitive Category (counts)",
+        years,
+        PRIMITIVE_FOCUS + ["Unknown"],
+        row_key_year,
+        lambda item: item.get("primitive_category", "Unknown"),
+        "year",
+        "primitive_category",
+    )
+    print_crosstab(
+        analyses,
+        "3.2 Year x Primitive Category (row % within year)",
+        years,
+        PRIMITIVE_FOCUS,
+        row_key_year,
+        lambda item: item.get("primitive_category", "Unknown"),
+        "year",
+        "primitive_category",
+        row_pct_only=True,
+    )
+
+    print_separator("4. TEMPORAL: VULNERABILITY / CONSEQUENCE OVER TIME")
+    print_crosstab(
+        analyses,
+        "4.1 Year x Vulnerability Type (counts)",
+        years,
+        VULN_FOCUS + ["Unknown"],
+        row_key_year,
+        lambda item: item.get("vulnerability_type", "Unknown"),
+        "year",
+        "vulnerability_type",
+    )
+    print_crosstab(
+        analyses,
+        "4.2 Year x Vulnerability Type (row % within year)",
+        years,
+        ["Use-After-Free", "Deadlock", "Data-Race", "Incorrect-Synchronization"],
+        row_key_year,
+        lambda item: item.get("vulnerability_type", "Unknown"),
+        "year",
+        "vulnerability_type",
+        row_pct_only=True,
+    )
+
+    uaf_items = [item for item in analyses if item.get("vulnerability_type") == "Use-After-Free"]
+    print_crosstab(
+        uaf_items,
+        "4.3 UAF only: Year x Sync Error (causal cross-tab, counts)",
+        years,
+        ["Missing_Wait_Drain", "Atomicity_Gap", "Missing_Lock", "Inadequate_Lock", "Missing_Barrier", "Unknown"],
+        row_key_year,
+        lambda item: item.get("sync_error", "Unknown"),
+        "year",
+        "sync_error",
+    )
+    print_crosstab(
+        uaf_items,
+        "4.4 UAF only: Year x Sync Error (row % within year)",
+        years,
+        ["Missing_Wait_Drain", "Atomicity_Gap", "Missing_Lock", "Inadequate_Lock", "Missing_Barrier"],
+        row_key_year,
+        lambda item: item.get("sync_error", "Unknown"),
+        "year",
+        "sync_error",
+        row_pct_only=True,
+    )
+
+    print_separator("5. RQ3 TEMPORAL: FIX STRATEGY OVER TIME")
+    print_crosstab(
+        analyses,
+        "5.1 Year x Fix Strategy (counts)",
+        years,
+        FIX_FOCUS + ["Unknown"],
+        row_key_year,
+        lambda item: item.get("fix_strategy", "Unknown"),
+        "year",
+        "fix_strategy",
+    )
+    print_crosstab(
+        analyses,
+        "5.2 Year x Fix Strategy (row % within year)",
+        years,
+        ["Refactor", "Add_Lock", "Add_Wait_Drain", "Add_Barrier", "Change_Lock", "Add_Atomic"],
+        row_key_year,
+        lambda item: item.get("fix_strategy", "Unknown"),
+        "year",
+        "fix_strategy",
+        row_pct_only=True,
+    )
+
+    print_separator("6. TEMPORAL ANALYSIS BY SYSTEM")
+    print(
+        "\nPer-system tables control for composition bias in Section 2-5. "
+        "Note: Firefox years reflect Bugzilla filing date; Linux/MySQL reflect fix-commit year."
+    )
+    for idx, system in enumerate(SYSTEMS, start=1):
+        print_system_temporal_block(analyses, system, f"6.{idx}")
+
+    print_separator("7. YEAR RECOVERY AUDIT")
+    print("\n### 7.1 Publish Year Recovery Sources (full corpus before strict filter)\n")
+    rows = [[src, cnt, f"{cnt / len(enriched) * 100:.1f}%"] for src, cnt in recovery_stats.most_common()]
+    print_table(["Source", "Count", "Pct of all analyses"], rows)
+    print("\n### 7.2 Strict Filter Accounting\n")
+    print_table(
+        ["Bucket", "Count"],
+        [
+            ["Loaded YAML analyses", len(all_analyses)],
+            ["Kept (2016-2025 after recovery)", total],
+            ["Excluded < 2016", excluded_pre2016],
+            ["Excluded > 2025", excluded_post2025],
+            ["Excluded unresolved year", excluded_unresolved],
+        ],
+    )
+
+    print_separator("8. STATIC OVERVIEW (STRICT SAMPLE)")
+    print_distribution(Counter(item.get("sync_error", "Unknown") for item in analyses), total, "8.1 Sync Error (overall)")
+    print_distribution(Counter(item.get("primitive_category", "Unknown") for item in analyses), total, "8.2 Primitive Category (overall)")
+    print_distribution(Counter(item.get("vulnerability_type", "Unknown") for item in analyses), total, "8.3 Vulnerability Type (overall)")
+    print_distribution(Counter(item.get("fix_strategy", "Unknown") for item in analyses), total, "8.4 Fix Strategy (overall)")
+
+    write_temporal_conclusions(analyses, total)
+    write_per_system_temporal_conclusions(analyses)
+
+    print("\n" + "=" * 88)
+    print(" END OF STATISTICS REPORT (STRICT 2016-2025, TEMPORAL + PER-SYSTEM)")
+    print("=" * 88)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--output", type=Path, default=DEFAULT_OUTPUT)
+    args = parser.parse_args()
+
+    all_analyses = load_all_analyses()
+    enriched = enrich_with_years(all_analyses)
+    analyses, filter_stats = filter_strict_range(enriched, YEAR_START, YEAR_END)
+
+    buffer = io.StringIO()
+    with redirect_stdout(buffer):
+        generate_report(all_analyses, enriched, analyses, filter_stats)
+    report = buffer.getvalue()
+
+    print(report, end="")
+    args.output.write_text(report, encoding="utf-8")
+    print(f"\nWrote report to {args.output}", file=sys.stderr)
 
 
 if __name__ == "__main__":

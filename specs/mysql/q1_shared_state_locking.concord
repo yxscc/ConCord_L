@@ -1,0 +1,157 @@
+// =============================================================================
+// MySQL Q1: Shared State Access Without Consistent Locking
+// =============================================================================
+// Covers MySQL bugs where one path protects a shared object with a mutex while
+// another path reads/writes the same state without the expected critical section.
+//
+// Mined from non-held-out MySQL bugs:
+//   - MYSQL-GH-8c3bd378286a: writeset history protection regression
+//   - MYSQL-GH-f14d2bfcaa22: page_zip_stat_per_index global map race
+//   - MYSQL-GH-db9b31272258: DDL progress counters race
+//   - MYSQL-GH-a8d869c1b8b9: shared MEB static variables
+//   - MYSQL-GH-b58f0f12598e: NDB optimized_node_selection race
+//   - MYSQL-GH-6a16241657de: replication option tracker handle race
+//   - MYSQL-GH-1964c02634f0 / MYSQL-GH-28221b943032: router shared service state
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Pattern 1: Replication Writeset State Access Outside Mutex
+// -----------------------------------------------------------------------------
+pattern WritesetHistoryAccessWithoutTrackerLock {
+    use_topology: MySQLServer;
+
+    event SharedAccess matches read(m_writeset_history)
+                       or matches write(m_writeset_history)
+                       or matches access(m_writeset_history)
+                       or matches read(m_opt_tracking_mode)
+                       or matches write(m_opt_tracking_mode)
+                       or matches access(m_opt_tracking_mode)
+                       or matches read($obj->m_writeset_history)
+                       or matches write($obj->m_writeset_history)
+                       or matches read($obj->m_opt_tracking_mode)
+                       or matches write($obj->m_opt_tracking_mode);
+
+    event MutexLock matches call("mysql_mutex_lock", lock)
+                    or matches call("MUTEX_LOCK", guard, lock)
+                    or matches call("native_mutex_lock", lock);
+
+    event MutexUnlock matches call("mysql_mutex_unlock", lock)
+                      or matches call("MUTEX_UNLOCK", guard)
+                      or matches call("native_mutex_unlock", lock);
+
+    check {
+        not bracketed_by(SharedAccess, MutexLock, MutexUnlock)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 2: THD Processlist Pointer Access Outside Guard
+// -----------------------------------------------------------------------------
+pattern THDProcesslistPointerAccessWithoutGuard {
+    use_topology: MySQLServer;
+
+    event PointerAccess matches read(m_protocol)
+                        or matches write(m_protocol)
+                        or matches access(m_protocol)
+                        or matches read(m_security_ctx)
+                        or matches write(m_security_ctx)
+                        or matches access(m_security_ctx)
+                        or matches read($thd->m_protocol)
+                        or matches write($thd->m_protocol)
+                        or matches read($thd->m_security_ctx)
+                        or matches write($thd->m_security_ctx);
+
+    event GuardLock matches call("mysql_mutex_lock", lock)
+                   or matches call("MUTEX_LOCK", guard, lock)
+                   or matches call("native_mutex_lock", lock);
+
+    event GuardUnlock matches call("mysql_mutex_unlock", lock)
+                     or matches call("MUTEX_UNLOCK", guard)
+                     or matches call("native_mutex_unlock", lock);
+
+    check {
+        not bracketed_by(PointerAccess, GuardLock, GuardUnlock)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3: Global/Static Counter Or Map Update Without Atomic/Mutex Protection
+// -----------------------------------------------------------------------------
+pattern GlobalStatsUpdateWithoutProtection {
+    use_topology: MySQLServer;
+
+    event SharedUpdate matches write(previous_microtime)
+                       or matches access(previous_microtime)
+                       or matches write(page_zip_stat_per_index)
+                       or matches access(page_zip_stat_per_index)
+                       or matches write(m_n_pk_pages)
+                       or matches write(m_n_flush_pages)
+                       or matches write(m_n_inserted)
+                       or matches write($stage->m_n_pk_pages)
+                       or matches write($stage->m_n_flush_pages)
+                       or matches write($stage->m_n_inserted);
+
+    event MutexLock matches call("mysql_mutex_lock", lock)
+                    or matches call("mutex_enter", lock)
+                    or matches call("ib_mutex_enter", lock)
+                    or matches call("native_mutex_lock", lock);
+
+    event MutexUnlock matches call("mysql_mutex_unlock", lock)
+                      or matches call("mutex_exit", lock)
+                      or matches call("ib_mutex_exit", lock)
+                      or matches call("native_mutex_unlock", lock);
+
+    event AtomicUpdate matches call("my_atomic_*", target)
+                      or matches call("atomic_*", target)
+                      or matches call("fetch_add", value)
+                      or matches call("store", value);
+
+    check {
+        not bracketed_by(SharedUpdate, MutexLock, MutexUnlock)
+    }
+
+    guard AtomicProtection protects SharedUpdate when AtomicUpdate;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 4: Shared Service/Handle State Access Without Guard
+// -----------------------------------------------------------------------------
+pattern SharedServiceHandleAccessWithoutGuard {
+    use_topology: MySQLServer;
+
+    event HandleAccess matches read(m_option_tracker_handle)
+                       or matches write(m_option_tracker_handle)
+                       or matches access(m_option_tracker_handle)
+                       or matches read(m_option_tracker_service)
+                       or matches write(m_option_tracker_service)
+                       or matches access(m_option_tracker_service)
+                       or matches read(optimized_node_selection)
+                       or matches write(optimized_node_selection)
+                       or matches access(optimized_node_selection)
+                       or matches read($obj->m_option_tracker_handle)
+                       or matches write($obj->m_option_tracker_handle)
+                       or matches read($obj->m_option_tracker_service)
+                       or matches write($obj->m_option_tracker_service)
+                       or matches read($obj->optimized_node_selection)
+                       or matches write($obj->optimized_node_selection)
+                       or matches read($obj->m_logger)
+                       or matches write($obj->m_logger)
+                       or matches read($obj->m_cache)
+                       or matches write($obj->m_cache);
+
+    event GuardLock matches call("mysql_mutex_lock", lock)
+                   or matches call("MUTEX_LOCK", guard, lock)
+                   or matches call("native_mutex_lock", lock)
+                   or matches call("std_mutex_lock", lock)
+                   or matches call("lock", lock);
+
+    event GuardUnlock matches call("mysql_mutex_unlock", lock)
+                     or matches call("MUTEX_UNLOCK", guard)
+                     or matches call("native_mutex_unlock", lock)
+                     or matches call("std_mutex_unlock", lock)
+                     or matches call("unlock", lock);
+
+    check {
+        not bracketed_by(HandleAccess, GuardLock, GuardUnlock)
+    }
+}

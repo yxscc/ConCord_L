@@ -1,0 +1,352 @@
+// =============================================================================
+// Q24: USB Disconnect Lifecycle Race
+// =============================================================================
+// Target bugs:
+//   - SYZBOT-c3c1820847d4446b: adutux disconnect/release race
+//   - SYZBOT-422188bce66e7602: chaoskey open/disconnect race  
+//   - SYZBOT-cfe6d93e0abab9a0: iowarrior disconnect/release race
+//   - SYZBOT-6d8505fcdf25f00a: chaoskey disconnect race
+//   - SYZBOT-0243cb250a51eeef: adu_disconnect race
+//   - SYZBOT-d1fedb1c1fdb07fc: usb_free_coherent race
+//   - SYZBOT-b29250c3325abff0: mutex_spin_on_owner race
+//   - SYZBOT-a4021767a0770756: iowarrior_disconnect race
+//
+// Common pattern:
+//   - USB disconnect callback sets "poison flag" (udev=NULL, present=0)
+//   - Concurrent open/release path sees the flag and makes lifecycle decision
+//   - Race window between flag set and actual teardown completion
+//
+// Generalization:
+//   - Applies to any USB driver with disconnect/open/release callbacks
+//   - Not tied to specific driver names (adutux, chaoskey, iowarrior)
+//   - Uses common field naming patterns (udev, present, disconnected)
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Pattern 1: Disconnect Poison Flag vs Release Free Race
+// -----------------------------------------------------------------------------
+// Problem:
+//   disconnect() sets dev->udev = NULL (poison flag) BEFORE completing teardown
+//   release() sees NULL, concludes device is disconnected, frees driver data
+//   disconnect() continues accessing freed driver data -> UAF
+//
+// Fix pattern:
+//   Move poison flag write AFTER usb_deregister_dev() or within same mutex scope
+//
+pattern DisconnectPoisonVsReleaseFree {
+    use_topology: LinuxKernel;
+
+    // Disconnect path sets poison flag
+    event PoisonFlagWrite matches write($dev->udev)
+                          or matches write($dev->present)
+                          or matches write($dev->disconnected);
+
+    // Teardown/deregister operation that should complete before poison is visible
+    event TeardownOp matches call("usb_deregister_dev", _)
+                     or matches call("usb_kill_urb", _)
+                     or matches call("usb_free_urb", _)
+                     or matches call("usb_set_intfdata", _, _);
+
+    // Release path reads poison flag
+    event PoisonFlagRead matches read($dev->udev)
+                         or matches read($dev->present)
+                         or matches read($dev->disconnected);
+
+    // Free operation in release path
+    event FreeOp matches call("kfree", $dev)
+                 or matches call("*_delete", $dev)
+                 or matches call("usb_free_coherent", _, _, _, _);
+
+    // Mutex protection
+    event MutexLock matches call("mutex_lock", $lock);
+    event MutexUnlock matches call("mutex_unlock", $lock);
+
+    // Bug pattern: poison flag is visible before teardown completes, while a
+    // release-side decision can read that flag and free the device.
+    // We avoid is_concurrent here because USB file/disconnect callbacks are not
+    // modeled as SPAWN contexts by the current topology.
+    check {
+        happens_before(PoisonFlagWrite, TeardownOp)
+        happens_before(PoisonFlagRead, FreeOp)
+    }
+
+    // Safe if both paths are under same mutex
+    guard MutexProtection protects FreeOp when MutexLock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 2: Open After Remove Race (TOCTOU on presence check)
+// -----------------------------------------------------------------------------
+// Problem:
+//   open() checks dev->present and increments dev->open in separate operations
+//   disconnect() reads dev->open == 0 between check and increment
+//   disconnect() frees device while open() is about to succeed -> UAF
+//
+// Fix pattern:
+//   Use global mutex to atomically check presence AND increment open counter
+//
+pattern OpenAfterRemoveRace {
+    use_topology: LinuxKernel;
+
+    // Open path: lookup device by minor/interface.
+    event OpenLookup matches call("usb_find_interface", _, _)
+                    or matches call("usb_get_intfdata", _);
+
+    // Open path: presence check
+    event PresenceCheck matches read($dev->present)
+                        or matches read($dev->udev);
+
+    // Open path: open counter increment
+    event OpenIncrement matches write($dev->open)
+                        or matches write($dev->opened)
+                        or matches access($dev->open)
+                        or matches access($dev->opened)
+                        or matches call("atomic_inc", _);
+
+    // Disconnect path: read open counter to decide if can free
+    event OpenCounterRead matches read($dev->open)
+                         or matches read($dev->opened)
+                         or matches access($dev->open)
+                         or matches access($dev->opened);
+
+    // Disconnect path: free device
+    event DeviceFree matches call("kfree", $dev)
+                     or matches call("*_delete", $dev)
+                     or matches call("*_free", $dev);
+
+    // Global mutex for coordination
+    event GlobalLock matches call("mutex_lock", $global_lock);
+
+    // Bug pattern: presence check and open increment are separate lifecycle
+    // facts; disconnect can observe open==0 and free based on stale state.
+    check {
+        happens_before(OpenLookup, OpenIncrement)
+        happens_before(PresenceCheck, OpenIncrement)
+        happens_before(OpenCounterRead, DeviceFree)
+    }
+
+    // Safe if check and increment are under same lock
+    guard AtomicOpenProtection protects OpenIncrement when GlobalLock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3: State Flag Check Outside Lock
+// -----------------------------------------------------------------------------
+// Problem:
+//   disconnect() writes dev->present = 0 OUTSIDE mutex
+//   release() acquires mutex, sees present == 0, frees device
+//   disconnect() continues accessing device after mutex operations -> UAF
+//
+// Fix pattern:
+//   Move state flag update inside mutex-protected critical section
+//
+pattern StateFlagCheckOutsideLock {
+    use_topology: LinuxKernel;
+
+    // State flag write (should be inside lock)
+    event StateFlagWrite matches write($dev->present)
+                         or matches write($dev->opened)
+                         or matches write($dev->disconnected);
+
+    // State flag read in concurrent path
+    event StateFlagRead matches read($dev->present)
+                        or matches read($dev->opened)
+                        or matches read($dev->disconnected);
+
+    // Mutex operations
+    event MutexLock matches call("mutex_lock", $mutex);
+    event MutexUnlock matches call("mutex_unlock", $mutex);
+
+    // Lifecycle action based on state
+    event LifecycleAction matches call("kfree", $dev)
+                          or matches call("*_delete", $dev)
+                          or matches call("usb_kill_urb", _);
+
+    // Bug pattern: state flag write not protected by mutex, but read and
+    // lifecycle action are. Avoid is_concurrent for USB file/disconnect paths;
+    // current ACPG usually lacks a SPAWN bridge for them.
+    check {
+        not bracketed_by(StateFlagWrite, MutexLock, MutexUnlock)
+        bracketed_by(StateFlagRead, MutexLock, MutexUnlock)
+        happens_before(StateFlagRead, LifecycleAction)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3b: Release frees device after seeing disconnected state
+// -----------------------------------------------------------------------------
+// Problem:
+//   release() observes that disconnect has poisoned the device state
+//   (e.g. udev == NULL / present == false), then frees the driver object when
+//   the open count reaches zero. This is the release-side half of the USB
+//   disconnect/open/release UAF family.
+pattern ReleaseFreeOnDisconnectedState {
+    use_topology: LinuxKernel;
+
+    event DisconnectedStateRead matches read($dev->udev)
+                                or matches read($dev->present)
+                                or matches read($dev->disconnected);
+
+    event OpenCountRead matches read($dev->open)
+                        or matches read($dev->opened)
+                        or matches read($dev->open_count)
+                        or matches access($dev->open)
+                        or matches access($dev->opened)
+                        or matches access($dev->open_count);
+
+    event DeviceFree matches call("kfree", $dev)
+                     or matches call("*_delete", $dev)
+                     or matches call("*_free", $dev);
+
+    check {
+        happens_before(DisconnectedStateRead, OpenCountRead)
+        happens_before(OpenCountRead, DeviceFree)
+    }
+}
+
+// Same release-side evidence as above, but for drivers that update/read the
+// open counter before checking the disconnected state (e.g., iowarrior).
+pattern ReleaseFreeAfterCloseOnDisconnectedState {
+    use_topology: LinuxKernel;
+
+    // Disabled after focused validation: this order catches ordinary release
+    // cleanup in unrelated misc USB drivers. Keep the shape documented, but do
+    // not enable it until it has a stronger iowarrior-specific anchor.
+    event DisabledSentinel matches call("__concord_disabled_usb_release_order__");
+
+    event OpenCountRead matches read($dev->open)
+                        or matches read($dev->opened)
+                        or matches read($dev->open_count)
+                        or matches access($dev->open)
+                        or matches access($dev->opened)
+                        or matches access($dev->open_count);
+
+    event DisconnectedStateRead matches read($dev->udev)
+                                or matches read($dev->present)
+                                or matches read($dev->disconnected);
+
+    event DeviceFree matches call("kfree", $dev)
+                     or matches call("*_delete", $dev)
+                     or matches call("*_free", $dev);
+
+    check {
+        happens_before(DisabledSentinel, OpenCountRead)
+        happens_before(OpenCountRead, DisconnectedStateRead)
+        happens_before(DisconnectedStateRead, DeviceFree)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3c: Disconnect writes state then frees when closed
+// -----------------------------------------------------------------------------
+// Problem:
+//   disconnect() marks the device as gone, reads open/opened count, and frees
+//   immediately if there are no users. If open/release is not serialized with
+//   the same lock, this is the disconnect-side half of the same race.
+pattern DisconnectStateThenClosedFree {
+    use_topology: LinuxKernel;
+
+    event DisconnectedStateWrite matches write($dev->udev)
+                                 or matches write($dev->present)
+                                 or matches write($dev->disconnected);
+
+    event OpenCountRead matches read($dev->open)
+                        or matches read($dev->opened)
+                        or matches read($dev->open_count)
+                        or matches access($dev->open)
+                        or matches access($dev->opened)
+                        or matches access($dev->open_count);
+
+    event DeviceFree matches call("kfree", $dev)
+                     or matches call("*_delete", $dev)
+                     or matches call("*_free", $dev);
+
+    check {
+        happens_before(DisconnectedStateWrite, OpenCountRead)
+        happens_before(OpenCountRead, DeviceFree)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 4: USB Interface Data Race
+// -----------------------------------------------------------------------------
+// Problem:
+//   usb_set_intfdata(interface, NULL) called early in disconnect
+//   open() calls usb_get_intfdata() and gets NULL or stale pointer
+//   Subsequent access causes NULL deref or UAF
+//
+// Fix pattern:
+//   Coordinate intfdata access with proper locking
+//
+pattern USBInterfaceDataRace {
+    use_topology: LinuxKernel;
+
+    // Clear interface data
+    event ClearIntfData matches call("usb_set_intfdata", $intf, _);
+
+    // Get interface data
+    event GetIntfData matches call("usb_get_intfdata", $intf)
+                      or matches call("usb_find_interface", _, _);
+
+    // Use the retrieved data - 限定为具体的 USB 相关访问，避免过于宽泛
+    event UseIntfData matches read($dev->udev)
+                      or matches read($dev->present)
+                      or matches call("usb_submit_urb", _, _)
+                      or matches call("usb_bulk_msg", _, _, _, _, _);
+
+    // Bug pattern: clear and get can race
+    check {
+        is_concurrent(ClearIntfData, GetIntfData)
+        happens_before(GetIntfData, UseIntfData)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 5: Disconnect vs IO Operation Race
+// -----------------------------------------------------------------------------
+// Problem:
+//   IO operation (read/write) holds reference to device
+//   disconnect() frees device while IO is in progress
+//   IO completion accesses freed memory -> UAF
+//
+// Fix pattern:
+//   Use proper reference counting or cancel pending IO before free
+//
+pattern DisconnectVsIOOperationRace {
+    use_topology: LinuxKernel;
+
+    // IO operation start
+    event IOStart matches call("usb_submit_urb", $urb, _)
+                  or matches call("usb_bulk_msg", _, _, _, _, _)
+                  or matches call("usb_control_msg", _, _, _, _, _, _, _, _);
+
+    // Presence-gated IO path. Without this anchor, the pattern degenerates
+    // into "some USB IO happens before some cleanup" and is very noisy.
+    event PresenceRead matches read($dev->present)
+                       or matches read($dev->udev)
+                       or matches read($dev->disconnected);
+
+    // Disconnect/free path
+    event DeviceFree matches call("kfree", $dev)
+                     or matches call("*_delete", $dev)
+                     or matches call("*_free", $dev);
+
+    // URB cancellation (safe pattern)
+    event CancelIO matches call("usb_kill_urb", $urb)
+                   or matches call("usb_poison_urb", $urb)
+                   or matches call("usb_kill_anchored_urbs", _);
+
+    // Bug pattern: free without canceling pending IO.
+    // Disabled for now: focused validation showed this shape mostly reports
+    // ordinary USB IO-before-cleanup ordering across unrelated misc drivers.
+    event DisabledSentinel matches call("__concord_disabled_usb_io_race__");
+
+    check {
+        happens_before(DisabledSentinel, IOStart)
+        happens_before(PresenceRead, IOStart)
+        happens_before(IOStart, DeviceFree)
+    }
+
+    // Safe if IO is canceled before free
+    guard CancelProtection protects DeviceFree when CancelIO;
+}

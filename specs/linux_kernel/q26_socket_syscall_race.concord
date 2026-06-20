@@ -1,0 +1,281 @@
+// =============================================================================
+// Q26: Socket Syscall Race (poll/setsockopt/send/recv)
+// =============================================================================
+// Target bugs:
+//   - SYZBOT-aae58876fb5a1fad: tipc_poll vs tipc_sk_join/leave (group UAF)
+//   - SYZBOT-b743957adcee51f5: tipc_nl_compat missing RTNL lock
+//   - SYZBOT-99f20222fc5018d2: tipc_send_group_bcast stale pointer after wait
+//   - SYZBOT-10a9db47c3a0e13e: tipc_send_group_* cached pointer after sleep
+//   - SYZBOT-e6741b97d5552f97: tipc_recvmsg race
+//
+// Common patterns:
+//   1. poll() reads socket state without lock, setsockopt() modifies/frees
+//   2. Netlink handler missing required lock (RTNL)
+//   3. Cached pointer becomes stale after sleeping/waiting
+//   4. TOCTOU between check and use across lock release
+//
+// Generalization:
+//   - Applies to any socket protocol (TIPC, SCTP, TCP, UDP, etc.)
+//   - Common syscall race patterns across protocols
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Pattern 1: Poll vs Setsockopt Race
+// -----------------------------------------------------------------------------
+// Problem:
+//   poll() reads socket state (e.g., tsk->group->open) without lock
+//   setsockopt() (join/leave) frees the structure being read
+//   UAF when poll dereferences freed memory
+//
+// Fix pattern:
+//   Move state to socket struct itself, or add proper locking
+//
+pattern PollVsSetsockoptRace {
+    use_topology: LinuxKernel;
+
+    // Poll function entry
+    event PollEntry matches entry($proto_poll)
+                    or matches call("tipc_poll", _)
+                    or matches call("sctp_poll", _)
+                    or matches call("tcp_poll", _)
+                    or matches call("*_poll", _);
+
+    // Poll reads socket state through pointer
+    event PollReadState matches read($tsk->group)
+                        or matches access($sk->sk_state)
+                        or matches access($tsk->group->open)
+                        or matches access($sk->*->member);
+
+    // Setsockopt modifies/frees the state
+    event SetsockoptModify matches call("tipc_sk_join", _)
+                           or matches call("tipc_sk_leave", _)
+                           or matches call("*_setsockopt", _, _, _, _, _)
+                           or matches call("kfree", $group);
+
+    // Socket lock
+    event SockLock matches call("lock_sock", $sk)
+                   or matches call("spin_lock", $sk_lock);
+
+    // Bug pattern: poll reads state without lock while setsockopt modifies
+    check {
+        happens_before(PollEntry, PollReadState)
+        is_concurrent(PollReadState, SetsockoptModify)
+        not bracketed_by(PollReadState, SockLock, _)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 2: Missing RTNL Lock on Netlink Handler
+// -----------------------------------------------------------------------------
+// Problem:
+//   Netlink handler accesses bearer/media/netdev structures
+//   These structures require RTNL lock for safe access
+//   Handler doesn't acquire RTNL -> data race with concurrent modifications
+//
+// Fix pattern:
+//   Wrap handler with rtnl_lock()/rtnl_unlock()
+//
+pattern MissingRTNLLockOnNetlink {
+    use_topology: LinuxKernel;
+
+    // Netlink handler entry
+    event NetlinkHandler matches entry($nl_doit)
+                         or matches call("tipc_nl_compat_doit", _)
+                         or matches call("*_nl_*_doit", _);
+
+    // Access to RTNL-protected structures
+    event RTNLProtectedAccess matches call("tipc_bearer_find", _)
+                              or matches call("tipc_media_find", _)
+                              or matches call("__dev_get_by_index", _, _)
+                              or matches call("dev_get_by_index", _, _)
+                              or matches access($bearer->member)
+                              or matches access($media->member);
+
+    // RTNL lock acquisition
+    event RTNLLock matches call("rtnl_lock")
+                   or matches call("rtnl_trylock")
+                   or matches call("ASSERT_RTNL");
+
+    event RTNLUnlock matches call("rtnl_unlock");
+
+    // Bug pattern: accessing RTNL-protected data without RTNL lock
+    check {
+        happens_before(NetlinkHandler, RTNLProtectedAccess)
+        not bracketed_by(RTNLProtectedAccess, RTNLLock, RTNLUnlock)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3: Stale Pointer After Conditional Wait
+// -----------------------------------------------------------------------------
+// Problem:
+//   Code caches pointer (grp = tsk->group) before wait
+//   Wait function releases lock, sleeps, re-acquires lock
+//   Concurrent path frees the pointed-to object during sleep
+//   Code uses stale cached pointer after wait returns -> UAF
+//
+// Fix pattern:
+//   Re-read pointer after wait returns, add NULL check
+//
+pattern StalePointerAfterWait {
+    use_topology: LinuxKernel;
+
+    // Cache pointer before wait
+    event CachePointer matches read($tsk->group)
+                       or matches read($sk->sk_user_data)
+                       or matches read($obj->ptr);
+
+    // Wait function that releases lock
+    event WaitWithUnlock matches call("tipc_wait_for_cond", _, _, _)
+                         or matches call("wait_event_interruptible", _, _)
+                         or matches call("sk_wait_data", _, _, _)
+                         or matches call("wait_for_completion_interruptible", _);
+
+    // Use cached pointer after wait - 限定为具体的 TIPC 相关操作
+    event UseCachedPointer matches read($grp->member)
+                           or matches call("tipc_group_*", $grp, _)
+                           or matches call("list_for_each_entry*", _, $grp, _);
+
+    // Concurrent free during wait
+    event ConcurrentFree matches call("kfree", $group)
+                         or matches call("tipc_group_delete", _)
+                         or matches write($tsk->group);
+
+    // Bug pattern: cached pointer used after wait, concurrent free possible
+    check {
+        happens_before(CachePointer, WaitWithUnlock)
+        happens_before(WaitWithUnlock, UseCachedPointer)
+        is_concurrent(WaitWithUnlock, ConcurrentFree)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 4: TOCTOU Across Lock Release
+// -----------------------------------------------------------------------------
+// Problem:
+//   Code checks condition under lock
+//   Releases lock (e.g., for sleeping wait)
+//   Re-acquires lock and assumes condition still holds
+//   But condition may have changed during unlock window
+//
+// Fix pattern:
+//   Re-check condition after re-acquiring lock
+//
+pattern TOCTOUAcrossLockRelease {
+    use_topology: LinuxKernel;
+
+    // Initial check under lock
+    event InitialCheck matches read($obj->state)
+                       or matches read($obj->valid)
+                       or matches call("*_is_valid", _);
+
+    // Lock release
+    event LockRelease matches call("release_sock", $sk)
+                      or matches call("mutex_unlock", $lock)
+                      or matches call("spin_unlock", $lock);
+
+    // Lock re-acquire
+    event LockReacquire matches call("lock_sock", $sk)
+                        or matches call("mutex_lock", $lock)
+                        or matches call("spin_lock", $lock);
+
+    // Use without re-check - 限定为具体的状态相关操作
+    event UseWithoutRecheck matches read($obj->state)
+                            or matches write($obj->state)
+                            or matches call("*_send*", $obj, _)
+                            or matches call("*_recv*", $obj, _);
+
+    // Re-check (safe pattern)
+    event Recheck matches read($obj->state)
+                  or matches read($obj->valid);
+
+    // Bug pattern: use after lock reacquire without rechecking
+    check {
+        happens_before(InitialCheck, LockRelease)
+        happens_before(LockRelease, LockReacquire)
+        happens_before(LockReacquire, UseWithoutRecheck)
+    }
+
+    // Safe if condition is rechecked
+    guard RecheckProtection protects UseWithoutRecheck when Recheck;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 5: Group/Connection State Race
+// -----------------------------------------------------------------------------
+// Problem:
+//   Socket has group/connection pointer that can be freed
+//   Multiple syscalls access the pointer concurrently
+//   No coordination between access and free
+//
+// Fix pattern:
+//   Use RCU or move state to socket struct
+//
+pattern GroupConnectionStateRace {
+    use_topology: LinuxKernel;
+
+    // Read group/connection pointer
+    event ReadGroupPtr matches read($tsk->group)
+                       or matches read($sk->sk_conn)
+                       or matches read($sk->sk_user_data);
+
+    // Dereference the pointer
+    event DerefGroupPtr matches access($group->member)
+                        or matches access($conn->field);
+
+    // Free the group/connection
+    event FreeGroup matches call("kfree", $group)
+                    or matches call("tipc_group_delete", _)
+                    or matches call("*_conn_free", _);
+
+    // Set pointer to NULL
+    event ClearGroupPtr matches write($tsk->group)
+                        or matches write($sk->sk_conn);
+
+    // Bug pattern: read and deref can race with free
+    check {
+        happens_before(ReadGroupPtr, DerefGroupPtr)
+        is_concurrent(DerefGroupPtr, FreeGroup)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 6: Multicast/Broadcast Send Race
+// -----------------------------------------------------------------------------
+// Problem:
+//   Send path iterates over destination list
+//   Concurrent path modifies the list (add/remove members)
+//   Iterator sees inconsistent state or freed entries
+//
+// Fix pattern:
+//   Hold appropriate lock during iteration, or use RCU
+//
+pattern MulticastSendRace {
+    use_topology: LinuxKernel;
+
+    // Iterate over destinations
+    event IterateDests matches call("tipc_group_dests", _)
+                       or matches call("list_for_each_entry*", _, $list, _)
+                       or matches call("for_each_*", _, _);
+
+    // Access destination entry
+    event AccessDest matches access($dest->member)
+                     or matches access($entry->field);
+
+    // Modify destination list
+    event ModifyDestList matches call("list_add*", _, $list)
+                         or matches call("list_del*", _)
+                         or matches call("tipc_group_add_member", _)
+                         or matches call("tipc_group_del_member", _);
+
+    // Socket lock
+    event SockLock matches call("lock_sock", $sk);
+
+    // Bug pattern: iteration races with modification
+    check {
+        happens_before(IterateDests, AccessDest)
+        is_concurrent(AccessDest, ModifyDestList)
+    }
+
+    guard LockProtection protects AccessDest when SockLock;
+}

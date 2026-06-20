@@ -1,0 +1,296 @@
+// =============================================================================
+// Q25: Tunnel/Session Lifecycle Race (L2TP, TIPC, etc.)
+// =============================================================================
+// Target bugs:
+//   - SYZBOT-065d0fc357520c8f: l2tp_tunnel_create publish before refcount
+//   - SYZBOT-de987172bb74a381: l2tp_tunnel_register deadlock (write_lock vs softirq)
+//   - SYZBOT-141a2e866b6ed8c8: l2tp_tunnel_register deadlock (sk_callback_lock)
+//   - SYZBOT-7312e82745f7fa25: l2tp_tunnel_del_work vs sk_common_release data race
+//   - SYZBOT-ea6a3225be87d722: sk_dst_cache stale pointer race
+//   - SYZBOT-fbeeb5c3b538e854: pppol2tp_connect UAF
+//
+// Common patterns:
+//   1. Object published to global list before refcount initialized
+//   2. Workqueue callback races with socket release
+//   3. Cached pointer access without proper API
+//   4. Lock variant mismatch (write_lock vs write_lock_bh)
+//
+// Generalization:
+//   - Applies to any tunnel/session protocol (L2TP, TIPC, GRE, etc.)
+//   - Not tied to specific function names
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Pattern 1: Register Before Refcount (Publish-Before-Init)
+// -----------------------------------------------------------------------------
+// Problem:
+//   tunnel_create() adds tunnel to global list and sets sk_user_data
+//   BEFORE returning to caller who will take reference
+//   Concurrent socket close finds tunnel and frees it
+//   Caller tries to use freed tunnel -> UAF
+//
+// Fix pattern:
+//   Split create and register: caller takes reference before register
+//
+pattern RegisterBeforeRefcount {
+    use_topology: LinuxKernel;
+
+    // Publish to global structure (makes object visible)
+    event PublishToList matches call("list_add*", _, $list)
+                        or matches call("hlist_add*", _, $head)
+                        or matches call("rhashtable_insert*", _, _, _);
+
+    // Set user data pointer (another way to make visible)
+    event SetUserData matches write($sk->sk_user_data)
+                      or matches call("rcu_assign_pointer", _, $obj);
+
+    // Reference count initialization
+    event RefInit matches call("refcount_set", $ref, _)
+                  or matches call("refcount_inc", $ref)
+                  or matches call("kref_init", $ref)
+                  or matches call("atomic_set", $ref, _);
+
+    // Lookup that can find the published object
+    event Lookup matches call("*_lookup", _)
+                 or matches call("*_find", _)
+                 or matches call("*_get", _)
+                 or matches read($sk->sk_user_data);
+
+    // Free operation
+    event FreeObj matches call("kfree", $obj)
+                  or matches call("kfree_rcu", $obj, _)
+                  or matches call("*_destroy", $obj);
+
+    // Bug pattern: publish before refcount is set
+    check {
+        happens_before(PublishToList, RefInit)
+        is_concurrent(Lookup, RefInit)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 1b: Socket/User-Data Publish Before Stable Reference
+// -----------------------------------------------------------------------------
+// Problem:
+//   A newly allocated protocol object is stored in a socket/private user-data
+//   slot before its refcount is initialized or before the creator can hold an
+//   extra reference. Concurrent close/destructor paths can then observe and
+//   release the object too early. This is the static shape of the L2TP tunnel
+//   creation race, but the event names are intentionally generic.
+pattern UserDataPublishBeforeRefcount {
+    use_topology: LinuxKernel;
+
+    // Publish object through socket or subsystem-private user_data.
+    event PublishUserData matches write($sk->sk_user_data)
+                          or matches write($cfg.sk_user_data)
+                          or matches write($obj->user_data)
+                          or matches write($obj.user_data);
+
+    // Establish object lifetime after publication.
+    event RefInit matches call("refcount_set", $ref, _)
+                  or matches call("kref_init", $ref)
+                  or matches call("atomic_set", $ref, _);
+
+    // A stronger safe shape is to hold an additional reference before publishing.
+    event PriorRefGet matches call("*_inc_refcount", $obj)
+                     or matches call("refcount_inc*", $ref)
+                     or matches call("kref_get", $ref);
+
+    check {
+        happens_before(PublishUserData, RefInit)
+    }
+
+    guard PriorRefProtection protects PublishUserData when PriorRefGet;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 2: Workqueue vs Socket Release Race
+// -----------------------------------------------------------------------------
+// Problem:
+//   Workqueue callback (del_work) reads sk->sk_socket
+//   Userspace close path sets sk->sk_socket = NULL via sock_orphan
+//   Data race on sk_socket pointer
+//
+// Fix pattern:
+//   Move socket access into branch where concurrent close cannot occur
+//
+pattern WorkqueueVsSocketReleaseRace {
+    use_topology: LinuxKernel;
+
+    // Workqueue callback entry
+    event WorkCallback matches entry($work_func)
+                       or matches call("*_del_work", _)
+                       or matches call("*_destroy_work", _);
+
+    // Read socket pointer
+    event ReadSocketPtr matches read($sk->sk_socket)
+                        or matches access($sk->sk_socket);
+
+    // Socket release path
+    event SocketRelease matches call("sock_orphan", $sk)
+                        or matches call("sk_common_release", $sk)
+                        or matches call("sk_set_socket", $sk, _);
+
+    // Bug pattern: work callback reads socket ptr while release sets it to NULL
+    check {
+        happens_before(WorkCallback, ReadSocketPtr)
+        is_concurrent(ReadSocketPtr, SocketRelease)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3: Stale Cached Pointer Race
+// -----------------------------------------------------------------------------
+// Problem:
+//   Code reads cached pointer (sk_dst_cache) directly
+//   Concurrent path updates/invalidates the cache
+//   Stale pointer access -> UAF
+//
+// Fix pattern:
+//   Use proper API (sk_dst_check, sk_dst_get) that handles races
+//
+pattern StaleCachedPointerRace {
+    use_topology: LinuxKernel;
+
+    // Direct cache access (problematic)
+    event DirectCacheAccess matches read($sk->sk_dst_cache)
+                            or matches access($sk->sk_rx_dst)
+                            or matches access($obj->cached_dst);
+
+    // Cache update/invalidation
+    event CacheUpdate matches call("sk_dst_set", $sk, _)
+                      or matches call("sk_dst_reset", $sk)
+                      or matches call("dst_release", _)
+                      or matches write($sk->sk_dst_cache);
+
+    // Safe API usage
+    event SafeCacheAPI matches call("sk_dst_check", $sk, _)
+                       or matches call("sk_dst_get", $sk)
+                       or matches call("__sk_dst_check", $sk, _);
+
+    // Bug pattern: direct access races with update
+    check {
+        is_concurrent(DirectCacheAccess, CacheUpdate)
+    }
+
+    // Safe if using proper API
+    guard SafeAPIProtection protects DirectCacheAccess when SafeCacheAPI;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 4: Lock Variant Mismatch (BH context)
+// -----------------------------------------------------------------------------
+// Problem:
+//   Process context uses write_lock() for sk_callback_lock
+//   Softirq context also acquires the same lock
+//   Self-deadlock when softirq fires while process holds lock
+//
+// Fix pattern:
+//   Use write_lock_bh/write_unlock_bh to disable bottom halves
+//
+pattern LockVariantMismatchBH {
+    use_topology: LinuxKernel;
+
+    // Non-BH lock acquisition
+    event PlainLock matches call("write_lock", $lock)
+                    or matches call("read_lock", $lock)
+                    or matches call("spin_lock", $lock);
+
+    // BH-safe lock acquisition (indicates lock is used in softirq)
+    event BHLock matches call("write_lock_bh", $lock)
+                 or matches call("read_lock_bh", $lock)
+                 or matches call("spin_lock_bh", $lock);
+
+    // Softirq context indicator
+    event SoftirqContext matches call("local_bh_disable")
+                         or matches entry($softirq_handler);
+
+    // Bug pattern: same lock used with both plain and BH variants
+    // or plain lock used where BH lock is needed
+    check {
+        same_obj($lock, $lock)
+        is_concurrent(PlainLock, SoftirqContext)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 5: Sleep Under Spinlock (L2TP specific)
+// -----------------------------------------------------------------------------
+// Problem:
+//   l2tp_tunnel_register acquires write_lock(&sk->sk_callback_lock)
+//   Then calls setup_udp_tunnel_sock which may call percpu_down_read (sleeps)
+//   BUG: sleeping while holding spinlock
+//
+// Fix pattern:
+//   Move sleeping call outside spinlock critical section
+//   Shrink critical section to cover only sk_user_data operations
+//
+pattern SleepUnderCallbackLock {
+    use_topology: LinuxKernel;
+
+    // sk_callback_lock acquisition (specific to this bug class)
+    event CallbackLock matches call("write_lock", $sk_callback_lock)
+                       or matches call("read_lock", $sk_callback_lock);
+
+    // sk_callback_lock release
+    event CallbackUnlock matches call("write_unlock", $sk_callback_lock)
+                         or matches call("read_unlock", $sk_callback_lock);
+
+    // Known sleeping functions in L2TP context
+    event SleepingCall matches call("percpu_down_read", _)
+                       or matches call("setup_udp_tunnel_sock", _, _);
+
+    // Bug pattern: sleeping call inside callback lock
+    check {
+        bracketed_by(SleepingCall, CallbackLock, CallbackUnlock)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 6: Tunnel Destroy vs Lookup Race
+// -----------------------------------------------------------------------------
+// Problem:
+//   Tunnel destroy path removes from list and frees
+//   Concurrent lookup finds tunnel before removal
+//   Lookup returns pointer to freed memory -> UAF
+//
+// Fix pattern:
+//   Hold reference before returning from lookup
+//   Or use RCU for safe traversal
+//
+pattern TunnelDestroyVsLookupRace {
+    use_topology: LinuxKernel;
+
+    // Tunnel/session destroy
+    event TunnelDestroy matches call("l2tp_tunnel_delete", _)
+                        or matches call("l2tp_session_delete", _)
+                        or matches call("*_tunnel_destroy", _)
+                        or matches call("*_session_destroy", _);
+
+    // Remove from list
+    event ListRemove matches call("list_del*", _)
+                     or matches call("hlist_del*", _);
+
+    // Free tunnel
+    event TunnelFree matches call("kfree", $tunnel)
+                     or matches call("kfree_rcu", $tunnel, _);
+
+    // Lookup operation
+    event TunnelLookup matches call("l2tp_tunnel_get*", _)
+                       or matches call("l2tp_session_get*", _)
+                       or matches call("*_tunnel_find", _)
+                       or matches call("*_session_find", _);
+
+    // Reference increment (safe pattern)
+    event RefGet matches call("refcount_inc*", _)
+                 or matches call("l2tp_tunnel_inc_refcount", _);
+
+    // Bug pattern: lookup can return pointer while destroy is freeing
+    check {
+        is_concurrent(TunnelLookup, TunnelDestroy)
+        happens_before(ListRemove, TunnelFree)
+    }
+
+    // Safe if lookup takes reference atomically
+    guard RefProtection protects TunnelLookup when RefGet;
+}

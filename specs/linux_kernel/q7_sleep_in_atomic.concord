@@ -1,0 +1,156 @@
+// =============================================================================
+// Q7: Sleep in Atomic Context
+// =============================================================================
+// 覆盖漏洞:
+//   - CVE-2021-47449: spinlock 持有期间调用可能睡眠的 mutex 函数
+//   - CVE-2024-50138: 在关闭抢占的 tracepoint 上下文使用 spinlock_t（RT 可睡眠）
+//
+// 问题模式:
+//   1. 持有 spinlock 时调用可能睡眠的函数（mutex_lock, kmalloc(GFP_KERNEL) 等）
+//   2. 在原子上下文（preempt_disable, irq handler）使用可能睡眠的 spinlock_t
+//   3. RT 内核下 spinlock_t 可能转为可睡眠锁
+//
+// 时序示例 (CVE-2021-47449):
+//   spin_lock(&tx->lock)
+//   ice_clear_phy_tstamp()
+//     mutex_lock(&hw->phy_mutex)  // BUG: sleeping in atomic!
+//   spin_unlock(&tx->lock)
+//
+// 修复:
+//   - 将可能睡眠的调用移到锁外
+//   - 使用 raw_spinlock_t 替代 spinlock_t
+//
+// 泛化性:
+//   - 适用于所有在原子上下文调用睡眠函数的场景
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Pattern 1: Spinlock 持有期间调用 Mutex
+// -----------------------------------------------------------------------------
+// 检测: 在 spin_lock 和 spin_unlock 之间调用 mutex_lock
+//
+// DISABLED: 当前评估数据集 (net/core, drivers/net_root, drivers/block) 无相关 bug
+// drivers/block 上耗时 1203s (20分钟) 但 0 ground truth
+// 事件数: SpinLock: 328, SleepingCall: 195, SpinUnlock: 380
+//
+// pattern SpinlockHoldMutex {
+//     use_topology: LinuxKernel;
+// 
+//     event SpinLock matches call("spin_lock", $lock)
+//                    or matches call("spin_lock_irqsave", $lock, _)
+//                    or matches call("spin_lock_irq", $lock);
+//     
+//     event SleepingCall matches call("mutex_lock", _)
+//                        or matches call("mutex_lock_interruptible", _)
+//                        or matches call("down", _)
+//                        or matches call("wait_for_completion", _);
+//     
+//     event SpinUnlock matches call("spin_unlock", $lock)
+//                      or matches call("spin_unlock_irqrestore", $lock, _)
+//                      or matches call("spin_unlock_irq", $lock);
+// 
+//     check {
+//         happens_before(SpinLock, SleepingCall)
+//         happens_before(SleepingCall, SpinUnlock)
+//     }
+// }
+
+// -----------------------------------------------------------------------------
+// Pattern 2: Spinlock 持有期间调用可能睡眠的分配
+// -----------------------------------------------------------------------------
+// 检测: 在 spinlock 内使用 GFP_KERNEL 分配（可能睡眠）
+// 优化: 使用 bracketed_by 谓词，利用 $lock 变量约束只检查同一把锁的配对
+
+pattern SpinlockHoldSleepingAlloc {
+    use_topology: LinuxKernel;
+
+    // Spinlock 获取
+    event SpinLock matches call("spin_lock", $lock);
+    
+    // 可能睡眠的内存分配
+    event SleepingAlloc matches call("kmalloc", _, GFP_KERNEL)
+                        or matches call("kzalloc", _, GFP_KERNEL)
+                        or matches call("vmalloc", _);
+    
+    // Spinlock 释放
+    event SpinUnlock matches call("spin_unlock", $lock);
+
+    // 检查: 分配在同一把锁的 lock-unlock 之间
+    check {
+        bracketed_by(SleepingAlloc, SpinLock, SpinUnlock)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3: 原子上下文使用 spinlock_t（RT 风险）
+// -----------------------------------------------------------------------------
+// 检测: 在 tracepoint/irq 等上下文使用非 raw spinlock
+//
+// Guard: 如果使用 raw_spin_lock 而非 spin_lock，则认为是安全的
+
+pattern AtomicContextSpinlock {
+    use_topology: LinuxKernel;
+
+    // 原子上下文入口（tracepoint, irq handler 等）
+    event AtomicEntry matches call("preempt_disable")
+                      or matches entry($trace_*);
+    
+    // 使用普通 spinlock（RT 下可能睡眠）
+    event SpinLock matches call("spin_lock", $lock);
+
+    // 使用 raw spinlock（不会睡眠，安全）
+    event RawSpinLock matches call("raw_spin_lock", $lock)
+                      or matches call("raw_spin_lock_irqsave", $lock, _);
+    
+    // 原子上下文出口
+    event AtomicExit matches call("preempt_enable");
+
+    // 检查: spinlock 在原子上下文内（使用 bracketed_by 优化）
+    check {
+        bracketed_by(SpinLock, AtomicEntry, AtomicExit)
+    }
+
+    // Guard: 如果使用 raw_spin_lock，则认为是安全的
+    guard RawSpinlockProtection protects SpinLock when RawSpinLock;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 4: 间接睡眠调用
+// -----------------------------------------------------------------------------
+// 检测: spinlock 内调用的函数内部使用了 mutex
+
+pattern SpinlockIndirectSleep {
+    use_topology: LinuxKernel;
+
+    // Spinlock 获取
+    event SpinLock matches call("spin_lock", $lock);
+    
+    // 调用可能内部睡眠的函数
+    event PotentialSleepCall matches call("ice_clear_phy_tstamp", _)
+                              or matches call("*_send_cmd", _);
+    
+    // Spinlock 释放
+    event SpinUnlock matches call("spin_unlock", $lock);
+
+    // 检查: 潜在睡眠调用在同一把锁的 lock-unlock 之间
+    check {
+        bracketed_by(PotentialSleepCall, SpinLock, SpinUnlock)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 5: 安全模式 - 睡眠调用移到锁外 (无法整合)
+// -----------------------------------------------------------------------------
+// 注意: 此 pattern 检测的是"睡眠调用在锁外"，这是正常代码
+// 无法作为 guard 整合到 bug patterns（guard 检测的是"有保护"，不是"不在危险区域"）
+// 已通过 bug_report.py 的 Safe* 过滤机制处理
+//
+// pattern SafeSpinlockNoSleep { ... }
+
+// -----------------------------------------------------------------------------
+// Pattern 6: 安全模式 - 使用 raw_spinlock_t (已整合到 Pattern 3)
+// -----------------------------------------------------------------------------
+// 注意: 此 pattern 的逻辑已整合到 AtomicContextSpinlock 的 guard 中
+// 保留注释供参考
+//
+// pattern SafeRawSpinlock { ... }

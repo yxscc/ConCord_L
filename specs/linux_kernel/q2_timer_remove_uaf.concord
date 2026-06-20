@@ -1,0 +1,130 @@
+// =============================================================================
+// Q2: Timer vs Remove UAF
+// =============================================================================
+// 覆盖漏洞:
+//   - CVE-2024-47747: ether3 driver timer callback vs device removal
+//   - CVE-2023-6932: IGMP timer registration on freed RCU object
+//
+// 问题模式:
+//   1. Timer 回调在设备/对象移除后仍可能执行，访问已释放资源
+//   2. Timer 启动时未检查对象是否仍存活（refcount race）
+//
+// 时序示例 (CVE-2024-47747):
+//   CPU 0 (remove)              | CPU 1 (timer callback)
+//   ether3_remove()             | ether3_ledoff()
+//     free_netdev(dev)          |   access dev->regs  // UAF
+//
+// 时序示例 (CVE-2023-6932):
+//   CPU 0 (leave group)         | CPU 1 (IGMP query)
+//   ip_mc_dec_group()           | igmp_heard_query()
+//     ip_ma_put() -> kfree      |   mod_timer()
+//                               |   refcount_inc() // from 0 -> UAF
+//
+// 修复:
+//   - CVE-2024-47747: 在 remove 中调用 del_timer_sync()
+//   - CVE-2023-6932: 使用 refcount_inc_not_zero() 检查
+//
+// 泛化性:
+//   - 适用于所有 timer + 设备/对象生命周期管理场景
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Pattern 1: Timer callback 入口与 Free 并发 (核心检测模式)
+// -----------------------------------------------------------------------------
+// 检测: timer callback 函数与资源释放函数可能并发执行
+// 通过 SPAWN 边连接：add_timer -> timer_callback_entry
+// 如果 callback 和 Free 可能并发，则存在 UAF 风险
+//
+// Guard: 如果在 Free 之前调用了 del_timer_sync，则认为是安全的
+
+pattern TimerCallbackVsFree {
+    use_topology: LinuxKernel;
+
+    // Timer callback 函数入口 (SPAWN 边的目标)
+    // 通过 timer_setup 注册，由 add_timer/mod_timer 触发
+    event TimerCallback matches entry($callback);
+    
+    // 对象释放
+    event Free matches call("kfree", _)
+              or matches call("free_netdev", _)
+              or matches call("put_device", _);
+
+    // 同步取消 timer（安全的 barrier）
+    event TimerSync matches call("del_timer_sync", $timer)
+                    or matches call("timer_delete_sync", $timer)
+                    or matches call("timer_shutdown_sync", $timer);
+
+    // 检查: timer callback 与 Free 可能并发
+    check {
+        is_concurrent(TimerCallback, Free)
+    }
+
+    // Guard: 如果存在 del_timer_sync 且在 Free 之前，则认为是安全的
+    guard TimerSyncProtection protects Free when TimerSync;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 2: Timer 启动到释放的路径分析 (辅助检测)
+// -----------------------------------------------------------------------------
+// 检测: 在同一函数中，先启动 timer 后释放资源
+// 注意: 这只能检测同函数内的问题，跨函数需要 Pattern 1
+//
+// Guard: 如果在 Free 之前调用了 del_timer_sync，则认为是安全的
+
+pattern TimerStartThenFree {
+    use_topology: LinuxKernel;
+
+    // Timer 启动
+    event TimerStart matches call("add_timer", $timer)
+                     or matches call("mod_timer", $timer, _);
+    
+    // 对象释放
+    event Free matches call("kfree", _)
+              or matches call("free_netdev", _)
+              or matches call("put_device", _);
+
+    // 同步取消 timer（安全的 barrier）
+    event TimerSync matches call("del_timer_sync", $timer)
+                    or matches call("timer_delete_sync", $timer)
+                    or matches call("timer_shutdown_sync", $timer);
+
+    // 检查: Timer 启动后到达 Free (同函数内)
+    check {
+        happens_before(TimerStart, Free)
+    }
+
+    // Guard: 如果存在 del_timer_sync 且在 Free 之前，则认为是安全的
+    guard TimerSyncProtection protects Free when TimerSync;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3: Refcount Race in Timer Registration
+// -----------------------------------------------------------------------------
+// 检测: 在启动 timer 时未正确检查 refcount，可能对已释放对象增加引用
+//
+// Guard: 如果使用 refcount_inc_not_zero 而非 refcount_inc，则认为是安全的
+
+pattern TimerRefcountRace {
+    use_topology: LinuxKernel;
+
+    // Timer 启动
+    event TimerStart matches call("mod_timer", $timer, _);
+    
+    // 引用计数增加（不安全版本）
+    event RefInc matches call("refcount_inc", $ref);
+    
+    // 引用计数减少导致释放
+    event RefDec matches call("refcount_dec_and_test", $ref)
+                or matches call("ip_ma_put", _);
+
+    // 安全的引用计数增加（会检查是否为 0）
+    event SafeRefInc matches call("refcount_inc_not_zero", $ref);
+
+    // 检查: refcount_inc 与可能的释放并发
+    check {
+        is_concurrent(RefInc, RefDec)
+    }
+
+    // Guard: 如果使用 refcount_inc_not_zero，则认为是安全的
+    guard SafeRefcountProtection protects RefInc when SafeRefInc;
+}

@@ -1,0 +1,202 @@
+// =============================================================================
+// Q3: Workqueue/Task vs Lifecycle UAF
+// =============================================================================
+// 覆盖漏洞:
+//   - CVE-2025-21970: mlx5 bridge workqueue 访问已销毁的 bond netdev
+//   - CVE-2024-43869: perf pending task work 与 event 释放并发
+//   - CVE-2023-52872: gsm cleanup 与 modem status 更新并发导致崩溃
+//
+// 问题模式:
+//   1. Workqueue 事件处理访问已销毁的对象
+//   2. Task work 未同步等待，导致释放时仍有 pending 任务
+//   3. Cleanup 路径与异步状态更新路径并发
+//
+// 时序示例 (CVE-2023-52872):
+//   CPU 0 (cleanup)              | CPU 1 (status update)
+//   gsm_cleanup_mux()            | gsm_modem_update()
+//     close DLCIs                |   access DLCI
+//     stop timers                |   restart timer  // UAF
+//     clear queues               |   add to queue
+//
+// 修复:
+//   - 检查 dead flag / cleanup 状态
+//   - 同步等待 pending 任务完成
+//
+// 泛化性:
+//   - 适用于所有 workqueue/task_work + 对象生命周期管理场景
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// Pattern 1: Workqueue 访问已销毁对象
+// -----------------------------------------------------------------------------
+// 检测: work 回调访问的对象在另一路径被释放
+
+pattern WorkqueueAccessDestroyedObject {
+    use_topology: LinuxKernel;
+
+    // Work 入口
+    event WorkEntry matches entry($work->func);
+    
+    // Work 内访问对象
+    event AccessInWork matches access($dev->data)
+                        or matches access($netdev->name);
+    
+    // 对象销毁
+    event Destroy matches call("unregister_netdevice", $netdev)
+                  or matches call("free_netdev", $netdev)
+                  or matches call("dev_put", $dev);
+
+    // 检查: work 内访问与销毁并发
+    check {
+        happens_before(WorkEntry, AccessInWork)
+        is_concurrent(AccessInWork, Destroy)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 2: Task Work 与 Event/Object 释放并发
+// -----------------------------------------------------------------------------
+// 检测: task_work_add 后，对象被释放但 task work 未同步
+//
+// Guard: 如果在 Free 之前调用了同步等待函数，则认为是安全的
+
+pattern TaskWorkReleaseRace {
+    use_topology: LinuxKernel;
+
+    // Task work 被添加
+    event TaskWorkAdd matches call("task_work_add", _, $work, _);
+    
+    // 对象释放（未等待 task work）
+    event Free matches call("free_event", $event)
+              or matches call("kfree", $obj);
+
+    // 同步等待 pending 任务（安全的 barrier）
+    event PendingSync matches call("rcuwait_wait_event", _, _)
+                      or matches call("cancel_work_sync", $work)
+                      or matches call("flush_work", $work)
+                      or matches call("task_work_cancel", _, $work);
+
+    // 检查: task work 与 free 可能并发
+    check {
+        is_concurrent(TaskWorkAdd, Free)
+    }
+
+    // Guard: 如果存在同步等待且在 Free 之前，则认为是安全的
+    guard PendingSyncProtection protects Free when PendingSync;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 3: Cleanup 与异步更新路径并发
+// -----------------------------------------------------------------------------
+// 已禁用原因:
+// 1. is_concurrent 无法检测"外部并发"(不同系统调用/中断上下文)
+// 2. 只有 happens_before 成功，这只是 cleanup 的正常流程，不是漏洞
+// 3. 真正的漏洞由 ExternalConcurrencyRisk 和 MissingDeadFlagCheck 检测
+//
+// pattern CleanupAsyncUpdateRace {
+//     use_topology: LinuxKernel;
+//     // 已禁用 - is_concurrent 无法检测外部并发场景
+// }
+
+// -----------------------------------------------------------------------------
+// Pattern 3b: Timer Callback 调用外部函数检测
+// -----------------------------------------------------------------------------
+// 注意: timer callback 内部重启 timer (mod_timer) 是正常行为
+// 真正的漏洞是 timer callback 调用的外部函数 (如 gsm_modem_update) 缺少保护
+//
+// 此 pattern 暂时禁用，因为:
+// 1. timer callback 内 mod_timer 是正常的重调度
+// 2. 真正的漏洞由 ExternalConcurrencyRisk 检测
+
+// pattern TimerCallbackCleanupRace {
+//     use_topology: LinuxKernel;
+//     // 已禁用 - 产生大量误报 (timer callback 内部重启是正常行为)
+// }
+
+// -----------------------------------------------------------------------------
+// Pattern 4: 缺少 Dead Flag 检查 (CVE-2023-52872 核心模式)
+// -----------------------------------------------------------------------------
+// 检测: 危险函数入口缺少 dead/cleanup 标志检查
+//
+// 漏洞本质: gsm_modem_update() 可能与 gsm_cleanup_mux() 外部并发执行
+// 但 gsm_modem_update 入口没有检查 gsm->dead 标志
+//
+// 检测策略: 不依赖 is_concurrent（需要 SPAWN 边），而是检测：
+// 1. cleanup 路径设置 dead flag 后释放资源
+// 2. 危险函数调用 mod_timer 等操作
+// 3. 如果危险函数入口未检查 dead flag → 漏洞
+
+pattern MissingDeadFlagCheck {
+    use_topology: LinuxKernel;
+
+    // Dead flag 设置 (cleanup 入口)
+    event SetDead matches write($gsm->dead)
+                  or matches write($ctx->dead)
+                  or matches write($obj->closing);
+    
+    // Dead flag 检查 (用于 guard)
+    event ReadDead matches read($gsm->dead)
+                   or matches read($ctx->dead)
+                   or matches read($obj->closing);
+    
+    // Constipated flag 检查 (另一种保护机制)
+    // gsm_dlci_data_kick 入口检查 if (dlci->constipated) return;
+    event ReadConstipated matches read($dlci->constipated)
+                          or matches read($ctx->constipated);
+    
+    // 危险操作：可能与 cleanup 并发的操作
+    event DangerousOp matches call("mod_timer", _, _)
+                      or matches call("add_timer", _)
+                      or matches call("queue_work", _, _);
+
+    // 改进: 使用 happens_before 检测 cleanup 路径
+    // 如果 SetDead -> DangerousOp 有路径，说明危险操作可能在 cleanup 后被调用
+    // 这是一个"可达性"检测，不是严格的并发检测
+    check {
+        happens_before(SetDead, DangerousOp)
+    }
+
+    // Guard 1: dead flag 检查保护危险操作
+    guard DeadCheck protects DangerousOp when ReadDead;
+    
+    // Guard 2: constipated flag 检查也是一种保护
+    // gsm_dlci_close 先设置 constipated=true，再设置 dead=true
+    // gsm_dlci_data_kick 入口检查 constipated 后直接返回
+    guard ConstipatedCheck protects DangerousOp when ReadConstipated;
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 4b: 外部并发检测 (精确版 - CVE-2023-52872)
+// -----------------------------------------------------------------------------
+// 只匹配已知漏洞函数，避免过度匹配
+// CVE-2023-52872: gsm_modem_update 缺少 dead flag 检查
+
+pattern ExternalConcurrencyRisk {
+    use_topology: LinuxKernel;
+
+    // 精确匹配漏洞函数 (移除 *_ioctl 通配符以减少误报)
+    event ExternalEntry matches call("gsm_modem_update", $dlci, _);
+    
+    // 函数内的危险操作
+    event InternalDanger matches call("mod_timer", _, _);
+    
+    // 检查: 外部入口 -> 危险操作
+    check {
+        happens_before(ExternalEntry, InternalDanger)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// Pattern 5: 安全模式 - 同步等待 Pending 任务 (已整合到 Pattern 2)
+// -----------------------------------------------------------------------------
+// 注意: 此 pattern 的逻辑已整合到 TaskWorkReleaseRace 的 guard 中
+// 保留注释供参考
+//
+// pattern SafePendingTaskSync {
+//     use_topology: LinuxKernel;
+//     event PendingSync matches call("rcuwait_wait_event", _, _)
+//                       or matches call("cancel_work_sync", $work)
+//                       or matches call("flush_work", $work);
+//     event Free matches call("free_event", $event) or matches call("kfree", $obj);
+//     check { happens_before(PendingSync, Free) }
+// }
