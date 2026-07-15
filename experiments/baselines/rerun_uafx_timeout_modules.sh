@@ -1,13 +1,12 @@
 #!/bin/bash
-# Re-run UAFX for the 3 modules that previously timed out (no timeout limit)
-# Then re-extract findings and re-run recall analysis
+# Re-run UAFX for modules that previously timed out, then re-extract findings.
 
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-KERNEL_SRC="/home/ConCord/targets/linux.git"
-LLVM14="/home/LLM4Con/baselines/uafx_deps/llvm-project-llvmorg-14.0.4/build/bin"
-UAFX_ROOT="/home/LLM4Con/baselines/uafx"
+KERNEL_SRC="${CONCORD_LINUX_GIT:-/home/ConCord/targets/linux.git}"
+LLVM14="${UAFX_LLVM14:-/home/ConCord/baselines/uafx_deps/llvm-project-llvmorg-14.0.4/build/bin}"
+UAFX_ROOT="${UAFX_ROOT:-/home/ConCord/baselines/uafx}"
 UAFX_SO="$UAFX_ROOT/llvm_analysis/MainAnalysisPasses/build_dir/SoundyAliasAnalysis/libSoundyAliasAnalysis.so"
 RESULT_DIR="$SCRIPT_DIR/uafx"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
@@ -93,18 +92,11 @@ python3 "$SCRIPT_DIR/extract_uafx_warnings.py" 2>&1 | tee -a "$LOG_FILE"
 
 log ""
 log "=========================================="
-log "Re-running UAFX recall analysis..."
-log "=========================================="
-python3 "$SCRIPT_DIR/uafx_recall_analyzer.py" 2>&1 | tee -a "$LOG_FILE"
-
-log ""
-log "=========================================="
 log "Done: $(date)"
 
-if [ -f "$SCRIPT_DIR/uafx/uafx_recall_analysis.json" ]; then
-    uafx_total=$(python3 -c "import json; d=json.load(open('$SCRIPT_DIR/uafx/uafx_recall_analysis.json')); print(d['total_uaf_bugs'])")
-    uafx_matched=$(python3 -c "import json; d=json.load(open('$SCRIPT_DIR/uafx/uafx_recall_analysis.json')); print(d['matched'])")
-    log "UAFX Recall: $uafx_matched / $uafx_total matched"
+if [ -f "$SCRIPT_DIR/uafx/uafx_findings.json" ]; then
+    uafx_total=$(python3 -c "import json; d=json.load(open('$SCRIPT_DIR/uafx/uafx_findings.json')); print(len(d) if isinstance(d, list) else len(d.get('findings', [])))")
+    log "UAFX findings extracted: $uafx_total"
 fi
 
 log "=========================================="

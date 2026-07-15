@@ -9,8 +9,8 @@ pattern-optimization loops by matching expected bugs to findings using:
   - source/sink statements and pattern names.
 
 The static/heuristic scores are only triage signals. The final TP/FP decision
-should be made by an LLM or reviewer reading the vulnerability report and the
-candidate warning semantics.
+should be made by a reviewer reading the vulnerability report and the candidate
+warning semantics.
 """
 
 from __future__ import annotations
@@ -248,7 +248,7 @@ def load_findings(report_path: Path) -> list[dict[str, Any]]:
         extra = item.get("extra", {})
         src = extra.get("source", {})
         sink = extra.get("sink", {})
-        prompt = extra.get("llm_prompt", "")
+        prompt = extra.get("candidate_summary", "")
         source_file = str(src.get("file", ""))
         sink_file = str(sink.get("file", ""))
         source_line = int(src.get("line") or 0)
@@ -499,7 +499,7 @@ def write_markdown(data: dict[str, Any], out_path: Path) -> None:
 
 def write_review_bundle(data: dict[str, Any], out_path: Path) -> None:
     lines = [
-        "# LLM Recall Review Bundle",
+        "# Manual Recall Review Bundle",
         "",
         "Use this bundle to decide whether each expected bug is recalled by any ConGQL warning.",
         "",

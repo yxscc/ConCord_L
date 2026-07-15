@@ -1,0 +1,99 @@
+// =============================================================================
+// Focused TIPC group, RTNL, and RCU patterns
+// =============================================================================
+// Seed bugs (net/tipc @ 60c253069632^):
+//   - SYZBOT-aae58876fb5a1fad: tipc_poll dereferences tsk->group while
+//     setsockopt join/leave can delete the group.
+//   - SYZBOT-10a9db47c3a0e13e: group send paths keep using a cached
+//     tsk->group across tipc_wait_for_cond(), which drops and re-takes the
+//     socket lock.
+//   - SYZBOT-99f20222fc5018d2: group broadcast keeps grp->dests from before
+//     tipc_wait_for_cond(); the fix reloads dests after the wait.
+//   - SYZBOT-b743957adcee51f5: tipc_nl_compat_link_set calls
+//     tipc_bearer_find() without RTNL protection.
+//   - SYZBOT-47bbc6b678d317cc: tipc_aead_encrypt_done calls media send_msg
+//     without an RCU read-side section.  The 2018 target may predate this
+//     crypto helper, so the rule is anchored and stays silent if absent.
+// =============================================================================
+
+pattern TipcPollGroupOpenFromSocketGroupFocused {
+    use_topology: LinuxKernel;
+
+    event PollEntry matches entry("tipc_poll");
+
+    event GroupRead matches read($tsk->group);
+
+    event GroupOpenRead matches call("tipc_group_is_open", $grp);
+
+    check {
+        lexically_before(PollEntry, GroupRead)
+        lexically_before(GroupRead, GroupOpenRead)
+    }
+}
+
+pattern TipcSendUsesCachedGroupAcrossWaitFocused {
+    use_topology: LinuxKernel;
+
+    event GroupSendEntry matches entry("tipc_send_group_unicast")
+                         or matches entry("tipc_send_group_anycast")
+                         or matches entry("tipc_send_group_bcast");
+
+    event CachedGroupRead matches read($tsk->group);
+
+    event WaitForCond matches call("tipc_wait_for_cond", _, _, _);
+
+    event GroupCongestionCheck matches call("tipc_group_cong", $grp, _, _, _, _)
+                              or matches call("tipc_group_bc_cong", $grp, _);
+
+    check {
+        lexically_before(GroupSendEntry, CachedGroupRead)
+        lexically_before(CachedGroupRead, WaitForCond)
+        lexically_before(CachedGroupRead, GroupCongestionCheck)
+    }
+}
+
+pattern TipcBroadcastDestsBeforeWaitFocused {
+    use_topology: LinuxKernel;
+
+    event BroadcastEntry matches entry("tipc_send_group_bcast");
+
+    event GroupDestsRead matches call("tipc_group_dests", $grp);
+
+    event WaitForCond matches call("tipc_wait_for_cond", _, _, _);
+
+    check {
+        lexically_before(BroadcastEntry, GroupDestsRead)
+        lexically_before(GroupDestsRead, WaitForCond)
+    }
+}
+
+pattern TipcCompatBearerFindWithoutRtnlFocused {
+    use_topology: LinuxKernel;
+
+    event CompatBearerFind matches call("tipc_bearer_find", $msg->net, _);
+
+    event RTNLLock matches call("rtnl_lock");
+
+    event RTNLUnlock matches call("rtnl_unlock");
+
+    check {
+        not bracketed_by(CompatBearerFind, RTNLLock, RTNLUnlock)
+    }
+}
+
+pattern TipcAeadMediaSendWithoutRcuFocused {
+    use_topology: LinuxKernel;
+
+    event EncryptDoneEntry matches entry("tipc_aead_encrypt_done");
+
+    event MediaSendAccess matches access($b->media->send_msg);
+
+    event RCULock matches call("rcu_read_lock");
+
+    event RCUUnlock matches call("rcu_read_unlock");
+
+    check {
+        happens_before(EncryptDoneEntry, MediaSendAccess)
+        not bracketed_by(MediaSendAccess, RCULock, RCUUnlock)
+    }
+}

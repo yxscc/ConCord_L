@@ -39,20 +39,32 @@ from datetime import datetime
 from typing import Dict, List, Optional, Any
 from dataclasses import dataclass, asdict, field
 
-PROJECT_ROOT = Path("/home/ConCord")
-LINUX_GIT = PROJECT_ROOT / "targets" / "linux.git"
-EVALUATION_DIR = PROJECT_ROOT / "experiments" / "evaluation"
+PROJECT_ROOT = Path(os.environ.get("CONCORD_PROJECT_ROOT", "/home/ConCord")).resolve()
+LINUX_GIT = Path(os.environ.get("CONCORD_LINUX_GIT", str(PROJECT_ROOT / "targets" / "linux.git"))).resolve()
+EVALUATION_DIR = Path(
+    os.environ.get("CONCORD_EVALUATION_DIR", str(PROJECT_ROOT / "experiments" / "evaluation"))
+).resolve()
 MODULE_CONFIG_FILE = EVALUATION_DIR / "module_eval_config.json"
 RESULTS_DIR = EVALUATION_DIR / "results"
 
 # Specs 配置
-SPECS_DIR = PROJECT_ROOT / "experiments" / "recall" / "linux_kernel" / "specs"
+SPECS_DIR = Path(
+    os.environ.get(
+        "CONCORD_SPECS_DIR",
+        str(PROJECT_ROOT / "experiments" / "recall" / "linux_kernel" / "specs"),
+    )
+).resolve()
+if not SPECS_DIR.exists():
+    repo_specs = PROJECT_ROOT / "specs" / "linux_kernel"
+    if repo_specs.exists():
+        SPECS_DIR = repo_specs
 TOPOLOGY = SPECS_DIR / "linux_kernel_topology.concord"
 
 SPECS = sorted(
     p for p in SPECS_DIR.glob("*.concord")
     if p.name != TOPOLOGY.name and p.name != "linux_kernel_topology.concord"
 )
+DEFAULT_EXCLUDED_PATTERNS = ["DataRaceReadWrite"]
 
 
 @dataclass
@@ -78,7 +90,7 @@ class TargetResult:
     total_findings: int = 0
     aggregated_findings: int = 0
     expected_bugs: int = 0
-    recalled_bugs: int = 0          # 召回的 bug 数量 (需 LLM 分析后填充)
+    recalled_bugs: int = 0          # 召回的 bug 数量 (由人工验证后填充)
     recall_rate: float = 0.0
     loc_stats: Dict = field(default_factory=dict)
     error: str = ""
@@ -145,7 +157,7 @@ def checkout_version(version: str) -> bool:
     subprocess.run(['git', 'stash'], cwd=LINUX_GIT, capture_output=True)
     
     result = subprocess.run(
-        ['git', 'checkout', version],
+        ['git', 'checkout', '-f', version],
         cwd=LINUX_GIT,
         capture_output=True,
         text=True
@@ -205,7 +217,12 @@ def prepare_root_only_target(source_path: Path, temp_dir: Path) -> Path:
     return temp_dir
 
 
-def run_detection(target: TargetConfig, output_dir: Path) -> TargetResult:
+def run_detection(
+    target: TargetConfig,
+    output_dir: Path,
+    skip_c2graph: bool = False,
+    exclude_patterns: Optional[List[str]] = None,
+) -> TargetResult:
     """运行 ConCord 检测"""
     result = TargetResult(
         module=target.module,
@@ -241,12 +258,15 @@ def run_detection(target: TargetConfig, output_dir: Path) -> TargetResult:
         "-t", str(actual_target),
         "--spec", str(TOPOLOGY),
     ]
+    if skip_c2graph:
+        cmd.append("--skip-c2graph")
     for spec in SPECS:
         if spec.exists():
             cmd += ["--spec", str(spec)]
+    for pattern in exclude_patterns or []:
+        cmd += ["--exclude-pattern", pattern]
     
     env = os.environ.copy()
-    env["LLM_EVAL"] = "0"
     env["PYTHONUNBUFFERED"] = "1"
     env["CONCORD_OUTPUT_DIR"] = str(output_dir)
     
@@ -254,6 +274,7 @@ def run_detection(target: TargetConfig, output_dir: Path) -> TargetResult:
     
     print(f"  Running ConCord...")
     t0 = time.perf_counter()
+    raw_findings = 0
     
     try:
         output_file = output_dir / "output.txt"
@@ -314,16 +335,34 @@ def run_detection(target: TargetConfig, output_dir: Path) -> TargetResult:
     return result
 
 
-def run_multi_target_eval(targets: List[TargetConfig], run_dir: Path) -> EvaluationSummary:
+def run_multi_target_eval(
+    targets: List[TargetConfig],
+    run_dir: Path,
+    skip_c2graph: bool = False,
+    exclude_patterns: Optional[List[str]] = None,
+) -> EvaluationSummary:
     """运行多目标评估"""
     print(f"\n{'='*70}")
     print(f"MULTI-TARGET EVALUATION")
     print(f"{'='*70}")
     print(f"Targets: {len(targets)}")
     print(f"Output: {run_dir}")
+    print(f"Project root: {PROJECT_ROOT}")
+    print(f"Linux checkout: {LINUX_GIT}")
+    print(f"Specs dir: {SPECS_DIR}")
+    if skip_c2graph:
+        print("Mode: skip C2Graph, reuse existing CPG from Gremlin")
+    if exclude_patterns:
+        print(f"Excluded patterns: {', '.join(exclude_patterns)}")
     for t in targets:
         print(f"  - {t.module} @ {t.version[:12]} ({len(t.bug_ids)} bugs)")
     print()
+
+    if not LINUX_GIT.exists():
+        raise FileNotFoundError(
+            f"Linux checkout not found: {LINUX_GIT}. "
+            "Set CONCORD_LINUX_GIT to a local linux.git checkout."
+        )
     
     summary = EvaluationSummary(
         timestamp=datetime.now().strftime("%Y%m%d_%H%M%S"),
@@ -353,7 +392,12 @@ def run_multi_target_eval(targets: List[TargetConfig], run_dir: Path) -> Evaluat
             )
         else:
             module_dir = run_dir / target.module.replace('/', '_')
-            result = run_detection(target, module_dir)
+            result = run_detection(
+                target,
+                module_dir,
+                skip_c2graph=skip_c2graph,
+                exclude_patterns=exclude_patterns,
+            )
         
         summary.results.append(result)
         summary.total_findings += result.total_findings
@@ -361,7 +405,7 @@ def run_multi_target_eval(targets: List[TargetConfig], run_dir: Path) -> Evaluat
     
     # 恢复 git
     print("\nRestoring to master branch...")
-    subprocess.run(['git', 'checkout', 'master'], cwd=LINUX_GIT, capture_output=True)
+    subprocess.run(['git', 'checkout', '-f', 'master'], cwd=LINUX_GIT, capture_output=True)
     
     # 保存汇总
     summary_file = run_dir / "summary.json"
@@ -399,6 +443,12 @@ def main():
     parser.add_argument('--output', type=str, help='Custom output directory name')
     parser.add_argument('--config', type=Path, default=MODULE_CONFIG_FILE,
                         help=f'Target config JSON file (default: {MODULE_CONFIG_FILE})')
+    parser.add_argument('--skip-c2graph', action='store_true',
+                        help='Reuse existing CPG from Gremlin instead of running local C2Graph')
+    parser.add_argument('--exclude-pattern', action='append', default=[],
+                        help='DSL pattern name to skip after loading specs (repeatable)')
+    parser.add_argument('--include-datarace', action='store_true',
+                        help='Do not apply the default DataRaceReadWrite exclusion')
     args = parser.parse_args()
     
     # 加载配置
@@ -443,7 +493,18 @@ def main():
     run_dir.mkdir(parents=True, exist_ok=True)
     
     # 运行评估
-    run_multi_target_eval(selected, run_dir)
+    try:
+        excluded_patterns = [] if args.include_datarace else list(DEFAULT_EXCLUDED_PATTERNS)
+        excluded_patterns.extend(args.exclude_pattern)
+        run_multi_target_eval(
+            selected,
+            run_dir,
+            skip_c2graph=args.skip_c2graph,
+            exclude_patterns=excluded_patterns,
+        )
+    except FileNotFoundError as e:
+        print(f"ERROR: {e}")
+        sys.exit(2)
 
 
 if __name__ == "__main__":

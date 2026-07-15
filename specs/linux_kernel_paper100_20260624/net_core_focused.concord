@@ -1,0 +1,151 @@
+// =============================================================================
+// Focused net/core patterns
+// =============================================================================
+// Seed bugs (net/core @ e6a41c23df0d):
+//   - dev_isalive(): plain dev->reg_state read should be READ_ONCE().
+//   - __dev_queue_xmit(): plain txq->xmit_lock_owner read should be READ_ONCE().
+//   - drop_monitor: plain new_stat->dev read/write should be READ_ONCE/WRITE_ONCE.
+//   - drop_monitor: probe registration failure path should drain queued work/skbs.
+//   - sockmap: map delete must reject hardirq/NMI context before raw_spin_lock_bh().
+//   - netns: nsid_lock must use spin_lock_bh()/spin_unlock_bh().
+//   - page_pool: release must synchronize with producer_lock before freeing pool.
+//
+// SYZBOT-9f747458f5990eaa (fuse_reverse_inval_entry) fixes fs/fuse/dir.c and is
+// not visible in the net/core-only evaluation target.
+// =============================================================================
+
+pattern NetCoreDevIsAlivePlainRegStateFocused {
+    use_topology: LinuxKernel;
+
+    event NetdevShowEntry matches entry("netdev_show");
+
+    event DevIsAliveCall matches call("dev_isalive", _);
+
+    event AnnotatedRead matches call("READ_ONCE", _);
+
+    check {
+        lexically_before(NetdevShowEntry, DevIsAliveCall)
+        not_between(NetdevShowEntry, AnnotatedRead, DevIsAliveCall)
+    }
+}
+
+pattern NetCoreXmitLockOwnerPlainReadFocused {
+    use_topology: LinuxKernel;
+
+    event QueueXmitEntry matches entry("__dev_queue_xmit");
+
+    event OwnerRead matches read($txq->xmit_lock_owner);
+
+    event AnnotatedRead matches call("READ_ONCE", _);
+
+    check {
+        lexically_before(QueueXmitEntry, OwnerRead)
+        not_between(QueueXmitEntry, AnnotatedRead, OwnerRead)
+    }
+}
+
+pattern DropmonStatDevReadWithoutReadOnceFocused {
+    use_topology: LinuxKernel;
+
+    event PollHitEntry matches entry("trace_napi_poll_hit");
+
+    event StatDevRead matches read($stat->dev);
+
+    event SameStatAccess matches read($stat->last_rx)
+                         or matches access($stat->last_rx);
+
+    event AnnotatedRead matches call("READ_ONCE", _);
+
+    check {
+        lexically_before(PollHitEntry, StatDevRead)
+        lexically_before(StatDevRead, SameStatAccess)
+        not_between(PollHitEntry, AnnotatedRead, StatDevRead)
+    }
+}
+
+pattern DropmonStatDevNetEventPlainAccessFocused {
+    use_topology: LinuxKernel;
+
+    event NetEventEntry matches entry("dropmon_net_event");
+
+    event StatDevAccess matches read($stat->dev)
+                        or matches write($stat->dev)
+                        or matches access($stat->dev);
+
+    event AnnotatedAccess matches call("READ_ONCE", _)
+                          or matches call("WRITE_ONCE", _, _);
+
+    check {
+        lexically_before(NetEventEntry, StatDevAccess)
+        not_between(NetEventEntry, AnnotatedAccess, StatDevAccess)
+    }
+}
+
+pattern DropmonTraceOnErrorMissingQueueCleanupFocused {
+    use_topology: LinuxKernel;
+
+    event TraceOnEntry matches entry("net_dm_trace_on_set");
+
+    event RegisterKfreeProbe matches call("register_trace_kfree_skb", _, _);
+
+    event RegisterNapiProbe matches call("register_trace_napi_poll", _, _);
+
+    event ModulePut matches call("module_put", _);
+
+    event CancelWork matches call("cancel_work_sync", _);
+
+    check {
+        lexically_before(TraceOnEntry, RegisterKfreeProbe)
+        lexically_before(RegisterKfreeProbe, RegisterNapiProbe)
+        lexically_before(RegisterNapiProbe, ModulePut)
+        not_between(RegisterNapiProbe, CancelWork, ModulePut)
+    }
+}
+
+pattern SockMapDeleteWithoutIrqDisabledCheckFocused {
+    use_topology: LinuxKernel;
+
+    event DeleteEntry matches entry("__sock_map_delete");
+
+    event BHLock matches call("raw_spin_lock_bh", $stab->lock);
+
+    event IrqDisabledCheck matches call("irqs_disabled");
+
+    check {
+        lexically_before(DeleteEntry, BHLock)
+        not_between(DeleteEntry, IrqDisabledCheck, BHLock)
+    }
+}
+
+pattern NetnsNsidPlainSpinLockFocused {
+    use_topology: LinuxKernel;
+
+    event NetnsIdEntry matches entry("peernet2id_alloc");
+
+    event PlainNsidLock matches call("spin_lock", $net->nsid_lock);
+
+    event BHNsidLock matches call("spin_lock_bh", $net->nsid_lock);
+
+    check {
+        lexically_before(NetnsIdEntry, PlainNsidLock)
+        not_between(NetnsIdEntry, BHNsidLock, PlainNsidLock)
+    }
+}
+
+pattern PagePoolReleaseWithoutProducerBarrierFocused {
+    use_topology: LinuxKernel;
+
+    event ReleaseEntry matches entry("page_pool_release");
+
+    event Scrub matches call("page_pool_scrub", $pool);
+
+    event PoolFree matches call("page_pool_free", $pool);
+
+    event ProducerLock matches call("page_pool_producer_lock", $pool);
+
+    check {
+        lexically_before(ReleaseEntry, Scrub)
+        lexically_before(Scrub, PoolFree)
+        not_between(Scrub, ProducerLock, PoolFree)
+    }
+}

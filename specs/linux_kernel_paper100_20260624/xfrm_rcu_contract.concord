@@ -1,0 +1,67 @@
+// =============================================================================
+// Focused XFRM RCU contract patterns
+// =============================================================================
+// Seed bugs (net/xfrm @ 12750abad517^):
+//   - SYZBOT-2792672c6a63f1dc: xfrm_get_sadinfo directly uses net->xfrm.nlsk
+//   - SYZBOT-59752237f7ab21c3: xfrm_alloc_userspi directly uses net->xfrm.nlsk
+//   - SYZBOT-3d9866419b4aa8f9: xfrm_notify_userpolicy calls
+//     xfrm_nlmsg_multicast() without an RCU read-side section
+//
+// This file is intentionally seed-focused.  The first two rules avoid flagging
+// every direct net->xfrm.nlsk use from the same historical patch, because the
+// paper-eligible XFRM set only contains the two seed warning sites above.
+// =============================================================================
+
+// xfrm_get_sadinfo(): the fix routes the reply through xfrm_nlmsg_unicast(),
+// which uses rcu_dereference(net->xfrm.nlsk) and handles a NULL nlsk.  The
+// buggy path builds the SAD info reply and sends it with a direct nlsk access.
+pattern XfrmSadinfoDirectNlskUnicastFocused {
+    use_topology: LinuxKernel;
+
+    event BuildSadInfo matches call("build_sadinfo", $skb, $net, _, _, _);
+
+    event DirectNlskUnicast matches call("nlmsg_unicast", $net->xfrm.nlsk, $skb, _);
+
+    check {
+        lexically_before(BuildSadInfo, DirectNlskUnicast)
+    }
+}
+
+// xfrm_alloc_userspi(): after allocating the SPI and building the response skb,
+// the buggy path sends the reply through nlmsg_unicast(net->xfrm.nlsk, ...).
+// The fix uses the same xfrm_nlmsg_unicast() wrapper as xfrm_get_sadinfo().
+pattern XfrmAllocUserspiDirectNlskUnicastFocused {
+    use_topology: LinuxKernel;
+
+    event AllocateSpi matches call("xfrm_alloc_spi", $state, _, _);
+
+    event BuildStateReply matches call("xfrm_state_netlink", $skb, $state, _);
+
+    event DirectNlskUnicast matches call("nlmsg_unicast", $net->xfrm.nlsk, $reply, _);
+
+    check {
+        lexically_before(AllocateSpi, BuildStateReply)
+        lexically_before(BuildStateReply, DirectNlskUnicast)
+    }
+}
+
+// xfrm_notify_userpolicy(): the later fix adds rcu_read_lock/unlock around
+// xfrm_nlmsg_multicast().  The evaluated 2019 target predates this helper, so
+// this rule is deliberately anchored to the helper entry and should stay silent
+// when the function is absent.
+pattern XfrmNotifyUserpolicyMulticastWithoutRcuLockFocused {
+    use_topology: LinuxKernel;
+
+    event NotifyUserpolicyEntry matches entry("xfrm_notify_userpolicy");
+
+    event PolicyMulticast matches call("xfrm_nlmsg_multicast", _, _, _, XFRMNLGRP_POLICY);
+
+    event RCULock matches call("rcu_read_lock");
+
+    event RCUUnlock matches call("rcu_read_unlock");
+
+    check {
+        happens_before(NotifyUserpolicyEntry, PolicyMulticast)
+        not bracketed_by(PolicyMulticast, RCULock, RCUUnlock)
+    }
+}

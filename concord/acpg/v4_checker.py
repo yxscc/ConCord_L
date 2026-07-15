@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import os
 import re
+import json
 from dataclasses import dataclass, field
 from typing import Deque, Dict, Iterable, List, Optional, Set, Tuple
 from collections import deque
 import time
-import requests
 
 from concord.cpg.cpg import CPG
 from concord.cpg.node import Node
@@ -68,6 +68,88 @@ def _node_loc(n: Node) -> Tuple[str, int, str]:
     return file, line, func
 
 
+def _strip_expr_quotes(text: str) -> str:
+    if len(text) >= 2 and text[0] == text[-1] and text[0] in ("'", '"'):
+        return text[1:-1]
+    return text
+
+
+def _signature_looks_like_function_entry(sig: str, fn_name: str) -> bool:
+    sig = (sig or "").strip()
+    if not fn_name or not sig.startswith(f"{fn_name}("):
+        return False
+    if "exit node" in sig.lower():
+        return False
+    if "(" not in sig or ")" not in sig:
+        return False
+    params = sig[sig.find("(") + 1 : sig.rfind(")")].strip()
+    if not params:
+        return False
+    if params == "void":
+        return True
+    type_markers = (
+        "*", "struct ", "union ", "enum ", "const ", "volatile ",
+        "unsigned ", "signed ", "long ", "short ", "char ", "int ",
+        "bool", "void ", "size_t", "__", "u8", "u16", "u32", "u64",
+        "sk_buff",
+    )
+    return any(marker in params for marker in type_markers)
+
+
+def _node_looks_like_function_def(n: Node, fn_name: str) -> bool:
+    sig = (n.get_signature() or "").strip()
+    if not fn_name:
+        return False
+    props = n.properties or {}
+    raw_json = props.get("json") or ""
+    if isinstance(raw_json, list):
+        raw_json = " ".join(str(x) for x in raw_json)
+    raw_json = str(raw_json)
+    if '"_type":"FunctionDef"' not in raw_json:
+        return False
+    if sig.startswith(f"{fn_name}("):
+        return True
+    m = re.search(r'"func"\s*:\s*\{[^{}]*"id"\s*:\s*"([^"]+)"', raw_json)
+    if not m:
+        return False
+    qualified = m.group(1)
+    return qualified == fn_name or qualified.endswith(f"::{fn_name}")
+
+
+def _function_def_name_from_node(n: Node) -> str:
+    props = n.properties or {}
+    raw_json = props.get("json") or ""
+    if isinstance(raw_json, list):
+        raw_json = " ".join(str(x) for x in raw_json)
+    raw_json = str(raw_json)
+    is_function_def = '"_type":"FunctionDef"' in raw_json
+    if is_function_def:
+        m = re.search(r'"func"\s*:\s*\{[^{}]*"id"\s*:\s*"([^"]+)"', raw_json)
+        if m:
+            return m.group(1)
+    fn_name = props.get("functionDefName")
+    if fn_name:
+        return str(fn_name)
+    sig = (n.get_signature() or "").strip()
+    if is_function_def and "(" in sig:
+        return _function_name_from_source_signature(sig) or sig[: sig.find("(")].strip()
+    return ""
+
+
+def _function_name_from_source_signature(sig: str) -> str:
+    sig = re.sub(r"\s+", " ", (sig or "").strip())
+    if "(" not in sig:
+        return ""
+    head = sig[: sig.find("(")].strip()
+    m = re.search(r"((?:[A-Za-z_]\w*::)*(?:~)?[A-Za-z_]\w*)\s*$", head)
+    if not m:
+        return ""
+    name = m.group(1)
+    if name in {"if", "for", "while", "switch", "catch"}:
+        return ""
+    return name
+
+
 class V4EventMatcher:
     def __init__(self, cpg: CPG):
         self.cpg = cpg
@@ -99,10 +181,13 @@ class V4EventMatcher:
         pat = re.escape(selector.name_pattern).replace("\\*", ".*")
         func_re = re.compile(r"\b" + pat + r"\s*\(")
         out: List[EventInstance] = []
+        seen: Set[Tuple[str, Tuple[Tuple[str, str], ...]]] = set()
 
         for n in nodes:
             sig = (n.get_signature() or "").strip()
             if not sig or not func_re.search(sig):
+                continue
+            if "*" not in selector.name_pattern and _signature_looks_like_function_entry(sig, selector.name_pattern):
                 continue
             args = n.properties.get("arguments")
             if isinstance(args, list) and args:
@@ -110,32 +195,107 @@ class V4EventMatcher:
             else:
                 raw_args = extract_call_args(sig)
 
-            binding: Dict[str, str] = {}
-            user_binding: Dict[str, str] = {}  # 用户显式定义的命名参数
-            
-            should_bind_default = selector.args is None or any(
-                isinstance(arg_pat, ArgPattern) and arg_pat.expr is not None
-                for arg_pat in (selector.args or [])
-            )
-            if should_bind_default:
-                for i, raw in enumerate(raw_args):
-                    binding[f"arg[{i}]"] = normalize_bind_value(raw)
-            for idx, arg_pat in enumerate(selector.args or []):
-                if idx >= len(raw_args):
-                    break
-                if not isinstance(arg_pat, ArgPattern) or arg_pat.expr is None:
-                    continue
-                name = self._expr_to_binding_name(arg_pat.expr)
-                if not name:
-                    continue
-                norm_val = normalize_bind_value(raw_args[idx])
-                binding[name] = norm_val
-                user_binding[name] = norm_val  # 记录用户定义的绑定
+            arg_variants = [raw_args]
+            receiver = self._member_call_receiver(sig, selector.name_pattern)
+            if receiver:
+                arg_variants.append([receiver] + raw_args)
 
-            file, line, func = _node_loc(n)
-            out.append(EventInstance(event=ev_name, node_id=n.id, binding=binding, user_binding=user_binding, file=file, line=line, function=func))
+            for call_args in arg_variants:
+                binding: Dict[str, str] = {}
+                user_binding: Dict[str, str] = {}  # 用户显式定义的命名参数
+
+                should_bind_default = selector.args is None or any(
+                    isinstance(arg_pat, ArgPattern) and arg_pat.expr is not None
+                    for arg_pat in (selector.args or [])
+                )
+                if should_bind_default:
+                    for i, raw in enumerate(call_args):
+                        binding[f"arg[{i}]"] = normalize_bind_value(raw)
+                args_match = True
+                for idx, arg_pat in enumerate(selector.args or []):
+                    if idx >= len(call_args):
+                        args_match = False
+                        break
+                    if not isinstance(arg_pat, ArgPattern) or arg_pat.expr is None:
+                        continue
+                    norm_val = normalize_bind_value(call_args[idx])
+                    if not self._call_arg_pattern_matches(arg_pat.expr, norm_val):
+                        args_match = False
+                        break
+                    name = self._expr_to_binding_name(arg_pat.expr)
+                    if not name:
+                        continue
+                    binding[name] = norm_val
+                    user_binding[name] = norm_val  # 记录用户定义的绑定
+                    self._bind_member_placeholder_arg(arg_pat.expr, norm_val, binding, user_binding)
+                if not args_match:
+                    continue
+
+                dedup_key = (n.id, tuple(sorted(user_binding.items())))
+                if dedup_key in seen:
+                    continue
+                seen.add(dedup_key)
+
+                file, line, func = _node_loc(n)
+                out.append(EventInstance(event=ev_name, node_id=n.id, binding=binding, user_binding=user_binding, file=file, line=line, function=func))
 
         return out
+
+    def _member_call_receiver(self, sig: str, name_pattern: str) -> Optional[str]:
+        if "*" in name_pattern:
+            return None
+        pat = re.escape(name_pattern)
+        m = re.search(
+            r"([A-Za-z_]\w*(?:(?:->|\.)[A-Za-z_]\w*)*)\s*(?:->|\.)\s*"
+            + pat
+            + r"\s*\(",
+            sig,
+        )
+        return m.group(1) if m else None
+
+    def _call_arg_pattern_matches(self, expr: Expr, norm_val: str) -> bool:
+        # Bare names and placeholders are binding variables in the DSL.  Member
+        # placeholders are more specific: $dev->mutex should only match an
+        # argument whose normalized shape ends in ->mutex and then bind dev.
+        if isinstance(expr, MemberExpr) and expr.base.startswith("$"):
+            return bool(self._extract_member_base(norm_val, expr.op, expr.field.strip()))
+        return True
+
+    def _bind_member_placeholder_arg(
+        self,
+        expr: Expr,
+        norm_val: str,
+        binding: Dict[str, str],
+        user_binding: Dict[str, str],
+    ) -> None:
+        if not isinstance(expr, MemberExpr) or not expr.base.startswith("$"):
+            return
+        placeholder = expr.base[1:].strip()
+        field = expr.field.strip()
+        if not placeholder or not field:
+            return
+        base = self._extract_member_base(norm_val, expr.op, field)
+        if not base:
+            return
+        binding[placeholder] = base
+        user_binding[placeholder] = base
+
+    def _extract_member_base(self, value: str, op: str, field: str) -> str:
+        norm = normalize_bind_value(value)
+        suffix = f"{op}{field}"
+        if not norm.endswith(suffix):
+            return ""
+        base = norm[: -len(suffix)]
+        return base.strip()
+
+    def _is_plain_declaration(self, node: Node, lhs: Optional[str], rhs: Optional[str]) -> bool:
+        raw_json = (node.properties or {}).get("json") or ""
+        if isinstance(raw_json, list):
+            raw_json = " ".join(str(x) for x in raw_json)
+        is_decl = "Declaration" in (node.stmt_type or "") or '"_type":"Decl"' in str(raw_json)
+        if not is_decl:
+            return False
+        return lhs is None and rhs is None
 
     def _match_mem(self, ev_name: str, selector: MemSelector) -> List[EventInstance]:
         nodes = list(self.cpg.get_all_nodes())
@@ -156,6 +316,18 @@ class V4EventMatcher:
             sig = (n.get_signature() or "").strip()
             if not sig or not expr_re.search(sig):
                 continue
+            lhs, rhs = self._split_assignment(sig)
+            if self._is_plain_declaration(n, lhs, rhs):
+                continue
+            if selector.kind == "write":
+                if lhs is None or not expr_re.search(lhs):
+                    continue
+            elif selector.kind == "read":
+                if rhs is not None:
+                    if not expr_re.search(rhs):
+                        continue
+                elif lhs is not None and expr_re.search(lhs):
+                    continue
             binding: Dict[str, str] = {}
             user_binding: Dict[str, str] = {}
             name = self._expr_to_binding_name(selector.expr)
@@ -189,6 +361,8 @@ class V4EventMatcher:
             if not sig:
                 continue
             lhs, rhs = self._split_assignment(sig)
+            if self._is_plain_declaration(n, lhs, rhs):
+                continue
             if kind == "write":
                 if lhs is None or not member_re.search(lhs):
                     continue
@@ -226,6 +400,8 @@ class V4EventMatcher:
             if not sig:
                 continue
             lhs, rhs = self._split_assignment(sig)
+            if self._is_plain_declaration(n, lhs, rhs):
+                continue
             scope = sig
             if kind == "write":
                 if lhs is None:
@@ -252,11 +428,11 @@ class V4EventMatcher:
     def _match_boundary(self, ev_name: str, selector: BoundarySelector) -> List[EventInstance]:
         fn_name = self._expr_to_text(selector.expr)
         out: List[EventInstance] = []
-        
+
         # 如果是占位符 ($callback)，匹配所有 SPAWN 边的目标节点
         is_placeholder = isinstance(selector.expr, PlaceholderExpr)
         placeholder_name = selector.expr.name if is_placeholder else None
-        
+
         if selector.kind == "entry":
             if is_placeholder:
                 # 匹配所有 SPAWN 边的目标节点 (timer callback, workqueue handler 等)
@@ -307,7 +483,12 @@ class V4EventMatcher:
                     for n in self.cpg.get_all_nodes():
                         props = n.properties or {}
                         name = props.get("functionDefName")
-                        if name and str(name) == fn_name:
+                        sig = n.get_signature() or ""
+                        if (
+                            (name and str(name) == fn_name)
+                            or _signature_looks_like_function_entry(sig, fn_name)
+                            or _node_looks_like_function_def(n, fn_name)
+                        ):
                             file, line, func = _node_loc(n)
                             out.append(EventInstance(event=ev_name, node_id=n.id, binding={}, user_binding={}, file=file, line=line, function=func))
         else:
@@ -326,7 +507,7 @@ class V4EventMatcher:
 
     def _expr_to_text(self, expr: Expr) -> str:
         if isinstance(expr, NameExpr):
-            return expr.name
+            return _strip_expr_quotes(expr.name)
         if isinstance(expr, MemberExpr):
             return f"{expr.base}{expr.op}{expr.field}"
         if isinstance(expr, PlaceholderExpr):
@@ -344,7 +525,7 @@ class V4EventMatcher:
     def _expr_to_binding_name(self, expr: Expr) -> str:
         """
         将表达式转换为绑定名称。
-        
+
         支持：
         - NameExpr: 直接返回名称
         - PlaceholderExpr: 返回占位符名称（不带 $）
@@ -440,19 +621,19 @@ class V4TopologyApplier:
     def _apply_ordering(self, prim: Primitive) -> None:
         """
         应用 Ordering 原语，生成 SYNC_BARRIER 边。
-        
+
         改进: 检查 pre 和 post 中的共享参数是否可能指向同一对象，
         而不是简单地做笛卡尔积。
         """
         if not prim.pre or not prim.post:
             return
-        
+
         # 提取共享参数名 (如 primitive Ordering { pre: call("wake_up", wq); post: call("wait_event", wq, _); })
         shared_params = self._extract_shared_ordering_params(prim)
-        
+
         pre_nodes = self.matcher.match_selector("__pre__", prim.pre)
         post_nodes = self.matcher.match_selector("__post__", prim.post)
-        
+
         for p in pre_nodes:
             pn = self.cpg.find_node(p.node_id)
             if not pn:
@@ -461,27 +642,27 @@ class V4TopologyApplier:
                 qn = self.cpg.find_node(q.node_id)
                 if not qn:
                     continue
-                
+
                 # 检查参数绑定是否兼容
                 if shared_params and not self._ordering_params_may_alias(p, q, shared_params):
                     continue
-                
+
                 self.cpg.add_edge_by_nodes(pn, qn, edge_type=EdgeType.SYNC_BARRIER)
-    
+
     def _extract_shared_ordering_params(self, prim: Primitive) -> List[Tuple[int, int, str]]:
         """
         提取 Ordering 原语中 pre 和 post 共享的参数。
-        
+
         返回: [(pre_arg_index, post_arg_index, param_name), ...]
         例如: pre: call("wake_up", wq); post: call("wait_event", wq, _);
               返回 [(0, 0, "wq")]
         """
         if not isinstance(prim.pre, CallSelector) or not isinstance(prim.post, CallSelector):
             return []
-        
+
         pre_args = prim.pre.args or []
         post_args = prim.post.args or []
-        
+
         # 收集 pre 中的命名参数
         pre_params: Dict[str, int] = {}  # param_name -> arg_index
         for i, arg in enumerate(pre_args):
@@ -489,7 +670,7 @@ class V4TopologyApplier:
                 name = self._get_param_name(arg.expr)
                 if name:
                     pre_params[name] = i
-        
+
         # 查找 post 中与 pre 共享的参数
         shared: List[Tuple[int, int, str]] = []
         for i, arg in enumerate(post_args):
@@ -497,9 +678,9 @@ class V4TopologyApplier:
                 name = self._get_param_name(arg.expr)
                 if name and name in pre_params:
                     shared.append((pre_params[name], i, name))
-        
+
         return shared
-    
+
     def _get_param_name(self, expr: Expr) -> Optional[str]:
         """从表达式中提取参数名 (如 $wq -> "wq", wq -> "wq")"""
         if isinstance(expr, NameExpr):
@@ -510,16 +691,16 @@ class V4TopologyApplier:
         if isinstance(expr, PlaceholderExpr):
             return expr.name  # 已经是去掉 $ 的
         return None
-    
+
     def _ordering_params_may_alias(
-        self, 
-        pre_inst: EventInstance, 
-        post_inst: EventInstance, 
+        self,
+        pre_inst: EventInstance,
+        post_inst: EventInstance,
         shared_params: List[Tuple[int, int, str]]
     ) -> bool:
         """
         检查 pre 和 post 实例的共享参数是否可能指向同一对象。
-        
+
         使用多层过滤策略:
         1. 同文件优先 (不同文件的 waitqueue 通常不相关)
         2. 参数表达式字符串匹配
@@ -528,21 +709,21 @@ class V4TopologyApplier:
         for pre_idx, post_idx, param_name in shared_params:
             pre_val = pre_inst.binding.get(f"arg[{pre_idx}]", "")
             post_val = post_inst.binding.get(f"arg[{post_idx}]", "")
-            
+
             if not pre_val or not post_val:
                 # 无法获取参数值，保守地认为可能相关
                 continue
-            
+
             # 检查是否可能别名
             if not self._values_may_alias(pre_val, post_val, pre_inst.file, post_inst.file):
                 return False
-        
+
         return True
-    
+
     def _values_may_alias(self, val1: str, val2: str, file1: str, file2: str) -> bool:
         """
         检查两个表达式值是否可能指向同一对象。
-        
+
         策略 (从严格到宽松):
         1. 完全相同 -> 肯定相关
         2. 规范化后相同 -> 可能相关
@@ -552,15 +733,15 @@ class V4TopologyApplier:
         # 规范化表达式
         norm1 = self._normalize_expr_for_alias(val1)
         norm2 = self._normalize_expr_for_alias(val2)
-        
+
         # 1. 完全相同
         if norm1 == norm2:
             return True
-        
+
         # 2. 提取字段访问的最终字段名 (如 &dlci->gsm->event -> event)
         field1 = self._extract_final_field(norm1)
         field2 = self._extract_final_field(norm2)
-        
+
         # 3. 不同文件且字段名不同 -> 不相关
         if file1 != file2:
             if field1 and field2 and field1 != field2:
@@ -569,15 +750,15 @@ class V4TopologyApplier:
             # 但为了保守，如果字段名相同还是允许
             if field1 != field2:
                 return False
-        
+
         # 4. 同文件，检查结构相似性
         # 如果字段名相同，认为可能相关
         if field1 and field2 and field1 == field2:
             return True
-        
+
         # 5. 默认: 同文件认为可能相关，不同文件认为不相关
         return file1 == file2
-    
+
     def _normalize_expr_for_alias(self, expr: str) -> str:
         """规范化表达式用于别名检查"""
         # 去除 & 和空格
@@ -587,7 +768,7 @@ class V4TopologyApplier:
         # 去除多余空格
         expr = re.sub(r"\s+", "", expr)
         return expr
-    
+
     def _extract_final_field(self, expr: str) -> Optional[str]:
         """
         提取表达式的最终字段名。
@@ -625,7 +806,7 @@ class V4TopologyApplier:
     ) -> List[Node]:
         """
         解析 boundary selector 对应的节点。
-        
+
         Args:
             prim: Primitive 定义
             inst: 触发事件实例
@@ -637,7 +818,7 @@ class V4TopologyApplier:
         selector = prim.target if use_target else prim.source
         if not isinstance(selector, BoundarySelector):
             return []
-        
+
         expr = selector.expr
         fn_name = self._expr_to_func_name(expr, prim, inst, work_table)
         if not fn_name:
@@ -649,7 +830,7 @@ class V4TopologyApplier:
 
     def _expr_to_func_name(self, expr: Expr, prim: Primitive, inst: EventInstance, work_table: WorkTable) -> Optional[str]:
         if isinstance(expr, NameExpr):
-            return expr.name
+            return _strip_expr_quotes(expr.name)
         if isinstance(expr, ArgExpr):
             return inst.binding.get(f"arg[{expr.index}]")
         if isinstance(expr, MemberExpr) and prim.data_flow is not None:
@@ -684,7 +865,7 @@ class V4TopologyApplier:
     def _expr_to_binding_name(self, expr: Expr) -> str:
         """
         将表达式转换为绑定名称。
-        
+
         支持：
         - NameExpr: 直接返回名称
         - PlaceholderExpr: 返回占位符名称（不带 $）
@@ -716,6 +897,13 @@ class V4TopologyApplier:
                     fn_name = props.get("functionDefName")
                     if fn_name:
                         self._func_name_to_def[str(fn_name)] = n
+                        continue
+                    sig = n.get_signature() or ""
+                    if "(" not in sig:
+                        continue
+                    candidate = sig[: sig.find("(")].strip()
+                    if candidate and _signature_looks_like_function_entry(sig, candidate):
+                        self._func_name_to_def.setdefault(candidate, n)
         return self._func_name_to_def.get(name)
 
     def _return_nodes(self, name: str) -> List[Node]:
@@ -749,23 +937,10 @@ class V4PatternChecker:
         }
         self._file_func_defs = self._collect_file_function_defs()
         self._global_symbols = self._collect_global_symbols()
+        self._member_symbols = self._collect_member_symbols()
         self._func_params = self._collect_function_params()
         self._func_param_aliases = self._collect_param_aliases()
         self._func_entry_cache: Dict[str, List[Node]] = {}
-        self._llm_prompt_limit = int(os.getenv("LLM_PROMPT_LIMIT", "20"))
-        self._llm_prompt_count = 0
-        self._llm_enabled = os.getenv("LLM_EVAL", "0") == "1"
-        self._llm_model = os.getenv("LLM_MODEL", "gpt-5.2")
-        self._llm_api_url = os.getenv("LLM_API_URL", "https://jeniya.cn/v1/chat/completions")
-        self._llm_timeout = float(os.getenv("LLM_TIMEOUT", "300"))
-        self._llm_max_chars = int(os.getenv("LLM_RESPONSE_MAX_CHARS", "8000"))
-        self._llm_seen: Set[Tuple[str, str, str, str]] = set()
-        self._llm_api_key = (
-            os.environ.get("OPENAI_API_KEY")
-            or os.environ.get("CONCORD_LLM_API_KEY")
-            or os.environ.get("API_KEY")
-            or ""
-        )
         self._must_order_cache: Dict[Tuple[str, str], bool] = {}
         self._event_node_map_cache: Dict[int, Dict[str, str]] = {}
         self._guarded_by_cache: Dict[Tuple[str, str], Tuple[bool, Optional[List[str]]]] = {}
@@ -782,7 +957,7 @@ class V4PatternChecker:
 
         for pattern_idx, pattern in enumerate(self.spec.patterns, start=1):
             pattern_start = time.time()
-            
+
             if pattern.use_topology:
                 topo = topo_map.get(pattern.use_topology)
                 if topo:
@@ -806,7 +981,7 @@ class V4PatternChecker:
             preds = pattern.check.predicates or []
             if not preds:
                 continue
-            
+
             pattern_bugs: List[BugReport] = []
             pair_count = 0
             if len(preds) >= 1 and preds[0].left and preds[0].right:
@@ -820,19 +995,21 @@ class V4PatternChecker:
             # 检查是否是死锁检测 pattern，使用 LDG 优化
             if self._is_lock_order_pattern(pattern, preds):
                 pattern_bugs = self._eval_lock_order_pattern_optimized(pattern, preds, events)
+            elif len(preds) == 1 and preds[0].name == "not_between" and preds[0].third:
+                pattern_bugs = self._eval_predicates_conjunctive(pattern, preds, events)
             elif len(preds) == 1:
                 pattern_bugs = self._eval_predicate(pattern, preds[0], events)
             else:
                 pattern_bugs = self._eval_predicates_conjunctive(pattern, preds, events)
-            
+
             pattern_elapsed = time.time() - pattern_start
             print(
                 f"[Pattern] {pattern.name}: {len(pattern_bugs)} findings, "
                 f"{pattern_elapsed:.2f}s, pairs={pair_count}, events={event_counts}"
             )
-            
+
             bugs.extend(pattern_bugs)
-        
+
         total_elapsed = time.time() - total_start
         print(f"[Summary] Total: {len(bugs)} findings in {total_elapsed:.2f}s across {len(self.spec.patterns)} patterns")
         return bugs
@@ -872,28 +1049,11 @@ class V4PatternChecker:
             return True
 
         def _check_predicate(pred: PredicateCall, a_node: Node, b_node: Node, c_nodes: List[Node] = None):
-            # 处理三元谓词 bracketed_by(action, lock_event, unlock_event)
+            # 三元 bracketed_by 在递归主循环里按 EventInstance 处理，
+            # 这样才能保留 $dev 这类对象绑定。
             if pred.name == "bracketed_by" and pred.third and c_nodes is not None:
-                # a_node = action, b_node 来自 lock_event, c_nodes 来自 unlock_event
-                # 我们需要检查 action 是否被某对 (lock, unlock) 包围
-                b_nodes = [b_node] if b_node else []
-                # 收集所有 lock 节点
-                lock_insts = events.get(pred.right, [])
-                lock_nodes = [self.cpg.find_node(i.node_id) for i in lock_insts]
-                lock_nodes = [n for n in lock_nodes if n]
-                
-                satisfied, matched_lock, matched_unlock, path = self._check_bracketed_by(
-                    a_node, lock_nodes, c_nodes
-                )
-                if pred.negated:
-                    satisfied = not satisfied
-                    path = None
-                info = {
-                    "matched_lock": matched_lock.id if matched_lock else None,
-                    "matched_unlock": matched_unlock.id if matched_unlock else None,
-                }
-                return satisfied, path, info
-            
+                return False, None, {}
+
             if pred.name == "happens_before" and self._must_order(b_node, a_node):
                 return False, None, {}
             if pred.name == "happens_after" and self._must_order(a_node, b_node):
@@ -903,6 +1063,67 @@ class V4PatternChecker:
                 satisfied = not satisfied
                 path = None
             return satisfied, path, info
+
+        def _check_not_between(
+            start_inst: EventInstance,
+            middle_insts: List[EventInstance],
+            end_inst: EventInstance,
+        ) -> Tuple[bool, Dict[str, object]]:
+            start = self.cpg.find_node(start_inst.node_id)
+            end = self.cpg.find_node(end_inst.node_id)
+            if not start or not end:
+                return False, {}
+
+            start_file, start_line, _ = _node_loc(start)
+            end_file, end_line, _ = _node_loc(end)
+            start_fn = self._node_function(start)
+            end_fn = self._node_function(end)
+            info: Dict[str, object] = {
+                "start_file": start_file,
+                "end_file": end_file,
+                "start_function": start_fn,
+                "end_function": end_fn,
+                "start_line": start_line,
+                "end_line": end_line,
+                "middle_event": "",
+            }
+            if not (
+                start_file
+                and start_file == end_file
+                and start_fn
+                and start_fn == end_fn
+                and start_line > 0
+                and end_line > 0
+                and start_line < end_line
+            ):
+                return False, info
+
+            for mid_inst in middle_insts:
+                if not _pair_binding_ok(start_inst, mid_inst):
+                    continue
+                if not _pair_binding_ok(end_inst, mid_inst):
+                    continue
+                mid = self.cpg.find_node(mid_inst.node_id)
+                if not mid:
+                    continue
+                mid_file, mid_line, _ = _node_loc(mid)
+                mid_fn = self._node_function(mid)
+                if (
+                    mid_file == start_file
+                    and mid_fn == start_fn
+                    and start_line < mid_line < end_line
+                ):
+                    info.update(
+                        {
+                            "middle_node_id": mid_inst.node_id,
+                            "middle_file": mid_file,
+                            "middle_function": mid_fn,
+                            "middle_line": mid_line,
+                        }
+                    )
+                    return False, info
+
+            return True, info
 
         def _recurse(
             idx: int,
@@ -924,6 +1145,8 @@ class V4PatternChecker:
 
                 src_inst = assignment.get(primary.left)
                 sink_inst = assignment.get(primary.right)
+                if not sink_inst and primary.third:
+                    sink_inst = assignment.get(primary.third)
                 if not src_inst or not sink_inst:
                     return
                 a_node = self.cpg.find_node(src_inst.node_id)
@@ -933,6 +1156,8 @@ class V4PatternChecker:
 
                 sf, sl, sfn = _node_loc(a_node)
                 cf, cl, cfn = _node_loc(b_node)
+                sfn = sfn or self._node_function(a_node)
+                cfn = cfn or self._node_function(b_node)
                 guard_info = self._evaluate_guard_constraints(pattern.guards, events, a_node, b_node)
 
                 primary_path = pred_evidence[0].get("path", []) if pred_evidence else []
@@ -961,7 +1186,11 @@ class V4PatternChecker:
             pred = preds[idx]
             lhs = events.get(pred.left, [])
             rhs = events.get(pred.right, [])
-            if not lhs or not rhs:
+            if pred.name == "not_between" and pred.third:
+                third = events.get(pred.third, [])
+                if not lhs or not third:
+                    return
+            elif not lhs or not rhs:
                 return
 
             # 处理三元谓词 bracketed_by(action, lock_event, unlock_event)
@@ -969,41 +1198,30 @@ class V4PatternChecker:
                 third_insts = events.get(pred.third, [])
                 if not third_insts:
                     return
-                third_nodes = [self.cpg.find_node(i.node_id) for i in third_insts]
-                third_nodes = [n for n in third_nodes if n]
-                
-                # 收集所有 lock 节点（来自 pred.right）
-                lock_nodes = [self.cpg.find_node(i.node_id) for i in rhs]
-                lock_nodes = [n for n in lock_nodes if n]
-                
                 lhs_fixed = assignment.get(pred.left)
                 lhs_candidates = [lhs_fixed] if lhs_fixed else lhs
-                
+
                 for a_inst in lhs_candidates:
                     if a_inst is None:
                         continue
                     if pred.left not in assignment and not _assignment_compatible(assignment, pred.left, a_inst):
                         continue
-                    
-                    a_node = self.cpg.find_node(a_inst.node_id)
-                    if not a_node:
-                        continue
-                    
+
                     # 检查 action 是否被 lock/unlock 包围
                     satisfied, matched_lock, matched_unlock, path = self._check_bracketed_by(
-                        a_node, lock_nodes, third_nodes
+                        a_inst, rhs, third_insts, pattern.check.constraints if pattern.check else []
                     )
                     if pred.negated:
                         satisfied = not satisfied
                         path = None
-                    
+
                     if not satisfied:
                         continue
-                    
+
                     new_assign = dict(assignment)
                     new_assign[pred.left] = a_inst
                     # 不需要为 lock/unlock 分配具体实例，因为我们已经找到了配对
-                    
+
                     ev = {
                         "name": pred.name,
                         "negated": pred.negated,
@@ -1017,6 +1235,57 @@ class V4PatternChecker:
                         "path_info": {},
                     }
                     _recurse(idx + 1, new_assign, pred_evidence + [ev])
+                return
+
+            if pred.name == "not_between" and pred.third:
+                middle_all = events.get(pred.right, [])
+                third = events.get(pred.third, [])
+                if not third:
+                    return
+
+                lhs_fixed = assignment.get(pred.left)
+                middle_fixed = assignment.get(pred.right)
+                third_fixed = assignment.get(pred.third)
+                lhs_candidates = [lhs_fixed] if lhs_fixed else lhs
+                middle_candidates = [middle_fixed] if middle_fixed else middle_all
+                third_candidates = [third_fixed] if third_fixed else third
+
+                for a_inst in lhs_candidates:
+                    if a_inst is None:
+                        continue
+                    if pred.left not in assignment and not _assignment_compatible(assignment, pred.left, a_inst):
+                        continue
+                    for c_inst in third_candidates:
+                        if c_inst is None:
+                            continue
+                        if not _pair_binding_ok(a_inst, c_inst):
+                            continue
+                        if pred.third not in assignment and not _assignment_compatible(assignment, pred.third, c_inst):
+                            continue
+
+                        satisfied, path_info = _check_not_between(a_inst, middle_candidates, c_inst)
+                        if pred.negated:
+                            satisfied = not satisfied
+                        if not satisfied:
+                            continue
+
+                        new_assign = dict(assignment)
+                        new_assign[pred.left] = a_inst
+                        new_assign[pred.third] = c_inst
+
+                        ev = {
+                            "name": pred.name,
+                            "negated": pred.negated,
+                            "left_event": pred.left,
+                            "right_event": pred.right,
+                            "third_event": pred.third,
+                            "left_node_id": a_inst.node_id,
+                            "right_node_id": None,
+                            "third_node_id": c_inst.node_id,
+                            "path": [],
+                            "path_info": path_info or {},
+                        }
+                        _recurse(idx + 1, new_assign, pred_evidence + [ev])
                 return
 
             lhs_fixed = assignment.get(pred.left)
@@ -1139,30 +1408,9 @@ class V4PatternChecker:
 
             sf, sl, sfn = _node_loc(a_node)
             cf, cl, cfn = _node_loc(b_node)
+            sfn = sfn or self._node_function(a_node)
+            cfn = cfn or self._node_function(b_node)
             guard_info = self._evaluate_guard_constraints(pattern.guards, events, a_node, b_node)
-            llm_prompt = ""
-            llm_response = ""
-            llm_status: Dict[str, object] = {}
-            llm_verdict: Dict[str, object] = {}
-            if path_info and self._should_emit_llm_prompt():
-                llm_prompt = self._build_llm_prompt(
-                    pattern=pattern,
-                    predicate=pred,
-                    source=a_node,
-                    sink=b_node,
-                    path_info=path_info or {},
-                    guards=guard_info,
-                )
-                llm_response, llm_status = self._maybe_invoke_llm(
-                    pattern=pattern.name,
-                    predicate=pred.name,
-                    source_stmt=self._node_statement(a_node),
-                    sink_stmt=self._node_statement(b_node),
-                    prompt=llm_prompt,
-                )
-                llm_verdict = self._parse_llm_verdict(llm_response)
-            elif path_info:
-                llm_status = {"status": "skipped", "enabled": self._llm_enabled}
             out.append(
                 BugReport(
                     kind="V4PatternViolation",
@@ -1177,10 +1425,6 @@ class V4PatternChecker:
                         "sink": {"file": cf, "line": cl, "function": cfn},
                         "guards": guard_info,
                         "path_info": path_info or {},
-                        "llm_prompt": llm_prompt,
-                        "llm_response": llm_response,
-                        "llm": llm_status,
-                        "llm_verdict": llm_verdict,
                     },
                 )
             )
@@ -1193,12 +1437,6 @@ class V4PatternChecker:
                 print("  statements:")
                 for item in path_info.get("nodes", []):
                     print(f"    - {item.get('statement')}")
-                if llm_prompt:
-                    print("[LLM] prompt:")
-                    print(llm_prompt)
-                if llm_response:
-                    print("[LLM] response:")
-                    print(llm_response)
         return out
 
     def _is_lock_call_name(self, name_pattern: str) -> bool:
@@ -1473,65 +1711,67 @@ class V4PatternChecker:
     ) -> List[BugReport]:
         """
         评估 bracketed_by(action, lock_event, unlock_event) 谓词。
-        
+
         语义：检查 action 是否被某对 (lock, unlock) 包围保护。
         not bracketed_by(A, L, U): A 不在任何 L-U 配对的括号内 -> 报告 bug
         """
         action_insts = events.get(pred.left, [])
         lock_insts = events.get(pred.right, [])
         unlock_insts = events.get(pred.third, [])
-        
+
         if not action_insts or not lock_insts or not unlock_insts:
             return []
-        
-        # 构建 lock 和 unlock 节点列表
-        lock_nodes = [self.cpg.find_node(i.node_id) for i in lock_insts]
-        lock_nodes = [n for n in lock_nodes if n]
-        unlock_nodes = [self.cpg.find_node(i.node_id) for i in unlock_insts]
-        unlock_nodes = [n for n in unlock_nodes if n]
-        
+
         out: List[BugReport] = []
         seen: Set[str] = set()
-        
+
         for a_inst in action_insts:
             a_node = self.cpg.find_node(a_inst.node_id)
             if not a_node:
                 continue
-            
+
             if a_inst.node_id in seen:
                 continue
-            
-            # 检查 action 是否被 lock/unlock 包围
+
+            constraints = pattern.check.constraints if pattern.check else []
+            if constraints and not self._event_group_compatible([a_inst], constraints):
+                continue
+
             satisfied, matched_lock, matched_unlock, path = self._check_bracketed_by(
-                a_node, lock_nodes, unlock_nodes
+                a_inst, lock_insts, unlock_insts, constraints
             )
-            
+
             # 应用 negation
             if pred.negated:
                 satisfied = not satisfied
                 path = None
-            
+
             if not satisfied:
                 continue
-            
+
             seen.add(a_inst.node_id)
-            
+
             sf, sl, sfn = _node_loc(a_node)
+            sfn = sfn or self._node_function(a_node)
             # 对于 not bracketed_by，sink 是匹配的 lock（如果有）或第一个 lock
             if matched_lock:
                 cf, cl, cfn = _node_loc(matched_lock)
+                cfn = cfn or self._node_function(matched_lock)
                 sink_node_id = matched_lock.id
             else:
                 # 没有匹配的 lock，使用第一个 lock 作为参考
-                if lock_nodes:
-                    cf, cl, cfn = _node_loc(lock_nodes[0])
-                    sink_node_id = lock_nodes[0].id
+                compatible_lock = self._first_compatible_event_node(a_inst, lock_insts)
+                if compatible_lock:
+                    cf, cl, cfn = _node_loc(compatible_lock)
+                    cfn = cfn or self._node_function(compatible_lock)
+                    sink_node_id = compatible_lock.id
                 else:
                     cf, cl, cfn = "", 0, ""
                     sink_node_id = ""
-            
-            guard_info = self._evaluate_guard_constraints(pattern.guards, events, a_node, lock_nodes[0] if lock_nodes else a_node)
-            
+
+            guard_target = matched_lock or self._first_compatible_event_node(a_inst, lock_insts) or a_node
+            guard_info = self._evaluate_guard_constraints(pattern.guards, events, a_node, guard_target)
+
             out.append(
                 BugReport(
                     kind="V4PatternViolation",
@@ -1553,7 +1793,7 @@ class V4PatternChecker:
                     },
                 )
             )
-        
+
         return out
 
     def _evaluate_guard_constraints(
@@ -1591,7 +1831,7 @@ class V4PatternChecker:
                 satisfied = False
                 guard_hit = None
                 guard_path = None
-                
+
                 # 关键修复：如果 source 节点 (a_node) 就是 guard 事件，
                 # 且 happens_before 路径已经证明 guard 在 action 之前，
                 # 则直接标记为 satisfied
@@ -1637,9 +1877,9 @@ class V4PatternChecker:
     ) -> Tuple[bool, Optional[List[str]], Dict[str, object]]:
         """
         谓词求值。
-        
+
         使用 V4PredicateEngine 进行谓词语义判断。
-        
+
         谓词语义：
         - may_reach(A, B): A 到 B 存在路径
         - happens_before(A, B): 同 may_reach(A, B)
@@ -1648,60 +1888,76 @@ class V4PatternChecker:
         - unordered(A, B): NOT ordered(A, B)
         - cross_spawn(A, B): A/B 跨越 SPAWN 边
         - is_concurrent/may_concurrent(A, B): unordered + cross_spawn + not joined
+        - lexically_before(A, B): same source function and A's line is before B
         - guarded_by(A, B): 特殊语义，检查 A 是否被 B 保护
         """
         # 特殊谓词：guarded_by
         if name == "guarded_by":
             ok, path = self._check_guarded_by(a, b)
             return ok, path, {}
-        
+
+        if name == "lexically_before":
+            af, al, _ = _node_loc(a)
+            bf, bl, _ = _node_loc(b)
+            a_fn = self._node_function(a)
+            b_fn = self._node_function(b)
+            satisfied = bool(af and af == bf and a_fn and a_fn == b_fn and al > 0 and bl > 0 and al < bl)
+            return satisfied, None, {
+                "a_file": af,
+                "b_file": bf,
+                "a_function": a_fn,
+                "b_function": b_fn,
+                "a_line": al,
+                "b_line": bl,
+            }
+
         # 使用谓词引擎（懒初始化）
         if not hasattr(self, '_predicate_engine') or self._predicate_engine is None:
             self._predicate_engine = V4PredicateEngine(self.cpg)
         engine = self._predicate_engine
-        
+
         edge_types = (EdgeType.CFG, EdgeType.CG, EdgeType.SPAWN, EdgeType.SYNC_BARRIER)
-        
+
         if name == "may_reach":
             result = engine.may_reach(a, b)
             path = result.path
             info = self._build_path_info(path, [{"direction": "forward", "node_ids": path}]) if path else {}
             return result.satisfied, path, info
-        
+
         if name == "happens_before":
             # 语义：may_reach(A, B) - A 可能先于 B 执行
             # 同时尝试 spawn bridge 路径
             path, info = self._candidate_path(g, a, b, edge_types=edge_types)
             return (path is not None), path, info
-        
+
         if name == "happens_after":
             # 语义：may_reach(B, A) - B 可能先于 A 执行
             path, info = self._candidate_path(g, b, a, edge_types=edge_types)
             return (path is not None), path, info
-        
+
         if name == "ordered":
             result = engine.ordered(a, b)
             path = result.path
             info = self._build_path_info(path, [{"direction": "forward", "node_ids": path}]) if path else {}
             info["predicate_info"] = result.info
             return result.satisfied, path, info
-        
+
         if name == "unordered":
             result = engine.unordered(a, b)
             return result.satisfied, None, result.info or {}
-        
+
         if name == "cross_spawn":
             result = engine.cross_spawn(a, b)
             return result.satisfied, None, result.info or {}
-        
+
         if name == "same_context":
             result = engine.same_context(a, b)
             return result.satisfied, None, result.info or {}
-        
+
         if name == "joined":
             result = engine.joined(a, b)
             return result.satisfied, None, result.info or {}
-        
+
         if name in ("is_concurrent", "may_concurrent"):
             # 新语义：unordered + cross_spawn + not joined
             result = engine.may_concurrent(a, b)
@@ -1711,42 +1967,42 @@ class V4PatternChecker:
             info["a_node"] = a.id
             info["b_node"] = b.id
             return result.satisfied, None, info
-        
+
         if name == "same_function":
             # 检查两个节点是否在同一函数内
             a_fn = self._node_function(a)
             b_fn = self._node_function(b)
-            satisfied = (a_fn is not None and a_fn == b_fn)
+            satisfied = bool(a_fn and a_fn == b_fn)
             return satisfied, None, {"a_function": a_fn, "b_function": b_fn}
-        
+
         return (False, None, {"error": f"unknown predicate: {name}"})
 
     def _is_lock_order_pattern(self, pattern: Pattern, preds: List[PredicateCall]) -> bool:
         """
         检查是否是锁顺序检测 pattern（可以使用 LDG 优化）
-        
+
         特征：
         1. 谓词包含：happens_before(A, B), happens_before(C, D), is_concurrent(A, C)
         2. 有 not_same_obj 约束
         3. 至少 2 个 happens_before 谓词
-        
+
         从 DSL pattern 中提取锁事件定义，而不是硬编码。
         """
         if len(preds) < 3:
             return False
-        
+
         pred_names = {p.name for p in preds}
-        
+
         # 必须包含这些谓词
         required = {"happens_before", "is_concurrent"}
         if not required.issubset(pred_names):
             return False
-        
+
         # 检查谓词结构：至少 2 个 happens_before
         hb_count = sum(1 for p in preds if p.name == "happens_before")
         if hb_count < 2:
             return False
-        
+
         return True
 
     def _extract_lock_order_structure(
@@ -1756,7 +2012,7 @@ class V4PatternChecker:
     ) -> Optional[Dict[str, object]]:
         """
         从 DSL pattern 中提取锁顺序检测的结构信息
-        
+
         返回：
         {
             "lock_pairs": [
@@ -1772,16 +2028,16 @@ class V4PatternChecker:
         for p in preds:
             if p.name == "happens_before":
                 hb_pairs.append((p.left, p.right))
-        
+
         if len(hb_pairs) < 2:
             return None
-        
+
         # 提取 is_concurrent 谓词对
         concurrent_pairs = []
         for p in preds:
             if p.name in ("is_concurrent", "may_concurrent"):
                 concurrent_pairs.append((p.left, p.right))
-        
+
         # 提取 not_same_obj 约束
         not_same_obj_vars = []
         if pattern.check and pattern.check.constraints:
@@ -1791,7 +2047,7 @@ class V4PatternChecker:
                     right_var = self._expr_to_binding_name(c.right)
                     if left_var and right_var:
                         not_same_obj_vars.append((left_var, right_var))
-        
+
         # 从事件定义中提取锁变量绑定
         event_to_lock_var: Dict[str, str] = {}
         for ev in pattern.events:
@@ -1806,7 +2062,7 @@ class V4PatternChecker:
                                 if var_name.startswith("$lock") or var_name.startswith("$sk") or var_name.startswith("$mutex"):
                                     event_to_lock_var[ev.name] = var_name
                                     break
-        
+
         # 构建锁对信息
         lock_pairs = []
         for first_ev, second_ev in hb_pairs:
@@ -1816,7 +2072,7 @@ class V4PatternChecker:
                 "second_event": second_ev,
                 "lock_var": lock_var,
             })
-        
+
         return {
             "lock_pairs": lock_pairs,
             "concurrent_events": concurrent_pairs,
@@ -1832,64 +2088,64 @@ class V4PatternChecker:
     ) -> List[BugReport]:
         """
         使用 Lock Dependency Graph 优化的死锁检测
-        
+
         算法：
         1. 从 DSL pattern 中提取锁事件定义
         2. 构建锁依赖图（一次性）
         3. 在 LDG 上检测环
         4. 对环进行并发性验证
-        
+
         复杂度：O(V + E) 而非 O(n⁴)
         """
         from concord.acpg.lock_dependency_graph import LockDependencyGraph, LockAcquisition, DeadlockCandidate
-        
+
         print(f"  [LDG] Using Lock Dependency Graph optimization for {pattern.name}")
         ldg_start = time.time()
-        
+
         # 1. 从 DSL pattern 中提取锁顺序结构
         structure = self._extract_lock_order_structure(pattern, preds)
         if not structure:
             print(f"  [LDG] Failed to extract lock order structure, falling back to default")
             return self._eval_predicates_conjunctive(pattern, preds, events)
-        
+
         lock_pairs = structure["lock_pairs"]
         concurrent_events = structure["concurrent_events"]
         not_same_obj_vars = structure["not_same_obj_vars"]
         event_to_lock_var = structure["event_to_lock_var"]
-        
+
         print(f"  [LDG] Extracted structure: {len(lock_pairs)} lock pairs, {len(concurrent_events)} concurrent checks")
         print(f"  [LDG] Event to lock var mapping: {event_to_lock_var}")
-        
+
         # 2. 收集所有锁获取事件（从 DSL 定义的事件中）
         ldg = LockDependencyGraph(self.cpg)
-        
+
         # 收集所有参与锁顺序检测的事件
         relevant_events: Set[str] = set()
         for pair in lock_pairs:
             relevant_events.add(pair["first_event"])
             relevant_events.add(pair["second_event"])
-        
+
         for event_name in relevant_events:
             instances = events.get(event_name, [])
             for inst in instances:
                 # 从 user_binding 中提取锁对象标识
                 lock_obj = None
                 lock_var = event_to_lock_var.get(event_name)
-                
+
                 if lock_var and inst.user_binding:
                     lock_obj = inst.user_binding.get(lock_var)
-                
+
                 # 如果没有找到，尝试从所有绑定中查找
                 if not lock_obj and inst.user_binding:
                     for key, val in inst.user_binding.items():
                         if key.startswith("$lock") or key.startswith("$sk") or key.startswith("$mutex"):
                             lock_obj = val
                             break
-                
+
                 if not lock_obj:
                     # 使用节点 ID 作为锁标识（最后的回退）
                     lock_obj = f"lock@{inst.node_id}"
-                
+
                 acq = LockAcquisition(
                     node_id=inst.node_id,
                     lock_obj=lock_obj,
@@ -1899,29 +2155,29 @@ class V4PatternChecker:
                     lock_type=event_name,  # 记录事件类型
                 )
                 ldg.add_lock_acquisition(acq)
-        
+
         # 3. 构建依赖关系
         ldg.build_dependencies_intra_function()
-        
+
         stats = ldg.get_stats()
         print(f"  [LDG] Built graph: {stats['lock_objects']} locks, {stats['dependency_edges']} edges, {stats['lock_acquisitions']} acquisitions")
-        
+
         # 4. 检测死锁环
         candidates = ldg.find_deadlock_cycles()
         print(f"  [LDG] Found {len(candidates)} potential deadlock cycles")
-        
+
         # 5. 并发性验证
         g = ACPG(self.cpg)
         out: List[BugReport] = []
-        
+
         for candidate in candidates:
             # 检查两条路径是否可能并发
             node_ab = self.cpg.find_node(candidate.path_ab.from_node_id)
             node_ba = self.cpg.find_node(candidate.path_ba.from_node_id)
-            
+
             if not node_ab or not node_ba:
                 continue
-            
+
             # 使用 is_concurrent 谓词检查（如果 pattern 中定义了）
             if concurrent_events:
                 concurrent, _, info = self._check_relation(g, "is_concurrent", node_ab, node_ba)
@@ -1932,16 +2188,16 @@ class V4PatternChecker:
                 if candidate.path_ab.function == candidate.path_ba.function:
                     continue
                 info = {"reason": "different_functions"}
-            
+
             # 检查 not_same_obj 约束
             if not_same_obj_vars:
                 if candidate.lock_a == candidate.lock_b:
                     continue
-            
+
             # 生成报告
             sf, sl, sfn = _node_loc(node_ab)
             cf, cl, cfn = _node_loc(node_ba)
-            
+
             out.append(
                 BugReport(
                     kind="V4PatternViolation",
@@ -1977,10 +2233,10 @@ class V4PatternChecker:
                     },
                 )
             )
-        
+
         ldg_elapsed = time.time() - ldg_start
         print(f"  [LDG] Completed in {ldg_elapsed:.2f}s, found {len(out)} verified deadlocks")
-        
+
         return out
 
     def _candidate_path(
@@ -2173,231 +2429,28 @@ class V4PatternChecker:
         loc = f"{file}:{line}" if file or line else ""
         return f"{loc} {stmt}".strip()
 
-    def _should_emit_llm_prompt(self) -> bool:
-        if self._llm_prompt_count >= self._llm_prompt_limit:
-            return False
-        self._llm_prompt_count += 1
-        return True
-
-    def _maybe_invoke_llm(
-        self,
-        pattern: str,
-        predicate: str,
-        source_stmt: str,
-        sink_stmt: str,
-        prompt: str,
-    ) -> Tuple[str, Dict[str, object]]:
-        status: Dict[str, object] = {
-            "enabled": self._llm_enabled,
-            "model": self._llm_model,
-            "api_url": self._llm_api_url,
-        }
-        if not self._llm_enabled:
-            status["status"] = "disabled"
-            return "", status
-        if not self._llm_api_key:
-            status["status"] = "missing_api_key"
-            return "", status
-        sig = (pattern, predicate, source_stmt, sink_stmt)
-        if sig in self._llm_seen:
-            status["status"] = "deduped"
-            return "", status
-        self._llm_seen.add(sig)
-        response = self._invoke_llm(prompt)
-        status["status"] = "ok" if response else "error"
-        return response, status
-
-    def _invoke_llm(self, prompt: str) -> str:
-        headers = {
-            "Authorization": f"Bearer {self._llm_api_key}",
-            "Content-Type": "application/json",
-        }
-        payload = {
-            "model": self._llm_model,
-            "messages": [
-                {"role": "system", "content": "You are a helpful assistant."},
-                {"role": "user", "content": prompt},
-            ],
-            "temperature": 0.1,
-            "max_tokens": 1024,
-        }
-        for attempt in range(2):
-            try:
-                start = time.time()
-                resp = requests.post(self._llm_api_url, headers=headers, json=payload, timeout=self._llm_timeout)
-                resp.raise_for_status()
-                data = resp.json()
-                content = data["choices"][0]["message"]["content"].strip()
-                if len(content) > self._llm_max_chars:
-                    content = content[: self._llm_max_chars] + "\n... (truncated)\n"
-                return content
-            except Exception:
-                if attempt == 0:
-                    time.sleep(2)
-                    continue
-                return ""
-
-    def _parse_llm_verdict(self, response: str) -> Dict[str, object]:
-        if not response:
-            return {"realizable": None, "reasons": [], "raw": ""}
-        text = response.strip()
-        realizable: Optional[bool] = None
-        for line in text.splitlines():
-            lower = line.strip().lower()
-            if "realizable" in lower:
-                if "yes" in lower:
-                    realizable = True
-                    break
-                if "no" in lower:
-                    realizable = False
-                    break
-        reasons: List[str] = []
-        for line in text.splitlines():
-            stripped = line.strip()
-            if stripped.startswith("-") or stripped.startswith("*"):
-                reason = stripped.lstrip("-*").strip()
-                if reason:
-                    reasons.append(reason)
-            if len(reasons) >= 3:
-                break
-        return {"realizable": realizable, "reasons": reasons, "raw": text}
-
-    def _build_llm_prompt(
-        self,
-        pattern: Pattern,
-        predicate: PredicateCall,
-        source: Node,
-        sink: Node,
-        path_info: Dict[str, object],
-        guards: List[Dict[str, object]],
-    ) -> str:
-        source_stmt = self._node_statement(source)
-        sink_stmt = self._node_statement(sink)
-        segments = path_info.get("segments", [])
-        constraints = path_info.get("constraints", [])
-
-        # Extract conditional statements along the path for guard reasoning.
-        condition_stmts: List[str] = []
-        for item in path_info.get("nodes", []):
-            stmt = (item.get("statement") or "").strip()
-            if stmt and " if:" in f" {stmt}":
-                condition_stmts.append(stmt)
-
-        guard_lines: List[str] = []
-        for g in guards or []:
-            guard_name = g.get("guard") or ""
-            action_event = g.get("action_event") or ""
-            guard_event = g.get("guard_event") or ""
-            satisfied = g.get("satisfied")
-            guard_lines.append(
-                f"- {guard_name}: action={action_event}, guard={guard_event}, satisfied={satisfied}"
-            )
-
-        seg_lines: List[str] = []
-        for seg in segments:
-            direction = seg.get("direction")
-            statements = seg.get("statements") or []
-            seg_lines.append(f"- {direction}:")
-            for stmt in statements:
-                seg_lines.append(f"  - {stmt}")
-
-        constraint_lines = [f"- {c}" for c in constraints] if constraints else ["- (none)"]
-        guard_lines = guard_lines or ["- (none)"]
-        condition_lines = [f"- {c}" for c in condition_stmts] if condition_stmts else ["- (none)"]
-
-        # Describe segment roles when SPAWN bridging is present.
-        segment_role_lines: List[str] = []
-        has_spawn = any(seg.get("direction") == "spawn_reverse" for seg in segments)
-        if has_spawn:
-            segment_role_lines = [
-                "- reverse: child/callee context (backward within child thread)",
-                "- spawn_reverse: bridge across SPAWN to parent context",
-                "- forward: parent/caller context (forward toward sink)",
-            ]
-        else:
-            segment_role_lines = ["- forward: single-thread/control path"]
-
-        predicate_name = predicate.name
-        if predicate_name == "is_concurrent":
-            decision_rule = [
-                "- Answer YES if both statements can occur under consistent conditions",
-                "  and there is NO enforced ordering between them (i.e., they can be concurrent).",
-                "- Answer NO if any partial-order constraint enforces an ordering,",
-                "  or conditions make concurrency impossible.",
-            ]
-        else:
-            # happens_before / happens_after
-            decision_rule = [
-                "- Answer YES if the required ordering (source before sink, or sink before source)",
-                "  is feasible under consistent conditions and not forbidden by partial-order constraints.",
-                "- Answer NO if conditions are mutually exclusive or ordering is impossible.",
-            ]
-
-        prompt = "\n".join(
-            [
-                "You are a concurrency bug analysis assistant.",
-                "A DSL-based detector matched a specification and extracted a candidate path.",
-                "Your task is to judge whether the candidate is realizable given the constraints.",
-                "",
-                "Background:",
-                "- The detector uses a DSL to define events (source/sink), guards, and topology.",
-                "- It then extracts a path on the augmented control/call graph (ACPG).",
-                "- The path may include a reverse segment (child thread), a SPAWN bridge, and a forward segment (parent thread).",
-                "- Do NOT assume concurrency unless the predicate requires it (e.g., is_concurrent).",
-                "",
-                f"Pattern: {pattern.name}",
-                f"Predicate: {predicate.name}({predicate.left}, {predicate.right})",
-                f"Source statement: {source_stmt}",
-                f"Sink statement: {sink_stmt}",
-                "",
-                "Segment roles:",
-                *segment_role_lines,
-                "",
-                "Path segments (directional, statement-level):",
-                *seg_lines,
-                "",
-                "Condition constraints (path conditions / branch guards):",
-                *condition_lines,
-                "",
-                "Partial-order / topology constraints (must-happen-before facts):",
-                *constraint_lines,
-                "",
-                "Spec-defined guard constraints (developer intent):",
-                *guard_lines,
-                "",
-                "Decision rule:",
-                *decision_rule,
-                "- A spec-defined guard with satisfied=False is a strong signal that developer intent is violated; weigh it heavily.",
-                "",
-                "Output format:",
-                "1) realizable: yes/no",
-                "2) key reasons (up to 3 bullet points)",
-            ]
-        )
-        return prompt.strip()
-
     def _check_guarded_by(self, action: Node, guard: Node) -> Tuple[bool, Optional[List[str]]]:
         """
         检查 guard 是否保护 action。
-        
+
         首先尝试同函数内的 CFG 支配检查，若失败则尝试调用链检查。
         """
         # 1) 同函数内 CFG 支配检查
         ok, path = self._check_guarded_by_same_function(action, guard)
         if ok:
             return ok, path
-        
+
         # 2) 调用链检查：guard 在调用者函数中
         ok, path = self._check_guarded_by_callchain(action, guard)
         if ok:
             return ok, path
-        
+
         return False, None
 
     def _check_guarded_by_same_function(self, action: Node, guard: Node) -> Tuple[bool, Optional[List[str]]]:
         """
         同函数内的 CFG 支配检查。
-        
+
         要求：
         1. action 和 guard 在同一函数内
         2. 从函数入口可达 guard
@@ -2430,24 +2483,73 @@ class V4PatternChecker:
         path = self._cfg_path(guard, action, action_fn)
         return True, path
 
+    def _event_group_compatible(
+        self,
+        instances: List[EventInstance],
+        constraints: Optional[List[BindingConstraint]] = None,
+    ) -> bool:
+        merged: Dict[str, str] = {}
+        for idx, inst in enumerate(instances):
+            for prev in instances[:idx]:
+                if not self._bindings_compatible(inst.user_binding, prev.user_binding):
+                    return False
+                if not self._bindings_allowed(inst, prev):
+                    return False
+            merged.update(inst.user_binding or {})
+        if constraints and not self._check_binding_constraints(constraints, merged):
+            return False
+        return True
+
+    def _first_compatible_event_node(
+        self,
+        action_inst: EventInstance,
+        candidates: List[EventInstance],
+    ) -> Optional[Node]:
+        for inst in candidates:
+            if not self._event_group_compatible([action_inst, inst]):
+                continue
+            node = self.cpg.find_node(inst.node_id)
+            if node:
+                return node
+        return None
+
+    def _lock_unlock_bindings_match(
+        self,
+        lock_inst: EventInstance,
+        unlock_inst: EventInstance,
+    ) -> bool:
+        lock_binding = lock_inst.user_binding or {}
+        unlock_binding = unlock_inst.user_binding or {}
+        if not lock_binding or not unlock_binding:
+            return True
+        shared = set(lock_binding.keys()) & set(unlock_binding.keys())
+        if not shared:
+            return False
+        return any(lock_binding.get(k) == unlock_binding.get(k) for k in shared)
+
     def _check_bracketed_by(
         self,
-        action: Node,
-        lock_nodes: List[Node],
-        unlock_nodes: List[Node],
+        action_inst: EventInstance,
+        lock_insts: List[EventInstance],
+        unlock_insts: List[EventInstance],
+        constraints: Optional[List[BindingConstraint]] = None,
     ) -> Tuple[bool, Optional[Node], Optional[Node], Optional[List[str]]]:
         """
         检查 action 是否被某对 (lock, unlock) 包围保护。
-        
+
         语义：存在 lock ∈ lock_nodes, unlock ∈ unlock_nodes，使得：
         1. happens_before(lock, action) 且 happens_before(action, unlock)
-        2. lock 和 unlock 在同一函数内（或 lock 在调用链上）
-        3. lock 是距离 action 最近的配对 lock
-        
+        2. action/lock/unlock 的显式绑定兼容（例如同一个 $dev）
+        3. lock 和 unlock 在同一函数内（或 lock 在调用链上）
+        4. lock 是距离 action 最近的配对 lock
+
         返回：(satisfied, matched_lock, matched_unlock, path)
         """
+        action = self.cpg.find_node(action_inst.node_id)
+        if not action:
+            return False, None, None, None
         action_fn = self._node_function(action)
-        
+
         # 调试: 打印函数名 (仅在环境变量 DEBUG_BRACKETED=1 时启用)
         debug_bracketed = os.getenv("DEBUG_BRACKETED", "0") == "1"
         if debug_bracketed:
@@ -2455,34 +2557,44 @@ class V4PatternChecker:
             action_file = props.get('file', props.get('belongFile', '?'))
             action_line = props.get('lineno', '?')
             print(f"[DEBUG bracketed_by] action: {action_file}:{action_line}, function={action_fn}")
-            print(f"  lock_nodes: {len(lock_nodes)}, unlock_nodes: {len(unlock_nodes)}")
-        
+            print(f"  lock_events: {len(lock_insts)}, unlock_events: {len(unlock_insts)}")
+
         if not action_fn:
             if debug_bracketed:
                 print(f"  -> action_fn is None, returning False")
             return False, None, None, None
-        
+
         g = ACPG(self.cpg)
         edge_types = (EdgeType.CFG, EdgeType.CG)
-        
+
         # 策略：在同一函数内找到包围 action 的 lock/unlock 对
         # 1) 找到同一函数内、在 action 之前的 lock
         # 2) 找到同一函数内、在 action 之后的 unlock
         # 3) 检查 lock -> action -> unlock 路径
-        
+
         candidate_locks = []
-        for lock in lock_nodes:
+        for lock_inst in lock_insts:
+            if not self._event_group_compatible([action_inst, lock_inst], constraints):
+                continue
+            lock = self.cpg.find_node(lock_inst.node_id)
+            if not lock:
+                continue
             lock_fn = self._node_function(lock)
             if lock_fn != action_fn:
                 continue
             # 检查 lock -> action 是否可达
             path = g.bfs_path([lock], {action.id}, edge_types=edge_types)
             if path:
-                candidate_locks.append((lock, path))
-        
+                candidate_locks.append((lock, lock_inst, path))
+
         if not candidate_locks:
             # 也检查调用链上的 lock（lock 在调用者函数中）
-            for lock in lock_nodes:
+            for lock_inst in lock_insts:
+                if not self._event_group_compatible([action_inst, lock_inst], constraints):
+                    continue
+                lock = self.cpg.find_node(lock_inst.node_id)
+                if not lock:
+                    continue
                 lock_fn = self._node_function(lock)
                 if not lock_fn or lock_fn == action_fn:
                     continue
@@ -2495,19 +2607,26 @@ class V4PatternChecker:
                         if cs_node:
                             path = g.bfs_path([lock], {cs_node.id}, edge_types=edge_types)
                             if path:
-                                candidate_locks.append((lock, path + [action.id]))
+                                candidate_locks.append((lock, lock_inst, path + [action.id]))
                                 break
-        
+
         if not candidate_locks:
             return False, None, None, None
-        
+
         # 找到同一函数内、在 action 之后的 unlock
-        for lock, lock_path in candidate_locks:
+        for lock, lock_inst, lock_path in candidate_locks:
             lock_fn = self._node_function(lock)
-            
-            for unlock in unlock_nodes:
+
+            for unlock_inst in unlock_insts:
+                if not self._lock_unlock_bindings_match(lock_inst, unlock_inst):
+                    continue
+                if not self._event_group_compatible([action_inst, lock_inst, unlock_inst], constraints):
+                    continue
+                unlock = self.cpg.find_node(unlock_inst.node_id)
+                if not unlock:
+                    continue
                 unlock_fn = self._node_function(unlock)
-                
+
                 # unlock 必须在 lock 所在函数内（或如果 lock 在调用者，unlock 也应在调用者）
                 if lock_fn == action_fn:
                     # lock 在同一函数，unlock 也应在同一函数
@@ -2517,46 +2636,46 @@ class V4PatternChecker:
                     # lock 在调用者函数，unlock 也应在同一调用者函数
                     if unlock_fn != lock_fn:
                         continue
-                
+
                 # 检查 action -> unlock 是否可达
                 unlock_path = g.bfs_path([action], {unlock.id}, edge_types=edge_types)
                 if unlock_path:
                     full_path = lock_path + unlock_path[1:]  # 避免 action 重复
                     return True, lock, unlock, full_path
-        
+
         return False, None, None, None
 
     def _check_guarded_by_callchain(self, action: Node, guard: Node) -> Tuple[bool, Optional[List[str]]]:
         """
         检查 guard 是否在调用链上保护 action。
-        
+
         策略：
         1. guard 和 action 在不同函数
         2. 存在从 guard 所在函数到 action 所在函数的调用路径
         3. guard 在调用点之前执行
-        
+
         这允许检测如下模式：
         - 调用者函数中获取锁 (guard)
         - 被调用函数中访问资源 (action)
         """
         action_fn = self._node_function(action)
         guard_fn = self._node_function(guard)
-        
+
         # 必须在不同函数
         if not action_fn or not guard_fn or action_fn == guard_fn:
             return False, None
-        
+
         # 检查是否存在 guard_fn -> ... -> action_fn 的调用路径
         if not self._function_may_call(guard_fn, action_fn):
             return False, None
-        
+
         # 检查 guard 是否在调用点之前
         # 找到 guard_fn 中调用 action_fn 的节点
         call_sites = self._find_call_sites(guard_fn, action_fn)
         if not call_sites:
             # 可能是间接调用，保守地认为 guard 有效
             return True, [guard.id, action.id]
-        
+
         # 检查 guard 是否在所有调用点之前
         entries = self._get_function_entries(guard_fn)
         for entry in entries:
@@ -2570,18 +2689,18 @@ class V4PatternChecker:
                 if self._cfg_reachable(entry, call_site, guard_fn, block=guard):
                     return False, None
                 return True, [guard.id, call_site.id, action.id]
-        
+
         return False, None
 
     def _function_may_call(self, caller_fn: str, callee_fn: str, max_depth: int = 3) -> bool:
         """
         检查 caller_fn 是否可能调用 callee_fn（直接或间接）。
-        
+
         使用 BFS 搜索调用图，限制深度以避免过度搜索。
         """
         if caller_fn == callee_fn:
             return True
-        
+
         # 缓存检查
         cache_key = (caller_fn, callee_fn)
         if hasattr(self, '_call_graph_cache'):
@@ -2589,20 +2708,20 @@ class V4PatternChecker:
                 return self._call_graph_cache[cache_key]
         else:
             self._call_graph_cache: Dict[Tuple[str, str], bool] = {}
-        
+
         # BFS 搜索
         visited: Set[str] = set()
         queue: Deque[Tuple[str, int]] = deque([(caller_fn, 0)])
-        
+
         while queue:
             fn, depth = queue.popleft()
             if fn in visited:
                 continue
             visited.add(fn)
-            
+
             if depth > max_depth:
                 continue
-            
+
             # 获取该函数的所有调用目标
             callees = self._get_function_callees(fn)
             for callee in callees:
@@ -2611,7 +2730,7 @@ class V4PatternChecker:
                     return True
                 if callee not in visited:
                     queue.append((callee, depth + 1))
-        
+
         self._call_graph_cache[cache_key] = False
         return False
 
@@ -2621,10 +2740,10 @@ class V4PatternChecker:
         """
         if hasattr(self, '_func_callees_cache') and fn_name in self._func_callees_cache:
             return self._func_callees_cache[fn_name]
-        
+
         if not hasattr(self, '_func_callees_cache'):
             self._func_callees_cache: Dict[str, Set[str]] = {}
-        
+
         callees: Set[str] = set()
         for node in self.cpg.get_all_nodes():
             if self._node_function(node) != fn_name:
@@ -2635,7 +2754,7 @@ class V4PatternChecker:
                     callee = self._node_function(edge.to_node)
                     if callee:
                         callees.add(callee)
-        
+
         self._func_callees_cache[fn_name] = callees
         return callees
 
@@ -2658,43 +2777,59 @@ class V4PatternChecker:
     def _node_function(self, node: Node) -> str:
         """
         获取节点所属的函数名。
-        
+
         C2Graph 只在函数定义节点上存储 functionDefName，普通语句节点没有这个属性。
         使用预先构建的缓存来快速查找。
         """
         # 确保缓存已构建
         if not hasattr(self, '_node_fn_cache'):
             self._build_node_function_cache()
-        
-        return self._node_fn_cache.get(node.id, "")
-    
+
+        props = node.properties or {}
+        file = (props.get("belongFile") or props.get("file") or props.get("fileName") or "") or ""
+        try:
+            line = int(props.get("lineno") or props.get("line") or props.get("lineNumber") or 0)
+        except (TypeError, ValueError):
+            line = 0
+
+        # Prefer source-range inference when the CPG gives us a concrete file
+        # and line.  CFG propagation can occasionally bleed across adjacent
+        # helpers in C2Graph output, while the source location is the evidence
+        # shown in reports and used by lexical predicates.
+        inferred = self._infer_function_name(file, line)
+        if inferred:
+            self._node_fn_cache[node.id] = inferred
+            return inferred
+
+        fn = self._node_fn_cache.get(node.id, "")
+        return fn
+
     def _build_node_function_cache(self):
         """
         构建节点到函数名的映射缓存。
-        
+
         策略：
         1. 找到所有函数定义节点（有 functionDefName 属性）
         2. 从每个函数定义节点开始，正向遍历 CFG 边，标记所有可达节点属于该函数
         """
         self._node_fn_cache = {}
-        
+
         # 第一步：找到所有函数定义节点
         func_def_nodes = []
         for node in self.cpg.get_all_nodes():
-            props = node.properties or {}
-            fn_name = props.get("functionDefName")
+            fn_name = _function_def_name_from_node(node)
             if fn_name:
                 func_def_nodes.append((node, fn_name))
                 self._node_fn_cache[node.id] = fn_name
-        
+
         # 第二步：从每个函数定义节点开始正向遍历 CFG
         for func_node, fn_name in func_def_nodes:
             visited = {func_node.id}
             stack = [func_node]
-            
+
             while stack:
                 cur = stack.pop()
-                
+
                 # 遍历所有出边
                 for edge in cur.get_out_edges():
                     edge_type = edge.edge_type if isinstance(edge.edge_type, str) else edge.edge_type.name
@@ -2705,11 +2840,11 @@ class V4PatternChecker:
                         continue
                     if edge.to_node.id in visited:
                         continue
-                    
+
                     # 检查目标节点是否已经属于另一个函数（避免覆盖）
                     if edge.to_node.id in self._node_fn_cache:
                         continue
-                    
+
                     visited.add(edge.to_node.id)
                     self._node_fn_cache[edge.to_node.id] = fn_name
                     stack.append(edge.to_node)
@@ -2796,7 +2931,7 @@ class V4PatternChecker:
     ) -> bool:
         """
         检查 binding 约束是否满足。
-        
+
         支持的约束类型:
         - not_equal($a, $b): $a 和 $b 的绑定值必须不同
         - equal($a, $b): $a 和 $b 的绑定值必须相同
@@ -2805,17 +2940,17 @@ class V4PatternChecker:
         - contains($container, $member): $member 是 $container 的成员字段
         - member_of($member, $container): $member 是 $container 的成员字段（反向语义）
         - spawn_kind_is($callback, "timer"): callback 来源必须是指定 spawn kind
-        
+
         返回 True 如果所有约束都满足，否则返回 False。
         """
         for c in constraints:
             left_val = self._resolve_constraint_expr(c.left, merged_binding)
             right_val = self._resolve_constraint_expr(c.right, merged_binding)
-            
+
             # 如果任一值未绑定，跳过约束检查（保守策略：允许通过）
             if left_val is None or right_val is None:
                 continue
-            
+
             if c.kind == "not_equal":
                 # 值必须不同
                 if left_val == right_val:
@@ -2849,17 +2984,17 @@ class V4PatternChecker:
                 if str(actual_kind) != str(expected_kind):
                     return False
         return True
-    
+
     def _is_member_of_container(self, member_expr: str, container_expr: str) -> bool:
         """
         检查 member_expr 是否是 container_expr 的成员字段。
-        
+
         例如：
         - _is_member_of_container("dev->tx_work", "dev") -> True
         - _is_member_of_container("priv->work", "priv") -> True
         - _is_member_of_container("work", "dev") -> False (无法确定关系)
         - _is_member_of_container("&dev->tx_work", "dev") -> True
-        
+
         策略：
         1. 规范化两个表达式
         2. 检查 member 是否以 container-> 或 container. 开头
@@ -2867,36 +3002,36 @@ class V4PatternChecker:
         """
         if not member_expr or not container_expr:
             return False
-        
+
         # 规范化
         member = self._normalize_expr_for_alias(member_expr)
         container = self._normalize_expr_for_alias(container_expr)
-        
+
         if not member or not container:
             return False
-        
+
         # 直接检查前缀关系
         if member.startswith(container + "->") or member.startswith(container + "."):
             return True
-        
+
         # 检查是否有共同的 base（启发式）
         # 例如：member = "priv->tx_work", container = "priv"
         member_base, _ = self._extract_base_and_field(member)
         if member_base == container:
             return True
-        
+
         # 检查嵌套情况：member = "dev->priv->work", container = "dev"
         if member_base and member_base.startswith(container + "->"):
             return True
         if member_base and member_base.startswith(container + "."):
             return True
-        
+
         return False
 
     def _expr_to_binding_name(self, expr: Expr) -> str:
         """
         将表达式转换为绑定名称。
-        
+
         支持：
         - NameExpr: 直接返回名称
         - PlaceholderExpr: 返回占位符名称（不带 $）
@@ -2935,7 +3070,7 @@ class V4PatternChecker:
     def _expr_to_binding_name(self, expr: Expr) -> str:
         """
         将表达式转换为绑定名称。
-        
+
         支持：
         - NameExpr: 直接返回名称
         - PlaceholderExpr: 返回占位符名称（不带 $）
@@ -2967,14 +3102,14 @@ class V4PatternChecker:
     def _same_object_value(self, left_val: str, right_val: str, context: Dict = None) -> bool:
         """
         增强的对象同一性判断。
-        
+
         策略：
         1. 规范化后完全相同 -> True
         2. base 相同且最终字段相同 -> True
         3. base 相同但字段不同 -> False（明确区分不同字段）
         4. 支持类型感知的别名分析（通过 context 传入类型信息）
         5. 支持结构体字段偏移比较
-        
+
         参数：
         - left_val: 左侧值表达式
         - right_val: 右侧值表达式
@@ -2990,7 +3125,7 @@ class V4PatternChecker:
         # 提取 base 和 field
         l_base, l_field = self._extract_base_and_field(l)
         r_base, r_field = self._extract_base_and_field(r)
-        
+
         # base 相同且字段相同 -> 同一对象
         if l_base and r_base and l_base == r_base:
             if l_field and r_field:
@@ -3001,12 +3136,12 @@ class V4PatternChecker:
             # 只有 base，没有字段
             if not l_field and not r_field:
                 return True
-        
+
         # 检查是否是同一结构体的不同表示形式
         # 例如：dev 和 &dev->dev 可能指向同一对象
         if self._is_container_of_pattern(l, r):
             return True
-        
+
         # 检查数组索引访问是否相同
         if self._same_array_access(l, r):
             return True
@@ -3014,7 +3149,7 @@ class V4PatternChecker:
         # 启发式：对象前缀关系（例如 reporter 与 reporter->devlink->lock）
         if self._is_object_prefix(l, r) or self._is_object_prefix(r, l):
             return True
-        
+
         return False
 
     def _is_object_prefix(self, prefix_expr: str, full_expr: str) -> bool:
@@ -3038,7 +3173,7 @@ class V4PatternChecker:
     def _extract_base_and_field(self, expr: str) -> Tuple[str, str]:
         """
         从表达式中提取 base 和 field。
-        
+
         例如：
         - "dev->reg_state" -> ("dev", "reg_state")
         - "sk->sk_lock" -> ("sk", "sk_lock")
@@ -3047,63 +3182,63 @@ class V4PatternChecker:
         """
         if not expr:
             return ("", "")
-        
+
         # 使用 -> 或 . 分割
         parts = re.split(r"->|\.", expr)
         if len(parts) == 1:
             return (parts[0].strip(), "")
-        
+
         # 最后一个是 field，其余是 base
         field = parts[-1].strip()
         base = "->".join(parts[:-1]).strip()
-        
+
         return (base, field)
 
     def _is_container_of_pattern(self, expr1: str, expr2: str) -> bool:
         """
         检查是否是 container_of 模式。
-        
+
         Linux 内核中常用 container_of 宏从成员指针获取容器指针。
         例如：
         - "container_of(ptr, struct net_device, dev)" 与 "dev" 可能指向同一对象
         """
         # 检查 container_of 模式
         container_pattern = r"container_of\s*\(\s*([^,]+)\s*,"
-        
+
         match1 = re.search(container_pattern, expr1)
         match2 = re.search(container_pattern, expr2)
-        
+
         if match1 and not match2:
             inner = match1.group(1).strip()
             # 检查 inner 是否与 expr2 相关
             if inner in expr2 or expr2 in inner:
                 return True
-        
+
         if match2 and not match1:
             inner = match2.group(1).strip()
             if inner in expr1 or expr1 in inner:
                 return True
-        
+
         return False
 
     def _same_array_access(self, expr1: str, expr2: str) -> bool:
         """
         检查数组访问是否相同。
-        
+
         例如：
         - "arr[i]" 和 "arr[i]" -> True
         - "arr[0]" 和 "arr[1]" -> False
         """
         # 提取数组访问模式
         array_pattern = r"(\w+)\s*\[\s*([^\]]+)\s*\]"
-        
+
         match1 = re.search(array_pattern, expr1)
         match2 = re.search(array_pattern, expr2)
-        
+
         if match1 and match2:
             arr1, idx1 = match1.groups()
             arr2, idx2 = match2.groups()
-            
+
             if arr1 == arr2:
                 # 相同数组
                 if idx1.strip() == idx2.strip():
@@ -3112,20 +3247,20 @@ class V4PatternChecker:
                 # 但如果索引是变量，我们保守地认为可能相同
                 if not idx1.isdigit() or not idx2.isdigit():
                     return True  # 保守：变量索引可能相同
-        
+
         return False
 
     def _bindings_allowed(self, a: EventInstance, b: EventInstance) -> bool:
         """
         判断两个事件实例的 binding 是否可以匹配。
-        
+
         策略（保守但明确）：
         1. 如果绑定值是全局变量 → 允许（全局可见）
         2. 如果绑定值是 SPAWN 入口函数的参数 → 允许（跨线程传递）
         3. 如果绑定值是结构体成员访问 (x->field) → 根据 base 判断
         4. 同一函数内的局部变量/参数 → 允许
         5. 其他情况 → 拒绝（避免误报）
-        
+
         注意：只检查用户显式定义的命名参数 (user_binding)，
         不检查系统自动生成的 arg[N] 形式的绑定。
         """
@@ -3137,29 +3272,44 @@ class V4PatternChecker:
         shared = set(a_user.keys()) & set(b_user.keys())
         if not shared:
             return True
-        
+
         a_fn = a.function or self._infer_function_name(a.file, a.line)
         b_fn = b.function or self._infer_function_name(b.file, b.line)
-        
+
         # 获取 SPAWN 目标函数列表（使用谓词引擎）
         spawn_targets = set()
         if hasattr(self, '_predicate_engine') and self._predicate_engine is not None:
             spawn_targets = self._predicate_engine.get_spawn_targets()
-        
+
         for k in shared:
             val = a_user.get(k)
             if not val:
                 return False
-            
+            if a_fn and a_fn == b_fn and val == b_user.get(k):
+                continue
+
             # Case 1: 全局变量
             if val in self._global_symbols:
                 continue
-            
+
+            # Case 1b: C/C++ class or struct member fields are shared through
+            # the owning object even when C2Graph records only the bare field
+            # name for a member-call receiver.
+            if val in self._member_symbols:
+                continue
+
+            a_node = self.cpg.find_node(a.node_id)
+            b_node = self.cpg.find_node(b.node_id)
+            a_sig = (a_node.get_signature() if a_node else "") or ""
+            b_sig = (b_node.get_signature() if b_node else "") or ""
+            if val.endswith("_") and val in a_sig and val in b_sig:
+                continue
+
             # Case 2: SPAWN 入口函数的参数
             if self._is_spawn_entry_param(val, a_fn, spawn_targets) or \
                self._is_spawn_entry_param(val, b_fn, spawn_targets):
                 continue
-            
+
             # Case 3: 结构体成员访问 (x->field 或 x.field)
             if "->" in val or "." in val:
                 # 提取 base 部分
@@ -3167,7 +3317,7 @@ class V4PatternChecker:
                     base = val.split("->")[0].strip()
                 else:
                     base = val.split(".")[0].strip()
-                
+
                 # 检查 base 是否是全局或 SPAWN 参数
                 if base in self._global_symbols:
                     continue
@@ -3182,7 +3332,7 @@ class V4PatternChecker:
                     # 跨函数的参数成员访问：如果其中一个是 SPAWN 目标，可能是传递的数据
                     if a_fn in spawn_targets or b_fn in spawn_targets:
                         continue
-            
+
             # Case 4: 同一函数内的参数/别名
             is_param = self._is_function_param(val, a_fn) or self._is_function_param(val, b_fn)
             is_alias = self._is_param_alias(val, a_fn) or self._is_param_alias(val, b_fn)
@@ -3195,10 +3345,10 @@ class V4PatternChecker:
                     continue
                 # 不同函数的局部参数，拒绝
                 return False
-            
+
             # Case 5: 其他情况拒绝
             return False
-        
+
         return True
 
     def _is_spawn_entry_param(self, name: str, fn: str, spawn_targets: Set[str]) -> bool:
@@ -3296,7 +3446,7 @@ class V4PatternChecker:
         fn_re = re.compile(r"^\s*[A-Za-z_][\w\s\*]*\s+([A-Za-z_]\w*)\s*\(([^)]*)\)")
         for n in self.cpg.get_all_nodes():
             props = n.properties or {}
-            fn_name = props.get("functionDefName")
+            fn_name = _function_def_name_from_node(n)
             if not fn_name:
                 continue
             file = (props.get("belongFile") or props.get("file") or props.get("fileName") or "") or ""
@@ -3337,15 +3487,17 @@ class V4PatternChecker:
                         else:
                             buf = f"{buf} {line.strip()}"
                         if "{" not in line:
+                            if ";" in line:
+                                buf = ""
+                                start_line = 0
                             continue
                         sig = buf
                         buf = ""
                         if ";" in sig:
                             continue
-                        name_hits = re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s*\(", sig)
-                        if not name_hits:
+                        fn_name = _function_name_from_source_signature(sig)
+                        if not fn_name:
                             continue
-                        fn_name = name_hits[-1]
                         if "(" not in sig or ")" not in sig:
                             continue
                         params_str = sig[sig.find("(") + 1 : sig.rfind(")")]
@@ -3417,4 +3569,31 @@ class V4PatternChecker:
             ids = [i for i in self._ident_re.findall(sig) if i not in self._kw]
             if ids:
                 out.add(ids[-1])
+        return out
+
+    def _collect_member_symbols(self) -> Set[str]:
+        out: Set[str] = set()
+        for n in self.cpg.get_all_nodes():
+            props = n.properties or {}
+            fn = (props.get("functionName") or props.get("function") or "") or ""
+            if fn:
+                continue
+            sig = (n.get_signature() or "").strip()
+            if not (sig.startswith("class ") or sig.startswith("struct ")):
+                continue
+            raw_json = props.get("json")
+            if isinstance(raw_json, list) and raw_json:
+                raw_json = raw_json[0]
+            if isinstance(raw_json, str) and raw_json:
+                try:
+                    data = json.loads(raw_json)
+                    for field in data.get("fields", []) or []:
+                        name = field.get("name")
+                        if name:
+                            out.add(str(name))
+                except Exception:
+                    pass
+            if not out:
+                ids = [i for i in self._ident_re.findall(sig) if i not in self._kw]
+                out.update(i for i in ids if i.endswith("_"))
         return out

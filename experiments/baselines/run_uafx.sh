@@ -4,11 +4,11 @@
 
 set -euo pipefail
 
-KERNEL_SRC="/home/ConCord/targets/linux.git"
-LLVM14="/home/LLM4Con/baselines/uafx_deps/llvm-project-llvmorg-14.0.4/build/bin"
-UAFX_ROOT="/home/LLM4Con/baselines/uafx"
+KERNEL_SRC="${CONCORD_LINUX_GIT:-/home/ConCord/targets/linux.git}"
+LLVM14="${UAFX_LLVM14:-/home/ConCord/baselines/uafx_deps/llvm-project-llvmorg-14.0.4/build/bin}"
+UAFX_ROOT="${UAFX_ROOT:-/home/ConCord/baselines/uafx}"
 UAFX_SO="$UAFX_ROOT/llvm_analysis/MainAnalysisPasses/build_dir/SoundyAliasAnalysis/libSoundyAliasAnalysis.so"
-RESULT_DIR="/home/ConCord/experiments/baselines/uafx"
+RESULT_DIR="${CONCORD_UAFX_RESULT_DIR:-/home/ConCord/experiments/baselines/uafx}"
 TIMESTAMP=$(date +%Y%m%d_%H%M%S)
 LOG_FILE="$RESULT_DIR/uafx_eval_${TIMESTAMP}.log"
 

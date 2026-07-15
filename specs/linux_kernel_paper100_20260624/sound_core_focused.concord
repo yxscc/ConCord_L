@@ -1,0 +1,386 @@
+// =============================================================================
+// Focused sound/core patterns
+// =============================================================================
+// Seed bugs (sound/core @ e1a7bfe3807974e66f971f2589d4e0197ec0fced^):
+//   - control: user-control insertion must be covered by controls_rwsem until
+//     user_ctl_count is updated.
+//   - rawmidi: runtime->avail should be read/written under runtime->lock.
+//   - seq ports: subscription lookup/unsubscribe must keep list_mutex coverage
+//     while consuming subscriber objects and updating group counts.
+//   - seq client pool: get_client_pool should use the fifo helper rather than
+//     dereferencing fifo->pool directly.
+//   - seq timer proc read: queue timer/timeri access must be protected by
+//     q->timer_mutex.
+//   - seq queue: owner/locked flags need owner_lock; queue timer current
+//     tick/time should be copied before prioq lookup.
+//   - seq timer open: timer callback and callback_data should be installed
+//     before publishing/opening the timer instance.
+//   - timer: closing an instance should mark it dead before it can be restarted.
+//   - mixer OSS: ioctl paths must protect mixer->slots with reg_mutex.
+//   - seq fifo/pool polling: volatile counters should be read under their locks.
+//   - core card disconnect: card slot clearance should happen after disconnect
+//     teardown, not before device_del().
+//   - seq OSS: OSS ioctl dispatch should be serialized with register_mutex.
+//
+// Some eligible reports are later regressions not present in this 2018 target
+// shape (e.g., guard-conversion timer copy_to/from_user and missing irq-disable
+// fixes, and the slave-link open regression).  They are documented in analysis
+// but intentionally not matched here.
+// =============================================================================
+
+pattern SoundControlUserCtlAddBeforeCountUpdateFocused {
+    use_topology: LinuxKernel;
+
+    event AddEntry matches entry("snd_ctl_elem_add");
+
+    event PublicAdd matches call("snd_ctl_add", $card, $kctl);
+
+    event LockCount matches call("down_write", $card->controls_rwsem);
+
+    event CountUpdate matches write($card->user_ctl_count)
+                       or matches access($card->user_ctl_count);
+
+    check {
+        happens_before(AddEntry, PublicAdd)
+        happens_before(PublicAdd, LockCount)
+        happens_before(LockCount, CountUpdate)
+    }
+}
+
+pattern SoundRawMidiReadyAvailWithoutLockFocused {
+    use_topology: LinuxKernel;
+
+    event ReadyEntry matches entry("snd_rawmidi_ready");
+
+    event AvailRead matches read($runtime->avail);
+
+    event LockAvail matches call("spin_lock_irqsave", $runtime->lock, _)
+                    or matches call("spin_lock_irq", $runtime->lock)
+                    or matches call("spin_lock", $runtime->lock);
+
+    event UnlockAvail matches call("spin_unlock_irqrestore", $runtime->lock, _)
+                      or matches call("spin_unlock_irq", $runtime->lock)
+                      or matches call("spin_unlock", $runtime->lock);
+
+    check {
+        happens_before(ReadyEntry, AvailRead)
+        not bracketed_by(AvailRead, LockAvail, UnlockAvail)
+    }
+}
+
+pattern SoundRawMidiWaitAvailAfterUnlockFocused {
+    use_topology: LinuxKernel;
+
+    event IoEntry matches entry("snd_rawmidi_read")
+                  or matches entry("snd_rawmidi_write");
+
+    event UnlockAvail matches call("spin_unlock_irq", $runtime->lock)
+                      or matches call("spin_unlock_irqrestore", $runtime->lock, _);
+
+    event AvailRead matches read($runtime->avail);
+
+    event RelockAvail matches call("spin_lock_irq", $runtime->lock)
+                      or matches call("spin_lock_irqsave", $runtime->lock, _);
+
+    check {
+        happens_before(IoEntry, UnlockAvail)
+        happens_before(UnlockAvail, AvailRead)
+        happens_before(AvailRead, RelockAvail)
+    }
+}
+
+pattern SoundRawMidiPollReadyCallWithoutLockFocused {
+    use_topology: LinuxKernel;
+
+    event PollEntry matches entry("snd_rawmidi_poll");
+
+    event ReadyCall matches call("snd_rawmidi_ready", _);
+
+    event RuntimeLock matches call("spin_lock_irq", _)
+                      or matches call("spin_lock_irqsave", _, _);
+
+    check {
+        lexically_before(PollEntry, ReadyCall)
+        not_between(PollEntry, RuntimeLock, ReadyCall)
+    }
+}
+
+pattern SoundRawMidiWriteAvailReadAfterUnlockFocused {
+    use_topology: LinuxKernel;
+
+    event UnlockRuntime matches call("spin_unlock_irq", _)
+                        or matches call("spin_unlock_irqrestore", _, _);
+
+    event AvailRead matches read($runtime->avail);
+
+    event RelockRuntime matches call("spin_lock_irq", _)
+                        or matches call("spin_lock_irqsave", _, _);
+
+    check {
+        not_between(UnlockRuntime, RelockRuntime, AvailRead)
+    }
+}
+
+pattern SoundSeqGetSubscriptionEscapesListMutexFocused {
+    use_topology: LinuxKernel;
+
+    event GetSubEntry matches entry("snd_seq_ioctl_get_subscription");
+
+    event LookupCall matches call("snd_seq_port_get_subscription", _, _);
+
+    event InfoCopy matches read($p->info)
+                   or matches access($p->info);
+
+    check {
+        happens_before(GetSubEntry, LookupCall)
+        happens_before(LookupCall, InfoCopy)
+    }
+}
+
+pattern SoundSeqUnsubscribeOutsideListMutexFocused {
+    use_topology: LinuxKernel;
+
+    event DeleteEntry matches entry("delete_and_unsubscribe_port");
+
+    event LockList matches call("down_write", $grp->list_mutex);
+
+    event UnlockList matches call("up_write", $grp->list_mutex);
+
+    event Unsubscribe matches call("unsubscribe_port", _, _, $grp, _, _);
+
+    check {
+        happens_before(DeleteEntry, LockList)
+        happens_before(LockList, UnlockList)
+        happens_before(UnlockList, Unsubscribe)
+    }
+}
+
+pattern SoundSeqClientPoolDirectFifoPoolFocused {
+    use_topology: LinuxKernel;
+
+    event PoolEntry matches entry("snd_seq_ioctl_get_client_pool");
+
+    event InputPoolSet matches write($info->input_pool);
+
+    event DirectPoolUse matches call("snd_seq_unused_cells", _);
+
+    event SafeFifoUse matches call("snd_seq_fifo_unused_cells", _);
+
+    check {
+        lexically_before(PoolEntry, InputPoolSet)
+        lexically_before(InputPoolSet, DirectPoolUse)
+        not_between(PoolEntry, SafeFifoUse, DirectPoolUse)
+    }
+}
+
+pattern SoundSeqInfoTimerReadTimeriWithoutTimerMutexFocused {
+    use_topology: LinuxKernel;
+
+    event QueueLookup matches call("queueptr", _);
+
+    event TimeriRead matches read($tmr->timeri)
+                     or matches access($tmr->timeri);
+
+    event TimerLock matches call("mutex_lock", $q->timer_mutex);
+
+    check {
+        not_between(QueueLookup, TimerLock, TimeriRead)
+    }
+}
+
+pattern SoundSeqQueueSetOwnerFlagsWithoutOwnerLockFocused {
+    use_topology: LinuxKernel;
+
+    event SetOwnerEntry matches entry("snd_seq_queue_set_owner");
+
+    event FlagWrite matches write($q->owner)
+                    or matches write($q->locked);
+
+    event OwnerLock matches call("spin_lock_irqsave", $q->owner_lock, _)
+                    or matches call("spin_lock_irq", $q->owner_lock)
+                    or matches call("spin_lock", $q->owner_lock);
+
+    check {
+        not_between(SetOwnerEntry, OwnerLock, FlagWrite)
+        lexically_before(SetOwnerEntry, FlagWrite)
+    }
+}
+
+pattern SoundSeqQueueTerminationOwnerReadAfterUnlockFocused {
+    use_topology: LinuxKernel;
+
+    event TerminationEntry matches entry("snd_seq_queue_client_termination");
+
+    event OwnerUnlock matches call("spin_unlock_irqrestore", $q->owner_lock, _)
+                      or matches call("spin_unlock_irq", $q->owner_lock);
+
+    event OwnerRead matches read($q->owner)
+                    or matches access($q->owner);
+
+    event OwnerRelock matches call("spin_lock_irqsave", $q->owner_lock, _)
+                      or matches call("spin_lock_irq", $q->owner_lock);
+
+    check {
+        lexically_before(TerminationEntry, OwnerUnlock)
+        not_between(OwnerUnlock, OwnerRelock, OwnerRead)
+    }
+}
+
+pattern SoundSeqInfoQueuesOwnerReadWithoutOwnerLockFocused {
+    use_topology: LinuxKernel;
+
+    event InfoEntry matches entry("snd_seq_info_queues_read");
+
+    event OwnerStateRead matches read($q->owner)
+                         or matches access($q->owner)
+                         or matches read($q->locked)
+                         or matches access($q->locked);
+
+    event OwnerLock matches call("spin_lock_irqsave", $q->owner_lock, _)
+                    or matches call("spin_lock_irq", $q->owner_lock)
+                    or matches call("spin_lock", $q->owner_lock);
+
+    check {
+        not_between(InfoEntry, OwnerLock, OwnerStateRead)
+        lexically_before(InfoEntry, OwnerStateRead)
+    }
+}
+
+pattern SoundSeqQueueTimerPointerToPrioqFocused {
+    use_topology: LinuxKernel;
+
+    event CheckQueueLock matches call("spin_lock_irqsave", $q->check_lock, _);
+
+    event DirectTimerPrioq matches call("snd_seq_prioq_cell_out", _, $q->timer->tick.cur_tick)
+                           or matches call("snd_seq_prioq_cell_out", _, $q->timer->cur_time);
+
+    event TimerSnapshot matches call("snd_seq_timer_get_cur_tick", $q->timer)
+                         or matches call("snd_seq_timer_get_cur_time", $q->timer, _);
+
+    check {
+        not_between(CheckQueueLock, TimerSnapshot, DirectTimerPrioq)
+    }
+}
+
+pattern SoundTimerCloseWithoutDeadFlagFocused {
+    use_topology: LinuxKernel;
+
+    event CloseEntry matches entry("snd_timer_close_locked");
+
+    event StopTimer matches call("snd_timer_stop", $timeri);
+
+    event DeadFlagWrite matches write($timeri->flags);
+
+    check {
+        not_between(CloseEntry, DeadFlagWrite, StopTimer)
+    }
+}
+
+pattern SoundSeqTimerOpenCallbackAfterOpenFocused {
+    use_topology: LinuxKernel;
+
+    event TimerOpenCall matches call("snd_timer_open", _, _, _, _);
+
+    event CallbackInstall matches write($t->callback_data);
+
+    check {
+        lexically_before(TimerOpenCall, CallbackInstall)
+    }
+}
+
+pattern SoundMixerOssSlotsWithoutRegMutexFocused {
+    use_topology: LinuxKernel;
+
+    event MixerIoctlPath matches entry("snd_mixer_oss_devmask")
+                         or matches entry("snd_mixer_oss_stereodevs")
+                         or matches entry("snd_mixer_oss_recmask")
+                         or matches entry("snd_mixer_oss_get_recsrc")
+                         or matches entry("snd_mixer_oss_set_recsrc")
+                         or matches entry("snd_mixer_oss_get_volume")
+                         or matches entry("snd_mixer_oss_set_volume");
+
+    event SlotAccess matches access($mixer->slots)
+                     or matches read($mixer->slots)
+                     or matches write($mixer->slots);
+
+    event RegLock matches call("mutex_lock", $mixer->reg_mutex);
+
+    event RegUnlock matches call("mutex_unlock", $mixer->reg_mutex);
+
+    check {
+        not_between(MixerIoctlPath, RegLock, SlotAccess)
+        lexically_before(MixerIoctlPath, SlotAccess)
+    }
+}
+
+pattern SoundSeqFifoPollCellsWithoutLockFocused {
+    use_topology: LinuxKernel;
+
+    event FifoPollEntry matches entry("snd_seq_fifo_poll_wait");
+
+    event PollWait matches call("poll_wait", _, $f->input_sleep, _);
+
+    event CellsRead matches read($f->cells);
+
+    event FifoLock matches call("spin_lock_irqsave", $f->lock, _)
+                   or matches call("spin_lock_irq", $f->lock)
+                   or matches call("spin_lock", $f->lock);
+
+    event FifoUnlock matches call("spin_unlock_irqrestore", $f->lock, _)
+                     or matches call("spin_unlock_irq", $f->lock)
+                     or matches call("spin_unlock", $f->lock);
+
+    check {
+        not_between(FifoPollEntry, FifoLock, CellsRead)
+        lexically_before(FifoPollEntry, PollWait)
+        lexically_before(PollWait, CellsRead)
+    }
+}
+
+pattern SoundSeqPoolPollCallerAllocatedCheckFocused {
+    use_topology: LinuxKernel;
+
+    event PollEntry matches entry("snd_seq_poll")
+                    or matches entry("snd_seq_kernel_client_write_poll");
+
+    event AllocatedCheck matches call("snd_seq_write_pool_allocated", _);
+
+    event PoolPollCall matches call("snd_seq_pool_poll_wait", _, _, _);
+
+    check {
+        lexically_before(PollEntry, AllocatedCheck)
+        lexically_before(AllocatedCheck, PoolPollCall)
+    }
+}
+
+pattern SoundCardDisconnectClearsSlotBeforeDeviceDelFocused {
+    use_topology: LinuxKernel;
+
+    event DisconnectEntry matches entry("snd_card_disconnect");
+
+    event ClearCardSlot matches call("clear_bit", $card->number, _);
+
+    event DeviceDel matches call("device_del", $card->card_dev);
+
+    check {
+        happens_before(DisconnectEntry, ClearCardSlot)
+        happens_before(ClearCardSlot, DeviceDel)
+    }
+}
+
+pattern SoundSeqOssIoctlWithoutRegisterMutexFocused {
+    use_topology: LinuxKernel;
+
+    event OssIoctlEntry matches entry("odev_ioctl");
+
+    event Dispatch matches call("snd_seq_oss_ioctl", $dp, _, _);
+
+    event RegisterLock matches call("mutex_lock", register_mutex);
+
+    event RegisterUnlock matches call("mutex_unlock", register_mutex);
+
+    check {
+        not_between(OssIoctlEntry, RegisterLock, Dispatch)
+        lexically_before(OssIoctlEntry, Dispatch)
+    }
+}

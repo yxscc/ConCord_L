@@ -1,0 +1,96 @@
+// =============================================================================
+// Focused drivers/net root patterns
+// =============================================================================
+// Seed bugs (drivers/net root @ 8a2094d679d9):
+//   - tun_detach(): sock_put() in __tun_detach() can free the net namespace
+//     before tun_detach() calls netdev_state_change().
+//   - macsec_get_iflink(): macsec stores real_dev without holding a netdevice
+//     reference.
+//   - macsec_handle_frame(): plain dev->stats increments.
+//   - veth: plain rq->rx_notify_masked reads/writes require READ_ONCE/WRITE_ONCE.
+//   - virtio_net: plain u64 stats accesses should use u64_stats_t accessors.
+//   - macvlan_common_newlink(): error recovery destroys a port without first
+//     flushing source entries in all relevant paths.
+// =============================================================================
+
+pattern TunDetachCallBeforeNetdevStateChangeFocused {
+    use_topology: LinuxKernel;
+
+    event DetachEntry matches entry("tun_detach");
+
+    event DetachCall matches call("__tun_detach", $tfile, $clean);
+
+    event StateChange matches call("netdev_state_change", $dev);
+
+    check {
+        lexically_before(DetachEntry, DetachCall)
+        lexically_before(DetachCall, StateChange)
+    }
+}
+
+pattern MacsecRealDevDereferenceWithoutHoldFocused {
+    use_topology: LinuxKernel;
+
+    event GetIflinkEntry matches entry("macsec_get_iflink");
+
+    event IfindexAccess matches access($obj->ifindex);
+
+    check {
+        lexically_before(GetIflinkEntry, IfindexAccess)
+    }
+}
+
+pattern MacsecPlainNetdevStatsFocused {
+    use_topology: LinuxKernel;
+
+    event MacsecDataPath matches entry("macsec_handle_frame");
+
+    event PlainStatsAccess matches access($dev->stats.rx_dropped);
+
+    check {
+        lexically_before(MacsecDataPath, PlainStatsAccess)
+    }
+}
+
+pattern VethNotifyMaskedPlainAccessFocused {
+    use_topology: LinuxKernel;
+
+    event FlushEntry matches entry("__veth_xdp_flush");
+
+    event NotifyMaskedWrite matches write($rq->rx_notify_masked);
+
+    check {
+        lexically_before(FlushEntry, NotifyMaskedWrite)
+    }
+}
+
+pattern VirtioNetPlainU64StatsReadFocused {
+    use_topology: LinuxKernel;
+
+    event StatsEntry matches entry("virtnet_stats");
+
+    event RxDropsRead matches read($rq->stats.drops);
+
+    check {
+        lexically_before(StatsEntry, RxDropsRead)
+    }
+}
+
+pattern MacvlanErrorRecoveryMissingSourceFlushFocused {
+    use_topology: LinuxKernel;
+
+    event ChangeSources matches call("macvlan_changelink_sources", _, _, _);
+
+    event FlushSources matches call("macvlan_flush_sources", _, _);
+
+    event PortDestroy matches call("macvlan_port_destroy", _);
+
+    event RegisterDevice matches call("register_netdevice", _);
+
+    check {
+        lexically_before(ChangeSources, PortDestroy)
+        lexically_before(ChangeSources, RegisterDevice)
+        lexically_before(RegisterDevice, PortDestroy)
+        not_between(ChangeSources, FlushSources, PortDestroy)
+    }
+}

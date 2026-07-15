@@ -1,0 +1,381 @@
+// Selected low-noise legacy Linux patterns for the paper100 library.
+// Warning counts are from paper_8module_codex_local_no_datarace_20260622.
+
+// Source: specs/linux_kernel/q18_bh_lock_context_deadlock.concord
+// Existing 8-module warnings: 2
+// -----------------------------------------------------------------------------
+pattern BHSpinUnlockMismatch {
+    use_topology: LinuxKernel;
+
+    event BHLock matches call("spin_lock_bh", $lock);
+    event PlainUnlock matches call("spin_unlock", $lock);
+    event BHUnlock matches call("spin_unlock_bh", $lock);
+
+    check {
+        happens_before(BHLock, PlainUnlock)
+    }
+
+    // 如果同一对象明确使用了 spin_unlock_bh，则视为已保护，避免误报。
+    guard BHUnlockProtection protects PlainUnlock when BHUnlock;
+}
+
+// Source: specs/linux_kernel/q18_bh_lock_context_deadlock.concord
+// Existing 8-module warnings: 2
+// -----------------------------------------------------------------------------
+// 覆盖 mptcp_close / sock_hash_delete_elem 等家族
+pattern LockSockBHMismatch {
+    use_topology: LinuxKernel;
+
+    event LockSock matches call("lock_sock", $sk)
+                  or matches call("lock_sock_nested", $sk, _)
+                  or matches call("lock_sock_fast", $sk);
+
+    event BHDisable matches call("local_bh_disable")
+                   or matches call("spin_lock_bh", _)
+                   or matches call("read_lock_bh", _);
+
+    event ReleaseSock matches call("release_sock", $sk)
+                     or matches call("unlock_sock_fast", $sk, _);
+
+    check {
+        happens_before(LockSock, BHDisable)
+    }
+
+    guard ReleaseSockProtection protects BHDisable when ReleaseSock;
+}
+
+// Source: specs/linux_kernel/q18_bh_lock_context_deadlock.concord
+// Existing 8-module warnings: 1
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-3f960c64a104eaa2: peernet2id_alloc (nsid_lock)
+//   - SYZBOT-f9651b9a8212e1c8: gro_cells_receive
+//   - SYZBOT-93e8701da08a147c: br_forward_delay_timer_expired
+//
+// 检测思路:
+//   - 在网络子系统的 rtnetlink/netlink 路径中使用 spin_lock
+//   - 同一锁可能在 softirq 路径被访问（网络收包、timer）
+//   - 应该使用 spin_lock_bh
+pattern NetSubsystemSpinLockMissingBH {
+    use_topology: LinuxKernel;
+
+    // 网络子系统入口（可能触发 softirq 回调）
+    event NetEntry matches call("rtnetlink_rcv_msg", _)
+                   or matches call("rtnl_fill_ifinfo", _, _, _, _, _, _)
+                   or matches call("peernet2id_alloc", _, _)
+                   or matches call("dev_set_promiscuity", _, _)
+                   or matches call("__dev_set_promiscuity", _, _)
+                   or matches call("br_forward_delay_timer_expired", _)
+                   or matches call("gro_cells_receive", _, _);
+
+    // 使用普通 spin_lock
+    event PlainLock matches call("spin_lock", $lock);
+
+    // 正确的 _bh 版本
+    event BHLock matches call("spin_lock_bh", $lock);
+
+    check {
+        happens_before(NetEntry, PlainLock)
+    }
+
+    // 若已使用 _bh 版本，则安全
+    guard BHProtection protects PlainLock when BHLock;
+}
+
+// Source: specs/linux_kernel/q21_object_lifecycle_uaf.concord
+// Existing 8-module warnings: 1
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-1939f24bdb783e9e: __dev_get_by_index UAF
+//
+// 问题模式:
+//   - 设备处于 NETREG_UNREGISTERED 状态
+//   - 访问 dev_net(dev) 时 netns 可能已被释放
+//
+// 修复模式:
+//   - 在访问 dev_net() 前检查 dev->reg_state != NETREG_UNREGISTERED
+pattern NetnsAccessAfterUnregister {
+    use_topology: LinuxKernel;
+
+    // 逻辑释放：设备注销流程或 reg_state 写入
+    event LogicalFree matches call("unregister_netdevice", $dev)
+                     or matches call("unregister_netdevice_many", _)
+                     or matches call("netdev_run_todo")
+                     or matches write($dev->reg_state);
+
+    // 访问设备的 netns
+    event NetnsAccess matches call("dev_net", $dev)
+                      or matches call("__dev_get_by_index", _, _);
+
+    // 状态检查作为保护
+    event RegStateCheck matches read($dev->reg_state);
+    event RtnlCheck matches call("ASSERT_RTNL")
+                     or matches call("rtnl_locked");
+
+    check {
+        happens_before(LogicalFree, NetnsAccess)
+    }
+
+    guard StateCheckProtection protects NetnsAccess when RegStateCheck;
+    guard RtnlProtection protects NetnsAccess when RtnlCheck;
+}
+
+// Source: specs/linux_kernel/q21_object_lifecycle_uaf.concord
+// Existing 8-module warnings: 9
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-dd0040db0d77d52f: devlink_health_reporter_destroy UAF
+//
+// 问题模式:
+//   - mutex_lock(&reporter->reporters_lock);
+//   - devlink_health_reporter_destroy(reporter);  // 释放 reporter
+//   - mutex_unlock(&reporter->reporters_lock);    // UAF!
+//
+// 修复模式:
+//   - 先保存锁指针: struct mutex *lock = &reporter->reporters_lock;
+//   - 释放对象: devlink_health_reporter_destroy(reporter);
+//   - 使用保存的指针解锁: mutex_unlock(lock);
+pattern LockContainerFreeBeforeUnlock {
+    use_topology: LinuxKernel;
+
+    // 获取锁（用于约束必须是“持锁后销毁”路径）
+    event LockAcquire matches call("mutex_lock", $lock)
+                      or matches call("spin_lock", $lock)
+                      or matches call("spin_lock_bh", $lock)
+                      or matches call("spin_lock_irqsave", $lock, _);
+
+    // 销毁/释放对象
+    event ObjectDestroy matches call("*_destroy", $obj)
+                        or matches call("kfree_rcu", $obj, _)
+                        or matches call("kobject_put", $obj)
+                        or matches call("device_put", $obj)
+                        or matches call("netdev_put", $obj)
+                        or matches call("dev_put", $obj);
+
+    // 释放锁
+    event LockRelease matches call("mutex_unlock", $lock)
+                      or matches call("spin_unlock", $lock)
+                      or matches call("spin_unlock_bh", $lock)
+                      or matches call("spin_unlock_irqrestore", $lock, _);
+
+    // 检查: 销毁操作在同一把锁的 lock-unlock 之间（使用 bracketed_by 优化）
+    check {
+        bracketed_by(ObjectDestroy, LockAcquire, LockRelease)
+        contains($obj, $lock)
+    }
+}
+
+// Source: specs/linux_kernel/q15_sleep_in_rcu.concord
+// Existing 8-module warnings: 1
+// -----------------------------------------------------------------------------
+// 目标: 覆盖 local_bh_disable() 之后调用 cancel_work_sync()/flush_work* 等
+// 高风险睡眠点，避免在 teardown 等路径触发 "sleeping function called from invalid context"。
+pattern SleepInBHDisabled {
+    use_topology: LinuxKernel;
+
+    event BHDisable matches call("local_bh_disable");
+    event BHEnable matches call("local_bh_enable");
+
+    event SleepingCall matches call("cancel_work_sync", _)
+                       or matches call("flush_work", _)
+                       or matches call("flush_workqueue", _)
+                       or matches call("wait_for_completion", _)
+                       or matches call("mutex_lock", _);
+
+    check {
+        happens_before(BHDisable, SleepingCall)
+        happens_before(SleepingCall, BHEnable)
+    }
+}
+
+// Source: specs/linux_kernel/q7_sleep_in_atomic.concord
+// Existing 8-module warnings: 1
+// -----------------------------------------------------------------------------
+// 检测: 在 spinlock 内使用 GFP_KERNEL 分配（可能睡眠）
+// 优化: 使用 bracketed_by 谓词，利用 $lock 变量约束只检查同一把锁的配对
+
+pattern SpinlockHoldSleepingAlloc {
+    use_topology: LinuxKernel;
+
+    // Spinlock 获取
+    event SpinLock matches call("spin_lock", $lock);
+
+    // 可能睡眠的内存分配
+    event SleepingAlloc matches call("kmalloc", _, GFP_KERNEL)
+                        or matches call("kzalloc", _, GFP_KERNEL)
+                        or matches call("vmalloc", _);
+
+    // Spinlock 释放
+    event SpinUnlock matches call("spin_unlock", $lock);
+
+    // 检查: 分配在同一把锁的 lock-unlock 之间
+    check {
+        bracketed_by(SleepingAlloc, SpinLock, SpinUnlock)
+    }
+}
+
+// Source: specs/linux_kernel/q19_netdev_unregister_lookup_uaf.concord
+// Existing 8-module warnings: 18
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - SYZBOT-dd0040db0d77d52f: devlink_health_reporter_destroy UAF
+//
+// 问题模式:
+//   - 从 reporter 对象获取 mutex 锁
+//   - 销毁 reporter 后尝试解锁同一 mutex
+//   - 解锁时访问已释放的内存
+
+pattern LockUnlockAfterDestroy {
+    use_topology: LinuxKernel;
+
+    // 获取锁（从即将销毁的对象）
+    event AcquireLock matches call("mutex_lock", $lock)
+                      or matches call("spin_lock", $lock);
+
+    // 销毁包含锁的对象
+    event DestroyObject matches call("devlink_health_reporter_destroy", $reporter)
+                        or matches call("kfree", $obj)
+                        or matches call("kvfree", $obj);
+
+    // 解锁（访问已释放内存）
+    event ReleaseLock matches call("mutex_unlock", $lock)
+                      or matches call("spin_unlock", $lock);
+
+    // 检查: 销毁操作在同一把锁的 lock-unlock 之间
+    check {
+        bracketed_by(DestroyObject, AcquireLock, ReleaseLock)
+    }
+}
+
+// Source: specs/linux_kernel/q29_sound_subsystem_race.concord
+// Existing 8-module warnings: 2
+// -----------------------------------------------------------------------------
+// Problem:
+//   snd_ctl_elem_add() calls snd_ctl_add(), which publishes the new kcontrol
+//   under controls_rwsem and then releases that lock. The caller updates
+//   card->user_ctl_count only later under a separate lock scope. A concurrent
+//   remove path can free the just-added kcontrol in that gap.
+//
+// This pattern deliberately uses intra-procedural/order evidence that the
+// current static engine can prove without whole-program pointer analysis.
+pattern UserControlAddBeforeCountUpdate {
+    use_topology: LinuxKernel;
+
+    event PublishControl matches call("snd_ctl_add", _, _)
+                         or matches call("__snd_ctl_add", _, _);
+
+    event PostPublishControlUse matches call("snd_ctl_get_ioff", _, _)
+                               or matches call("snd_ctl_build_ioff", _, _, _);
+
+    event CountUpdate matches access($card->user_ctl_count)
+                      or matches write($card->user_ctl_count);
+
+    check {
+        happens_before(PublishControl, PostPublishControlUse)
+        happens_before(PostPublishControlUse, CountUpdate)
+    }
+}
+
+// Source: specs/linux_kernel/q25_tunnel_session_lifecycle.concord
+// Existing 8-module warnings: 4
+// -----------------------------------------------------------------------------
+// Problem:
+//   A newly allocated protocol object is stored in a socket/private user-data
+//   slot before its refcount is initialized or before the creator can hold an
+//   extra reference. Concurrent close/destructor paths can then observe and
+//   release the object too early. This is the static shape of the L2TP tunnel
+//   creation race, but the event names are intentionally generic.
+pattern UserDataPublishBeforeRefcount {
+    use_topology: LinuxKernel;
+
+    // Publish object through socket or subsystem-private user_data.
+    event PublishUserData matches write($sk->sk_user_data)
+                          or matches write($cfg.sk_user_data)
+                          or matches write($obj->user_data)
+                          or matches write($obj.user_data);
+
+    // Establish object lifetime after publication.
+    event RefInit matches call("refcount_set", $ref, _)
+                  or matches call("kref_init", $ref)
+                  or matches call("atomic_set", $ref, _);
+
+    // A stronger safe shape is to hold an additional reference before publishing.
+    event PriorRefGet matches call("*_inc_refcount", $obj)
+                     or matches call("refcount_inc*", $ref)
+                     or matches call("kref_get", $ref);
+
+    check {
+        happens_before(PublishUserData, RefInit)
+    }
+
+    guard PriorRefProtection protects PublishUserData when PriorRefGet;
+}
+
+// Source: specs/linux_kernel/q6_lock_order_violation.concord
+// Existing 8-module warnings: 2
+// -----------------------------------------------------------------------------
+// 检测: devm 资源管理与 RTNL 路径的锁冲突
+
+pattern RTNLDeadlock {
+    use_topology: LinuxKernel;
+
+    // RTNL 锁
+    event RTNLLock matches call("rtnl_lock")
+                   or matches call("rtnl_trylock");
+
+    // devm 资源注册（会在释放时自动调用 unregister）
+    event DevmRegister matches call("devm_*_register", _);
+
+    // 模块移除路径
+    event ModuleRemove matches entry($mod->remove)
+                       or matches call("*_remove", $dev);
+
+    // 检查: devm 注册与模块移除可能在 RTNL 持有时冲突
+    check {
+        happens_before(RTNLLock, ModuleRemove)
+    }
+}
+
+// Source: specs/linux_kernel/q21_object_lifecycle_uaf.concord
+// Existing 8-module warnings: 1
+// -----------------------------------------------------------------------------
+// 覆盖漏洞:
+//   - 各种 refcount 相关 UAF
+//
+// 问题模式:
+//   - 引用计数减到 0 触发释放
+//   - 但仍有路径访问该对象
+//
+// 修复模式:
+//   - 在访问前增加引用计数
+//   - 或确保访问在 RCU 保护下
+pattern RefcountZeroAccess {
+    use_topology: LinuxKernel;
+
+    // 减少引用计数（可能触发释放）
+    event RefDec matches call("refcount_dec_and_test", $ref)
+                 or matches call("kref_put", $ref, _)
+                 or matches call("kobject_put", $obj)
+                 or matches call("dev_put", $dev)
+                 or matches call("netdev_put", $dev, _);
+
+    // 访问对象 - 限定为特定的危险访问模式，避免 access($obj, _) 导致路径爆炸
+    event ObjectAccess matches call("dev_net", $obj)
+                       or matches call("netdev_priv", $obj)
+                       or matches call("rcu_dereference", $obj)
+                       or matches call("dev_get_by_index", _, _)
+                       or matches call("__dev_get_by_index", _, _);
+
+    // 增加引用计数作为保护
+    event RefInc matches call("refcount_inc", $ref)
+                 or matches call("kref_get", $ref)
+                 or matches call("kobject_get", $obj)
+                 or matches call("dev_hold", $dev)
+                 or matches call("netdev_hold", $dev, _, _);
+
+    check {
+        happens_before(RefDec, ObjectAccess)
+    }
+
+    guard RefIncProtection protects ObjectAccess when RefInc;
+}

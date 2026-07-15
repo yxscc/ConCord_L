@@ -99,7 +99,7 @@ def deduplicate_warnings(warnings):
     return deduped
 
 def format_for_recall(warnings, module_name, module_path):
-    """Format warnings as findings compatible with LLM recall analyzer."""
+    """Format warnings as ConCord-style findings for manual validation."""
     findings = []
     for i, w in enumerate(warnings, 1):
         free = w["free_site"]

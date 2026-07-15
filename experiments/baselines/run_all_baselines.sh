@@ -1,5 +1,5 @@
 #!/bin/bash
-# Combined baseline evaluation pipeline: SVF + UAFX detection + recall analysis
+# Combined baseline evaluation pipeline: SVF + UAFX detection + warning extraction
 # Usage: nohup bash run_all_baselines.sh > run_all.log 2>&1 &
 
 set -euo pipefail
@@ -53,37 +53,24 @@ python3 "$SCRIPT_DIR/extract_svf_warnings.py" 2>&1 | tee -a "$MAIN_LOG"
 log "Extracting UAFX warnings..."
 python3 "$SCRIPT_DIR/extract_uafx_warnings.py" 2>&1 | tee -a "$MAIN_LOG"
 
-# --- Phase 4: LLM Recall Analysis ---
-log ""
-log ">>> PHASE 4: LLM Recall Analysis"
-log "=========================================="
-
-log "Running SVF recall analysis..."
-python3 "$SCRIPT_DIR/svf_recall_analyzer.py" 2>&1 | tee -a "$MAIN_LOG"
-
-log "Running UAFX recall analysis..."
-python3 "$SCRIPT_DIR/uafx_recall_analyzer.py" 2>&1 | tee -a "$MAIN_LOG"
-
-# --- Phase 5: Summary ---
+# --- Phase 4: Summary ---
 log ""
 log "=========================================="
 log ">>> FINAL SUMMARY"
 log "=========================================="
 
-if [ -f "$SCRIPT_DIR/svf/svf_recall_analysis.json" ]; then
-    svf_total=$(python3 -c "import json; d=json.load(open('$SCRIPT_DIR/svf/svf_recall_analysis.json')); print(d['total_bugs'])")
-    svf_matched=$(python3 -c "import json; d=json.load(open('$SCRIPT_DIR/svf/svf_recall_analysis.json')); print(d['matched'])")
-    log "SVF:  $svf_matched / $svf_total matched"
+if [ -f "$SCRIPT_DIR/svf/svf_findings.json" ]; then
+    svf_total=$(python3 -c "import json; d=json.load(open('$SCRIPT_DIR/svf/svf_findings.json')); print(len(d) if isinstance(d, list) else len(d.get('findings', [])))")
+    log "SVF findings extracted:  $svf_total"
 else
-    log "SVF:  recall analysis not available"
+    log "SVF findings not available"
 fi
 
-if [ -f "$SCRIPT_DIR/uafx/uafx_recall_analysis.json" ]; then
-    uafx_total=$(python3 -c "import json; d=json.load(open('$SCRIPT_DIR/uafx/uafx_recall_analysis.json')); print(d['total_uaf_bugs'])")
-    uafx_matched=$(python3 -c "import json; d=json.load(open('$SCRIPT_DIR/uafx/uafx_recall_analysis.json')); print(d['matched'])")
-    log "UAFX: $uafx_matched / $uafx_total matched (UAF only)"
+if [ -f "$SCRIPT_DIR/uafx/uafx_findings.json" ]; then
+    uafx_total=$(python3 -c "import json; d=json.load(open('$SCRIPT_DIR/uafx/uafx_findings.json')); print(len(d) if isinstance(d, list) else len(d.get('findings', [])))")
+    log "UAFX findings extracted: $uafx_total"
 else
-    log "UAFX: recall analysis not available"
+    log "UAFX findings not available"
 fi
 
 log ""

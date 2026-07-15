@@ -123,10 +123,10 @@ def main() -> None:
             {
                 "name": "paper_8module_eval_metadata",
                 "eligible_bug_count": len(eligible_ids),
-                "paper_table_bug_count": 64,
+                "paper_table_bug_count": 63,
                 "note": (
-                    "Repository artifacts recover 63 eligible bugs across 8 modules. "
-                    "The paper table reports 64 total bugs; see bug_set.json provenance."
+                    "The paper-facing benchmark contains 63 eligible live bugs "
+                    "across 8 Linux modules."
                 ),
                 "bugs": manifest,
             },

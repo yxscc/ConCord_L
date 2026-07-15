@@ -1,4 +1,4 @@
-# 🚀 ConCord Quick Run Guide (v2.0)
+# ConCord Quick Run Guide (v2.0)
 
 This document provides the latest, simplest end-to-end workflow for running the `ConCord` analyzer.
 
@@ -8,13 +8,11 @@ This document provides the latest, simplest end-to-end workflow for running the 
 
 Before running the analysis, ensure your environment meets the following requirements:
 
-1.  **Activate the Conda environment**: core dependencies are in `llm4con`.
+1.  **Activate the Conda environment**: core dependencies are in `concord`.
 ```bash
     source $(conda info --base)/etc/profile.d/conda.sh
-    conda activate llm4con
+    conda activate concord
     ```
-
-> You can also use the wrapper script: `/home/ConCord/scripts/run_llm4con.sh <command...>`
 
 2.  **Install Python dependencies**: ensure the Gremlin Python client is installed.
     ```bash
@@ -107,7 +105,7 @@ When you run `python3 concord/main.py <C_FILE_PATH>`, the following happens:
 ```bash
     # Activate environment
     source $(conda info --base)/etc/profile.d/conda.sh
-    conda activate llm4con
+    conda activate concord
 
     # Run analysis (replace with your path)
     python3 /home/ConCord/concord/main.py /path/to/your/project/main.c

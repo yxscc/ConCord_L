@@ -2,6 +2,10 @@
 
 本文档描述 ConCord v4 DSL (`.concord`) 的语法、语义和使用方法。
 
+> 最新实现准则见 `docs/CURRENT_DSL.md`。本文档保留较完整的历史规格说明；
+> 写新 pattern 时优先参考 current guide 中的 binding、`bracketed_by`、
+> `not_between` 和 topology/pattern 分层约定。
+
 ---
 
 ## 1. DSL 三层架构
@@ -69,7 +73,10 @@ ConCord DSL 采用三层架构设计：
 <guard>       ::= "guard" <id> "protects" <event_id> "when" <event_id> ("on" <expr>)? ";"
 <predicate_list> ::= <predicate> (";" <predicate>)*
 <predicate>   ::= ("not")? <pred_name> "(" <event_id> "," <event_id> ")"
+               |  ("not")? <pred_name> "(" <event_id> "," <event_id> "," <event_id> ")"
 <pred_name>   ::= "happens_before" | "happens_after" | "is_concurrent"
+               |  "lexically_before" | "same_function" | "bracketed_by"
+               |  "not_between"
 
 # Selector 定义
 <selector>    ::= "call" "(" <func_pat> ("," <arg_pat>)* ")"
@@ -263,7 +270,7 @@ guard LockProtect protects WriteData when AcquireLock on $lock;
 **当前实现**:
 - Guard 不改变谓词判断结果
 - Guard 信息输出到报告的 `constraints` 字段
-- 用于下游分析（如 LLM 可行性判断）
+- 用于下游人工验证和报告解释
 
 **未来计划**:
 - 自动检查 guard 是否满足
@@ -394,19 +401,7 @@ pattern TimerCallbackVsFree {
 
 ## 8. 配置选项
 
-### 8.1 LLM 评估 (当前禁用)
-
-```bash
-# 环境变量
-LLM_EVAL=0          # 禁用 LLM (默认)
-LLM_EVAL=1          # 启用 LLM
-LLM_API_URL=...     # API 地址
-LLM_MODEL=...       # 模型名称
-```
-
-当前实现中，LLM 模块用于可行性判断，但工具的偏序约束和 guard 机制已经能有效控制误报，因此默认禁用。
-
-### 8.2 报告输出
+### 8.1 报告输出
 
 - `report.json`: JSON 格式的漏洞报告
 - `report.sarif`: SARIF 格式（IDE 集成）

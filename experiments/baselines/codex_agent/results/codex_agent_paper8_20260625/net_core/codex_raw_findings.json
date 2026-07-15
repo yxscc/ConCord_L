@@ -1,0 +1,148 @@
+{
+  "findings": [
+    {
+      "category": "deadlock",
+      "severity": "high",
+      "shared_object": "net_rate_estimator stats_lock / gen_new_estimator() lock argument",
+      "threads": [
+        "gen_new_estimator() replacing an existing estimator",
+        "est_timer() callback for the old estimator"
+      ],
+      "description": "gen_new_estimator() stores the caller-supplied lock in each estimator, then on replacement takes that same lock and calls del_timer_sync() on the old estimator. If the old timer callback is already running on another CPU and tries to acquire old->stats_lock, it spins on the lock held by gen_new_estimator(), while gen_new_estimator() waits for the timer callback to finish. This lock/timer wait cycle deadlocks the CPU(s).",
+      "locations": [
+        {
+          "role": "init",
+          "file": "gen_estimator.c",
+          "line": 153,
+          "code_snippet": "est->stats_lock = lock;"
+        },
+        {
+          "role": "lock",
+          "file": "gen_estimator.c",
+          "line": 67,
+          "code_snippet": "spin_lock(e->stats_lock);"
+        },
+        {
+          "role": "lock",
+          "file": "gen_estimator.c",
+          "line": 168,
+          "code_snippet": "spin_lock_bh(lock);"
+        },
+        {
+          "role": "use",
+          "file": "gen_estimator.c",
+          "line": 171,
+          "code_snippet": "del_timer_sync(&old->timer);"
+        }
+      ]
+    },
+    {
+      "category": "use_after_free",
+      "severity": "high",
+      "shared_object": "struct netpoll_info tx_work",
+      "threads": [
+        "queue_process() delayed work",
+        "rcu_cleanup_netpoll_info() RCU cleanup callback"
+      ],
+      "description": "The netpoll cleanup callback frees npinfo after only cancel_delayed_work(), which does not wait for an already running delayed work item. A concurrently running queue_process() obtains npinfo from the work item and dereferences npinfo->txq; it can also requeue tx_work before returning. The cleanup callback can therefore kfree(npinfo) while queue_process() is still using it, or leave a requeued work item pointing at freed memory.",
+      "locations": [
+        {
+          "role": "callback",
+          "file": "netpoll.c",
+          "line": 100,
+          "code_snippet": "struct netpoll_info *npinfo ="
+        },
+        {
+          "role": "use",
+          "file": "netpoll.c",
+          "line": 105,
+          "code_snippet": "while ((skb = skb_dequeue(&npinfo->txq))) {"
+        },
+        {
+          "role": "schedule",
+          "file": "netpoll.c",
+          "line": 130,
+          "code_snippet": "schedule_delayed_work(&npinfo->tx_work, HZ/10);"
+        },
+        {
+          "role": "use",
+          "file": "netpoll.c",
+          "line": 784,
+          "code_snippet": "cancel_delayed_work(&npinfo->tx_work);"
+        },
+        {
+          "role": "free",
+          "file": "netpoll.c",
+          "line": 790,
+          "code_snippet": "kfree(npinfo);"
+        }
+      ]
+    },
+    {
+      "category": "timer_workqueue",
+      "severity": "high",
+      "shared_object": "drop_monitor per_cpu_dm_data send_timer and dm_alert_work",
+      "threads": [
+        "drop monitor alert work retry path",
+        "NET_DM_CMD_STOP drop monitor stop path"
+      ],
+      "description": "The drop monitor work functions rearm send_timer on allocation failure. The stop paths call del_timer_sync() before cancel_work_sync(). If a work item is running during stop and rearms send_timer after del_timer_sync() has returned, cancel_work_sync() only waits for that work item and does not cancel the newly armed timer. The timer can later schedule dm_alert_work after monitoring stopped and after module_put(), allowing stale work/timer callbacks after the module reference is released.",
+      "locations": [
+        {
+          "role": "schedule",
+          "file": "drop_monitor.c",
+          "line": 166,
+          "code_snippet": "mod_timer(&data->send_timer, jiffies + HZ / 10);"
+        },
+        {
+          "role": "schedule",
+          "file": "drop_monitor.c",
+          "line": 308,
+          "code_snippet": "mod_timer(&hw_data->send_timer, jiffies + HZ / 10);"
+        },
+        {
+          "role": "callback",
+          "file": "drop_monitor.c",
+          "line": 209,
+          "code_snippet": "schedule_work(&data->dm_alert_work);"
+        },
+        {
+          "role": "use",
+          "file": "drop_monitor.c",
+          "line": 1019,
+          "code_snippet": "del_timer_sync(&hw_data->send_timer);"
+        },
+        {
+          "role": "use",
+          "file": "drop_monitor.c",
+          "line": 1020,
+          "code_snippet": "cancel_work_sync(&hw_data->dm_alert_work);"
+        },
+        {
+          "role": "free",
+          "file": "drop_monitor.c",
+          "line": 1030,
+          "code_snippet": "module_put(THIS_MODULE);"
+        },
+        {
+          "role": "use",
+          "file": "drop_monitor.c",
+          "line": 1100,
+          "code_snippet": "del_timer_sync(&data->send_timer);"
+        },
+        {
+          "role": "use",
+          "file": "drop_monitor.c",
+          "line": 1101,
+          "code_snippet": "cancel_work_sync(&data->dm_alert_work);"
+        },
+        {
+          "role": "free",
+          "file": "drop_monitor.c",
+          "line": 1113,
+          "code_snippet": "module_put(THIS_MODULE);"
+        }
+      ]
+    }
+  ]
+}

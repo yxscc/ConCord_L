@@ -27,9 +27,29 @@ from concord.output.bug_report import ReportDumper, AnyBug
 # Legacy imports (archived)
 # from concord.legacy_archive.ccpg.ccpg_builder import CCPGBuilder
 
+C_SOURCE_EXTENSIONS = (
+    ".c",
+    ".cc",
+    ".cpp",
+    ".cxx",
+    ".h",
+    ".hh",
+    ".hpp",
+    ".hxx",
+)
 
-C2GRAPH_SCRIPT_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'scripts', 'run_c2graph.sh'))
-C2GRAPH_CONFIG_PATH = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'C2Graph', 'config.json'))
+C2GRAPH_SCRIPT_PATH = os.path.abspath(
+    os.environ.get(
+        "CONCORD_C2GRAPH_SCRIPT",
+        os.path.join(os.path.dirname(__file__), '..', 'scripts', 'run_c2graph.sh'),
+    )
+)
+C2GRAPH_CONFIG_PATH = os.path.abspath(
+    os.environ.get(
+        "CONCORD_C2GRAPH_CONFIG",
+        os.path.join(os.path.dirname(__file__), '..', 'C2Graph', 'config.json'),
+    )
+)
 
 
 def _read_text_head(path: str, limit: int = 8192) -> str:
@@ -157,6 +177,12 @@ def main():
         required=False,
         help='Directory containing text DSL spec files (loads "*.concord" files, repeatable)',
     )
+    parser.add_argument(
+        "--exclude-pattern",
+        action="append",
+        default=[],
+        help="DSL pattern name to skip after loading specs (repeatable)",
+    )
     parser.add_argument("--skip-c2graph", action="store_true", help="Skip running C2Graph and load existing CPG from server")
     
     args = parser.parse_args()
@@ -197,15 +223,19 @@ def main():
 
     # 2. 从 Gremlin Server 加载 CPG
     config_path = C2GRAPH_CONFIG_PATH
-    try:
-        with open(config_path, 'r') as f:
-            config = json.load(f)
-        host = config.get('host', 'localhost')
-        # WebSocket 通常在 8182
-        port = 7687 
-    except Exception as e:
-        print(f"Could not read Gremlin server config: {e}")
-        sys.exit(1)
+    host = os.environ.get("CONCORD_GREMLIN_HOST")
+    port_env = os.environ.get("CONCORD_GREMLIN_PORT")
+    port = int(port_env) if port_env else None
+    if not host or port is None:
+        try:
+            with open(config_path, 'r') as f:
+                config = json.load(f)
+            host = host or config.get('host', 'localhost')
+            port = port if port is not None else int(config.get('port', 7687))
+        except Exception as e:
+            print(f"Could not read Gremlin server config: {e}")
+            print("Set CONCORD_GREMLIN_HOST/CONCORD_GREMLIN_PORT to use a remote Gremlin server without C2Graph/config.json.")
+            sys.exit(1)
 
     loader = GremlinWebSocketLoader(host=host, port=port)
     try:
@@ -240,6 +270,12 @@ def main():
                 sys.exit(2)
 
             merged = _merge_v4_specs(specs)
+            excluded_patterns = set(args.exclude_pattern or [])
+            if excluded_patterns:
+                before = len(merged.patterns)
+                merged.patterns = [p for p in merged.patterns if p.name not in excluded_patterns]
+                skipped = before - len(merged.patterns)
+                print(f"  - Excluded patterns: {', '.join(sorted(excluded_patterns))} ({skipped} skipped)")
             print(f"  - Topologies: {len(merged.topologies)}")
             print(f"  - Patterns:   {len(merged.patterns)}")
 
@@ -250,7 +286,7 @@ def main():
             elif os.path.isdir(target_file):
                 for root, _, files in os.walk(target_file):
                     for name in files:
-                        if name.endswith(".c"):
+                        if name.endswith(C_SOURCE_EXTENSIONS):
                             source_paths.append(os.path.join(root, name))
             checker = V4PatternChecker(cpg, merged, source_paths=source_paths)
             all_bugs: list[AnyBug] = checker.run()

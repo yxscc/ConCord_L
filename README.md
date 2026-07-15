@@ -1,164 +1,159 @@
-# ConCord: 轻量级并发缺陷检测工具
+# ConGQL / ConCord Artifact
 
-ConCord 是 ConCodeQL 的轻量级 Python 重构版本，专注于并发缺陷检测，去除了对 LLVM IR 编译的依赖。
+This repository contains the artifact for our protocol-centric concurrency-bug
+study and static checker.  It is organized to support three reviewer tasks:
 
-## 核心特性
+1. inspect the empirical-study data collection scripts, annotation codebook,
+   and derived labels;
+2. inspect and run the ConGQL/ConCord checker and its frozen DSL
+   specifications;
+3. inspect the Linux-kernel evaluation dataset, detector outputs, baseline
+   commands, and baseline result summaries used in the paper.
 
-- ✅ **轻量级设计**: 无需 LLVM 编译，直接从源码或 CPG 格式工作
-- ✅ **CPG 解析**: 支持 DOT 格式的 Code Property Graph
-- ✅ **并发分析**: 实现 CCPG (Concurrent Code Property Graph) 构建
-- ✅ **并发检测**: 包含数据竞争、Use-After-Free 等并发漏洞检测
-- ✅ **Python 原生**: 完全用 Python 实现，易于扩展和维护
+The repository intentionally does not include LLM-based study-annotation
+pipelines or prompt dumps.  The empirical study is documented as a manual,
+codebook-driven analysis.  The only LLM-related component retained here is the
+Codex+Semgrep audit baseline, because it is explicitly evaluated as a baseline
+in the paper.
 
-## 项目结构
+## Repository Map
 
-```
-ConCord/
-├── concord/                    # 核心模块
-│   ├── cpg/                   # CPG 数据结构
-│   │   ├── __init__.py
-│   │   ├── node.py           # CPG 节点
-│   │   ├── edge.py           # CPG 边
-│   │   └── cpg.py            # CPG 图
-│   ├── parser/               # CPG 解析器
-│   │   ├── __init__.py
-│   │   └── gremlin_loader.py # Gremlin Server 加载器
-│   ├── ccpg/                 # 并发 CPG
-│   │   ├── __init__.py
-│   │   ├── ccpg_node.py
-│   │   ├── ccpg_edge.py
-│   │   └── ccpg_builder.py
-│   ├── analyzer/             # 分析器
-│   │   ├── __init__.py
-│   │   ├── thread_analyzer.py
-│   │   └── data_race_detector.py
-│   └── __init__.py
-├── examples/                 # 示例代码
-├── tests/                    # 测试用例
-├── README.md
-└── requirements.txt
-```
+| Path | Purpose |
+| --- | --- |
+| `concord/` | Python implementation of the checker and graph/pattern engine. |
+| `docs/` | DSL documentation and current implementation notes. |
+| `specs/linux_kernel_paper100_20260624/` | Frozen 100-instantiation Linux protocol-specification library used for the paper-facing evaluation. |
+| `dataset/paper_8module/` | Lightweight metadata for the 8-module Linux evaluation benchmark. |
+| `experiments/evaluation/` | Evaluation driver, frozen configs, paper result summary, and preserved detector-output snapshots. |
+| `experiments/baselines/` | Baseline scripts and structured baseline outputs. |
+| `scripts/data_collection/` | Data mining scripts for syzbot, Mozilla Bugzilla, MySQL commits, and patches. |
+| `scripts/config/analysis_template_v7.yml` | Manual annotation codebook/template used for the empirical study. |
+| `scripts/analysis/` | Non-LLM aggregation/statistics scripts used to summarize annotated records. |
+| `analysis_results_v7/` | Structured annotated study records. |
+| `concurrency_bug_reports/`, `concurrency_cve_reports/`, `real_world_bugs_reports/` | Preserved mined bug-report corpora and provenance data. |
 
-## 安装
+Large local dependencies and source checkouts are intentionally ignored:
+`targets/`, `venv/`, generated CPG/runtime outputs, and local C2Graph build
+artifacts are not required to inspect the paper artifact.
 
-推荐使用 conda 创建虚拟环境：
+## Empirical Study Artifact
+
+The empirical-study side of the artifact consists of:
+
+- data collection scripts under `scripts/data_collection/`;
+- the manual annotation/codebook template in
+  `scripts/config/analysis_template_v7.yml`;
+- strict labeling guidance in `template.txt`;
+- non-LLM statistics scripts under `scripts/analysis/`, such as
+  `generate_stats_v7.py`, `generate_detailed_stats_v7.py`, and
+  `generate_stats_2016_2025.py`;
+- annotated records under `analysis_results_v7/`;
+- aggregate text summaries such as `analysis_detailed_report.txt`,
+  `analysis_stats_v7.md`, and `analysis_stats_2016_2025.txt`.
+
+The scripts that queried an LLM for preliminary filtering or recall matching
+are excluded from this public artifact so that the released repository matches
+the paper's manual-analysis description.
+
+## Checker Setup
+
+The checker is Python-based and consumes C2Graph/Gremlin CPG output.
 
 ```bash
-cd /home/ConCord
-./setup_conda.sh    # 创建 conda 环境
-conda activate concord  # 激活环境
-```
-
-或者使用 pip：
-
-```bash
+conda env create -f environment.yml
+conda activate concord
 pip install -r requirements.txt
 ```
 
-详细设置说明请查看 [SETUP.md](SETUP.md)。
+The C2Graph frontend is expected as a local submodule/build under `C2Graph/`.
+Generated C2Graph build outputs are not part of the artifact.
 
-## 使用方法
-
-### 方式1: 命令行接口
-
-```bash
-# 分析模式（从Gremlin Server加载CPG并检测竞争）
-conda activate concord
-python -m concord analyze --host 211.71.15.47 --port 7687
-```
-
-### 方式2: 完整分析（带结果输出）
+Key entry points:
 
 ```bash
-# 运行完整分析并生成报告
-conda activate concord
-python run_analysis.py
+python3 -m concord.main --help
 
-# 结果输出到：concord_output/项目名_时间戳/
+python3 experiments/evaluation/run_multi_target_eval.py \
+  --config experiments/evaluation/configs/paper_8module_eligible_config.json \
+  --list
 ```
 
-### 输出文件
+To run the Linux benchmark end to end, provide a local Linux checkout and a
+working C2Graph/Gremlin setup:
 
-运行分析后会在`concord_output/`目录下生成：
-- `summary.txt` - 分析摘要
-- `data_races.txt` - 数据竞争报告（文本格式）
-- `data_races.json` - 数据竞争报告（JSON格式）
-- `thread-creation-tree.dot` - 线程创建树（可用Graphviz可视化）
-- `events.txt` - 事件列表
-- `locksets.txt` - 锁集信息
+```bash
+export CONCORD_PROJECT_ROOT=$PWD
+export CONCORD_LINUX_GIT=/path/to/linux.git
 
-## 技术架构
-
-### 数据流
-
-```
-源代码 → C2Graph → Gremlin Server
-               ↓
-    [ConCord Gremlin 加载器]
-               ↓
-          内存 CPG
-               ↓
-    [CCPG 构建器]
-               ↓
-          并发 CPG
-               ↓
-    [并发分析器]
-               ↓
-        检测结果
+python3 experiments/evaluation/run_multi_target_eval.py \
+  --config experiments/evaluation/configs/paper_8module_eligible_config.json \
+  --all \
+  --output eval_paper_8module_YYYYMMDD
 ```
 
-### 核心特性
+## Paper Evaluation Data
 
-1. **轻量级 CPG**: 基于 C2Graph 的语句级别 CPG
-2. **Gremlin 集成**: 直接从 Gremlin Server 读取 CPG 数据
-3. **无编译依赖**: 不需要 LLVM IR 或 bitcode
+The paper-facing benchmark is a module-snapshot benchmark:
 
-### 核心组件
+- 8 Linux kernel module snapshots;
+- 63 live seed bugs;
+- 23 UAF bugs for the scope-matched UAFX comparison;
+- module-specific vulnerable revisions recorded in the evaluation config and
+  dataset metadata.
 
-1. **CPG 模块**: 定义节点、边和图的基本数据结构
-2. **解析器**: 读取 DOT 格式的 CPG 文件
-3. **CCPG 模块**: 在 CPG 基础上构建并发信息
-4. **分析器**: 实现并发漏洞检测算法
+Relevant files:
 
-## 开发计划
+- `dataset/paper_8module/bug_set.json`: eligible and excluded bug IDs by
+  module;
+- `dataset/paper_8module/eligible_config.json`: script-compatible benchmark
+  config;
+- `experiments/evaluation/configs/paper_8module_eligible_config.json`: frozen
+  evaluation config used by scripts;
+- `experiments/evaluation/paper_results.json`: paper-facing recall/precision
+  summary;
+- `experiments/evaluation/result_snapshots/`: preserved detector output
+  snapshots.
 
-- [x] 项目结构和基础模块
-- [x] CPG 数据结构实现
-- [x] Gremlin加载器
-- [x] CCPG 构建（事件提取、线程分析、锁集分析、HB图）
-- [x] 并发位置分析器（参考ConCodeQL设计）
-- [x] 数据竞争检测（带共享变量过滤和去重）
-- [x] 结果输出模块
-- [ ] 锁集分析改进（上下文敏感）
-- [ ] Use-After-Free 检测
-- [ ] 线程实例化优化
+## Baselines
 
-## 测试验证
+Baseline commands and structured outputs are under `experiments/baselines/`.
 
-### Aget bwritten数据竞争检测 ✓
+- `run_uafx.sh`, `extract_uafx_warnings.py`, and `uafx/*.json` preserve the
+  UAFX run and deduplicated findings.
+- `run_svf.sh`, `extract_svf_warnings.py`, and `svf/*.json` preserve the
+  FSAM/SVF attempt.  In the paper setting it produced no comparable seed-bug
+  detections because the relevant Linux framework-created contexts were not
+  recovered.
+- `codex_agent/run_codex_baseline.py` and
+  `codex_agent/results/codex_agent_paper8_20260625/` preserve the exploratory
+  Codex+Semgrep audit baseline.
+- `experiments/baselines/README.md` summarizes baseline commands and outputs.
 
-成功检测到Signal.c:62无锁读与Download.c有锁写之间的竞争：
-- 原始检测：1,857处竞争
-- 共享变量过滤：38个候选变量
-- 去重后：239处竞争
-- bwritten：15处（含关键的Signal.c:62竞争）
+The baseline result labels used in the paper were determined by manual semantic
+review of the reports against the seed bugs, not by an LLM scoring script.
 
-详见：`SUCCESS_REPORT.md` 和 `IMPROVEMENT_PROCESS.md`
+## What Is Not Included
 
-## 与 ConCodeQL 的对比
+The following are intentionally omitted or ignored:
 
-| 特性 | ConCodeQL | ConCord |
-|------|-----------|---------|
-| 语言 | C++ | Python |
-| LLVM 依赖 | ✅ 需要 | ❌ 不需要 |
-| 编译需求 | ✅ Clang/LLVM | ❌ 无需编译 |
-| 并发判定 | 位置范围（上下文敏感） | 位置范围（已实现） |
-| 锁集分析 | 函数级（上下文敏感） | 函数级（待改进） |
-| 共享变量识别 | 全局变量+指针分析 | 多线程访问 |
-| 性能 | 高性能 | 中等（更易维护） |
-| 可扩展性 | 中等 | 高 |
-| 上手难度 | 高 | 低 |
+- LLM-based empirical-study annotation scripts and prompt dumps;
+- local API keys or model configuration;
+- full local build trees (`venv/`, C2Graph `target/`, generated CPGs);
+- large source checkouts under `targets/`;
+- exploratory tuning notes and temporary run directories.
 
-## 许可证
+## Quick Sanity Checks
 
-MIT License
+```bash
+python3 experiments/evaluation/run_multi_target_eval.py \
+  --config experiments/evaluation/configs/paper_8module_eligible_config.json \
+  --list
+
+python3 -m json.tool dataset/paper_8module/bug_set.json >/dev/null
+python3 -m json.tool specs/linux_kernel_paper100_20260624/manifest.json >/dev/null
+python3 -m json.tool experiments/evaluation/paper_results.json >/dev/null
+```
+
+## License
+
+MIT License.

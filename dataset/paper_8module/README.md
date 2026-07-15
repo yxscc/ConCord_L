@@ -18,11 +18,14 @@ This directory is for reviewers and artifact users who need ground-truth bug pro
 | Metric | Count |
 |--------|------:|
 | Modules | 8 |
-| **Eligible bugs (repo ground truth)** | **63** |
-| Paper table total | 64 |
+| **Eligible live bugs** | **63** |
+| Paper table total | 63 |
 | Raw syzbot reports before filtering | 133 |
 
-The repository consistently recovers **63 eligible** concurrency bugs for recall evaluation. The paper reports **64**; `bug_set.json` documents the likely one-bug drift from a nearby manual iteration not fully preserved in artifacts.
+The benchmark uses module-specific vulnerable revisions.  A bug is eligible
+for a module snapshot when its introducing commit is present and its fixing
+commit is absent in that snapshot.  `bug_set.json` records the eligible and
+excluded bug IDs used by the paper evaluation.
 
 ## Regenerate
 
@@ -30,7 +33,8 @@ The repository consistently recovers **63 eligible** concurrency bugs for recall
 python3 scripts/dataset/export_paper_8module_metadata.py
 ```
 
-Requires local `concurrency_bug_reports/syzbot/` (not uploaded) and `experiments/evaluation/configs/paper_8module_bug_set.json`.
+Requires local `concurrency_bug_reports/syzbot/` and
+`experiments/evaluation/configs/paper_8module_bug_set.json`.
 
 ## What is intentionally omitted
 

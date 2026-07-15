@@ -5,11 +5,11 @@ This folder contains the Linux-kernel module evaluation pipeline, historical res
 ## Current Layout
 
 - `run_multi_target_eval.py`: runs ConCord across one or more configured modules and writes `results/<run_name>/summary.json`.
-- `llm_recall_analyzer.py`: post-processes `report.json` files and scores recall against configured bug IDs.
 - `module_eval_config.json`: current working config. Treat this as mutable and experimental.
 - `configs/`: frozen or named configs that should not be overwritten during tuning.
-- `results/`: historical run outputs. Keep existing run directories intact because many notes and recall files refer to them by name.
-- `eval_*.log` and `llm_recall_analysis.log`: historical terminal logs kept for provenance.
+- `result_snapshots/`: preserved paper-facing detector-output snapshots.
+- `results/`: local historical run outputs. These are ignored by default because they can be large and machine-specific.
+- `eval_*.log`: historical terminal logs kept for provenance.
 - `EXPERIMENT_DESIGN_REPORT.md`: older design/report template; useful context, but some counts may predate the recovered paper bug set.
 
 ## Canonical Paper 8-Module Set
@@ -18,13 +18,18 @@ Use these files when reproducing the paper-style 8-module evaluation:
 
 - `configs/paper_8module_eligible_config.json`: directly usable by the scripts. Its `bug_ids` are the recovered eligible ground-truth bugs, so the denominator is 63.
 - `configs/paper_8module_bug_set.json`: provenance manifest with eligible and excluded bug IDs, raw counts, and exclusion counts.
+- `paper_results.json`: paper-facing recall/precision summary.
 
-Recovered repository artifacts agree on this accounting:
+The benchmark is a module-snapshot benchmark:
 
 - 8 modules.
-- 133 raw syzbot reports in the historical config from `aa381aa0`.
-- 63 eligible bugs after excluding 70 external-fix or non-concurrency cases.
-- The manuscript table says 64 total bugs; no saved repository artifact currently reproduces that exact denominator.
+- 63 eligible live bugs after excluding external-fix or non-concurrency cases.
+- 23 UAF bugs for the UAFX scope-matched comparison.
+- Each module has its own Linux revision; a seed bug is live when its introducing commit is present and its fixing commit is absent.
+
+Analyzer outputs are not used to choose the live bug set.  Recall and
+precision labels in the paper were assigned by manual semantic review of
+detector reports against the seed bugs.
 
 ## Recommended Result Names
 
@@ -52,15 +57,6 @@ python3 experiments/evaluation/run_multi_target_eval.py \
   --config experiments/evaluation/configs/paper_8module_eligible_config.json \
   --all \
   --output eval_paper_8module_eligible_YYYYMMDD
-```
-
-Run LLM recall analysis for that output:
-
-```bash
-python3 experiments/evaluation/llm_recall_analyzer.py \
-  --config experiments/evaluation/configs/paper_8module_eligible_config.json \
-  --results-dir experiments/evaluation/results/eval_paper_8module_eligible_YYYYMMDD \
-  --output experiments/evaluation/results/eval_paper_8module_eligible_YYYYMMDD/llm_recall_analysis.json
 ```
 
 ## Historical Runs Worth Keeping

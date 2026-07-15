@@ -1,7 +1,7 @@
 """
 结果导出器
 
-参考ConCodeQL的LLM_dump格式，输出分析结果
+输出分析结果为 JSON/SARIF 友好的结构化记录。
 """
 
 import os
@@ -244,4 +244,3 @@ class ResultDumper:
                 unique.append((e1, e2, var))
         
         return unique
-
