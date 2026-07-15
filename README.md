@@ -10,12 +10,6 @@ study and static checker.  It is organized to support three reviewer tasks:
 3. inspect the Linux-kernel evaluation dataset, detector outputs, baseline
    commands, and baseline result summaries used in the paper.
 
-The repository intentionally does not include LLM-based study-annotation
-pipelines or prompt dumps.  The empirical study is documented as a manual,
-codebook-driven analysis.  The only LLM-related component retained here is the
-Codex+Semgrep audit baseline, because it is explicitly evaluated as a baseline
-in the paper.
-
 ## Repository Map
 
 | Path | Purpose |
@@ -28,13 +22,12 @@ in the paper.
 | `experiments/baselines/` | Baseline scripts and structured baseline outputs. |
 | `scripts/data_collection/` | Data mining scripts for syzbot, Mozilla Bugzilla, MySQL commits, and patches. |
 | `scripts/config/analysis_template_v7.yml` | Manual annotation codebook/template used for the empirical study. |
-| `scripts/analysis/` | Non-LLM aggregation/statistics scripts used to summarize annotated records. |
+| `scripts/analysis/` | Aggregation/statistics scripts used to summarize annotated records. |
 | `analysis_results_v7/` | Structured annotated study records. |
 | `concurrency_bug_reports/`, `concurrency_cve_reports/`, `real_world_bugs_reports/` | Preserved mined bug-report corpora and provenance data. |
 
-Large local dependencies and source checkouts are intentionally ignored:
-`targets/`, `venv/`, generated CPG/runtime outputs, and local C2Graph build
-artifacts are not required to inspect the paper artifact.
+Runtime/build inputs such as Linux source checkouts, generated CPGs, and local
+C2Graph build artifacts are configured locally when reproducing full runs.
 
 ## Empirical Study Artifact
 
@@ -44,16 +37,12 @@ The empirical-study side of the artifact consists of:
 - the manual annotation/codebook template in
   `scripts/config/analysis_template_v7.yml`;
 - strict labeling guidance in `template.txt`;
-- non-LLM statistics scripts under `scripts/analysis/`, such as
+- statistics scripts under `scripts/analysis/`, such as
   `generate_stats_v7.py`, `generate_detailed_stats_v7.py`, and
   `generate_stats_2016_2025.py`;
 - annotated records under `analysis_results_v7/`;
 - aggregate text summaries such as `analysis_detailed_report.txt`,
   `analysis_stats_v7.md`, and `analysis_stats_2016_2025.txt`.
-
-The scripts that queried an LLM for preliminary filtering or recall matching
-are excluded from this public artifact so that the released repository matches
-the paper's manual-analysis description.
 
 ## Checker Setup
 
@@ -66,7 +55,6 @@ pip install -r requirements.txt
 ```
 
 The C2Graph frontend is expected as a local submodule/build under `C2Graph/`.
-Generated C2Graph build outputs are not part of the artifact.
 
 Key entry points:
 
@@ -129,18 +117,8 @@ Baseline commands and structured outputs are under `experiments/baselines/`.
   Codex+Semgrep audit baseline.
 - `experiments/baselines/README.md` summarizes baseline commands and outputs.
 
-The baseline result labels used in the paper were determined by manual semantic
-review of the reports against the seed bugs, not by an LLM scoring script.
-
-## What Is Not Included
-
-The following are intentionally omitted or ignored:
-
-- LLM-based empirical-study annotation scripts and prompt dumps;
-- local API keys or model configuration;
-- full local build trees (`venv/`, C2Graph `target/`, generated CPGs);
-- large source checkouts under `targets/`;
-- exploratory tuning notes and temporary run directories.
+The baseline result summaries are recorded in the corresponding JSON and
+Markdown files under `experiments/baselines/`.
 
 ## Quick Sanity Checks
 
