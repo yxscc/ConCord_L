@@ -1,42 +1,22 @@
-.PHONY: help setup test test-gremlin install clean env-create env-remove
+.PHONY: help tables study-tables eval-tables clean
 
 help:
-	@echo "ConCord - 可用命令:"
+	@echo "ConGQL Replication Package - Available Targets:"
 	@echo ""
-	@echo "  make setup          - 创建 conda 环境并安装依赖"
-	@echo "  make install        - 安装 Python 依赖 (在 conda 环境中)"
-	@echo "  make test           - 运行单元测试"
-	@echo "  make test-gremlin   - 测试 Gremlin 连接"
-	@echo "  make env-create     - 创建 conda 环境"
-	@echo "  make env-remove     - 删除 conda 环境"
-	@echo "  make clean          - 清理缓存文件"
+	@echo "  make tables        - Reproduce all tables in Section 3 (Tables 2-6) and Section 5 (Tables 8-10)"
+	@echo "  make study-tables  - Reproduce Empirical Study tables (Tables 2, 3, 4, 5, 6)"
+	@echo "  make eval-tables   - Reproduce Evaluation tables (Section 5.1, Tables 8, 9, 10)"
+	@echo "  make clean         - Remove Python bytecode caches"
 
-setup: env-create
-	@echo "环境设置完成，请运行: conda activate concord"
+tables: study-tables eval-tables
 
-env-create:
-	@echo "创建 conda 环境..."
-	conda env create -f environment.yml
-	@echo ""
-	@echo "环境创建成功！运行以下命令激活:"
-	@echo "  conda activate concord"
+study-tables:
+	python empirical_study/reproduce_study_tables.py
 
-env-remove:
-	@echo "删除 conda 环境..."
-	conda env remove -n concord -y
-
-install:
-	pip install -r requirements.txt
-
-test:
-	python -m pytest tests/ -v
-
-test-gremlin:
-	python -m concord.test_gremlin
+eval-tables:
+	python evaluation/reproduce_eval_tables.py
 
 clean:
 	find . -type d -name "__pycache__" -exec rm -r {} + 2>/dev/null || true
 	find . -type f -name "*.pyc" -delete
 	find . -type f -name "*.pyo" -delete
-	find . -type d -name "*.egg-info" -exec rm -r {} + 2>/dev/null || true
-	find . -type d -name ".pytest_cache" -exec rm -r {} + 2>/dev/null || true

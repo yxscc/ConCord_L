@@ -1,0 +1,261 @@
+topology LinuxUnified {
+ primitive Protection {
+  data_flow: $v0;
+  post: call("mutex_unlock", $v0);
+  pre: call("mutex_lock", $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  post: call("release_sock", $v0);
+  pre: call("lock_sock", $v0);
+  mode: "exclusive";
+ }
+ primitive Ordering {
+  post: post(call("netfs_wait_for_outstanding_io", $v0.inode));
+  pre: exit("v9fs_free_request", $v0);
+ }
+ primitive Ordering {
+  post: post(call("cancel_delayed_work_sync", $v0));
+  pre: exit("hci_cmd_timeout", $v0.work);
+ }
+ primitive Protection {
+  data_flow: $v0;
+  mode: "shared";
+  post: call("up_read", $v0);
+  pre: call("down_read", $v0);
+ }
+ primitive Protection {
+  data_flow: $v0;
+  mode: "exclusive";
+  post: call("up_write", $v0);
+  pre: call("down_write", $v0);
+ }
+ primitive Protection {
+  data_flow: $v0;
+  post: call("page_pool_producer_unlock", $v0, _);
+  pre: call("page_pool_producer_lock", $v0);
+  mode: "exclusive";
+ }
+ primitive Ordering {
+  post: post(call("wait_for_completion", $v0));
+  pre: call("complete", $v0);
+ }
+ primitive Fork {
+  data_flow: $v0;
+  target: entry($v0.func, $v0);
+  trigger: call("queue_work", _, $v0);
+ }
+ primitive Fork {
+  data_flow: $v0;
+  target: entry($v1, $v0);
+  trigger: call("kernel_thread", $v1, $v0, _);
+ }
+ primitive Protection {
+  data_flow: $v0;
+  mode: "exclusive";
+  post: call("mmap_write_unlock", $v0);
+  pre: call("mmap_write_lock", $v0);
+ }
+ primitive Fork {
+  data_flow: $v0;
+  target: entry("media_request_close", _, $v0);
+  trigger: post(call("fd_install", _, $v0));
+ }
+ primitive Ordering {
+  post: post(call("cancel_work_sync", $v0.ep.work));
+  pre: exit("__snd_rawmidi_transmit_peek", $v0.substream, _, _);
+ }
+ primitive Fork {
+  data_flow: $v0.base;
+  target: entry("af_alg_async_cb", $v0.base, _);
+  trigger: call("crypto_aead_encrypt", $v0);
+ }
+ primitive Fork {
+  data_flow: $v0.base;
+  target: entry("af_alg_async_cb", $v0.base, _);
+  trigger: call("crypto_aead_decrypt", $v0);
+ }
+ primitive Protection {
+  data_flow: $v0.rlock;
+  post: call("spin_unlock_irqrestore", $v0, _);
+  pre: call("_raw_spin_lock_irqsave", $v0.rlock);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  post: call("spin_unlock", $v0);
+  pre: call("spin_lock", $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  mode: "exclusive";
+  post: call("_raw_spin_unlock_irqrestore", $v0, _);
+  pre: call("_raw_spin_lock_irqsave", $v0);
+ }
+ primitive Protection {
+  data_flow: $v0;
+  mode: "exclusive";
+  post: call("spin_unlock_irq", $v0);
+  pre: call("spin_lock_irq", $v0);
+ }
+ primitive Protection {
+  data_flow: $v0;
+  mode: "lease";
+  post: call("atomic_dec", $v0);
+  pre: call("atomic_inc", $v0);
+ }
+ primitive Protection {
+  pre: call("refcount_inc", $resource.use_count);
+  post: call("btrfs_put_transaction", $resource);
+  data_flow: $resource;
+  mode: "lease";
+ }
+}
+
+pattern SharedRecordSlotRace {
+ use_topology: LinuxUnified;
+ event W matches ordinary(typed("hci_conn|inet_sock|io_sq_data|snd_rawmidi_runtime|sock_common|snd_seq_port_subs_info|batadv_hard_iface_bat_iv|seq_oss_synth", write($owner.*)));
+ event A matches ordinary(typed("hci_conn|inet_sock|io_sq_data|snd_rawmidi_runtime|sock_common|snd_seq_port_subs_info|batadv_hard_iface_bat_iv|seq_oss_synth", access($owner.*)));
+ check {
+  may_concurrent(W, A);
+  not mutually_excluded(W, A);
+ }
+}
+
+pattern ConcurrentFreeUse {
+ use_topology: LinuxUnified;
+ event Retire matches call("kfree", $obj)
+           or matches call("kfree_skb", $obj)
+           or matches call("rxrpc_free_skb", $obj, _)
+           or matches call("vm_area_free", $obj);
+ event Use matches access($obj.*)
+        or matches call("refcount_dec_and_test", $obj.*);
+ event Alloc matches result(call("*alloc*", _, _), $obj)
+          or matches result(call("*alloc*", _), $obj);
+ event Borrow matches read($head);
+ event UnlinkNode matches call("list_del", $obj.*);
+ event Lookup matches result(call("*find*", _, _), $current);
+ event Validate matches condition("!=", $obj, $current)
+             or matches condition("!=", $current, $obj);
+ event Pin matches call("refcount_inc*", $obj.*);
+ check {
+  may_concurrent(Retire, Use);
+  not mutually_excluded(Retire, Use);
+  not guarded_by(Use, Pin);
+  not both_after_last_ref_drop(Retire, Use);
+  not (
+   same_activation(Alloc, Retire) and
+   happens_before(Alloc, Retire)
+  );
+  not (
+   contains($obj, $head) and
+   same_activation(Borrow, Use) and
+   happens_before(Borrow, Use) and
+   happens_before(UnlinkNode, Retire) and
+   continuous_exclusion(Borrow, Use, UnlinkNode)
+  );
+  not (
+   same_activation(Lookup, Validate) and
+   same_activation(Validate, Use) and
+   happens_before(Lookup, Validate) and
+   false_continues(Validate, Use) and
+   continuous_exclusion(Lookup, Use, Retire)
+  );
+ }
+}
+
+pattern RetireBeforeClearUAF {
+ use_topology: LinuxUnified;
+ event Borrow matches read($head);
+ event Use matches read($obj.*);
+ event Retire matches call("kfree", $obj)
+           or matches call("vm_area_free", $obj);
+ event ClearHead matches assignment($head, "0");
+ check {
+  may_concurrent(Retire, Use);
+  same_obj($obj, $head);
+  same_activation(Borrow, Use);
+  happens_before(Borrow, Use);
+  happens_before(Retire, ClearHead);
+  not both_after_last_ref_drop(Retire, Use);
+  not (
+   continuous_exclusion(Borrow, Use, Retire) and
+   continuous_exclusion(Retire, ClearHead, Borrow)
+  );
+ }
+}
+
+pattern StalePointerAcrossRelock {
+ use_topology: LinuxUnified;
+ event Snapshot matches initializer($group, _);
+ event Unlock matches call("release_sock", $lock)
+           or matches call("mutex_unlock", $lock);
+ event Relock matches call("lock_sock", $lock)
+           or matches call("mutex_lock", $lock);
+ event Use matches read($group.*);
+ event Pin matches call("refcount_inc*", $group.*);
+ event Retire matches call("kfree", $group);
+ check {
+  may_concurrent(Retire, Use);
+  not guarded_by(Use, Pin);
+  not both_after_last_ref_drop(Retire, Use);
+  same_activation(Snapshot, Unlock);
+  same_activation(Unlock, Relock);
+  happens_before(Snapshot, Unlock);
+  happens_before(Unlock, Relock);
+  happens_before(Relock, Use);
+ }
+}
+
+pattern StaleSubobjectAcrossRelock {
+ use_topology: LinuxUnified;
+ event Snapshot matches result(call("*_dests", $group), $used);
+ event Unlock matches call("release_sock", $lock)
+           or matches call("mutex_unlock", $lock);
+ event Relock matches call("lock_sock", $lock)
+           or matches call("mutex_lock", $lock);
+ event Use matches read($used.*);
+ event Retire matches call("kfree", $group);
+ check {
+  may_concurrent(Retire, Use);
+  contains($group, $used);
+  same_activation(Snapshot, Unlock);
+  same_activation(Unlock, Relock);
+  happens_before(Snapshot, Unlock);
+  happens_before(Unlock, Relock);
+  happens_before(Relock, Use);
+ }
+}
+
+pattern PrematurePublishBeforeInit {
+ use_topology: LinuxUnified;
+ event Publish matches call("fd_install", _, _)
+            or matches call("crypto_aead_encrypt", _)
+            or matches call("crypto_aead_decrypt", _);
+ event Initialize matches write($slot)
+               or matches call("snprintf", $slot, _, _, _, _);
+ event ConsumerRead matches read($slot);
+ check {
+  may_concurrent(Initialize, ConsumerRead);
+  same_activation(Publish, Initialize);
+  happens_before(Publish, Initialize);
+ }
+}
+
+pattern PrematurePublishBeforeRetire {
+ use_topology: LinuxUnified;
+ event Publish matches call("fd_install", _, _)
+            or matches call("crypto_aead_encrypt", _)
+            or matches call("crypto_aead_decrypt", _);
+ event Initialize matches write($obj.*)
+               or matches call("snprintf", $obj.*, _, _, _, _);
+ event ConsumerFree matches call("kfree", $obj)
+                 or matches call("sock_kfree_s", _, $obj, _);
+ check {
+  may_concurrent(Initialize, ConsumerFree);
+  same_activation(Publish, Initialize);
+  happens_before(Publish, Initialize);
+ }
+}

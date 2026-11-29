@@ -1,0 +1,226 @@
+topology MySQLUnified {
+ primitive Protection {
+  data_flow: $v0;
+  handle_flow: $v1;
+  post: call("std::lock_guard*::~lock_guard", $v1);
+  pre: call("std::lock_guard*::lock_guard", $v1, $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  mode: "exclusive";
+  post: call("inline_mysql_mutex_unlock", $v0, _, _);
+  pre: call("inline_mysql_mutex_lock", $v0, _, _);
+ }
+ primitive Protection {
+  data_flow: $v0;
+  handle_flow: $v1;
+  mode: "exclusive";
+  post: call("Generic_mutex_lock<mysql_mutex_t>::~Generic_mutex_lock", $v1);
+  pre: call("Generic_mutex_lock<mysql_mutex_t>::Generic_mutex_lock", $v1, $v0, _, _);
+ }
+ primitive Protection {
+  data_flow: $v0;
+  post: call("pthread_mutex_unlock", $v0);
+  pre: call("pthread_mutex_lock", $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  handle_flow: $v1;
+  mode: "exclusive";
+  post: call("std::unique_lock*::~unique_lock", $v1);
+  pre: call("std::unique_lock*::unique_lock", $v1, $v0);
+ }
+ primitive Protection {
+  data_flow: $v0;
+  handle_flow: $v1;
+  mode: "shared";
+  post: call("std::shared_lock*::~shared_lock", $v1);
+  pre: call("std::shared_lock*::shared_lock", $v1, $v0);
+ }
+ primitive Dispatch {
+  data_flow: $v0;
+  target: entry($v1.function);
+  trigger: call("net::defer", $v0, $v1);
+ }
+ primitive Protection {
+  data_flow: $v0;
+  mode: "exclusive";
+  post: call("PolicyMutex*::exit", $v0);
+  pre: call("PolicyMutex*::enter", $v0, _, _, _, _);
+ }
+ primitive Protection {
+  data_flow: $v0;
+  post: call("inline_mysql_mutex_unlock", $v0, $v1, $v2);
+  pre: call("inline_mysql_mutex_lock", $v0, $v1, $v2);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  mode: "exclusive";
+  post: call("PolicyMutex*::exit", $v0);
+  pre: call("mutex_enter_inline", $v0, _);
+ }
+ primitive Protection {
+  data_flow: $v0;
+  post: call("inline_mysql_mutex_unlock", $v0, $v1, $v2);
+  pre: call("inline_mysql_mutex_lock", $v0, $v3, $v4);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  post: call("Table_cache::unlock", $v0);
+  pre: call("Table_cache::lock", $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  post: call("NdbMutex_Unlock", $v0);
+  pre: call("NdbMutex_Lock", $v0);
+  mode: "exclusive";
+ }
+ primitive Dispatch {
+  data_flow: $v0;
+  target: entry($v1.function);
+  trigger: call("std::thread::thread", $v0, $v1);
+ }
+ primitive Join {
+  data_flow: $v0;
+  source: exit($v0.function);
+  trigger: call("std::thread::join", $v0);
+ }
+ primitive Protection {
+  data_flow: $v0;
+  handle_flow: $v1;
+  mode: "shared";
+  post: call("lock::Shared_spin_lock::Guard::~Guard", $v1);
+  pre: call("lock::Shared_spin_lock::Guard::Guard", $v1, $v0, "SL_SHARED", "0");
+ }
+ primitive Protection {
+  data_flow: $v0;
+  handle_flow: $v1;
+  mode: "exclusive";
+  post: call("lock::Shared_spin_lock::Guard::~Guard", $v1);
+  pre: call("lock::Shared_spin_lock::Guard::Guard", $v1, $v0, "SL_EXCLUSIVE", "0");
+ }
+}
+
+pattern SharedRecordSlotRace {
+ use_topology: MySQLUnified;
+ event W matches ordinary(typed("BasicSplicer|mrs::database::BufferedLogger|NET|THD|safe_mutex_t|trx_t", write($owner.*)))
+      or matches ordinary(typed("__global__", write($owner)));
+ event A matches ordinary(typed("BasicSplicer|mrs::database::BufferedLogger|NET|THD|safe_mutex_t|trx_t", access($owner.*)))
+      or matches ordinary(typed("__global__", access($owner)));
+ check {
+  may_concurrent(W, A);
+  not mutually_excluded(W, A);
+ }
+}
+
+pattern SharedOverlappingRecordSlotRace {
+ use_topology: MySQLUnified;
+ event W matches ordinary(typed("fil_node_t|fil_space_t", write($owner.*)));
+ event A matches ordinary(typed("fil_node_t|fil_space_t", access($owner.*)));
+ check {
+  overlapping_storage(W, A);
+  may_concurrent(W, A);
+  not mutually_excluded(W, A);
+ }
+}
+
+pattern ContainerConcurrentMutation {
+ use_topology: MySQLUnified;
+ event Mutate matches call("std::unordered_map*::erase", $map, _)
+           or matches call("std::unordered_map*::clear", $map)
+           or matches call("std::unordered_map*::insert*", $map, _)
+           or matches call("std::unordered_map*::emplace*", $map, _)
+           or matches call("std::unordered_map*::operator[]", $map, _)
+           or matches call("std::map*::erase", $map, _)
+           or matches call("std::map*::clear", $map)
+           or matches call("std::map*::insert*", $map, _)
+           or matches call("std::map*::emplace*", $map, _)
+           or matches call("std::map*::operator[]", $map, _)
+           or matches call("LogHandlerList::removeAll", $map);
+ event Access matches call("std::unordered_map*::find", $map, _)
+           or matches call("std::unordered_map*::erase", $map, _)
+           or matches call("std::unordered_map*::clear", $map)
+           or matches call("std::unordered_map*::size", $map)
+           or matches call("std::map*::find", $map, _)
+           or matches call("std::map*::size", $map)
+           or matches call("std::map*::erase", $map, _)
+           or matches call("LogHandlerList::next", $map);
+ check {
+  may_concurrent(Mutate, Access);
+  not mutually_excluded(Mutate, Access);
+ }
+}
+
+pattern StdWrapperConcurrentMutation {
+ use_topology: MySQLUnified;
+ event Mutate matches call("std::optional*::operator=", $state, _)
+           or matches call("std::optional*::emplace*", $state, _)
+           or matches call("std::optional*::reset", $state)
+           or matches call("std::chrono::time_point*::operator=", $state, _)
+           or matches call("std::function*::operator=", $state, _)
+           or matches call("std::unique_ptr*::reset*", $state, _)
+           or matches call("std::unique_ptr*::operator=", $state, _);
+ event Access matches call("std::optional*::operator bool", $state)
+           or matches call("std::optional*::operator*", $state)
+           or matches call("std::optional*::operator->", $state)
+           or matches call("std::optional*::value*", $state)
+           or matches call("std::chrono::time_point*::time_point", _, $state)
+           or matches call("std::exchange", $state, _)
+           or matches call("std::unique_ptr*::operator->", $state)
+           or matches call("std::unique_ptr*::operator bool", $state)
+           or matches call("std::unique_ptr*::get", $state);
+ check {
+  may_concurrent(Mutate, Access);
+  not mutually_excluded(Mutate, Access);
+ }
+}
+
+pattern CompositeAssignSubobjectExchange {
+ use_topology: MySQLUnified;
+ event Mutate matches call("*::operator=", $state, _);
+ event Access matches call("std::exchange", $sub, _)
+           or matches call("std::unique_ptr*::operator->", $sub)
+           or matches call("std::unique_ptr*::operator bool", $sub)
+           or matches call("std::unique_ptr*::get", $sub);
+ check {
+  may_concurrent(Mutate, Access);
+  contains($state, $sub);
+  not mutually_excluded(Mutate, Access);
+ }
+}
+
+pattern ConcurrentObjectDestroyUse {
+ use_topology: MySQLUnified;
+ event Retire matches call("*::~*", $obj)
+           or matches destroy($obj);
+ event Use matches call("std::condition_variable::notify_*", $obj)
+        or matches call("std::condition_variable::wait*", $obj, _);
+ check {
+  may_concurrent(Retire, Use);
+  not mutually_excluded(Retire, Use);
+ }
+}
+
+pattern NonAtomicPopRestoreWindow {
+ use_topology: MySQLUnified;
+ event Observe matches call("container::Integrals_lockfree_queue*::front", $queue);
+ event Take matches result(call("container::Integrals_lockfree_queue*::pop", $queue), $taken);
+ event Save matches initializer($saved, $taken);
+ event Overwrite matches write($saved);
+ event Restore matches call("container::Integrals_lockfree_queue*::push", $queue, $saved);
+ check {
+  same_activation(Take, Save);
+  same_activation(Save, Restore);
+  happens_before(Take, Save);
+  happens_before(Save, Restore);
+  not_between(Save, Overwrite, Restore);
+  may_concurrent(Observe, Save);
+  may_concurrent(Observe, Restore);
+  not continuous_exclusion(Save, Restore, Observe);
+ }
+}

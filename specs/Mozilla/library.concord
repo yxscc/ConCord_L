@@ -1,0 +1,155 @@
+topology MozillaUnified {
+ primitive Protection {
+  data_flow: $v0;
+  handle_flow: $v1;
+  post: call("rtc::CritScope::~CritScope", $v1);
+  pre: call("rtc::CritScope::CritScope", $v1, $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  mode: "exclusive";
+  post: call("webrtc::RWLockWrapper::ReleaseLockExclusive", $v0);
+  pre: call("webrtc::RWLockWrapper::AcquireLockExclusive", $v0);
+ }
+ primitive Protection {
+  data_flow: $v0;
+  mode: "shared";
+  post: call("webrtc::RWLockWrapper::ReleaseLockShared", $v0);
+  pre: call("webrtc::RWLockWrapper::AcquireLockShared", $v0);
+ }
+ primitive Protection {
+  data_flow: $v0;
+  handle_flow: $v1;
+  post: call("mozilla::ReentrantMonitorAutoEnter::~ReentrantMonitorAutoEnter", $v1);
+  pre: call("mozilla::ReentrantMonitorAutoEnter::ReentrantMonitorAutoEnter", $v1, $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  handle_flow: $v1;
+  post: call("AutoLock::~AutoLock", $v1);
+  pre: call("AutoLock::AutoLock", $v1, $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  post: call("Lock::Release", $v0);
+  pre: call("Lock::Acquire", $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  post: call("malloc_mutex_unlock", $v0);
+  pre: call("malloc_mutex_lock", $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  handle_flow: $v1;
+  post: call("js::AutoLockGC::~AutoLockGC", $v1);
+  pre: call("js::AutoLockGC::AutoLockGC", $v1, $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: "the-original-process-global-HelperThreadState-lock";
+  post: call("js::AutoLockHelperThreadState::~AutoLockHelperThreadState", $v0);
+  pre: call("js::AutoLockHelperThreadState::AutoLockHelperThreadState", $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  post: call("mozilla::OffTheBooksMutex::Unlock", $v0);
+  pre: call("mozilla::OffTheBooksMutex::Lock", $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  handle_flow: $v1;
+  post: call("js::AutoLockGCBgAlloc::~AutoLockGCBgAlloc", $v1);
+  pre: call("js::AutoLockGCBgAlloc::AutoLockGCBgAlloc", $v1, $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  post: call("PSMutex::Unlock", $v0);
+  pre: call("PSMutex::Lock", $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  handle_flow: $v1;
+  post: call("mozilla::DataMutexBase<mozilla::ProfilerChild::ProfilerChildAndUpdate, mozilla::StaticMutexNameless>::AutoLock::~AutoLock", $v1);
+  pre: call("mozilla::DataMutexBase<mozilla::ProfilerChild::ProfilerChildAndUpdate, mozilla::StaticMutexNameless>::AutoLock::AutoLock", $v1, $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  data_flow: $v0;
+  handle_flow: $v1;
+  post: call("mozilla::DataMutexBase<mozilla::ProfilerChild::ProfilerChildAndUpdate, mozilla::baseprofiler::detail::BaseProfilerMutex>::AutoLock::~AutoLock", $v1);
+  pre: call("mozilla::DataMutexBase<mozilla::ProfilerChild::ProfilerChildAndUpdate, mozilla::baseprofiler::detail::BaseProfilerMutex>::AutoLock::AutoLock", $v1, $v0);
+  mode: "exclusive";
+ }
+ primitive Protection {
+  pre: call("mozilla::StaticMutex::Lock", $mutex);
+  post: call("mozilla::StaticMutex::Unlock", $mutex);
+  data_flow: $mutex;
+  mode: "exclusive";
+ }
+ // Source UnlockGuard temporarily drops the fixed helper lock. Exact normal
+ // constructor ID excludes implicit copy/move overloads with different effects.
+ primitive Protection {
+  pre: call("js::AutoUnlockHelperThreadState::~AutoUnlockHelperThreadState", $unlock_guard);
+  post: call("c:@N@js@S@AutoUnlockHelperThreadState@F@AutoUnlockHelperThreadState#&$@N@js@S@AutoLockHelperThreadState#", $unlock_guard, $prior_guard);
+  data_flow: "the-original-process-global-HelperThreadState-lock";
+  mode: "exclusive";
+ }
+
+}
+
+pattern SharedRecordSlotRace {
+ use_topology: MozillaUnified;
+ event W matches ordinary(typed("js::TraceLoggerThreadState|nsThreadStartupEvent|mozilla::MediaStreamGraphImpl", write($owner.*)));
+ event A matches ordinary(typed("js::TraceLoggerThreadState|nsThreadStartupEvent|mozilla::MediaStreamGraphImpl", access($owner.*)));
+ check {
+  may_concurrent(W, A);
+  not mutually_excluded(W, A);
+ }
+}
+
+pattern SharedOverlappingRecordSlotRace {
+ use_topology: MozillaUnified;
+ event W matches ordinary(typed("js::gc::ArenaList|mozilla::StaticRefPtr<*>", write($owner.*)));
+ event A matches ordinary(typed("js::gc::ArenaList|mozilla::StaticRefPtr<*>", access($owner.*)));
+ check {
+  overlapping_storage(W, A);
+  may_concurrent(W, A);
+  not mutually_excluded(W, A);
+ }
+}
+
+pattern HashtableConcurrentMutation {
+ use_topology: MozillaUnified;
+ event Access matches call("*::Iter", $map)
+           or matches call("*::ConstIter", $map)
+           or matches call("mozilla::Telemetry::Common::AutoHashtable<*>::ReflectIntoJS", $map, _, _, _);
+ event Mutate matches call("*::PutEntry", $map, _)
+           or matches call("*::Remove*", $map, _)
+           or matches call("*::Clear", $map);
+ check {
+  may_concurrent(Access, Mutate);
+  not mutually_excluded(Access, Mutate);
+ }
+}
+
+pattern ConcurrentOverlappingLoadStore {
+ use_topology: MozillaUnified;
+ event W matches store($slot);
+ event R matches load($addr)
+      or matches read($addr);
+ check {
+  may_concurrent(W, R);
+  overlapping_storage(R, W);
+  not mutually_excluded(R, W);
+ }
+}

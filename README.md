@@ -1,137 +1,112 @@
-# ConGQL / ConCord Artifact
+# ConGQL: Empirical Study Dataset and Static Concurrency Bug Detector
 
-This repository contains the artifact for our protocol-centric concurrency-bug
-study and static checker.  It is organized to support three reviewer tasks:
+This repository contains the replication package for our paper:
 
-1. inspect the empirical-study data collection scripts, annotation codebook,
-   and derived labels;
-2. inspect and run the ConGQL/ConCord checker and its frozen DSL
-   specifications;
-3. inspect the Linux-kernel evaluation dataset, detector outputs, baseline
-   commands, and baseline result summaries used in the paper.
+> **Synchronization in Real-World Concurrency Bugs: An Empirical Study and Layered Static Detection**
 
-## Repository Map
+It includes:
+1. **Empirical Study Dataset (`empirical_study/`)**: Structured annotations, classification taxonomy codebook, summary dataset (`CSV` and `JSON`), and table reproduction scripts for **1,069 real-world concurrency bugs** across the **Linux kernel** (832 bugs), **MySQL Server** (163 bugs), and **Mozilla Firefox** (74 bugs) collected over a ten-year period (2016--2025).
+2. **ConGQL Static Analyzer (`concord/` & `native/`)**: Source code of the **ConGQL** static concurrency bug detector, including the Clang/LLVM (v18.1.8) LibTooling base-graph ($\mathcal{G}_0$) extractor (`native/` in C++) and the Concurrent-Augmented Code Property Graph (**CACPG**) builder, `Topology` synthesizer, and `Pattern` query engine (`concord/` in Python).
+3. **Unified DSL Specification Libraries (`specs/`)**: The three system-wide ConGQL specification libraries evaluated in the paper:
+   - `specs/Linux/library.concord` (`LinuxUnified`: 21 `Topology` declarations, 7 `Pattern` queries, 146 statements / 261 LoC)
+   - `specs/MySQL/library.concord` (`MySQLUnified`: 17 `Topology` declarations, 7 `Pattern` queries, 117 statements / 226 LoC)
+   - `specs/Mozilla/library.concord` (`MozillaUnified`: 16 `Topology` declarations, 4 `Pattern` queries, 93 statements / 155 LoC)
+4. **Evaluation Benchmark and Results (`evaluation/`)**: The 90-bug (180 paired pre-patch and post-patch versions) evaluation benchmark metadata (`benchmark_90_bugs.json`), deduplicated and verified detector outputs for **ConGQL** (`Full-T`, `Basic-T`, and `No-Sync`) and all four baselines (**UAFX**, **Infer RacerD**, **Infer Pulse**, and **Codex**), and the evaluation table reproduction script.
 
-| Path | Purpose |
-| --- | --- |
-| `concord/` | Python implementation of the checker and graph/pattern engine. |
-| `docs/` | DSL documentation and current implementation notes. |
-| `specs/linux_kernel_paper100_20260624/` | Frozen 100-instantiation Linux protocol-specification library used for the paper-facing evaluation. |
-| `dataset/paper_8module/` | Lightweight metadata for the 8-module Linux evaluation benchmark. |
-| `experiments/evaluation/` | Evaluation driver, frozen configs, paper result summary, and preserved detector-output snapshots. |
-| `experiments/baselines/` | Baseline scripts and structured baseline outputs. |
-| `scripts/data_collection/` | Data mining scripts for syzbot, Mozilla Bugzilla, MySQL commits, and patches. |
-| `scripts/config/analysis_template_v7.yml` | Manual annotation codebook/template used for the empirical study. |
-| `scripts/analysis/` | Aggregation/statistics scripts used to summarize annotated records. |
-| `analysis_results_v7/` | Structured annotated study records. |
-| `concurrency_bug_reports/`, `concurrency_cve_reports/`, `real_world_bugs_reports/` | Preserved mined bug-report corpora and provenance data. |
+---
 
-Runtime/build inputs such as Linux source checkouts, generated CPGs, and local
-C2Graph build artifacts are configured locally when reproducing full runs.
+## Repository Structure
 
-## Empirical Study Artifact
-
-The empirical-study side of the artifact consists of:
-
-- data collection scripts under `scripts/data_collection/`;
-- the manual annotation/codebook template in
-  `scripts/config/analysis_template_v7.yml`;
-- strict labeling guidance in `template.txt`;
-- statistics scripts under `scripts/analysis/`, such as
-  `generate_stats_v7.py`, `generate_detailed_stats_v7.py`, and
-  `generate_stats_2016_2025.py`;
-- annotated records under `analysis_results_v7/`;
-- aggregate text summaries such as `analysis_detailed_report.txt`,
-  `analysis_stats_v7.md`, and `analysis_stats_2016_2025.txt`.
-
-## Checker Setup
-
-The checker is Python-based and consumes C2Graph/Gremlin CPG output.
-
-```bash
-conda env create -f environment.yml
-conda activate concord
-pip install -r requirements.txt
+```text
+.
+├── README.md                          # Repository overview and reproduction guide
+├── requirements.txt                   # Python dependencies
+├── environment.yml                    # Conda environment specification
+├── Makefile                           # Convenience commands for reproducing paper tables
+├── empirical_study/                   # Section 3: Empirical Study (1,069 concurrency bugs)
+│   ├── codebook.md                    # Taxonomy definitions and annotation criteria (RQ1-RQ3)
+│   ├── dataset_1069.csv               # Flat summary table of all 1,069 bugs (CSV)
+│   ├── dataset_1069.json              # Flat summary table of all 1,069 bugs (JSON)
+│   ├── reproduce_study_tables.py      # Reproduces Tables 2, 3, 4, 5, and 6
+│   └── annotations/                   # Source-grounded per-bug JSON annotations
+│       ├── linux/                     # 832 Linux kernel concurrency bugs (SYZBOT-*)
+│       ├── mysql/                     # 163 MySQL Server concurrency bugs (MYSQL-GH-*)
+│       └── firefox/                   # 74 Mozilla Firefox concurrency bugs (MOZILLA-*)
+├── specs/                             # Section 4 & 5.1: Unified ConGQL DSL Libraries
+│   ├── Linux/library.concord          # LinuxUnified (21 Topology + 7 Pattern, 261 LoC)
+│   ├── MySQL/library.concord          # MySQLUnified (17 Topology + 7 Pattern, 226 LoC)
+│   └── Mozilla/library.concord        # MozillaUnified (16 Topology + 4 Pattern, 155 LoC)
+├── concord/                           # Section 4 & 5.1: ConGQL Python Engine
+│   └── protocol/                      # DSL parser, CACPG builder, Topology & Pattern engine
+├── native/                            # Section 4 & 5.1: Clang/LLVM C++ Base Graph Extractor
+│   ├── CMakeLists.txt                 # CMake build configuration for concord- graphing tool
+│   └── extractor/                     # Clang LibTooling AST/CFG/value-flow extractor
+└── evaluation/                        # Section 5: Experimental Evaluation (RQ4-RQ6)
+    ├── benchmark_90_bugs.json         # 90 benchmark cases (180 pre/post-patch versions)
+    ├── reproduce_eval_tables.py       # Reproduces Section 5.1 stats and Tables 8, 9, and 10
+    └── results/
+        ├── concord_evaluated_reports.json   # Evaluated reports for Full-T, Basic-T, No-Sync
+        └── baseline_evaluated_reports.json  # Evaluated reports for UAFX, RacerD, Pulse, Codex
 ```
 
-The C2Graph frontend is expected as a local submodule/build under `C2Graph/`.
+---
 
-Key entry points:
+## Quick Start: Reproducing All Paper Tables
 
-```bash
-python3 -m concord.main --help
+Reproducing the empirical study tables (**Tables 2--6**) and evaluation tables (**Section 5.1** and **Tables 8--10**) requires only Python 3.9+ (standard library only; no external packages required).
 
-python3 experiments/evaluation/run_multi_target_eval.py \
-  --config experiments/evaluation/configs/paper_8module_eligible_config.json \
-  --list
-```
-
-To run the Linux benchmark end to end, provide a local Linux checkout and a
-working C2Graph/Gremlin setup:
+### 1. Reproduce Empirical Study Tables (Section 3: Tables 2, 3, 4, 5, and 6)
 
 ```bash
-export CONCORD_PROJECT_ROOT=$PWD
-export CONCORD_LINUX_GIT=/path/to/linux.git
-
-python3 experiments/evaluation/run_multi_target_eval.py \
-  --config experiments/evaluation/configs/paper_8module_eligible_config.json \
-  --all \
-  --output eval_paper_8module_YYYYMMDD
+python empirical_study/reproduce_study_tables.py
 ```
 
-## Paper Evaluation Data
+This script reads `empirical_study/dataset_1069.json` and outputs:
+- **Table 2**: Overview of studied systems and dataset filtering stages (2016--2025).
+- **Table 3 (RQ1)**: Distribution of primary synchronization mechanisms, implementation forms (`Standard API` vs. `Ad-Hoc Variable`), and multi-mechanism coexistence (`Pre-fix` and `Post-fix`).
+- **Table 4 (RQ2)**: Cross-tabulation of concurrency bug patterns (`Order Violation`, `Atomicity Violation`, `Data Race`, `Deadlock`, `Other`) across the ten primary synchronization mechanisms.
+- **Table 5 (RQ2)**: Mapping from the ten synchronization mechanism categories to the four source-level synchronization forms (`Ordering`, `Protection`, `Guard`, `Atomicity`).
+- **Table 6 (RQ3)**: Distribution of concrete repair actions, paradigm shifts, and modification scopes (`Single Function` vs. `Multi-Function / File`).
 
-The paper-facing benchmark is a module-snapshot benchmark:
-
-- 8 Linux kernel module snapshots;
-- 63 live seed bugs;
-- 23 UAF bugs for the scope-matched UAFX comparison;
-- module-specific vulnerable revisions recorded in the evaluation config and
-  dataset metadata.
-
-Relevant files:
-
-- `dataset/paper_8module/bug_set.json`: eligible and excluded bug IDs by
-  module;
-- `dataset/paper_8module/eligible_config.json`: script-compatible benchmark
-  config;
-- `experiments/evaluation/configs/paper_8module_eligible_config.json`: frozen
-  evaluation config used by scripts;
-- `experiments/evaluation/paper_results.json`: paper-facing recall/precision
-  summary;
-- `experiments/evaluation/result_snapshots/`: preserved detector output
-  snapshots.
-
-## Baselines
-
-Baseline commands and structured outputs are under `experiments/baselines/`.
-
-- `run_uafx.sh`, `extract_uafx_warnings.py`, and `uafx/*.json` preserve the
-  UAFX run and deduplicated findings.
-- `run_svf.sh`, `extract_svf_warnings.py`, and `svf/*.json` preserve the
-  FSAM/SVF attempt.  In the paper setting it produced no comparable seed-bug
-  detections because the relevant Linux framework-created contexts were not
-  recovered.
-- `codex_agent/run_codex_baseline.py` and
-  `codex_agent/results/codex_agent_paper8_20260625/` preserve the exploratory
-  Codex+Semgrep audit baseline.
-- `experiments/baselines/README.md` summarizes baseline commands and outputs.
-
-The baseline result summaries are recorded in the corresponding JSON and
-Markdown files under `experiments/baselines/`.
-
-## Quick Sanity Checks
+### 2. Reproduce Evaluation Tables (Section 5: Section 5.1, Table 8, Table 9, and Table 10)
 
 ```bash
-python3 experiments/evaluation/run_multi_target_eval.py \
-  --config experiments/evaluation/configs/paper_8module_eligible_config.json \
-  --list
-
-python3 -m json.tool dataset/paper_8module/bug_set.json >/dev/null
-python3 -m json.tool specs/linux_kernel_paper100_20260624/manifest.json >/dev/null
-python3 -m json.tool experiments/evaluation/paper_results.json >/dev/null
+python evaluation/reproduce_eval_tables.py
 ```
 
-## License
+This script parses the unified DSL libraries in `specs/*/library.concord` using `concord.protocol.dsl.Parser` and analyzes the evaluated results in `evaluation/` to output:
+- **Section 5.1 Summary**: Exact `Topology` declaration counts, `Pattern` query counts, statement counts, and LoC for `LinuxUnified`, `MySQLUnified`, and `MozillaUnified`.
+- **Table 8 (RQ4)**: Effectiveness comparison (`Recall`, `Reports`, `Precision`) between **ConGQL** and **UAFX** (35 Linux concurrency UAFs), **Infer RacerD** (19 C++ data races), **Infer Pulse** (42 C/C++ memory-lifetime bugs), and **Codex** (all 90 benchmark bugs).
+- **Table 9 (RQ5)**: Ablation study of synchronization modeling (`Full-T`, `Basic-T`, and `No-Sync`) across all 90 paired pre-patch and post-patch cases (180 versions).
+- **Table 10 (RQ6)**: Code scale (`Cases`, `TUs`, `LoC`) and checking time (`Median`, `Mean`, `Total`) across the 90 pre-patch cases and 180 paired versions.
 
-MIT License.
+---
+
+## Building and Running the ConGQL Analyzer on Source Translation Units
+
+### Prerequisites
+- **Python**: 3.9+
+- **LLVM / Clang LibTooling**: 18.1.8 (for building the C++ base-graph extractor in `native/`)
+- **CMake**: 3.20+ and a C++17 compiler
+
+### 1. Build the C++ Base-Graph ($\mathcal{G}_0$) Extractor
+
+```bash
+cmake -S native -B native/build -DCMAKE_BUILD_TYPE=Release
+cmake --build native/build -j
+```
+
+### 2. Run ConGQL on Extracted Translation-Unit Graphs
+
+```bash
+python -m concord.protocol \
+  --spec specs/Linux/library.concord \
+  --graph-dir <path-to-extracted-G0-graphs> \
+  --mode Full-T \
+  --output report.json
+```
+
+Supported synchronization ablation modes (`--mode`) correspond directly to Section 5.5 (RQ5):
+- `Full-T` (default): Enables all `Topology` declarations (both standard OS/language primitives and domain-specific synchronization APIs/guards).
+- `Basic-T`: Retains `Fork` rules and standard OS/language lock, join, and completion primitives while disabling framework- and project-specific synchronization declarations.
+- `No-Sync`: Retains `Fork` dispatch rules while disabling all synchronization ordering, protection, guard, and atomicity declarations.
